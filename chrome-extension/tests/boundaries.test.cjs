@@ -273,3 +273,54 @@ test('content script distills clean page nutrition tags and author while rejecti
   assert.equal(ingest.payload.author, '林深');
   assert.deepEqual([...ingest.payload.tags], ['IMAX声效', '沙丘2', '丹尼斯·维伦纽瓦', '影评']);
 });
+
+test('content script extracts clean synopsis and creator on video watch pages instead of noisy sidebar chrome', async () => {
+  let now = 400000, nextId = 0;
+  const timers = new Map(), requests = [];
+  const location = { href: 'https://www.bilibili.com/video/BV1xx411c7mD/' };
+  const domNodes = [
+    { tagName: 'DIV', id: 'v_desc', className: 'basic-desc-info', textContent: '本期用实验演示为什么太空望远镜需要中红外波段制冷。' },
+    { tagName: 'A', id: '', className: 'up-name', textContent: '深空观测站' },
+  ];
+  const cloned = {
+    querySelectorAll: selector => selector.includes('#v_desc') ? domNodes : [],
+    querySelector: () => ({ textContent: '登录 投币 收藏 转发 弹幕列表 接下来播放 03:41 无关推荐流噪音 '.repeat(10) }),
+  };
+  const document = {
+    visibilityState: 'visible',
+    title: '【天文科普】韦伯望远镜是如何看穿星际尘埃的？_哔哩哔哩_bilibili',
+    documentElement: { lang: 'zh-CN' },
+    querySelector: () => null,
+    cloneNode: () => cloned,
+    addEventListener() {},
+  };
+  const chrome = {
+    runtime: {
+      onMessage: { addListener() {} },
+      sendMessage: (msg, cb) => {
+        requests.push(msg);
+        cb(msg.type === 'CAN_COLLECT'
+          ? { ok: true, enabled: true, allowed: true, minTextLength: 80 }
+          : { ok: true, reason: 'queued' });
+      },
+    },
+  };
+  class Clock extends Date { static now() { return now; } }
+  vm.runInNewContext(source('content.js'), {
+    chrome, location, document, navigator: { language: 'zh-CN' }, Date: Clock, URL,
+    window: { addEventListener() {} },
+    MutationObserver: class { observe() {} },
+    setTimeout: (fn, delay) => { const id = ++nextId; timers.set(id, { fn, due: now + delay }); return id; },
+    clearTimeout: id => timers.delete(id), setInterval() {},
+  });
+  now += 301;
+  for (const [id, timer] of [...timers]) if (timer.due <= now) { timers.delete(id); timer.fn(); }
+  await tick();
+  const ingest = requests.find(r => r.type === 'INGEST_ITEM');
+  assert.ok(ingest, 'video watch page with short clean synopsis still meets minTextLength via structured composition');
+  assert.equal(ingest.payload.title, '【天文科普】韦伯望远镜是如何看穿星际尘埃的？');
+  assert.equal(ingest.payload.author, '深空观测站');
+  assert.equal(ingest.payload.text.includes('无关推荐流噪音'), false);
+  assert.equal(ingest.payload.text.includes('中红外波段制冷'), true);
+  assert.deepEqual([...ingest.payload.tags], ['天文科普', '天体物理']);
+});

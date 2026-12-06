@@ -16,14 +16,33 @@ from scripts.build_portable_windows import (
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 
+def _make_synthetic_dist(root: Path) -> Path:
+    dist = root / "synth_frontend_dist"
+    (dist / "assets").mkdir(parents=True, exist_ok=True)
+    (dist / "index.html").write_text(
+        '<!doctype html><html><head><title>IDM</title></head><body><div id="app"></div></body></html>',
+        encoding="utf-8",
+    )
+    (dist / "assets" / "index.js").write_text("console.log('idm');\n", encoding="utf-8")
+    (dist / "assets" / "index.css").write_text("body{margin:0}\n", encoding="utf-8")
+    return dist
+
+
 def test_portable_layout_bundles_clean_app_and_strips_dev_tests_and_secrets(tmp_path: Path):
+    synth_dist = _make_synthetic_dist(tmp_path)
     staging = tmp_path / "staging"
-    assemble_portable_layout(PROJECT_ROOT, staging, auto_build_frontend=True)
+    assemble_portable_layout(
+        PROJECT_ROOT,
+        staging,
+        auto_build_frontend=False,
+        dist_override=synth_dist,
+    )
 
     # Required user-facing runtime assets exist
     assert (staging / "Start-IDM-Desktop.bat").is_file()
     assert (staging / "快速上手指南.txt").is_file()
     assert (staging / "frontend" / "dist" / "index.html").is_file()
+    assert (staging / "frontend" / "dist" / "assets" / "index.js").is_file()
     assert (staging / "chrome-extension" / "manifest.json").is_file()
     assert (staging / "chrome-extension" / "collector-core.js").is_file()
     assert (staging / "chrome-extension" / "popup.html").is_file()

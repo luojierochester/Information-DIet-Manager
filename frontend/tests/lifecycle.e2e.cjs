@@ -101,6 +101,7 @@ async function run() {
   assert.ok(chartBounds[0].x < chartBounds[1].x && Math.abs(chartBounds[0].y - chartBounds[1].y) < 2);
   assert.ok(chartBounds[1].width > chartBounds[0].width, 'Asymmetric 5:7 Apple Bento top row verified');
   assert.ok(chartBounds[2].y > chartBounds[0].y && Math.abs(chartBounds[2].x - chartBounds[0].x) < 2);
+  assert.equal(await page.getByTestId('cold-start-onboarding').count(), 0, 'Cold-start strip stays hidden while disconnected');
   await page.screenshot({ path: path.join(artifacts, 'disconnected.png'), fullPage: true });
   pass('Spatial Liquid Glass Bento page renders disconnected with ambient particle field; no private records loaded');
 
@@ -168,6 +169,8 @@ async function run() {
   for (const control of ['disconnect', ...vaultControls]) {
     assert.equal(await page.getByTestId(control).isVisible(), false);
   }
+  assert.equal(await page.getByTestId('cold-start-onboarding').isVisible(), true, 'Cold-start first-day onboarding strip renders when unlocked before snapshot');
+  assert.ok((await page.getByTestId('cold-start-onboarding').textContent()).includes('2 / 5'), 'Cold-start strip shows honest 2 / 5 capsule progress');
   await page.screenshot({ path: path.join(artifacts, 'connected-home.png'), fullPage: true });
   pass('segmented Preferences tabs isolate connection and Data Vault controls off the home canvas');
 
@@ -240,6 +243,8 @@ async function run() {
   await page.route(api + '/dashboard/visualization?**', route => route.fulfill({ json: visualizationFixture }));
   await page.getByTestId('run-analysis').click();
   await until(async () => (await page.getByTestId('analysis-status').textContent()).includes('实验统计已生成'), 'fixture analysis rendering');
+  assert.equal(await page.getByTestId('cold-start-onboarding').count(), 0, 'Cold-start strip yields to Diet Narrative Receipt once snapshot is ready');
+  assert.equal(await page.getByTestId('diet-narrative-receipt').isVisible(), true);
   assert.equal(await page.getByTestId('provenance-panel').isVisible(), false, 'Verbose provenance collapsed by default for clean Hero');
   await page.getByTestId('provenance-toggle').click();
   assert.equal(await page.getByTestId('provenance-panel').isVisible(), true, 'Provenance drawer expands on click');

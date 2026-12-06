@@ -541,6 +541,8 @@ def _run_windows_tray_loop(port: int, server) -> None:
     hwnd = user32.CreateWindowExW(0, class_name, "IDM Desktop Host", 0, 0, 0, 0, 0, None, None, hinst, None)
     hicon = user32.LoadIconW(None, ctypes.cast(IDI_INFORMATION, wintypes.LPCWSTR))
 
+    from src.hyh.static_ui import demo_mode_enabled
+
     nid = NOTIFYICONDATAW()
     nid.cbSize = ctypes.sizeof(NOTIFYICONDATAW)
     nid.hWnd = hwnd
@@ -548,7 +550,8 @@ def _run_windows_tray_loop(port: int, server) -> None:
     nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP
     nid.uCallbackMessage = WM_TRAYICON
     nid.hIcon = hicon
-    nid.szTip = f"Information Diet Manager (127.0.0.1:{port})"
+    tray_tag = " · 演示沙盒" if demo_mode_enabled() else ""
+    nid.szTip = f"Information Diet Manager{tray_tag} (127.0.0.1:{port})"
     shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid))
     user32.SetTimer(hwnd, TIMER_PAIRING, 1200, None)
 
@@ -566,15 +569,27 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Launch Information Diet Manager Desktop App & System Tray")
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--no-open", action="store_true", help="Start tray service without opening initial window")
+    parser.add_argument("--demo", action="store_true", help="Launch in an isolated temporary demo sandbox without touching personal data")
     parser.add_argument("--headless-check", action="store_true", help="Run automated unified desktop self-verification and exit")
     args = parser.parse_args()
 
     if args.headless_check:
         return _run_headless_self_check(0 if args.port == 8000 else args.port)
 
+    if args.demo:
+        from scripts.seed_demo_showcase import default_demo_db_path, seed_isolated_demo_database
+        from src.hyh import db
+
+        demo_db = default_demo_db_path()
+        os.environ["IDM_DB_PATH"] = str(demo_db)
+        os.environ["IDM_DEMO_MODE"] = "1"
+        db.DB_PATH = demo_db
+        seed_isolated_demo_database(demo_db, force_reset=True)
+
     _enable_windows_high_dpi()
     _ensure_frontend_dist()
-    port = _find_free_port(args.port)
+    preferred_port = 8010 if (args.demo and args.port == 8000) else args.port
+    port = _find_free_port(preferred_port)
     server, thread = _start_embedded_server(port)
     try:
         if not args.no_open:

@@ -46,6 +46,7 @@ RUNTIME_SCRIPTS = (
     "run_backend.py",
     "run_analysis.py",
     "rotate_local_keys.py",
+    "seed_demo_showcase.py",
     "windows_bootstrap.ps1",
 )
 
@@ -80,6 +81,8 @@ Information Diet Manager · Windows 免安装便携版快速上手指南
 2. 双击目录中的 Start-IDM-Desktop.bat：
    - 右下角系统托盘会出现驻留图标，并自动打开已免密解锁的信息饮食工作台。
    - 右键点击托盘图标，可随时切换食谱模式、打开数据目录或创建桌面快捷方式。
+   - 想在挂载扩展前先预览完整的多日星图、饮食回执与营养成分表效果，可双击 Start-IDM-Demo.bat
+     启动临时隔离演示沙盒（不触碰你的个人数据库）。
 
 【第二步：挂载 Chrome 随身信息饮食表扩展（仅首次需操作一次）】
 1. 在 Chrome 地址栏输入 chrome://extensions/ 并回车。
@@ -172,22 +175,26 @@ def assemble_portable_layout(
     staging_dir: Path,
     *,
     auto_build_frontend: bool = True,
+    dist_override: Optional[Path] = None,
 ) -> None:
-    dist_dir = source_root / "frontend" / "dist"
+    dist_dir = dist_override if dist_override is not None else (source_root / "frontend" / "dist")
     if not (dist_dir / "index.html").is_file():
-        if not auto_build_frontend:
+        if not auto_build_frontend or dist_override is not None:
             raise RuntimeError("frontend/dist/index.html is missing; run 'npm --prefix frontend run build' first.")
         npm_exe = shutil.which("npm")
         if not npm_exe:
             raise RuntimeError("frontend/dist is missing and npm is not on PATH.")
-        subprocess.check_call([npm_exe, "--prefix", str(source_root / "frontend"), "run", "build"])
+        frontend_dir = source_root / "frontend"
+        if not (frontend_dir / "node_modules").is_dir():
+            subprocess.check_call([npm_exe, "--prefix", str(frontend_dir), "ci"])
+        subprocess.check_call([npm_exe, "--prefix", str(frontend_dir), "run", "build"])
 
     if staging_dir.exists():
         shutil.rmtree(staging_dir)
     staging_dir.mkdir(parents=True, exist_ok=True)
 
     # 1. Root launcher & docs
-    for root_file in ("Start-IDM-Desktop.bat", "README.md", "AGENTS.md", "requirements-runtime.txt"):
+    for root_file in ("Start-IDM-Desktop.bat", "Start-IDM-Demo.bat", "README.md", "AGENTS.md", "requirements-runtime.txt"):
         src_file = source_root / root_file
         if src_file.is_file():
             shutil.copy2(src_file, staging_dir / root_file)

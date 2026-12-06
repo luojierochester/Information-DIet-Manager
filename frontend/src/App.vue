@@ -44,6 +44,16 @@
             <span class="nav-search-shortcut">Ctrl K</span>
           </button>
 
+          <div
+            v-if="runtimeDemoSandbox"
+            class="demo-sandbox-capsule"
+            data-testid="demo-sandbox-badge"
+            :title="lang === 'zh' ? '当前运行在系统临时目录隔离沙盒，绝不触碰或修改你的个人数据库' : 'Running in an isolated temporary sandbox; your personal database is untouched'"
+          >
+            <span class="demo-sandbox-dot"></span>
+            <span>{{ lang === 'zh' ? '演示沙盒 · 与个人库隔离' : 'Demo Sandbox · Isolated' }}</span>
+          </div>
+
           <div class="connection-capsule" :class="{ 'is-live': connected }">
             <span class="live-dot"></span>
             <span>{{ connected ? t.connected : t.disconnected }}</span>
@@ -183,9 +193,11 @@
         />
       </section>
 
-      <!-- Option B: Narrative Information Diet Receipt & Actionable Triage Stubs -->
+      <!-- Narrative Information Diet Receipt & Cold-Start Onboarding Strip -->
       <DietNarrativeReceipt
         :inert="drawerOpen"
+        :connected="connected"
+        :records-total="records.total"
         :analysis="analysis"
         :metabolism="metabolismData"
         :records-items="records.items"
@@ -202,6 +214,7 @@
         @select-category="key => { category = key }"
         @open-drawer-lens="({ lens, itemId }) => openRecords(itemId, lens)"
         @spotlight-bridges="spotlightConstellationBridges"
+        @request-analysis="runAnalysis"
       />
 
       <!-- Asymmetric 12-Column Analytics Grid -->
@@ -565,6 +578,7 @@ function onCardPointerMove(event) {
 
 let api
 const runtimeSameOrigin = typeof document !== 'undefined' && Boolean(document.querySelector('meta[name="idm-same-origin-api"]'))
+const runtimeDemoSandbox = typeof document !== 'undefined' && Boolean(document.querySelector('meta[name="idm-demo-sandbox"]'))
 try {
   api = createLocalApi(import.meta.env.VITE_API_BASE_URL || (runtimeSameOrigin ? window.location.origin : 'http://127.0.0.1:8000'))
 } catch { /* Invalid non-loopback endpoint rejected safely */ }
@@ -1545,6 +1559,9 @@ onMounted(() => {
           await fetchRecords()
           refreshMetabolism()
           loadNutritionConfig()
+          if (runtimeDemoSandbox) {
+            runAnalysis()
+          }
         })
         .catch(() => { probeHealth() })
         .finally(() => { pairing.value = false })
@@ -1705,6 +1722,31 @@ onUnmounted(() => {
 .connection-capsule.is-live .live-dot {
   background: #10b981;
   box-shadow: 0 0 8px rgba(16, 185, 129, 0.75);
+}
+
+.demo-sandbox-capsule {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 11px;
+  border-radius: 999px;
+  font-size: 0.74rem;
+  font-weight: 600;
+  color: #f59e0b;
+  background: rgba(245, 158, 11, 0.11);
+  border: 1px solid rgba(245, 158, 11, 0.3);
+}
+.light-mode .demo-sandbox-capsule {
+  color: #b45309;
+  background: rgba(245, 158, 11, 0.12);
+  border-color: rgba(217, 119, 6, 0.28);
+}
+.demo-sandbox-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  box-shadow: 0 0 6px rgba(245, 158, 11, 0.65);
 }
 
 .icon-pill-btn {

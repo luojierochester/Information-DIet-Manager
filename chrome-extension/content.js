@@ -23,6 +23,35 @@
     '豆瓣', '虎嗅', '36氪', '掘金', 'csdn', 'v2ex', 'github', 'youtube', 'google', 'reddit', 'twitter',
     'home', 'index', 'news', 'video', 'blog', 'article', 'post', 'official', '4k', '1080p', 'hd',
   ]);
+  const MEDIA_WATCH_PATTERNS = [
+    ['bilibili.com', /^\/(video|bangumi\/play|festival)\/[A-Za-z0-9_-]+/i],
+    ['youtube.com', /^\/(watch|shorts\/[A-Za-z0-9_-]+|live\/[A-Za-z0-9_-]+)/i],
+    ['youtu.be', /^\/[A-Za-z0-9_-]{4,}/i],
+    ['xiaoyuzhoufm.com', /^\/episode\/[A-Za-z0-9_-]+/i],
+    ['podcasts.apple.com', /\/podcast\//i],
+    ['open.spotify.com', /^\/(episode|show)\//i],
+    ['ted.com', /^\/talks\//i],
+    ['vimeo.com', /^\/\d+/],
+    ['twitch.tv', /^\/videos\/\d+/i],
+    ['netflix.com', /^\/watch\//i],
+    ['iqiyi.com', /^\/v_/i],
+    ['v.qq.com', /^\/x\/(cover|page)\//i],
+    ['youku.com', /^\/v_show\//i],
+  ];
+  function isMediaWatchUrl(rawUrl) {
+    try {
+      const parsed = new URL(rawUrl);
+      const host = parsed.hostname.toLowerCase().replace(/\.$/, '');
+      const fullPath = (parsed.pathname || '/') + (parsed.search || '');
+      for (const [domain, pathRe] of MEDIA_WATCH_PATTERNS) {
+        if ((host === domain || host.endsWith('.' + domain)) && pathRe.test(fullPath)) {
+          if (domain === 'youtube.com' && parsed.pathname === '/watch' && !parsed.searchParams.has('v')) return false;
+          return true;
+        }
+      }
+    } catch { /* ignore invalid URL */ }
+    return false;
+  }
   const TOPIC_LEXICON = [
     ['SQLite', /\bsqlite\b/i], ['Python', /\bpython\b/i], ['Rust', /\brust\b/i],
     ['TypeScript', /\btypescript\b/i], ['JavaScript', /\bjavascript\b/i],
@@ -61,11 +90,18 @@
   ];
   function collectRawDomSignals(cloned) {
     const explicit = [], keywords = [];
-    let author = '';
+    let author = '', metaDesc = '', mediaDesc = '';
     try {
-      if (typeof cloned?.querySelectorAll !== 'function') return { explicit, keywords, author };
+      if (typeof cloned?.querySelectorAll !== 'function') {
+        return { explicit, keywords, author, metaDesc, mediaDesc };
+      }
       const nodes = cloned.querySelectorAll(
-        'meta[property="article:tag"],meta[property="book:tag"],meta[property="video:tag"],meta[name="news_keywords"],meta[name="keywords"],meta[name="author"],a.topic-tag,[data-testid="topic-tag"],.Tag-content'
+        'meta[property="article:tag"],meta[property="book:tag"],meta[property="video:tag"],'
+        + 'meta[name="news_keywords"],meta[name="keywords"],meta[name="author"],'
+        + 'meta[property="og:description"],meta[name="description"],meta[name="twitter:description"],'
+        + '#v_desc,.basic-desc-info,#description-inline-expander,.episode-shownotes,'
+        + '.up-name,#owner-name a,[itemprop="author"],'
+        + 'a.topic-tag,[data-testid="topic-tag"],.Tag-content'
       );
       for (const node of nodes || []) {
         const tagName = String(node.tagName || '').toLowerCase();
@@ -74,15 +110,28 @@
           const val = clean(node.getAttribute?.('content') || node.content);
           if (!val) continue;
           if (prop === 'author') { if (!author) author = val; }
-          else if (prop === 'keywords') keywords.push(...val.split(/[,，;；|、]/));
+          else if (prop === 'og:description' || prop === 'description' || prop === 'twitter:description') {
+            if (val.length > metaDesc.length) metaDesc = val;
+          } else if (prop === 'keywords') keywords.push(...val.split(/[,，;；|、]/));
           else explicit.push(...val.split(/[,，;；|、]/));
         } else {
-          const label = clean(node.textContent);
-          if (label) explicit.push(label);
+          const idAttr = String(node.id || '').toLowerCase();
+          const clsAttr = String(node.className || '');
+          const itemProp = String(node.getAttribute?.('itemprop') || '').toLowerCase();
+          const textVal = clean(node.textContent);
+          if (!textVal) continue;
+          if (idAttr === 'v_desc' || idAttr === 'description-inline-expander'
+            || clsAttr.includes('basic-desc-info') || clsAttr.includes('episode-shownotes')) {
+            if (textVal.length > mediaDesc.length) mediaDesc = textVal;
+          } else if (clsAttr.includes('up-name') || itemProp === 'author' || node.closest?.('#owner-name')) {
+            if (!author && textVal.length <= 60) author = textVal;
+          } else {
+            explicit.push(textVal);
+          }
         }
       }
     } catch { /* safe fallback on minimal DOM environments */ }
-    return { explicit, keywords, author };
+    return { explicit, keywords, author, metaDesc, mediaDesc };
   }
   function distillPageTags(title, rawUrl, signals) {
     const out = [], seen = new Set();
@@ -257,15 +306,47 @@
     const cloned = document.cloneNode(true);
     const signals = collectRawDomSignals(cloned);
     cloned.querySelectorAll('form,input,textarea,select,[contenteditable],[role="textbox"],script,style,noscript').forEach(node => node.remove());
+    const mediaPage = isMediaWatchUrl(location.href);
     const fallback = cloned.querySelector('article,main,[role="main"]') || cloned.body;
     const fallbackText = clean(fallback?.textContent);
     let article;
-    try { if (typeof Readability !== 'undefined') article = new Readability(cloned).parse(); } catch { /* bounded fallback below */ }
-    const title = clean(article?.title || document.title).slice(0, 300);
+    if (!mediaPage) {
+      try { if (typeof Readability !== 'undefined') article = new Readability(cloned).parse(); } catch { /* bounded fallback below */ }
+    }
+    const rawTitle = clean(article?.title || document.title).slice(0, 300);
+    // Strip trailing platform suffix noise on media titles while keeping real title
+    const title = mediaPage
+      ? clean(rawTitle.replace(/\s*[-_|]\s*(哔哩哔哩_bilibili|bilibili|YouTube|小宇宙.*)\s*$/i, '')).slice(0, 300) || rawTitle
+      : rawTitle;
+    if (mediaPage && (!title || GENERIC_TAG_STOPWORDS.has(title.toLowerCase()))) {
+      return null;
+    }
     const author = clean(article?.byline || signals.author).slice(0, 120) || null;
+    let bodyText;
+    if (mediaPage) {
+      const synopsis = clean(signals.mediaDesc || signals.metaDesc);
+      const hostLabel = (() => {
+        try { return new URL(location.href).hostname.replace(/^www\./i, ''); } catch { return 'media'; }
+      })();
+      if (synopsis.length >= 96) {
+        bodyText = synopsis;
+      } else if (synopsis || title.length >= 6) {
+        bodyText = clean([
+          `视听节目：${title}`,
+          author ? `创作者：${author}` : '',
+          `来源：${hostLabel}`,
+          synopsis ? `内容简介：${synopsis}` : '内容简介：视听播放页（已过滤侧栏与弹幕杂音）',
+          '按前台可见观看停留时长计量消化深度。',
+        ].filter(Boolean).join(' · '));
+      } else {
+        bodyText = fallbackText;
+      }
+    } else {
+      bodyText = clean(article?.textContent) || fallbackText || clean(signals.metaDesc);
+    }
     return {
       url: location.href, title,
-      text: (clean(article?.textContent) || fallbackText).slice(0, 1000), ts: Date.now(),
+      text: bodyText.slice(0, 1000), ts: Date.now(),
       lang: document.documentElement.lang || navigator.language || 'zh-CN',
       channel: inferChannel(location.href),
       author,

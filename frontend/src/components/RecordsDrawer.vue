@@ -296,11 +296,11 @@
                   </div>
 
                   <!-- 2px Optical Scroll & Dwell Completion Energy Bar -->
-                  <div v-if="scrollPctOf(item) > 0" class="energy-bar-track" aria-hidden="true">
+                  <div v-if="energyBarWidth(item) > 0" class="energy-bar-track" aria-hidden="true">
                     <span
                       class="energy-bar-fill"
                       :class="`fill-${digestionTier(item)}`"
-                      :style="{ width: `${Math.min(100, scrollPctOf(item))}%` }"
+                      :style="{ width: `${energyBarWidth(item)}%` }"
                     ></span>
                   </div>
                 </div>
@@ -333,7 +333,7 @@
 
 <script setup>
 import { ref, reactive, computed, watch, nextTick } from 'vue'
-import { safeHttpUrl, formatDwellDuration } from '../dashboard-data.js'
+import { safeHttpUrl, formatDwellDuration, isMediaConsumptionUrl, classifyDigestionTier } from '../dashboard-data.js'
 
 const props = defineProps({
   open: { type: Boolean, default: false },
@@ -479,18 +479,28 @@ function visitsOf(item) {
 }
 
 function digestionTier(item) {
-  const dwell = dwellMsOf(item)
-  const scroll = scrollPctOf(item)
-  if (dwell >= 120_000 && scroll >= 70) return 'deep'
-  if (dwell > 0 && dwell < 20_000 && scroll < 40) return 'skim'
-  if (dwell >= 30_000 && scroll >= 15 && scroll < 70) return 'continue'
-  return 'steady'
+  return classifyDigestionTier({
+    url: item?.url || '',
+    dwellMs: dwellMsOf(item),
+    scrollPct: scrollPctOf(item),
+  })
 }
 
 function tierBadgeText(item) {
   const tier = digestionTier(item)
   if (tier === 'continue') return props.t.tierContinueTag.replace('{pct}', Math.round(scrollPctOf(item)))
+  if (tier === 'deep' && isMediaConsumptionUrl(item?.url)) return props.t.tierMediaDeepTag || props.t.tierDeepTag
   return ''
+}
+
+function energyBarWidth(item) {
+  if (isMediaConsumptionUrl(item?.url)) {
+    const ms = dwellMsOf(item)
+    if (ms >= 120_000) return 100
+    if (ms > 0) return Math.min(85, Math.max(15, Math.round((ms / 120_000) * 100)))
+    return 0
+  }
+  return Math.min(100, scrollPctOf(item))
 }
 
 function compactTelemetry(item) {
@@ -498,8 +508,9 @@ function compactTelemetry(item) {
   const dwell = formatDwell(dwellMsOf(item))
   const scroll = scrollPctOf(item)
   const visits = visitsOf(item)
+  const media = isMediaConsumptionUrl(item?.url)
   if (dwell) parts.push(dwell)
-  if (scroll > 0) parts.push(`${Math.round(scroll)}%`)
+  if (scroll > 0 && (!media || scroll >= 80)) parts.push(`${Math.round(scroll)}%`)
   if (visits >= 2) parts.push(props.t.visitsBadge.replace('{n}', visits))
   if (!parts.length) {
     parts.push(item?.source === 'plugin' ? props.t.plugin : item?.source === 'import' ? props.t.imported : props.t.unknown)
