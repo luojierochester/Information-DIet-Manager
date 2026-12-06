@@ -161,11 +161,20 @@ async function run() {
 
   assert.equal(await settingsPanel.getByTestId('disconnect').isVisible(), true);
   await showSettings('vault');
+  assert.equal(await page.evaluate(() => getComputedStyle(document.body).overflow), 'hidden', 'Preferences modal locks background body scroll');
+  const prefScroll = settingsPanel.getByTestId('pref-scroll-area');
+  const prefMetrics = await prefScroll.evaluate(el => ({ scrollHeight: el.scrollHeight, clientHeight: el.clientHeight }));
+  assert.ok(prefMetrics.scrollHeight > prefMetrics.clientHeight, 'Preferences Data Vault pane has independent vertical overflow');
+  await prefScroll.hover({ position: { x: 120, y: 140 } });
+  await page.mouse.wheel(0, 360);
+  await until(async () => (await prefScroll.evaluate(el => el.scrollTop)) > 60, 'Mouse wheel scrolls Preferences pane independently');
+  assert.equal(await page.evaluate(() => window.scrollY), 0, 'Scrolling inside Preferences modal leaves background window still');
   const vaultControls = ['backup', 'restore-file', 'restore', 'delete-all', 'refresh-records', 'delete-record-id', 'delete-record'];
   for (const control of vaultControls) {
     assert.equal(await settingsPanel.getByTestId(control).isVisible(), true, `Vault control ${control} visible in Data Vault tab`);
   }
   await hideSettings();
+  assert.notEqual(await page.evaluate(() => getComputedStyle(document.body).overflow), 'hidden', 'Closing Preferences modal restores body scroll');
   for (const control of ['disconnect', ...vaultControls]) {
     assert.equal(await page.getByTestId(control).isVisible(), false);
   }
