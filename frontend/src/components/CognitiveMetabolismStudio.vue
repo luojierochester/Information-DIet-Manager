@@ -54,7 +54,7 @@
                   :stroke-width="ring.width"
                 />
                 <circle
-                  v-if="ring.score !== null"
+                  v-if="ring.score !== null && ring.score > 0"
                   cx="106"
                   cy="106"
                   :r="ring.r"
@@ -71,9 +71,13 @@
             </g>
           </svg>
 
-          <div class="dial-center-readout">
+          <div
+            class="dial-center-readout"
+            :title="compositeIndexTooltip"
+          >
             <strong class="dial-index-num">{{ compositeReadinessLabel }}</strong>
             <span class="dial-index-label">{{ lang === 'zh' ? '代谢指数' : 'Index' }}</span>
+            <span class="dial-index-exp">{{ lang === 'zh' ? '实验均值' : 'exp. avg' }}</span>
           </div>
         </div>
 
@@ -124,7 +128,7 @@
           </div>
         </div>
 
-        <div class="equalizer-bars" role="list" @mouseleave="hoveredHour = null">
+        <div v-if="hasCircadianHours" class="equalizer-bars" role="list" @mouseleave="hoveredHour = null">
           <div
             v-for="slot in normalizedHours"
             :key="slot.hour"
@@ -137,7 +141,7 @@
             <div class="eq-track">
               <div
                 class="eq-fill"
-                :style="{ height: `${slot.heightPct}%`, opacity: slot.active ? 0.95 : 0.22 }"
+                :style="{ height: `${slot.heightPct}%`, opacity: slot.missing ? 0.08 : (slot.active ? 0.95 : 0.22) }"
               >
                 <div
                   v-if="slot.deepRatio > 0"
@@ -151,6 +155,9 @@
             </span>
             <span v-else class="eq-hour-spacer"></span>
           </div>
+        </div>
+        <div v-else class="equalizer-empty" data-testid="circadian-empty">
+          {{ lang === 'zh' ? '等待扩展采集 24 小时阅读节律数据' : 'Awaiting 24-hour reading rhythm telemetry' }}
         </div>
       </div>
     </div>
@@ -205,7 +212,7 @@
             rel="noopener noreferrer"
             class="gem-link"
           >{{ gem.title || t.untitled }}</a>
-          <span v-else class="gem-link" @click="$emit('inspect-item', gem.id)">{{ gem.title || t.untitled }}</span>
+          <button v-else type="button" class="gem-link gem-link-btn" @click="$emit('inspect-item', gem.id)">{{ gem.title || t.untitled }}</button>
           <div class="gem-meta-foot">
             <span v-if="formatDwell(gem.dwell_ms)">{{ t.dwellBadge }} {{ formatDwell(gem.dwell_ms) }}</span>
             <span v-if="gem.scroll_pct != null">{{ t.scrollBadge }} {{ gem.scroll_pct }}%</span>
@@ -289,7 +296,7 @@ const ringSpecs = computed(() => {
       ? Math.max(0, Math.min(100, Math.round(d.raw.score)))
       : null
     const circumference = +(2 * Math.PI * d.r).toFixed(2)
-    const pct = score !== null ? Math.max(0.03, score / 100) : 0
+    const pct = score !== null && score > 0 ? Math.max(0.025, score / 100) : 0
     const validDelta = typeof d.delta === 'number' && Number.isFinite(d.delta) && Math.abs(d.delta) >= 0.5
       ? Math.round(d.delta * 10) / 10
       : null
@@ -298,8 +305,8 @@ const ringSpecs = computed(() => {
       ...d,
       score,
       delta: validDelta,
-      deltaText: validDelta !== null ? `${signedStr}%` : '',
-      deltaTitle: validDelta !== null ? (props.t.deltaVsPrev || '{val}%').replace('{val}', signedStr) : '',
+      deltaText: validDelta !== null ? `${signedStr}pp` : '',
+      deltaTitle: validDelta !== null ? (props.t.deltaVsPrev || '{val}pp').replace('{val}', signedStr) : '',
       target: d.raw?.target ?? d.defaultTarget,
       circumference,
       dashOffset: +(circumference * (1 - pct)).toFixed(2),
@@ -313,31 +320,67 @@ const compositeReadinessLabel = computed(() => {
   return `${Math.round(valid.reduce((acc, r) => acc + r.score, 0) / valid.length)}`
 })
 
+const compositeIndexTooltip = computed(() => {
+  const valid = ringSpecs.value.filter(r => r.score !== null)
+  if (!valid.length) {
+    return props.lang === 'zh'
+      ? '实验性指标：暂无可用分环数据，不估算复合指数'
+      : 'Experimental: no active ring scores available'
+  }
+  const breakdown = valid.map(r => `${r.label} ${r.score}%`).join(' + ')
+  const avg = Math.round(valid.reduce((acc, r) => acc + r.score, 0) / valid.length)
+  return props.lang === 'zh'
+    ? `实验性未加权均值（非诊断）：(${breakdown}) ÷ ${valid.length} = ${avg}`
+    : `Experimental unweighted average: (${breakdown}) / ${valid.length} = ${avg}`
+})
+
+const isMissingHourSlot = h => (
+  h.item_count === null && h.dwell_ms === null && h.feed_dwell_ms === null
+)
+
+const hasCircadianHours = computed(() => {
+  const raw = props.metabolism?.circadian_hours
+  return Array.isArray(raw)
+    && raw.length === 24
+    && raw.every(h => h && typeof h === 'object' && Number.isInteger(h.hour) && h.hour >= 0 && h.hour <= 23)
+    && new Set(raw.map(h => h.hour)).size === 24
+    && raw.some(h => !isMissingHourSlot(h))
+})
+
 const normalizedHours = computed(() => {
-  const raw = Array.isArray(props.metabolism?.circadian_hours) && props.metabolism.circadian_hours.length === 24
-    ? props.metabolism.circadian_hours
-    : Array.from({ length: 24 }, (_, hour) => ({ hour, item_count: 0, visit_count: 0, dwell_ms: 0, deep_dwell_ms: 0, feed_dwell_ms: 0 }))
+  if (!hasCircadianHours.value) return []
+  const raw = props.metabolism.circadian_hours
+  const slots = raw.map(h => {
+    if (isMissingHourSlot(h)) {
+      return { hour: h.hour, missing: true, itemCount: null, articleMs: null, feedMs: null, deepMs: null, totalSlotMs: 0, weight: 0 }
+    }
+    const itemCount = typeof h.item_count === 'number' && Number.isFinite(h.item_count) && h.item_count > 0 ? h.item_count : 0
+    const dwellMs = typeof h.dwell_ms === 'number' && Number.isFinite(h.dwell_ms) && h.dwell_ms > 0 ? h.dwell_ms : 0
+    const feedMs = typeof h.feed_dwell_ms === 'number' && Number.isFinite(h.feed_dwell_ms) && h.feed_dwell_ms > 0 ? h.feed_dwell_ms : 0
+    const deepMs = typeof h.deep_dwell_ms === 'number' && Number.isFinite(h.deep_dwell_ms) && h.deep_dwell_ms > 0 ? h.deep_dwell_ms : 0
+    const articleMs = typeof h.article_dwell_ms === 'number' && Number.isFinite(h.article_dwell_ms) && h.article_dwell_ms >= 0
+      ? h.article_dwell_ms
+      : Math.max(0, dwellMs - feedMs)
+    const totalSlotMs = articleMs + feedMs
+    const weight = (totalSlotMs / 1000) + itemCount * 25
+    return { hour: h.hour, missing: false, itemCount, articleMs, feedMs, deepMs, totalSlotMs, weight }
+  })
+  const maxWeight = Math.max(...slots.map(s => s.weight), 1)
 
-  const weights = raw.map(h => (
-    (Number(h.dwell_ms || 0) / 1000)
-    + (Number(h.feed_dwell_ms || 0) / 1000)
-    + Number(h.item_count || 0) * 25
-  ))
-  const maxWeight = Math.max(...weights, 1)
-
-  return raw.map((h, idx) => {
-    const w = weights[idx]
-    const active = w > 0
-    const totalSlotMs = Number(h.dwell_ms || 0) + Number(h.feed_dwell_ms || 0)
-    const heightPct = active ? Math.max(16, Math.round((w / maxWeight) * 100)) : 10
-    const deepRatio = totalSlotMs > 0 ? Math.min(1, Math.max(0, Number(h.deep_dwell_ms || 0) / totalSlotMs)) : 0
-    const dwellLabel = formatDwellDuration(h.dwell_ms)
-    const feedLabel = formatDwellDuration(h.feed_dwell_ms)
-    const hrStr = `${String(h.hour).padStart(2, '0')}:00`
+  return slots.map(s => {
+    const hrStr = `${String(s.hour).padStart(2, '0')}:00`
+    if (s.missing) {
+      return { hour: s.hour, missing: true, active: false, weight: 0, heightPct: 10, deepRatio: 0, tooltip: `${hrStr}：—` }
+    }
+    const active = s.weight > 0
+    const heightPct = active ? Math.max(16, Math.round((s.weight / maxWeight) * 100)) : 10
+    const deepRatio = s.totalSlotMs > 0 ? Math.min(1, Math.max(0, s.deepMs / s.totalSlotMs)) : 0
+    const dwellLabel = formatDwellDuration(s.articleMs)
+    const feedLabel = formatDwellDuration(s.feedMs)
     const tooltip = props.lang === 'zh'
-      ? `${hrStr}：归档 ${h.item_count} 篇${dwellLabel ? `，阅读 ${dwellLabel}` : ''}${feedLabel ? `，刷流 ${feedLabel}` : ''}`
-      : `${hrStr}: ${h.item_count} pages${dwellLabel ? `, ${dwellLabel} read` : ''}${feedLabel ? `, ${feedLabel} feed` : ''}`
-    return { hour: h.hour, active, weight: w, heightPct, deepRatio, tooltip }
+      ? `${hrStr}：归档 ${s.itemCount} 篇${dwellLabel ? `，阅读 ${dwellLabel}` : ''}${feedLabel ? `，刷流 ${feedLabel}` : ''}`
+      : `${hrStr}: ${s.itemCount} pages${dwellLabel ? `, ${dwellLabel} read` : ''}${feedLabel ? `, ${feedLabel} feed` : ''}`
+    return { hour: s.hour, missing: false, active, weight: s.weight, heightPct, deepRatio, tooltip }
   })
 })
 
@@ -423,20 +466,26 @@ const serendipity = computed(() => props.metabolism?.serendipity || [])
 .ring-progress {
   transition: stroke-dashoffset 0.85s var(--spring-out);
 }
+:global(.spatial-shell.light-mode) .ring-progress {
+  filter: none;
+}
 
 .dial-center-readout {
   position: absolute;
-  inset: 0;
+  inset: 44px;
+  border-radius: 50%;
   z-index: 2;
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  pointer-events: none;
+  pointer-events: auto;
+  cursor: help;
 }
 .dial-index-num {
   font-size: 1.65rem;
   font-weight: 700;
+  font-variant-numeric: tabular-nums;
   letter-spacing: -0.035em;
   line-height: 1.05;
   color: var(--text-primary);
@@ -444,6 +493,12 @@ const serendipity = computed(() => props.metabolism?.serendipity || [])
 .dial-index-label {
   margin-top: 2px;
   font-size: 0.72rem;
+  color: var(--text-tertiary);
+}
+.dial-index-exp {
+  margin-top: 1px;
+  font-size: 0.62rem;
+  line-height: 1;
   color: var(--text-tertiary);
 }
 
@@ -479,6 +534,7 @@ const serendipity = computed(() => props.metabolism?.serendipity || [])
   margin-left: auto;
   font-size: 0.96rem;
   font-weight: 680;
+  font-variant-numeric: tabular-nums;
   color: var(--text-primary);
 }
 .ring-delta-chip {
@@ -489,11 +545,11 @@ const serendipity = computed(() => props.metabolism?.serendipity || [])
   border-radius: 999px;
 }
 .ring-delta-chip.delta-up {
-  color: #10b981;
+  color: var(--ink-emerald, #10b981);
   background: rgba(16, 185, 129, 0.12);
 }
 .ring-delta-chip.delta-down {
-  color: #f59e0b;
+  color: var(--ink-amber, #f59e0b);
   background: rgba(245, 158, 11, 0.12);
 }
 .equalizer-badges {
@@ -509,13 +565,13 @@ const serendipity = computed(() => props.metabolism?.serendipity || [])
   font-variant-numeric: tabular-nums;
   padding: 2px 9px;
   border-radius: 999px;
-  color: #f59e0b;
+  color: var(--ink-amber, #f59e0b);
   background: rgba(245, 158, 11, 0.11);
   border: 1px solid rgba(245, 158, 11, 0.34);
   white-space: nowrap;
 }
 .gem-match.is-starred-gem {
-  color: #fbbf24;
+  color: var(--ink-amber, #fbbf24);
 }
 .readout-desc {
   font-size: 0.75rem;
@@ -572,6 +628,17 @@ const serendipity = computed(() => props.metabolism?.serendipity || [])
   height: 108px;
   align-items: end;
 }
+.equalizer-empty {
+  height: 108px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 12px;
+  border: 1px dashed var(--hairline);
+  background: var(--glass-bg-subtle);
+  font-size: 0.78rem;
+  color: var(--text-tertiary);
+}
 .eq-col {
   height: 100%;
   display: flex;
@@ -613,6 +680,7 @@ const serendipity = computed(() => props.metabolism?.serendipity || [])
 .eq-hour-spacer {
   height: 12px;
   font-size: 0.68rem;
+  font-variant-numeric: tabular-nums;
   color: var(--text-tertiary);
 }
 
@@ -722,7 +790,8 @@ const serendipity = computed(() => props.metabolism?.serendipity || [])
 .gem-match {
   font-size: 0.72rem;
   font-weight: 600;
-  color: #a78bfa;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-violet, #a78bfa);
 }
 .gem-host {
   font-size: 0.72rem;
@@ -737,6 +806,15 @@ const serendipity = computed(() => props.metabolism?.serendipity || [])
   color: var(--text-primary);
   line-height: 1.42;
   cursor: pointer;
+}
+.gem-link-btn {
+  border: none;
+  background: transparent;
+  padding: 0;
+  font: inherit;
+  font-size: 0.86rem;
+  font-weight: 580;
+  text-align: left;
 }
 .gem-link:hover {
   color: var(--primary-color);

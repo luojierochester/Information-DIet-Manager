@@ -73,20 +73,22 @@ def test_csv_round_trips_quotes_unicode_and_literal_training_text(client, endpoi
     reader = csv.DictReader(io.StringIO(response.text))
     rows = list(reader)
     assert reader.fieldnames == columns and len(rows) == 1
-    assert rows[0]["title"] == title
+    expected_title = "'" + title
+    assert rows[0]["title"] == expected_title
     frame = pd.read_csv(io.StringIO(response.text), keep_default_na=False)
-    assert list(frame.columns) == columns and frame.iloc[0]["title"] == title
+    assert list(frame.columns) == columns and frame.iloc[0]["title"] == expected_title
     if endpoint.endswith("training"):
-        # Preserve the existing whitespace normalization, without formula escaping.
-        expected = '=1+1,"quoted" 下一行'
+        # Neutralize leading formula triggers in CSV while preserving whitespace normalization.
+        expected = '\'=1+1,"quoted" 下一行'
         assert rows[0]["input"] == frame.iloc[0]["input"] == expected
         assert rows[0]["label"] == "edu"
     else:
-        assert rows[0]["text"] == frame.iloc[0]["text"] == text
+        expected_text = "'" + text
+        assert rows[0]["text"] == frame.iloc[0]["text"] == expected_text
         assert json.loads(rows[0]["tags"]) == ["测试", 'a,"b']
         assert json.loads(rows[0]["meta"]) == {"nested": [1, "二"]}
         if params["view"] == "analysis":
-            assert rows[0]["analysis_text"] == text
+            assert rows[0]["analysis_text"] == expected_text
 
 
 INTERNAL_URLS = [
@@ -154,3 +156,24 @@ def test_general_export_remains_unfiltered(client, view):
 def test_export_still_requires_administrator_capability(client, endpoint):
     response = client.get(endpoint, headers={"Authorization": "Bearer " + "c" * 43})
     assert response.status_code == 403
+
+
+def test_csv_formula_neutralization_preserves_json_and_jsonl(client):
+    from src.hyh.export_io import _neutralize_csv_cell
+
+    for trig in ("=1+1", "+SUM(A1)", "-cmd", "@SUM(1)", "\t=1", "  =1", "\r=1", "\n=1", " \t@x"):
+        assert _neutralize_csv_cell(trig) == "'" + trig
+    assert _neutralize_csv_cell(-0.0) == -0.0
+    assert _neutralize_csv_cell("normal") == "normal"
+
+    payloads = ["=1+1", "+SUM(A1)", "-cmd", "@SUM(1)"]
+    for index, title in enumerate(payloads):
+        collect(client, index, title=title, text=title)
+    csv_rows = list(csv.DictReader(io.StringIO(
+        client.get("/export/lsj", params={"view": "raw", "fmt": "csv"}).text, newline=""
+    )))
+    assert [row["title"] for row in csv_rows] == ["'" + p for p in payloads]
+    json_rows = client.get("/export/lsj", params={"view": "raw", "fmt": "json"}).json()["items"]
+    assert [row["title"] for row in json_rows] == payloads
+    jsonl_rows = [json.loads(line) for line in client.get("/export/lsj", params={"view": "raw", "fmt": "jsonl"}).text.splitlines()]
+    assert [row["title"] for row in jsonl_rows] == payloads

@@ -52,7 +52,10 @@ def run_step2_benchmark(num_items: int = 100_000, num_visits: int = 150_000) -> 
         from src.hyh import db, local_inference
         from src.hyh.attention_metrics import build_attention_summary
         from src.hyh.ingestion_parsers import _vector_to_blob
-        from src.hyh.local_analysis_pipeline import execute_local_lightweight_pipeline
+        from src.hyh.local_analysis_pipeline import (
+            DEFAULT_CLASSIFIER_ID2LABEL,
+            execute_local_lightweight_pipeline,
+        )
         from src.hyh.local_inference import (
             DEFAULT_CONCEPT_EMBEDDING_DIM,
             DEFAULT_CONCEPT_EMBEDDING_MODEL,
@@ -242,8 +245,8 @@ def run_step2_benchmark(num_items: int = 100_000, num_visits: int = 150_000) -> 
                 write_synthetic_onnx_embedder_bundle(emb_dir, dim=128, quantized_name=True)
                 write_synthetic_onnx_classifier_bundle(
                     cls_dir,
-                    id2label={0: "News", 1: "Entertainment", 2: "Learning", 3: "Social", 4: "Shopping", 5: "Tools", 6: "Other"},
-                    positive_tokens_by_class={2: ["rust", "onnx", "推", "理"]},
+                    id2label=DEFAULT_CLASSIFIER_ID2LABEL,
+                    positive_tokens_by_class={1: ["rust", "onnx", "推", "理"]},
                     hidden_dim=64,
                 )
                 ort_emb = local_inference.OnnxTextEmbedder(emb_dir)

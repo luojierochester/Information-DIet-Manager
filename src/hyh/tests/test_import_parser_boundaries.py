@@ -125,3 +125,32 @@ def test_utf8_bom_is_treated_as_file_metadata(client, filename, body):
 
     assert response.status_code == 200
     assert response.json() == {"inserted": 1, "duplicates": 0, "failed": 0}
+
+
+@pytest.mark.parametrize("filename,body", [
+    ("synthetic.json", '[{"url":"https://example.invalid/nan","title":"t","ts":1,"source":"import","meta":{"x":NaN}}]'),
+    ("synthetic.jsonl", '{"url":"https://example.invalid/inf","title":"t","ts":1,"source":"import","meta":{"x":Infinity}}\n'),
+])
+def test_nonfinite_json_constants_are_rejected_as_safe_400(client, filename, body):
+    response = client.post("/import", files=upload(filename, body))
+    assert response.status_code == 400
+    assert response.json() == {"detail": "Invalid file contents."}
+
+
+def test_jsonl_preserves_unicode_line_separators_inside_json_strings(client):
+    rec = item("ls-ps")
+    rec["title"] = "line\u2028sep\u2029here"
+    payload = json.dumps(rec, ensure_ascii=False) + "\r\n"
+    response = client.post("/import", files=upload("synthetic.jsonl", payload))
+    assert response.status_code == 200
+    assert response.json() == {"inserted": 1, "duplicates": 0, "failed": 0}
+    assert client.get("/items").json()["items"][0]["title"] == rec["title"]
+
+
+def test_hashed_chargram_sign_bit_is_uncorrelated_with_bucket_index():
+    from src.hyh.ingestion_parsers import EMBEDDING_DIM, _hashed_chargram_embedding
+    vec = _hashed_chargram_embedding(" ".join(f"word{i}" for i in range(400)), dim=EMBEDDING_DIM)
+    even_bit1 = [vec[i] for i in range(EMBEDDING_DIM) if ((i >> 1) & 1) == 0]
+    odd_bit1 = [vec[i] for i in range(EMBEDDING_DIM) if ((i >> 1) & 1) == 1]
+    assert any(v < 0 for v in even_bit1) and any(v > 0 for v in even_bit1)
+    assert any(v < 0 for v in odd_bit1) and any(v > 0 for v in odd_bit1)

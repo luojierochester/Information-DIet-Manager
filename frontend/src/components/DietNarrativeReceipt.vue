@@ -124,9 +124,9 @@
         </div>
         <div class="stub-primary-row">
           <strong class="stub-metric emerald-ink">
-            {{ digestionStats.hasDwell ? digestionStats.deepCount : scopedCount }}
+            {{ digestionStats.hasDwell ? digestionStats.deepCount : '—' }}
           </strong>
-          <span class="stub-unit">{{ lang === 'zh' ? '篇' : 'pages' }}</span>
+          <span v-if="digestionStats.hasDwell" class="stub-unit">{{ lang === 'zh' ? '篇' : 'pages' }}</span>
           <span v-if="digestionStats.totalDwellText" class="stub-sub-pill">
             {{ digestionStats.totalDwellText }}
           </span>
@@ -169,7 +169,7 @@
           <span class="stub-arrow">↗</span>
         </div>
         <div class="stub-primary-row">
-          <strong class="stub-metric" :style="{ color: topTopic?.color || 'var(--primary-color)' }">
+          <strong class="stub-metric" :style="{ color: topicInk(topTopic?.color) }">
             {{ topTopic ? topTopic.label : '—' }}
           </strong>
           <span v-if="topTopic" class="stub-sub-pill">{{ topTopic.countPct }}%</span>
@@ -287,7 +287,7 @@ const minimumRequired = computed(() => Math.max(5, Number(props.analysis?.minimu
 const showOnboarding = computed(() => (
   Boolean(props.connected)
   && props.recordsTotal !== null
-  && props.analysis?.status !== 'loading'
+  && ['not_requested', 'empty', 'insufficient_data'].includes(props.analysis?.status || 'not_requested')
 ))
 const clampedProgressCount = computed(() => (
   Math.max(0, Math.min(minimumRequired.value, Number(props.recordsTotal || 0)))
@@ -324,6 +324,14 @@ const processedCount = computed(() => (
   Number(props.analysis?.window?.processed_count || props.analysis?.coverage?.record_count || 0)
 ))
 
+const safeUrlColorMap = {
+  '#10b981': 'var(--ink-emerald, #10b981)',
+  '#38bdf8': 'var(--ink-sky, #38bdf8)',
+  '#f59e0b': 'var(--ink-amber, #f59e0b)',
+  '#a78bfa': 'var(--ink-violet, #a78bfa)',
+}
+const topicInk = color => safeUrlColorMap[String(color || '').toLowerCase()] || color || 'var(--primary-color)'
+
 const topTopic = computed(() => (props.topicBreakdown.length ? props.topicBreakdown[0] : null))
 const activeTopicObj = computed(() => (
   props.topicBreakdown.find(item => item.id === props.activeCategory) || null
@@ -351,7 +359,8 @@ const digestionStats = computed(() => {
 
     for (const item of props.recordsItems) {
       const ms = Math.max(0, Number(item?.attention?.total_dwell_ms || 0))
-      const sc = Number(item?.attention?.max_scroll_pct || 0)
+      const rawScroll = item?.attention?.max_scroll_pct
+      const sc = typeof rawScroll === 'number' && Number.isFinite(rawScroll) ? rawScroll : null
       totalMs += ms
       const tier = classifyDigestionTier({
         url: item?.url || '',
@@ -371,15 +380,17 @@ const digestionStats = computed(() => {
     }
     const windowMs = scopedStars.value.reduce((s, n) => s + Math.max(0, Number(n?.dwell_ms || 0)), 0)
     const effectiveMs = Math.max(totalMs, windowMs)
+    const topRawPct = topContinue?.attention?.max_scroll_pct
+    const topPct = topRawPct != null ? Number(topRawPct) : NaN
     return {
-      hasDwell: effectiveMs > 0,
+      hasDwell: totalMs > 0,
       deepCount,
       continueCount,
       totalMs: effectiveMs,
-      totalDwellText: effectiveMs > 0 ? formatDwellDuration(effectiveMs) : '',
+      totalDwellText: totalMs > 0 ? formatDwellDuration(effectiveMs) : '',
       topContinue,
       topContinueTitle: topContinue?.title || '',
-      topContinuePct: topContinue ? Math.round(Number(topContinue?.attention?.max_scroll_pct || 0)) : 0,
+      topContinuePct: topContinue && Number.isFinite(topPct) ? Math.round(topPct) : 0,
     }
   }
 
@@ -390,7 +401,8 @@ const digestionStats = computed(() => {
   let topContinueDwell = -1
   for (const s of scopedStars.value) {
     const ms = Math.max(0, Number(s?.dwell_ms || 0))
-    const sc = Number(s?.scroll_pct || 0)
+    const rawScroll = s?.scroll_pct
+    const sc = typeof rawScroll === 'number' && Number.isFinite(rawScroll) ? rawScroll : null
     totalMs += ms
     const tier = classifyDigestionTier({ url: s?.url || '', dwellMs: ms, scrollPct: sc })
     if (tier === 'deep') {
@@ -403,6 +415,8 @@ const digestionStats = computed(() => {
       }
     }
   }
+  const topRawPct = topContinue?.scroll_pct
+  const topPct = topRawPct != null ? Number(topRawPct) : NaN
   return {
     hasDwell: totalMs > 0,
     deepCount,
@@ -411,7 +425,7 @@ const digestionStats = computed(() => {
     totalDwellText: totalMs > 0 ? formatDwellDuration(totalMs) : '',
     topContinue,
     topContinueTitle: topContinue?.title || '',
-    topContinuePct: topContinue ? Math.round(Number(topContinue?.scroll_pct || 0)) : 0,
+    topContinuePct: topContinue && Number.isFinite(topPct) ? Math.round(topPct) : 0,
   }
 })
 
@@ -421,13 +435,18 @@ const bestCircadianHour = computed(() => {
   let best = null
   let bestScore = 0
   for (const h of hours) {
-    const score = (Number(h.dwell_ms || 0) / 1000) + Number(h.item_count || 0) * 25
-    if (score > bestScore) {
+    if (!h || typeof h !== 'object' || !Number.isInteger(h.hour) || h.hour < 0 || h.hour > 23) continue
+    const dwell = Number(h.dwell_ms || 0)
+    const items = Number(h.item_count || 0)
+    const score = (Number.isFinite(dwell) && dwell > 0 ? dwell / 1000 : 0)
+      + (Number.isFinite(items) && items > 0 ? items * 25 : 0)
+    if (Number.isFinite(score) && score > bestScore) {
       bestScore = score
       best = h
     }
   }
-  return bestScore > 0 ? Number(best.hour) : null
+  const hr = best ? Number(best.hour) : null
+  return bestScore > 0 && Number.isFinite(hr) ? hr : null
 })
 
 const peakHourTag = computed(() => {
@@ -438,6 +457,9 @@ const peakHourTag = computed(() => {
 })
 
 const deepStubCaption = computed(() => {
+  if (!digestionStats.value.hasDwell) {
+    return props.lang === 'zh' ? '等待扩展采集阅读停留时长' : 'Awaiting active dwell telemetry'
+  }
   if (props.activeCategory === 'global' && topTopic.value) {
     return props.lang === 'zh'
       ? `「${topTopic.value.label}」占 ${topTopic.value.countPct}% 篇数${topTopic.value.dwellPct !== null ? ` · ${topTopic.value.dwellPct}% 时长` : ''}`
@@ -685,19 +707,46 @@ function exportShareCardPng() {
     const fontStack = "-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif"
     ctx.fillStyle = props.themeColor
     ctx.font = `600 12px ${fontStack}`
-    ctx.fillText('INFORMATION DIET MANAGER · LOCAL-FIRST BRIEF', 34, 42)
+    ctx.fillText('INFORMATION DIET MANAGER · LOCAL-FIRST BRIEF', 34, 42, w - 68)
 
     ctx.fillStyle = light ? '#0f172a' : '#f8fafc'
     ctx.font = `700 24px ${fontStack}`
-    ctx.fillText(archetype.value.badge, 34, 80)
+    ctx.fillText(archetype.value.badge, 34, 80, w - 68)
 
     ctx.fillStyle = light ? '#475569' : '#94a3b8'
     ctx.font = `400 13.5px ${fontStack}`
-    const head = archetype.value.headline
-    const line1 = head.slice(0, 40)
-    const line2 = head.slice(40, 82)
-    ctx.fillText(line1, 34, 112)
-    if (line2) ctx.fillText(line2, 34, 134)
+    const maxHeadlineW = w - 68
+    const headlineLines = []
+    let remainingChars = Array.from(String(archetype.value.headline || ''))
+    while (remainingChars.length > 0 && headlineLines.length < 2) {
+      const remaining = remainingChars.join('')
+      if (ctx.measureText(remaining).width <= maxHeadlineW) {
+        headlineLines.push(remaining)
+        remainingChars = []
+        break
+      }
+      let cut = remainingChars.length
+      while (cut > 1 && ctx.measureText(remainingChars.slice(0, cut).join('')).width > maxHeadlineW) cut--
+      const spaceIdx = remainingChars.slice(0, cut).lastIndexOf(' ')
+      if (spaceIdx > Math.floor(cut * 0.5)) cut = spaceIdx
+      if (headlineLines.length === 1) {
+        let ellChars = remainingChars.slice(0, cut)
+        while (ellChars.length > 0 && ellChars[ellChars.length - 1].trim() === '') ellChars.pop()
+        while (ellChars.length > 1 && ctx.measureText(`${ellChars.join('')}…`).width > maxHeadlineW) {
+          ellChars.pop()
+          while (ellChars.length > 0 && ellChars[ellChars.length - 1].trim() === '') ellChars.pop()
+        }
+        headlineLines.push(`${ellChars.join('')}…`)
+        remainingChars = []
+      } else {
+        const lineChars = remainingChars.slice(0, cut)
+        while (lineChars.length > 0 && lineChars[lineChars.length - 1].trim() === '') lineChars.pop()
+        headlineLines.push(lineChars.join(''))
+        remainingChars = remainingChars.slice(cut)
+        while (remainingChars.length > 0 && remainingChars[0].trim() === '') remainingChars.shift()
+      }
+    }
+    headlineLines.forEach((ln, idx) => ctx.fillText(ln, 34, 112 + idx * 22, maxHeadlineW))
 
     // Perforated divider
     ctx.save()
@@ -719,10 +768,14 @@ function exportShareCardPng() {
       },
       {
         k: props.lang === 'zh' ? '深读沉淀' : 'Deep Reads',
-        v: `${digestionStats.value.hasDwell ? digestionStats.value.deepCount : scopedCount.value}`,
-        s: digestionStats.value.continueCount > 0
-          ? (props.lang === 'zh' ? `${digestionStats.value.continueCount} 篇待续读` : `${digestionStats.value.continueCount} to resume`)
-          : (props.lang === 'zh' ? '高完读吸收' : 'High completion'),
+        v: digestionStats.value.hasDwell ? `${digestionStats.value.deepCount}` : '—',
+        s: !digestionStats.value.hasDwell
+          ? (props.lang === 'zh' ? '待采集停留时长' : 'Awaiting dwell data')
+          : digestionStats.value.continueCount > 0
+            ? (props.lang === 'zh' ? `${digestionStats.value.continueCount} 篇待续读` : `${digestionStats.value.continueCount} to resume`)
+            : digestionStats.value.deepCount > 0
+              ? (props.lang === 'zh' ? '高完读吸收' : 'High completion')
+              : (props.lang === 'zh' ? '无待续读记录' : 'No items to resume'),
         c: '#38bdf8',
       },
       {
@@ -740,19 +793,20 @@ function exportShareCardPng() {
     ]
 
     const colW = (w - 68) / 4
+    const maxColW = colW - 14
     cols.forEach((col, i) => {
       const x = 34 + i * colW
       ctx.fillStyle = light ? '#64748b' : '#94a3b8'
       ctx.font = `500 12px ${fontStack}`
-      ctx.fillText(col.k, x, 198)
+      ctx.fillText(col.k, x, 198, maxColW)
 
       ctx.fillStyle = col.c
       ctx.font = `700 28px ${fontStack}`
-      ctx.fillText(col.v, x, 236)
+      ctx.fillText(col.v, x, 236, maxColW)
 
       ctx.fillStyle = light ? '#334155' : '#cbd5e1'
       ctx.font = `500 12px ${fontStack}`
-      ctx.fillText(col.s, x, 260)
+      ctx.fillText(col.s, x, 260, maxColW)
     })
 
     ctx.fillStyle = light ? '#94a3b8' : '#64748b'
@@ -762,7 +816,8 @@ function exportShareCardPng() {
         ? '100% 本地统计生成 · 不含私人网址与正文 · 实验性指标仅供个人阅读回顾'
         : 'Generated 100% locally · Zero URLs exposed · Experimental personal metrics',
       34,
-      312
+      312,
+      w - 68
     )
 
     const link = document.createElement('a')
@@ -821,7 +876,7 @@ function exportShareCardPng() {
   background: currentColor;
 }
 .archetype-badge.tone-emerald {
-  color: #10b981;
+  color: var(--ink-emerald, #10b981);
   border-color: rgba(16, 185, 129, 0.34);
   background: rgba(16, 185, 129, 0.09);
 }
@@ -831,7 +886,7 @@ function exportShareCardPng() {
   background: color-mix(in srgb, var(--primary-color) 10%, transparent);
 }
 .archetype-badge.tone-amber {
-  color: #f59e0b;
+  color: var(--ink-amber, #f59e0b);
   border-color: rgba(245, 158, 11, 0.36);
   background: rgba(245, 158, 11, 0.09);
 }
@@ -886,7 +941,7 @@ function exportShareCardPng() {
   color: var(--text-primary);
 }
 .receipt-tool-btn.done {
-  color: #10b981;
+  color: var(--ink-emerald, #10b981);
   border-color: rgba(16, 185, 129, 0.42);
   background: rgba(16, 185, 129, 0.09);
 }
@@ -914,12 +969,11 @@ function exportShareCardPng() {
 }
 .interactive-stub {
   cursor: pointer;
-  transition: border-color 0.18s ease, background-color 0.18s ease, transform 0.16s ease;
+  transition: border-color 0.18s ease, background-color 0.18s ease;
 }
 .interactive-stub:hover {
   border-color: color-mix(in srgb, var(--primary-color) 48%, var(--hairline));
   background: color-mix(in srgb, var(--primary-color) 6%, var(--glass-bg-subtle));
-  transform: translateY(-1px);
 }
 .receipt-stub:disabled {
   opacity: 0.72;
@@ -951,7 +1005,7 @@ function exportShareCardPng() {
   font-weight: 600;
   padding: 1px 6px;
   border-radius: 999px;
-  color: #38bdf8;
+  color: var(--ink-sky, #38bdf8);
   background: rgba(56, 189, 248, 0.10);
 }
 .stub-hour-tag {
@@ -971,8 +1025,8 @@ function exportShareCardPng() {
   letter-spacing: -0.02em;
   line-height: 1.2;
 }
-.emerald-ink { color: #10b981; }
-.sky-ink { color: #38bdf8; }
+.emerald-ink { color: var(--ink-emerald, #10b981); }
+.sky-ink { color: var(--ink-sky, #38bdf8); }
 .accent-ink { color: var(--primary-color); }
 
 .stub-unit {
@@ -986,7 +1040,7 @@ function exportShareCardPng() {
   padding: 1px 6.5px;
   border-radius: 999px;
   background: rgba(16, 185, 129, 0.10);
-  color: #10b981;
+  color: var(--ink-emerald, #10b981);
 }
 
 .stub-caption {
@@ -1034,7 +1088,7 @@ function exportShareCardPng() {
 .dom-skim {
   font-size: 0.7rem;
   font-weight: 580;
-  color: #f59e0b;
+  color: var(--ink-amber, #f59e0b);
 }
 
 .onboarding-body {

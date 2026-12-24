@@ -260,3 +260,428 @@ def test_end_to_end_local_ollama_enrichment_cache_and_deletion_hygiene(isolated_
     assert client.delete("/data", headers={**headers, "X-IDM-Confirm": "delete-all"}).status_code == 200
     assert client.get("/nutrition/config", headers=headers).json()["analyzed_count"] == 0
     assert not Path(str(db_file) + ".nutrition.sqlite3").exists()
+
+
+def test_nutrition_analysis_closes_main_conn_before_llm_io_and_skips_deleted_item(isolated_client, monkeypatch):
+    import sqlite3
+    from src.hyh import app as api, llm_nutrition
+
+    client, db_file = isolated_client
+    headers = {"Authorization": f"Bearer {ADMIN_KEY}"}
+    confirm_headers = {**headers, "X-IDM-Confirm": "update-llm-config"}
+    assert client.post(
+        "/nutrition/config",
+        headers=confirm_headers,
+        json={"provider": "ollama", "base_url": "http://127.0.0.1:11434", "model": "qwen2.5:3b"},
+    ).status_code == 200
+    assert client.post(
+        "/collect",
+        headers=headers,
+        json={
+            "url": "https://example.test/delete-in-flight",
+            "title": "Transient Article",
+            "text": "Content analyzed while deleted in flight.",
+            "ts": 1790208005000,
+            "source": "plugin",
+        },
+    ).status_code == 200
+
+    def fake_transport(_cfg, _prompt):
+        # Delete the row during LLM I/O using a separate writer connection; must not block or persist orphan card.
+        with sqlite3.connect(db_file, timeout=0.5) as conn:
+            conn.execute("DELETE FROM items WHERE id = 1")
+            conn.commit()
+        return json.dumps({
+            "diet_quality": "whole_food",
+            "sodium_level": 10,
+            "category": "Learning",
+            "refined_tags": ["测试标签", "并发"],
+            "one_line_essence": "验证外部推理期间不持有主数据库连接。",
+            "digestion_tip": "删除后不应写入孤儿营养标签。",
+        }, ensure_ascii=False)
+
+    monkeypatch.setattr(llm_nutrition, "_ACTIVE_TRANSPORT", fake_transport)
+    res = client.post("/nutrition/analyze/1", headers=headers)
+    assert res.status_code == 404
+    assert client.get("/nutrition/config", headers=headers).json()["analyzed_count"] == 0
+
+
+def test_http_nutrition_remote_privacy_gates_and_skipped_privacy(isolated_client, monkeypatch):
+    from src.hyh import llm_nutrition
+
+    client, _ = isolated_client
+    headers = {"Authorization": f"Bearer {ADMIN_KEY}"}
+    confirm_headers = {**headers, "X-IDM-Confirm": "update-llm-config"}
+
+    assert client.post(
+        "/nutrition/config",
+        headers=confirm_headers,
+        json={
+            "provider": "openai_compatible",
+            "base_url": "https://api.deepseek.com/v1",
+            "model": "deepseek-chat",
+            "allow_remote_api": True,
+            "api_key": "sk-synthetic_remote_privacy_test_0001",
+        },
+    ).status_code == 200
+
+    urls = [
+        ("http://192.168.1.10/intranet", "Router Admin"),
+        ("https://example.com/login?next=/dashboard", "Sign in"),
+        ("https://example.com/article/deep-dive", "Deep Dive Essay"),
+    ]
+    for idx, (url, title) in enumerate(urls, start=1):
+        assert client.post(
+            "/collect",
+            headers=headers,
+            json={"url": url, "title": title, "text": "Synthetic text body " * 5, "ts": 1790208010000 + idx, "source": "plugin"},
+        ).status_code == 200
+
+    called_prompts = []
+
+    def fake_transport(_cfg, prompt):
+        called_prompts.append(prompt)
+        return json.dumps({
+            "diet_quality": "whole_food",
+            "sodium_level": 15,
+            "category": "Learning",
+            "refined_tags": ["深度阅读", "隐私门控"],
+            "one_line_essence": "仅公网非登录文章进入远端分析。",
+            "digestion_tip": "适合慢慢消化。",
+        }, ensure_ascii=False)
+
+    monkeypatch.setattr(llm_nutrition, "_ACTIVE_TRANSPORT", fake_transport)
+
+    # Single-item route rejects private and login URLs without calling LLM
+    assert client.post("/nutrition/analyze/1", headers=headers).status_code == 400
+    assert client.post("/nutrition/analyze/2", headers=headers).status_code == 400
+    assert called_prompts == []
+
+    # Batch route skips private/login URLs, reports skipped_privacy, analyzes only public item
+    batch = client.post("/nutrition/analyze_batch", headers=headers, json={"limit": 10, "scope": "recent"})
+    assert batch.status_code == 200
+    data = batch.json()
+    assert data["analyzed"] == 1
+    assert data["skipped_privacy"] == 2
+    assert data["failed"] == 0
+    assert len(called_prompts) == 1
+    assert "Deep Dive Essay" in called_prompts[0]
+
+
+def test_http_nutrition_busts_cache_on_model_change(isolated_client, monkeypatch):
+    from src.hyh import llm_nutrition
+
+    client, _ = isolated_client
+    headers = {"Authorization": f"Bearer {ADMIN_KEY}"}
+    confirm_headers = {**headers, "X-IDM-Confirm": "update-llm-config"}
+
+    assert client.post(
+        "/collect",
+        headers=headers,
+        json={"url": "https://example.test/model-cache", "title": "Model Cache", "text": "Body text", "ts": 1790208020000, "source": "plugin"},
+    ).status_code == 200
+
+    models_seen = []
+
+    def fake_transport(cfg, _prompt):
+        models_seen.append(cfg["model"])
+        return json.dumps({
+            "diet_quality": "light_snack",
+            "sodium_level": 25,
+            "category": "Learning",
+            "refined_tags": ["缓存", "模型切换"],
+            "one_line_essence": f"模型 {cfg['model']} 的测试营养标签。",
+            "digestion_tip": "切换模型后应重新生成。",
+        }, ensure_ascii=False)
+
+    monkeypatch.setattr(llm_nutrition, "_ACTIVE_TRANSPORT", fake_transport)
+
+    assert client.post(
+        "/nutrition/config",
+        headers=confirm_headers,
+        json={"provider": "ollama", "base_url": "http://127.0.0.1:11434", "model": "qwen2.5:3b"},
+    ).status_code == 200
+
+    first = client.post("/nutrition/analyze/1", headers=headers).json()
+    assert first["cached"] is False
+    assert first["nutrition"]["model"] == "qwen2.5:3b"
+    assert client.post("/nutrition/analyze/1", headers=headers).json()["cached"] is True
+    assert models_seen == ["qwen2.5:3b"]
+
+    assert client.post(
+        "/nutrition/config",
+        headers=confirm_headers,
+        json={"provider": "ollama", "base_url": "http://127.0.0.1:11434", "model": "gemma2:2b"},
+    ).status_code == 200
+
+    after_model_change = client.post("/nutrition/analyze/1", headers=headers).json()
+    assert after_model_change["cached"] is False
+    assert after_model_change["nutrition"]["model"] == "gemma2:2b"
+    assert models_seen == ["qwen2.5:3b", "gemma2:2b"]
+
+    batch_same = client.post("/nutrition/analyze_batch", headers=headers, json={"limit": 5, "scope": "recent"}).json()
+    assert batch_same["analyzed"] == 0
+    assert batch_same["cached"] == 1
+    assert models_seen == ["qwen2.5:3b", "gemma2:2b"]
+
+    assert client.post(
+        "/nutrition/config",
+        headers=confirm_headers,
+        json={"provider": "ollama", "base_url": "http://127.0.0.1:11434", "model": "llama3.2:3b"},
+    ).status_code == 200
+    batch_new_model = client.post("/nutrition/analyze_batch", headers=headers, json={"limit": 5, "scope": "recent"}).json()
+    assert batch_new_model["analyzed"] == 1
+    assert batch_new_model["cached"] == 0
+    assert models_seen == ["qwen2.5:3b", "gemma2:2b", "llama3.2:3b"]
+
+
+def test_http_nutrition_batch_sanitizes_last_error_and_propagates_409(isolated_client, monkeypatch):
+    import sqlite3
+    from src.hyh import llm_nutrition
+
+    client, db_file = isolated_client
+    headers = {"Authorization": f"Bearer {ADMIN_KEY}"}
+    confirm_headers = {**headers, "X-IDM-Confirm": "update-llm-config"}
+    secret_marker = "SYNTHETIC_INTERNAL_PROVIDER_SECRET_XYZ"
+
+    assert client.post(
+        "/nutrition/config",
+        headers=confirm_headers,
+        json={"provider": "ollama", "base_url": "http://127.0.0.1:11434", "model": "qwen2.5:3b"},
+    ).status_code == 200
+    assert client.post(
+        "/collect",
+        headers=headers,
+        json={"url": "https://example.test/error-item", "title": "Error Item", "text": "Body", "ts": 1790208030000, "source": "plugin"},
+    ).status_code == 200
+
+    def failing_inference(_cfg, _prompt):
+        raise llm_nutrition.NutritionInferenceError(f"leaked {secret_marker}")
+
+    monkeypatch.setattr(llm_nutrition, "_ACTIVE_TRANSPORT", failing_inference)
+    failed_batch = client.post("/nutrition/analyze_batch", headers=headers, json={"limit": 5, "scope": "recent"})
+    assert failed_batch.status_code == 200
+    body = failed_batch.json()
+    assert body["failed"] == 1
+    assert body["last_error"] is not None
+    assert secret_marker not in body["last_error"]
+
+    def mutating_transport(_cfg, _prompt):
+        with sqlite3.connect(db_file, timeout=1.0) as conn:
+            conn.execute("UPDATE items SET content_hash = 'changed-hash-during-llm' WHERE id = 1")
+            conn.commit()
+        return json.dumps({
+            "diet_quality": "whole_food",
+            "sodium_level": 10,
+            "category": "Learning",
+            "refined_tags": ["并发", "冲突"],
+            "one_line_essence": "模拟推理期间记录变化触发409冲突。",
+            "digestion_tip": "请重试分析。",
+        }, ensure_ascii=False)
+
+    monkeypatch.setattr(llm_nutrition, "_ACTIVE_TRANSPORT", mutating_transport)
+    conflict_batch = client.post("/nutrition/analyze_batch", headers=headers, json={"limit": 5, "scope": "recent"})
+    assert conflict_batch.status_code == 409
+
+
+def test_http_nutrition_does_not_block_health_or_items_while_in_flight(isolated_client, monkeypatch):
+    from src.hyh import llm_nutrition
+
+    client, _ = isolated_client
+    headers = {"Authorization": f"Bearer {ADMIN_KEY}"}
+    confirm_headers = {**headers, "X-IDM-Confirm": "update-llm-config"}
+
+    assert client.post(
+        "/nutrition/config",
+        headers=confirm_headers,
+        json={"provider": "ollama", "base_url": "http://127.0.0.1:11434", "model": "qwen2.5:3b"},
+    ).status_code == 200
+    assert client.post(
+        "/collect",
+        headers=headers,
+        json={"url": "https://example.test/slow-llm", "title": "Slow LLM", "text": "Body", "ts": 1790208040000, "source": "plugin"},
+    ).status_code == 200
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    def slow_transport(_cfg, _prompt):
+        entered.set()
+        assert release.wait(timeout=5.0), "LLM transport release timed out"
+        return json.dumps({
+            "diet_quality": "whole_food",
+            "sodium_level": 8,
+            "category": "Learning",
+            "refined_tags": ["异步", "解耦"],
+            "one_line_essence": "验证慢速LLM调用不会阻塞健康检查与读取接口。",
+            "digestion_tip": "主数据库读写保持畅通。",
+        }, ensure_ascii=False)
+
+    monkeypatch.setattr(llm_nutrition, "_ACTIVE_TRANSPORT", slow_transport)
+
+    for path, payload in [
+        ("/nutrition/analyze/1", None),
+        ("/nutrition/analyze_batch", {"limit": 1, "scope": "recent", "force": True}),
+    ]:
+        entered.clear()
+        release.clear()
+        outcome = {}
+
+        def run_nutrition():
+            if payload is None:
+                outcome["res"] = client.post(path, headers=headers)
+            else:
+                outcome["res"] = client.post(path, headers=headers, json=payload)
+
+        worker = threading.Thread(target=run_nutrition)
+        worker.start()
+        try:
+            assert entered.wait(timeout=5.0), f"{path} did not enter LLM transport"
+            health_res = client.get("/health")
+            items_res = client.get("/items", headers=headers)
+            assert health_res.status_code == 200
+            assert items_res.status_code == 200
+            assert items_res.json()["total"] == 1
+        finally:
+            release.set()
+            worker.join(timeout=5.0)
+        assert not worker.is_alive()
+        assert outcome["res"].status_code == 200
+
+
+def test_security_and_io_boundary_hardening(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from pydantic import ValidationError
+    from src.hyh import app as api, db, llm_nutrition
+    from src.hyh.export_io import _neutralize_csv_cell
+    from src.hyh.ingestion_parsers import _coerce_int, _parse_meta, _parse_tags
+    from src.hyh.models import IngestItem, NutritionConfigPayload
+    from src.hyh.training_export import _is_internal_url
+    from src.hyh.utils import normalize_url, sanitize_ingest_url
+
+    # LLM endpoint strict rejections: empty userinfo, empty ?/#, port 0, non-ASCII/fullwidth hosts
+    for bad_url in [
+        "https://@api.deepseek.com/v1",
+        "https://:@api.deepseek.com/v1",
+        "https://api.deepseek.com/v1?",
+        "https://api.deepseek.com/v1#",
+        "https://api.deepseek.com:0/v1",
+        "https://ａｐｉ.deepseek.com/v1",
+    ]:
+        with pytest.raises(llm_nutrition.NutritionConfigError):
+            llm_nutrition.validate_llm_endpoint("openai_compatible", bad_url, allow_remote_api=True)
+    for bad_ollama in [
+        "http://１２７.０.０.１:11434",
+        "http://ｌｏｃａｌｈｏｓｔ:11434",
+        "http://127.0.0.1:0",
+        "http://127.0.0.1:11434?",
+        "http://127.0.0.1:11434#",
+        "http://@127.0.0.1:11434",
+    ]:
+        with pytest.raises(llm_nutrition.NutritionConfigError):
+            llm_nutrition.validate_llm_endpoint("ollama", bad_ollama, allow_remote_api=False)
+
+    # _is_internal_url rejects @, port 0, and fullwidth loopback/private hosts; keeps public IDN
+    for internal in [
+        "https://@example.com/a",
+        "https://user:pass@example.com/a",
+        "https://example.com:0/a",
+        "http://１２７.０.０.１/a",
+        "http://ｌｏｃａｌｈｏｓｔ/a",
+        "http://127。0。0。1/a",
+    ]:
+        assert _is_internal_url(internal) is True
+    assert _is_internal_url("https://例え.jp/article?id=1#top") is False
+
+    # _default_llm_transport rejects NaN/Infinity JSON
+    class NaNHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            return
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            body = b'{"message":{"content":"ok"},"extra":NaN}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    nan_server = HTTPServer(("127.0.0.1", 0), NaNHandler)
+    nan_thread = threading.Thread(target=nan_server.serve_forever, daemon=True)
+    nan_thread.start()
+    try:
+        with pytest.raises(llm_nutrition.NutritionInferenceError):
+            llm_nutrition._default_llm_transport(
+                {
+                    "provider": "ollama",
+                    "base_url": f"http://127.0.0.1:{nan_server.server_address[1]}",
+                    "model": "qwen2.5:3b",
+                    "allow_remote_api": False,
+                    "api_key": "",
+                },
+                "{}",
+            )
+    finally:
+        nan_server.shutdown()
+        nan_server.server_close()
+
+    # CSV formula neutralization covers \v, \f, \xa0, \ufeff
+    for trig in ("\v=1", "\f=1", "\xa0=1", "\ufeff=1", "\nplain", "\t+1"):
+        assert _neutralize_csv_cell(trig) == "'" + trig
+
+    # Recursive meta bad-char checks & NutritionConfigPayload bad-char checks
+    for bad in ("\x00", "\ud800"):
+        with pytest.raises(ValidationError):
+            IngestItem(url="https://example.invalid/k", title="t", ts=1, source="import", meta={bad: "ok"})
+        with pytest.raises(ValidationError):
+            IngestItem(url="https://example.invalid/v", title="t", ts=1, source="import", meta={"nested": [bad]})
+        with pytest.raises(ValidationError):
+            NutritionConfigPayload(provider="ollama", base_url=f"http://127.0.0.1:11434/{bad}")
+        with pytest.raises(ValidationError):
+            NutritionConfigPayload(provider="ollama", model=f"m{bad}")
+        with pytest.raises(ValidationError):
+            NutritionConfigPayload(provider="openai_compatible", api_key=f"sk-{bad}")
+
+    # _coerce_int rejects bool and non-ASCII digits; _parse_tags / _parse_meta reject NaN/Infinity
+    for bad_int in (True, False, "١٢٣", "²", "-1"):
+        with pytest.raises(ValueError):
+            _coerce_int(bad_int, "ts")
+    assert _coerce_int("1790208000000", "ts") == 1790208000000
+    with pytest.raises(ValueError):
+        _parse_tags("[NaN]")
+    with pytest.raises(ValueError):
+        _parse_meta('{"x": Infinity}')
+
+    # utils URL helpers reject port 0, invalid ports, and backslashes in netloc
+    for bad_url in [
+        "https://example.com:0/path",
+        "https://example.com:99999/path",
+        "https://example.com\\@evil.com/path",
+    ]:
+        with pytest.raises(ValueError):
+            sanitize_ingest_url(bad_url)
+        with pytest.raises(ValueError):
+            normalize_url(bad_url)
+
+    # Restore rejects NaN JSON payloads; HEAD /assets/{asset_name} is routed (not 405)
+    monkeypatch.setenv("IDM_SERVE_FRONTEND", "1")
+    monkeypatch.setenv("IDM_FRONTEND_DIST", str(tmp_path))
+    monkeypatch.setenv("IDM_ADMIN_TOKEN", ADMIN_KEY)
+    monkeypatch.setenv("IDM_COLLECTOR_TOKEN", COLLECTOR_KEY)
+    assets_dir = tmp_path / "assets"
+    assets_dir.mkdir()
+    (assets_dir / "app.js").write_text("console.log('ok');", encoding="utf-8")
+    monkeypatch.setattr(db, "DB_PATH", tmp_path / "boundary.sqlite3")
+    with TestClient(api.app, base_url="http://127.0.0.1", client=("127.0.0.1", 50000)) as client:
+        assert client.head("/assets/app.js").status_code == 200
+        res = client.post(
+            "/data/restore",
+            content='{"format":"idm-page-records","version":1,"exported_at":NaN,"items":[],"sha256":"' + "0" * 64 + '"}',
+            headers={
+                "Authorization": f"Bearer {ADMIN_KEY}",
+                "Content-Type": "application/json",
+                "X-IDM-Confirm": "replace-records",
+            },
+        )
+        assert res.status_code == 422

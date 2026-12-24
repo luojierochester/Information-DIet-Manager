@@ -16,7 +16,7 @@ from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
 
-from . import db, export_io
+from . import db, export_io, llm_nutrition
 from .analysis_json import InvalidStoredAnalysis, load_analysis_json, validate_analysis_value
 from .attention_metrics import (
     build_attention_summary,
@@ -64,9 +64,10 @@ from .local_inference import (
 )
 from .llm_nutrition import (
     NutritionConfigError,
+    NutritionConflictError,
     NutritionInferenceError,
-    analyze_batch_nutrition,
-    analyze_single_item_nutrition,
+    analyze_batch_nutrition_two_phase,
+    analyze_single_item_nutrition_two_phase,
     close_nutrition_sidecar,
     enrich_items_with_nutrition,
     get_public_llm_config,
@@ -816,22 +817,17 @@ def insert_items(items: Iterable[IngestItem], *, connection=None, preserve_text:
                     _upsert_embedding(
                         conn, item_id, row.get("title"), row.get("text")
                     )
+                if not preserve_text and str(row["source"]) == "plugin" and item_id > 0:
+                    upsert_page_visit(
+                        conn,
+                        item_id=item_id,
+                        visited_at=int(row["ts"]),
+                        active_dwell_ms=0,
+                        source="plugin",
+                        now_ms=int(row["created_at"]),
+                    )
             else:
                 duplicates += 1
-                existing = conn.execute(
-                    "SELECT id FROM items WHERE url_hash = ? LIMIT 1",
-                    (row["url_hash"],),
-                ).fetchone()
-                item_id = int(existing["id"]) if existing is not None else 0
-            if not preserve_text and item_id > 0:
-                upsert_page_visit(
-                    conn,
-                    item_id=item_id,
-                    visited_at=int(row["ts"]),
-                    active_dwell_ms=0,
-                    source=str(row["source"]),
-                    now_ms=int(row["created_at"]),
-                )
         if pending_embeddings:
             _upsert_embeddings_batch(conn, pending_embeddings)
     return inserted, duplicates
@@ -891,6 +887,7 @@ async def lifespan(_app: FastAPI):
         _app.state.security = LocalSecurity.load(db.DB_PATH)
         _app.state.operation_lock = asyncio.Lock()
         _app.state.analysis_lock = asyncio.Lock()
+        _app.state.nutrition_lock = asyncio.Lock()
         _app.state.request_slots = asyncio.Semaphore(4)
         _app.state.export_slots = asyncio.Semaphore(2)
         work_owner = WorkOwner()
@@ -902,10 +899,12 @@ async def lifespan(_app: FastAPI):
         finally:
             # Uvicorn may end lifespan immediately after cancelling requests.
             # Retain the OS database lock until their actual workers finish.
-            await work_owner.drain()
-            close_search_sidecar(db.DB_PATH)
-            close_nutrition_sidecar(db.DB_PATH)
-            close_curation_sidecar(db.DB_PATH)
+            try:
+                await work_owner.drain()
+            finally:
+                close_search_sidecar(db.DB_PATH)
+                close_nutrition_sidecar(db.DB_PATH)
+                close_curation_sidecar(db.DB_PATH)
 
 
 app = FastAPI(
@@ -1359,7 +1358,9 @@ def _global_statistics(*, force: bool, backfill_limit: int, record_run: bool) ->
                  None, None, _as_json(payload), int(payload["cached"]), max_created_at, _now_ms()),
             )
         _prune_analysis_history(conn)
-        return payload
+    if payload.get("embeddings_backfilled", 0) > 0:
+        invalidate_vector_cache(db.DB_PATH)
+    return payload
 
 
 @app.post("/analyze/run")
@@ -1793,39 +1794,11 @@ def _dashboard_visualization_snapshot(*, days, from_ts, to_ts, limit_rows, force
                     tz_offset_minutes=resolved_offset,
                 ):
                     reused_from_job_id = int(cached["id"])
-                    cached_result = {
+                    return {
                         **cached_payload,
                         "cached": True,
                         "reused_from_job_id": reused_from_job_id,
                     }
-                    job_id = _insert_analysis_job(
-                        conn,
-                        status=JOB_COMPLETED,
-                        input_hash=input_hash,
-                        day=day,
-                        from_ts=resolved_from_ts,
-                        to_ts=resolved_to_ts,
-                        limit_rows=limit_rows,
-                        item_max_created_at=max_created_at,
-                        input_count=input_count,
-                        cache_hit=True,
-                    )
-                    _update_analysis_job(
-                        conn,
-                        job_id,
-                        status=JOB_COMPLETED,
-                        result_payload=cached_result,
-                        metrics_json={
-                            "cache_reuse_from_job_id": reused_from_job_id,
-                            "input_count": input_count,
-                            "cache_hit": True,
-                            "mode": "dashboard_visualization",
-                        },
-                        duration_ms=0,
-                        started_at=_now_ms(),
-                        finished_at=_now_ms(),
-                    )
-                    return cached_result
 
         job_id = _insert_analysis_job(
             conn,
@@ -1862,10 +1835,12 @@ def _dashboard_visualization_snapshot(*, days, from_ts, to_ts, limit_rows, force
             # integers in metrics and have always become strings on the wire.
             # Keep serialization and partial write effects in one boundary.
             payload = load_analysis_json(json.dumps(payload, ensure_ascii=False, allow_nan=False))
+            is_failed = payload["analysis_status"] in {"failed", "unavailable"}
             _update_analysis_job(
                 conn,
                 job_id,
-                status=JOB_FAILED if payload["analysis_status"] in {"failed", "unavailable"} else JOB_COMPLETED,
+                status=JOB_FAILED if is_failed else JOB_COMPLETED,
+                error=(payload.get("pipeline_warning") or "visualization analysis failed") if is_failed else None,
                 result_payload=payload,
                 metrics_json={
                     "input_count": input_count,
@@ -2084,22 +2059,9 @@ def read_diet_pulse() -> Dict[str, Any]:
     return get_active_diet_mode(db.DB_PATH)
 
 
-def _analyze_item_nutrition_sync(item_id: int, force: bool) -> Dict[str, Any]:
-    with get_conn() as conn:
-        card, cached = analyze_single_item_nutrition(conn, db.DB_PATH, item_id=item_id, force=force)
-    return {"nutrition": card, "cached": cached, "experimental": True}
-
-
-def _analyze_batch_nutrition_sync(limit: int, scope: str, force: bool) -> Dict[str, Any]:
-    with get_conn() as conn:
-        return analyze_batch_nutrition(conn, db.DB_PATH, limit=limit, scope=scope, force=force)
-
-
 @app.get("/nutrition/config")
 async def read_nutrition_config(probe_ollama: bool = Query(False)) -> Dict[str, Any]:
-    if probe_ollama:
-        return await run_owned_sync(get_public_llm_config, db_path=db.DB_PATH, probe_ollama=True)
-    return get_public_llm_config(db.DB_PATH, probe_ollama=False)
+    return await run_owned_sync(get_public_llm_config, db_path=db.DB_PATH, probe_ollama=probe_ollama)
 
 
 @app.post("/nutrition/config")
@@ -2122,32 +2084,61 @@ async def update_nutrition_config(payload: NutritionConfigPayload, request: Requ
 
 
 @app.post("/nutrition/analyze/{item_id}")
-async def run_item_nutrition(item_id: int, force: bool = Query(False)) -> Dict[str, Any]:
+async def run_item_nutrition(item_id: int, request: Request, force: bool = Query(False)) -> Dict[str, Any]:
     if not 1 <= item_id <= 2**63 - 1:
         raise HTTPException(status_code=404, detail="Record not found")
+    nutrition_lock = request.app.state.nutrition_lock
     try:
-        return await run_owned_sync(_analyze_item_nutrition_sync, item_id=item_id, force=force)
+        await asyncio.wait_for(nutrition_lock.acquire(), timeout=2)
+    except TimeoutError:
+        raise HTTPException(status_code=503, detail="AI Nutritionist is busy; retry later",
+                            headers={"Retry-After": "5"}) from None
+    try:
+        card, from_cache = await run_owned_sync(
+            analyze_single_item_nutrition_two_phase,
+            db_path=db.DB_PATH,
+            item_id=item_id,
+            conn_factory=get_conn,
+            force=force,
+        )
+        return {"nutrition": card, "cached": from_cache, "experimental": True}
     except KeyError:
         raise HTTPException(status_code=404, detail="Record not found") from None
+    except NutritionConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
     except NutritionConfigError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from None
     except NutritionInferenceError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from None
+    finally:
+        nutrition_lock.release()
 
 
 @app.post("/nutrition/analyze_batch")
-async def run_batch_nutrition(payload: NutritionBatchPayload) -> Dict[str, Any]:
+async def run_batch_nutrition(payload: NutritionBatchPayload, request: Request) -> Dict[str, Any]:
+    nutrition_lock = request.app.state.nutrition_lock
+    try:
+        await asyncio.wait_for(nutrition_lock.acquire(), timeout=2)
+    except TimeoutError:
+        raise HTTPException(status_code=503, detail="AI Nutritionist is busy; retry later",
+                            headers={"Retry-After": "5"}) from None
     try:
         return await run_owned_sync(
-            _analyze_batch_nutrition_sync,
+            analyze_batch_nutrition_two_phase,
+            db_path=db.DB_PATH,
+            conn_factory=get_conn,
             limit=payload.limit,
             scope=payload.scope,
             force=payload.force,
         )
+    except NutritionConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
     except NutritionConfigError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from None
     except NutritionInferenceError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from None
+    finally:
+        nutrition_lock.release()
 
 
 def _update_item_curation_sync(payload: ItemCurationPayload) -> Dict[str, Any]:
@@ -2182,10 +2173,11 @@ async def update_item_curation(payload: ItemCurationPayload, request: Request) -
 
 
 
-@app.get("/", include_in_schema=False)
-@app.get("/index.html", include_in_schema=False)
-@app.get("/vite.svg", include_in_schema=False)
-@app.get("/favicon.ico", include_in_schema=False)
+@app.api_route("/", methods=["GET", "HEAD"], include_in_schema=False)
+@app.api_route("/index.html", methods=["GET", "HEAD"], include_in_schema=False)
+@app.api_route("/vite.svg", methods=["GET", "HEAD"], include_in_schema=False)
+@app.api_route("/favicon.svg", methods=["GET", "HEAD"], include_in_schema=False)
+@app.api_route("/favicon.ico", methods=["GET", "HEAD"], include_in_schema=False)
 def serve_root_ui(request: Request) -> Response:
     res = serve_ui_asset(request.url.path)
     if res is None:
@@ -2193,7 +2185,7 @@ def serve_root_ui(request: Request) -> Response:
     return res
 
 
-@app.get("/assets/{asset_name}", include_in_schema=False)
+@app.api_route("/assets/{asset_name}", methods=["GET", "HEAD"], include_in_schema=False)
 def serve_bundle_asset(asset_name: str) -> Response:
     res = serve_ui_asset(f"/assets/{asset_name}")
     if res is None:

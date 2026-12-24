@@ -137,8 +137,9 @@ def test_visit_telemetry_revisits_dwell_monotonicity_and_attention_dashboard(cli
         "deep_visits": 1,
         "skim_visits": 1,
         "deep_visit_ratio": 0.5,
-        "rapid_switch_pairs": 1,
-        "rapid_switch_ratio": 1.0,
+        # Both visits are to the same item, so self-revisits must not inflate rapid switching.
+        "rapid_switch_pairs": 0,
+        "rapid_switch_ratio": 0.0,
     }
     assert att["channel_dwell_ms"]["edu"] == 188_000
     assert len(att["top_pages"]) == 1 and att["top_pages"][0]["visit_count"] == 2
@@ -225,3 +226,46 @@ def test_fts5_cjk_trigram_hybrid_semantic_search_and_deletion_purge(client):
     assert not sidecar.exists()
     with db.get_conn() as conn:
         assert conn.execute("SELECT COUNT(*) FROM page_visits").fetchone()[0] == 0
+
+
+def test_import_and_duplicate_collect_do_not_synthesize_zero_dwell_visits(client):
+    assert client.post(
+        "/collect",
+        headers=COLLECTOR,
+        json={
+            "url": "https://example.invalid/imported",
+            "title": "Imported Page",
+            "text": "Imported text",
+            "ts": BASE_TS,
+            "source": "import",
+            "channel": "edu",
+        },
+    ).status_code == 200
+    assert client.post(
+        "/collect",
+        headers=COLLECTOR,
+        json={
+            "url": "https://example.invalid/plugin-page",
+            "title": "Plugin Page",
+            "text": "Plugin text",
+            "ts": BASE_TS + 1000,
+            "source": "plugin",
+            "channel": "edu",
+        },
+    ).status_code == 200
+    # Duplicate plugin collect with later ts must not synthesize another visit row
+    assert client.post(
+        "/collect",
+        headers=COLLECTOR,
+        json={
+            "url": "https://example.invalid/plugin-page",
+            "title": "Plugin Page",
+            "text": "Plugin text",
+            "ts": BASE_TS + 5000,
+            "source": "plugin",
+            "channel": "edu",
+        },
+    ).json()["duplicates"] == 1
+    with db.get_conn() as conn:
+        rows = conn.execute("SELECT item_id, visited_at, source FROM page_visits ORDER BY id").fetchall()
+        assert [(r["visited_at"], r["source"]) for r in rows] == [(BASE_TS + 1000, "plugin")]

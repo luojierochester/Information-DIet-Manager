@@ -8,7 +8,7 @@
       class="drawer-panel liquid-glass"
       :class="{ 'is-gallery-wide': isGalleryWide }"
       v-if="open"
-      :style="{ borderLeftColor: themeColor }"
+      :style="{ borderLeftColor: themeColor, '--active-accent-ink': activeAccentInk }"
       role="dialog"
       aria-modal="true"
       aria-labelledby="drawer-title"
@@ -349,7 +349,7 @@
                       </div>
                       <div class="nutri-head-right">
                         <span class="nutri-sodium-pill" :class="sodiumToneClass(item.nutrition.sodium_level)">
-                          {{ t.nutriSodiumLabel }} {{ item.nutrition.sodium_level }}/100
+                          {{ t.nutriSodiumLabel }} {{ hasFiniteSodium(item.nutrition.sodium_level) ? `${item.nutrition.sodium_level}/100` : '—' }}
                         </span>
                         <button
                           v-if="nutritionEnabled"
@@ -374,11 +374,12 @@
                   <!-- Inline 256-D Resonance Unfold Drawer (placed naturally below title/excerpt; tabindex=-1 preserves focus-trap contract) -->
                   <div v-if="expandedResonanceId === item.id" class="inline-resonance-drawer" @click.stop>
                     <div class="resonance-head">{{ t.resonanceTitle }}</div>
-                    <p v-if="resonanceLoadingId === item.id" class="resonance-empty">{{ t.loading }}</p>
-                    <p v-else-if="!resonanceMap[item.id]?.length" class="resonance-empty">{{ t.noSimilar }}</p>
+                    <p v-if="resonanceStatus(item.id) === 'loading'" class="resonance-empty">{{ t.loading }}</p>
+                    <p v-else-if="resonanceStatus(item.id) === 'error'" class="resonance-empty resonance-error" role="alert">{{ t.failedOperation }}</p>
+                    <p v-else-if="!resonanceItems(item.id).length" class="resonance-empty">{{ t.noSimilar }}</p>
                     <div v-else class="resonance-list">
                       <button
-                        v-for="sim in resonanceMap[item.id]"
+                        v-for="sim in resonanceItems(item.id)"
                         :key="sim.id"
                         type="button"
                         tabindex="-1"
@@ -507,7 +508,14 @@ watch(
 
 function scrollToHighlighted() {
   if (!props.highlightedId || !dialogRef.value) return
-  const el = dialogRef.value.querySelector(`[data-record-id="${props.highlightedId}"]`)
+  const rawId = String(props.highlightedId)
+  const safeId = typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+    ? CSS.escape(rawId)
+    : rawId
+      .replace(/\0/g, '\uFFFD')
+      .replace(/[\r\n\f]/g, ch => `\\${ch.codePointAt(0).toString(16)} `)
+      .replace(/["\\]/g, '\\$&')
+  const el = dialogRef.value.querySelector(`[data-record-id="${safeId}"]`)
   el?.scrollIntoView?.({ block: 'center', behavior: 'smooth' })
 }
 
@@ -585,10 +593,29 @@ function nutritionButtonLabel(item) {
   return props.t.nutriTriggerBtn
 }
 
+function resonanceStatus(id) {
+  const entry = props.resonanceMap?.[id]
+  if (entry && typeof entry === 'object' && !Array.isArray(entry)) return entry.status || 'idle'
+  if (Array.isArray(entry)) return 'ready'
+  if (props.resonanceLoadingId === id) return 'loading'
+  return 'idle'
+}
+
+function resonanceItems(id) {
+  const entry = props.resonanceMap?.[id]
+  if (Array.isArray(entry)) return entry
+  if (entry && typeof entry === 'object' && Array.isArray(entry.items)) return entry.items
+  return []
+}
+
+function hasFiniteSodium(level) {
+  return typeof level === 'number' && Number.isFinite(level) && level >= 0
+}
+
 function sodiumToneClass(level) {
-  const v = Number(level || 0)
-  if (v >= 60) return 'sodium-high'
-  if (v <= 25) return 'sodium-low'
+  if (!hasFiniteSodium(level)) return 'sodium-unknown'
+  if (level >= 60) return 'sodium-high'
+  if (level <= 25) return 'sodium-low'
   return 'sodium-mid'
 }
 
@@ -607,7 +634,7 @@ function dwellMsOf(item) {
 
 function scrollPctOf(item) {
   const v = item?.attention?.max_scroll_pct
-  return typeof v === 'number' && Number.isFinite(v) ? v : 0
+  return typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : null
 }
 
 function visitsOf(item) {
@@ -625,7 +652,10 @@ function digestionTier(item) {
 
 function tierBadgeText(item) {
   const tier = digestionTier(item)
-  if (tier === 'continue') return props.t.tierContinueTag.replace('{pct}', Math.round(scrollPctOf(item)))
+  if (tier === 'continue') {
+    const sc = scrollPctOf(item)
+    return sc !== null ? props.t.tierContinueTag.replace('{pct}', Math.round(sc)) : ''
+  }
   if (tier === 'deep' && isMediaConsumptionUrl(item?.url)) return props.t.tierMediaDeepTag || props.t.tierDeepTag
   return ''
 }
@@ -637,7 +667,8 @@ function energyBarWidth(item) {
     if (ms > 0) return Math.min(85, Math.max(15, Math.round((ms / 120_000) * 100)))
     return 0
   }
-  return Math.min(100, scrollPctOf(item))
+  const sc = scrollPctOf(item)
+  return sc !== null ? Math.min(100, sc) : 0
 }
 
 function compactTelemetry(item) {
@@ -647,12 +678,12 @@ function compactTelemetry(item) {
   const visits = visitsOf(item)
   const media = isMediaConsumptionUrl(item?.url)
   if (dwell) parts.push(dwell)
-  if (scroll > 0 && (!media || scroll >= 80)) parts.push(`${Math.round(scroll)}%`)
+  if (scroll !== null && scroll > 0 && (!media || scroll >= 80)) parts.push(`${Math.round(scroll)}%`)
   if (visits >= 2) parts.push(props.t.visitsBadge.replace('{n}', visits))
   if (!parts.length) {
     parts.push(item?.source === 'plugin' ? props.t.plugin : item?.source === 'import' ? props.t.imported : props.t.unknown)
   }
-  return parts.join('  ')
+  return parts.join(' · ')
 }
 
 const tagFilteredItems = computed(() => {
@@ -764,11 +795,29 @@ function toggleTag(name) {
   else selectedTags.value.push(name)
 }
 
+function contrastInkForHex(hex) {
+  const clean = typeof hex === 'string' ? hex.trim().replace(/^#/, '') : ''
+  if (!/^[0-9a-fA-F]{6}$/.test(clean)) return '#0f172a'
+  const toLinear = v => {
+    const c = v / 255
+    return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4
+  }
+  const r = toLinear(parseInt(clean.slice(0, 2), 16))
+  const g = toLinear(parseInt(clean.slice(2, 4), 16))
+  const b = toLinear(parseInt(clean.slice(4, 6), 16))
+  const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
+  const vsWhite = 1.05 / (lum + 0.05)
+  const vsDark = (lum + 0.05) / (0.0088 + 0.05)
+  return vsDark >= vsWhite ? '#0f172a' : '#ffffff'
+}
+
+const activeAccentInk = computed(() => contrastInkForHex(props.themeColor))
+
 function tagStyle(name) {
   const active = selectedTags.value.includes(name)
   if (active) {
     return {
-      color: '#ffffff',
+      color: activeAccentInk.value,
       borderColor: props.themeColor,
       backgroundColor: props.themeColor,
     }
@@ -872,6 +921,7 @@ function onKeydown(event) {
 }
 
 .drawer-panel {
+  color-scheme: dark;
   position: fixed;
   top: 0;
   right: 0;
@@ -888,6 +938,9 @@ function onKeydown(event) {
   overflow-x: hidden;
   overflow-y: auto;
   overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--text-tertiary) 45%, transparent) transparent;
   display: flex;
   flex-direction: column;
   gap: 18px;
@@ -895,6 +948,27 @@ function onKeydown(event) {
   box-shadow: var(--glass-shadow);
   outline: none;
   transition: width 0.34s var(--spring-out);
+}
+.light-mode .drawer-panel {
+  color-scheme: light;
+}
+.drawer-panel::-webkit-scrollbar {
+  width: 8px;
+}
+.drawer-panel::-webkit-scrollbar-track {
+  background: transparent;
+  margin: 6px 0;
+}
+.drawer-panel::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--text-tertiary) 42%, transparent);
+  border-radius: 999px;
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+.drawer-panel::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in srgb, var(--primary-color) 65%, var(--text-secondary));
+  border: 2px solid transparent;
+  background-clip: padding-box;
 }
 
 .drawer-panel.is-gallery-wide {
@@ -929,7 +1003,7 @@ function onKeydown(event) {
 }
 
 .dwell-sum-dot {
-  color: #10b981;
+  color: var(--ink-emerald);
   font-weight: 560;
 }
 
@@ -1208,7 +1282,7 @@ function onKeydown(event) {
 .timeline-dot.dot-deep {
   background: #10b981;
   border-color: #10b981;
-  box-shadow: 0 0 10px rgba(16, 185, 129, 0.75);
+  box-shadow: 0 0 6px rgba(16, 185, 129, 0.42);
 }
 
 .timeline-dot.dot-continue {
@@ -1297,15 +1371,15 @@ function onKeydown(event) {
   border-radius: 5px;
 }
 .tier-pill.pill-deep {
-  color: #10b981;
+  color: var(--ink-emerald);
   background: rgba(16, 185, 129, 0.13);
 }
 .tier-pill.pill-continue {
-  color: #38bdf8;
+  color: var(--ink-sky);
   background: rgba(56, 189, 248, 0.13);
 }
 .tier-pill.pill-skim {
-  color: #f59e0b;
+  color: var(--ink-amber);
   background: rgba(245, 158, 11, 0.13);
 }
 
@@ -1313,6 +1387,7 @@ function onKeydown(event) {
   font-size: 0.7rem;
   font-weight: 540;
   color: var(--text-tertiary);
+  font-variant-numeric: tabular-nums;
 }
 
 .resonance-spark-btn {
@@ -1570,17 +1645,17 @@ a.title:focus-visible {
 .nutrition-spark-btn.is-whole {
   border-color: rgba(16, 185, 129, 0.42);
   background: rgba(16, 185, 129, 0.12);
-  color: #10b981;
+  color: var(--ink-emerald);
 }
 .nutrition-spark-btn.is-snack {
   border-color: rgba(56, 189, 248, 0.4);
   background: rgba(56, 189, 248, 0.11);
-  color: #38bdf8;
+  color: var(--ink-sky);
 }
 .nutrition-spark-btn.is-sodium {
   border-color: rgba(245, 158, 11, 0.45);
   background: rgba(245, 158, 11, 0.13);
-  color: #f59e0b;
+  color: var(--ink-amber);
 }
 .nutrition-spark-btn:hover,
 .nutrition-spark-btn.active {
@@ -1627,11 +1702,21 @@ a.title:focus-visible {
 }
 .nutri-sodium-pill.sodium-low {
   border-color: rgba(16, 185, 129, 0.38);
-  color: #10b981;
+  color: var(--ink-emerald);
+}
+.nutri-sodium-pill.sodium-unknown {
+  border-color: var(--hairline-strong);
+  color: var(--text-tertiary);
 }
 .nutri-sodium-pill.sodium-high {
   border-color: rgba(245, 158, 11, 0.45);
-  color: #f59e0b;
+  color: var(--ink-amber);
+}
+.resonance-error {
+  color: #f43f5e;
+}
+.light-mode .resonance-error {
+  color: #be123c;
 }
 .nutri-refresh-btn {
   border: 1px solid var(--hairline-strong);
@@ -1698,13 +1783,13 @@ a.title:focus-visible {
 }
 
 .mark-digested-btn {
-  color: #10b981;
+  color: var(--ink-emerald);
   border-color: rgba(16, 185, 129, 0.36);
   background: rgba(16, 185, 129, 0.1);
 }
 .mark-digested-btn:hover {
   background: rgba(16, 185, 129, 0.18);
-  border-color: #10b981;
+  border-color: var(--ink-emerald);
 }
 
 .curate-spark-btn:hover,
@@ -1720,11 +1805,11 @@ a.title:focus-visible {
   line-height: 1.1;
 }
 .star-gem-btn:hover {
-  color: #fbbf24;
+  color: var(--ink-amber);
   border-color: rgba(251, 191, 36, 0.45);
 }
 .star-gem-btn.is-starred {
-  color: #fbbf24;
+  color: var(--ink-amber);
   border-color: rgba(251, 191, 36, 0.5);
   background: rgba(251, 191, 36, 0.13);
 }
@@ -1799,7 +1884,7 @@ a.title:focus-visible {
   border-color: var(--hairline-strong);
 }
 .curation-cat-pill.active {
-  color: #ffffff;
+  color: var(--active-accent-ink, #0f172a);
   font-weight: 620;
   background: var(--primary-color);
   border-color: var(--primary-color);

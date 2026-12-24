@@ -8,6 +8,7 @@ record from unrelated statistics.
 from __future__ import annotations
 
 import math
+import sys
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 from typing import Any, Mapping
@@ -17,11 +18,35 @@ CATEGORY_ALIASES = {
     "entertainment": "ent", "learning": "edu", "news": "news",
     "social": "soc", "shopping": "shopping", "tools": "tools", "other": "other",
 }
+_EPOCH_UTC = datetime(1970, 1, 1, tzinfo=timezone.utc)
+_MIN_DT_MS = -62_135_596_800_000   # 0001-01-01T00:00:00.000Z
+_MAX_DT_MS = 253_402_300_799_999   # 9999-12-31T23:59:59.999Z
+
+
+def _is_bool_like(value: Any) -> bool:
+    if isinstance(value, bool):
+        return True
+    np_mod = sys.modules.get("numpy")
+    if np_mod is not None and isinstance(value, np_mod.bool_):
+        return True
+    return False
+
+
+def _shift_to_local_utc(utc_dt: datetime, tz_offset_minutes: int) -> datetime:
+    if tz_offset_minutes == 0:
+        return utc_dt
+    delta = utc_dt - _EPOCH_UTC
+    utc_ms = (delta.days * 86_400 + delta.seconds) * 1000 + delta.microseconds // 1000
+    shifted_ms = utc_ms + tz_offset_minutes * 60_000
+    clamped_ms = max(_MIN_DT_MS, min(_MAX_DT_MS, shifted_ms))
+    if clamped_ms == shifted_ms:
+        return _EPOCH_UTC + timedelta(milliseconds=shifted_ms, microseconds=delta.microseconds % 1000)
+    return _EPOCH_UTC + timedelta(milliseconds=clamped_ms)
 
 
 def finite_metric(value: Any, lower: float, upper: float) -> float | None:
     """Accept finite numeric measurements in range, without clipping bad input."""
-    if isinstance(value, (bool, str, bytes)) or value is None:
+    if _is_bool_like(value) or isinstance(value, (str, bytes)) or value is None:
         return None
     try:
         number = float(value)
@@ -101,7 +126,6 @@ def build_visualization_metrics(
         raise ValueError("repeat_threshold must be finite and between 0 and 1")
     if type(tz_offset_minutes) is not int or not -840 <= tz_offset_minutes <= 840:
         raise ValueError("tz_offset_minutes must be an integer between -840 and 840")
-    target_tz = timezone.utc if tz_offset_minutes == 0 else timezone(timedelta(minutes=tz_offset_minutes))
     aliases = CATEGORY_ALIASES if category_aliases is None else category_aliases
     rows = []
     for index, source in enumerate(df.to_dict("records")):
@@ -113,7 +137,7 @@ def build_visualization_metrics(
             sentiment = None
         utc_dt = _utc_time(source)
         rows.append({
-            "time": utc_dt.astimezone(target_tz) if utc_dt is not None else None,
+            "time": _shift_to_local_utc(utc_dt, tz_offset_minutes) if utc_dt is not None else None,
             "category": _label(source.get("category"), aliases),
             "sentiment": sentiment, "similarity": similarity,
             "polarity": finite_metric(source.get("polarity"), -1, 1)
@@ -140,7 +164,10 @@ def build_visualization_metrics(
             "category_distribution": {key: count / category_total for key, count in sorted(category_counts.items())},
             "sentiment_distribution": {key: count / sentiment_total for key, count in sorted(sentiment_counts.items())},
             "similarity_histogram": {key: histogram[key] for key in bins} if comparisons else {},
-            "hourly_distribution": dict(sorted(Counter(row["time"].hour for row in rows if row["time"] is not None).items())),
+            "hourly_distribution": {
+                str(hour): count
+                for hour, count in sorted(Counter(row["time"].hour for row in rows if row["time"] is not None).items())
+            },
         },
         "categories": {
             key: {"alias": aliases[key], "label": key,

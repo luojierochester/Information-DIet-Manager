@@ -19,6 +19,18 @@ Write-Host '  Information Diet Manager · 本地运行环境一键自举向导' 
 Write-Host '  Manage the information you take in every day like your diet.' -ForegroundColor DarkCyan
 Write-Host '============================================================' -ForegroundColor Cyan
 
+$CleanForwardArgs = @($ForwardArgs | Where-Object { -not [string]::IsNullOrEmpty($_) })
+
+function Format-ProcessArg([string]$Arg) {
+    if ($Arg.Length -eq 0) { return '""' }
+    if ($Arg -notmatch '[\s"]') { return $Arg }
+    $escaped = [System.Text.RegularExpressions.Regex]::Replace($Arg, '(\\*)"', '$1$1\"')
+    $escaped = [System.Text.RegularExpressions.Regex]::Replace($escaped, '(\\+)$', '$1$1')
+    return '"' + $escaped + '"'
+}
+
+$DesktopArgLine = (@('scripts\run_desktop.py') + $CleanForwardArgs | ForEach-Object { Format-ProcessArg $_ }) -join ' '
+
 function Find-Python312 {
     if (Get-Command py -ErrorAction SilentlyContinue) {
         try {
@@ -56,9 +68,9 @@ if (Test-Path -LiteralPath $PortablePy) {
     }
     if (-not $NoLaunch) {
         if (Test-Path -LiteralPath $PortablePyW) {
-            Start-Process -FilePath $PortablePyW -ArgumentList (@('scripts\run_desktop.py') + $ForwardArgs) -WorkingDirectory $ProjectRoot
+            Start-Process -FilePath $PortablePyW -ArgumentList $DesktopArgLine -WorkingDirectory $ProjectRoot
         } else {
-            & $PortablePy 'scripts\run_desktop.py' @ForwardArgs
+            & $PortablePy 'scripts\run_desktop.py' @CleanForwardArgs
         }
     }
     exit 0
@@ -148,8 +160,8 @@ if ($CheckOnly -or $NoLaunch) {
 
 Write-Host '正在启动系统托盘与信息饮食工作台...' -ForegroundColor Green
 if (Test-Path -LiteralPath $VenvPyW) {
-    Start-Process -FilePath $VenvPyW -ArgumentList (@('scripts\run_desktop.py') + $ForwardArgs) -WorkingDirectory $ProjectRoot
+    Start-Process -FilePath $VenvPyW -ArgumentList $DesktopArgLine -WorkingDirectory $ProjectRoot
 } else {
-    & $VenvPy 'scripts\run_desktop.py' @ForwardArgs
+    & $VenvPy 'scripts\run_desktop.py' @CleanForwardArgs
 }
 exit 0

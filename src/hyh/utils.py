@@ -8,8 +8,12 @@ from urllib.parse import parse_qsl, urlencode, urlparse, urlsplit, urlunparse, u
 
 _WS_RE = re.compile(r"\s+")
 _PRIVATE_QUERY_PARAM_RE = re.compile(
-    r"^(access_token|refresh_token|id_token|token|code|auth|authorization|"
-    r"password|passwd|api_key|apikey|key|session|sessionid|sid)$",
+    r"^(access_token|refresh_token|id_token|token|auth_token|code|auth|authorization|"
+    r"password|passwd|api_key|apikey|key|session|sessionid|session_id|sid|"
+    r"phpsessid|jsessionid|csrf_token|xsrf_token|client_secret|secret|jwt|"
+    r"sig|signature|x-amz-signature|x-amz-credential|x-amz-security-token|"
+    r"x-goog-signature|state|nonce|reset_token|invite_token|magic_token|"
+    r"access_key|otp|email)$",
     re.IGNORECASE,
 )
 
@@ -22,13 +26,14 @@ def sanitize_ingest_url(url: str) -> str:
     records from retaining userinfo, fragments or common token parameters.
     """
     parsed = urlsplit(url)
+    if "\\" in parsed.netloc:
+        raise ValueError("Invalid URL netloc")
     hostname = parsed.hostname or ""
     if ":" in hostname and not hostname.startswith("["):
         hostname = f"[{hostname}]"
-    try:
-        port = parsed.port
-    except ValueError:
-        port = None
+    port = parsed.port
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError("Invalid URL port")
     netloc = hostname
     if port is not None:
         netloc += f":{port}"
@@ -46,12 +51,20 @@ def sanitize_ingest_url(url: str) -> str:
 
 def normalize_url(url: str) -> str:
     parsed = urlparse(url.strip())
-    # Normalize scheme/host, drop fragment, keep query for now
-    netloc = parsed.netloc.lower()
+    if "\\" in parsed.netloc:
+        raise ValueError("Invalid URL netloc")
+    # Normalize scheme/host, strip userinfo/default ports, drop fragment, keep query
     scheme = parsed.scheme.lower() if parsed.scheme else "http"
-    path = parsed.path or "/"
-    if path != "/" and path.endswith("/"):
-        path = path.rstrip("/")
+    hostname = (parsed.hostname or "").lower()
+    if ":" in hostname and not hostname.startswith("["):
+        hostname = f"[{hostname}]"
+    port = parsed.port
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError("Invalid URL port")
+    if port is not None and ((scheme == "http" and port == 80) or (scheme == "https" and port == 443)):
+        port = None
+    netloc = f"{hostname}:{port}" if port is not None else hostname
+    path = (parsed.path or "/").rstrip("/") or "/"
     normalized = urlunparse((scheme, netloc, path, parsed.params, parsed.query, ""))
     return normalized
 

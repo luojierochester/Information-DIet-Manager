@@ -7,6 +7,16 @@ from typing import Any, Dict, Optional
 
 from .visualization_metrics import finite_metric
 
+_EPOCH_UTC = datetime(1970, 1, 1, tzinfo=timezone.utc)
+_MIN_DT_MS = -62_135_596_800_000   # 0001-01-01T00:00:00.000Z
+_MAX_DT_MS = 253_402_300_799_999   # 9999-12-31T23:59:59.999Z
+
+
+def _local_iso_date(ts_ms: int, tz_offset_minutes: int) -> str:
+    shifted_ms = int(ts_ms) + tz_offset_minutes * 60_000
+    clamped_ms = max(_MIN_DT_MS, min(_MAX_DT_MS, shifted_ms))
+    return (_EPOCH_UTC + timedelta(milliseconds=clamped_ms)).date().isoformat()
+
 
 def format_timezone_label(tz_offset_minutes: Optional[int]) -> str:
     offset = 0 if tz_offset_minutes is None else int(tz_offset_minutes)
@@ -81,9 +91,19 @@ def valid_visualization_cache(
     category_alias_map: Dict[str, str],
 ) -> bool:
     """Only reuse structurally complete schema-v3 chart results for this snapshot."""
-    resolved_offset = 0 if tz_offset_minutes is None else int(tz_offset_minutes)
+    if not isinstance(payload, dict):
+        return False
+    if tz_offset_minutes is None:
+        resolved_offset = 0
+    elif type(tz_offset_minutes) is int and -840 <= tz_offset_minutes <= 840:
+        resolved_offset = tz_offset_minutes
+    else:
+        return False
     expected_tz = format_timezone_label(resolved_offset)
-    if (payload.get("analysis_status") != "ready" or payload.get("pipeline_warning")
+    if (payload.get("analysis_status") != "ready"
+            or "pipeline_warning" not in payload
+            or payload["pipeline_warning"] is not None
+            or type(payload.get("cached")) is not bool
             or input_count < min_vis_records or payload.get("date_timezone") != expected_tz
             or type(payload.get("minimum_records")) is not int
             or payload["minimum_records"] != min_vis_records
@@ -113,10 +133,8 @@ def valid_visualization_cache(
             or any(not _cache_count(count, input_count, 1) for count in counts.values())
             or sum(counts.values()) != coverage["category_count"]):
         return False
-    epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
-    target_tz = timezone.utc if resolved_offset == 0 else timezone(timedelta(minutes=resolved_offset))
-    first_date = (epoch + timedelta(milliseconds=from_ts)).astimezone(target_tz).date().isoformat()
-    last_date = (epoch + timedelta(milliseconds=to_ts)).astimezone(target_tz).date().isoformat()
+    first_date = _local_iso_date(from_ts, resolved_offset)
+    last_date = _local_iso_date(to_ts, resolved_offset)
     series = charts.get("time_series")
     if not valid_visualization_series(series, maximum=input_count, first_date=first_date, last_date=last_date):
         return False

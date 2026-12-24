@@ -10,6 +10,7 @@
 """
 import hashlib
 import json
+import math
 import random
 import sys
 from collections import Counter
@@ -116,10 +117,16 @@ def ensure_model_cached(model_name_or_path: str) -> str:
         logger.info("Model snapshot downloaded to persistent cache: %s", persistent_dir)
         return str(persistent_dir)
 
-    tokenizer = AutoTokenizer.from_pretrained(model_name_or_path, cache_dir=str(HF_HUB_CACHE_DIR))
+    tokenizer = AutoTokenizer.from_pretrained(
+        model_name_or_path,
+        cache_dir=str(HF_HUB_CACHE_DIR),
+        trust_remote_code=False,
+    )
     model = AutoModelForSequenceClassification.from_pretrained(
         model_name_or_path,
         cache_dir=str(HF_HUB_CACHE_DIR),
+        trust_remote_code=False,
+        use_safetensors=True,
     )
     tokenizer.save_pretrained(persistent_dir)
     model.save_pretrained(persistent_dir)
@@ -189,6 +196,13 @@ class TextClassificationDataset(Dataset):
         return item
 
 
+def _require_int(name: str, value: object, *, minimum: Optional[int] = None) -> None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{name} 必须是整数（不能是 bool）")
+    if minimum is not None and value < minimum:
+        raise ValueError(f"{name} 必须 >= {minimum}")
+
+
 class TransformerTrainer:
     """
     Transformer 分类训练器。
@@ -202,29 +216,37 @@ class TransformerTrainer:
     ) -> None:
         if not label2id:
             raise ValueError("label2id 不能为空")
-        if config.train_batch_size <= 0 or config.eval_batch_size <= 0:
-            raise ValueError("batch_size 必须大于 0")
-        if config.gradient_accumulation_steps <= 0:
-            raise ValueError("gradient_accumulation_steps 必须大于 0")
-        if config.max_length <= 0:
-            raise ValueError("max_length 必须大于 0")
+        _require_int("train_batch_size", config.train_batch_size, minimum=1)
+        _require_int("eval_batch_size", config.eval_batch_size, minimum=1)
+        _require_int("gradient_accumulation_steps", config.gradient_accumulation_steps, minimum=1)
+        _require_int("max_length", config.max_length, minimum=1)
+        _require_int("num_epochs", config.num_epochs, minimum=1)
+        _require_int("early_stopping_patience", config.early_stopping_patience, minimum=1)
+        _require_int("random_seed", config.random_seed)
+        _require_int("num_workers", config.num_workers, minimum=0)
+        _require_int("min_length", config.min_length, minimum=0)
         if config.monitor not in {"val_loss", "val_macro_f1"}:
             raise ValueError("当前仅支持 monitor='val_loss' 或 monitor='val_macro_f1'")
-        if config.early_stopping_patience <= 0:
-            raise ValueError("early_stopping_patience 必须大于 0")
         if config.early_stopping_mode not in {"min", "max"}:
             raise ValueError("early_stopping_mode 仅支持 'min' 或 'max'")
+        expected_mode = "min" if config.monitor == "val_loss" else "max"
+        if config.early_stopping_mode != expected_mode:
+            raise ValueError(
+                f"monitor={config.monitor!r} 必须与 early_stopping_mode={expected_mode!r} 匹配"
+            )
 
         self.config = config
         self.label2id = label2id
         self.id2label = {idx: label for label, idx in label2id.items()}
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        self._has_valid_checkpoint = False
 
         model_source = ensure_model_cached(config.pretrained_model_name)
         self.tokenizer = AutoTokenizer.from_pretrained(
             model_source,
             cache_dir=str(HF_HUB_CACHE_DIR),
             local_files_only=True,
+            trust_remote_code=False,
         )
         self.model = AutoModelForSequenceClassification.from_pretrained(
             model_source,
@@ -233,6 +255,8 @@ class TransformerTrainer:
             label2id=label2id,
             cache_dir=str(HF_HUB_CACHE_DIR),
             local_files_only=True,
+            trust_remote_code=False,
+            use_safetensors=True,
         )
         self.model.to(self.device)
 
@@ -298,11 +322,8 @@ class TransformerTrainer:
             shuffle=False,
         )
 
-        total_train_steps = max(
-            1,
-            # 配合梯度累积时，将 loss 按累积步数缩放，保持整体梯度量级稳定。
-            (len(train_loader) * self.config.num_epochs) // self.config.gradient_accumulation_steps,
-        )
+        steps_per_epoch = math.ceil(len(train_loader) / self.config.gradient_accumulation_steps)
+        total_train_steps = max(1, steps_per_epoch * self.config.num_epochs)
         warmup_steps = int(total_train_steps * self.config.warmup_ratio)
 
         optimizer = AdamW(
@@ -322,6 +343,7 @@ class TransformerTrainer:
         best_val_macro_f1 = 0.0
         best_metrics: Dict[str, float] = {}
         best_state_dict = None
+        self._has_valid_checkpoint = False
         epochs_without_improvement = 0
 
         logger.info("开始 Transformer 训练")
@@ -343,20 +365,24 @@ class TransformerTrainer:
             optimizer.zero_grad()
             running_loss = 0.0
 
+            num_batches = len(train_loader)
+            grad_accum = self.config.gradient_accumulation_steps
             for step, batch in enumerate(train_loader, start=1):
                 batch = {key: value.to(self.device) for key, value in batch.items()}
+                window_start = ((step - 1) // grad_accum) * grad_accum
+                window_size = min(grad_accum, num_batches - window_start)
 
                 with torch.cuda.amp.autocast(enabled=self.use_amp):
                     outputs = self.model(**batch)
-                    loss = outputs.loss / self.config.gradient_accumulation_steps
+                    loss = outputs.loss / window_size
 
+                step_loss = float(loss.item()) * window_size
+                if not math.isfinite(step_loss):
+                    raise RuntimeError(f"Non-finite training loss detected at epoch {epoch + 1}, step {step}")
                 self.scaler.scale(loss).backward()
-                running_loss += loss.item() * self.config.gradient_accumulation_steps
+                running_loss += step_loss
 
-                if (
-                    step % self.config.gradient_accumulation_steps == 0
-                    or step == len(train_loader)
-                ):
+                if step % grad_accum == 0 or step == num_batches:
                     self.scaler.step(optimizer)
                     self.scaler.update()
                     optimizer.zero_grad()
@@ -364,6 +390,12 @@ class TransformerTrainer:
 
             avg_train_loss = running_loss / max(1, len(train_loader))
             val_metrics = self.evaluate(val_loader)
+
+            if not math.isfinite(avg_train_loss) or not math.isfinite(val_metrics["loss"]):
+                raise RuntimeError(
+                    f"Non-finite loss detected at epoch {epoch + 1}: "
+                    f"train_loss={avg_train_loss}, val_loss={val_metrics['loss']}"
+                )
 
             logger.info(
                 "Epoch %d/%d - train_loss: %.4f - val_loss: %.4f - val_acc: %.4f - val_macro_f1: %.4f",
@@ -376,6 +408,10 @@ class TransformerTrainer:
             )
 
             current_monitor_value = val_metrics["loss"] if self.config.monitor == "val_loss" else val_metrics["macro_f1"]
+            if not math.isfinite(current_monitor_value):
+                raise RuntimeError(
+                    f"Non-finite monitor metric {self.config.monitor} at epoch {epoch + 1}: {current_monitor_value}"
+                )
             if self.config.early_stopping_mode == "min":
                 improved = current_monitor_value < (best_monitor_value - self.config.early_stopping_min_delta)
             else:
@@ -423,7 +459,11 @@ class TransformerTrainer:
                     )
                     break
 
-        if self.config.restore_best_weights and best_state_dict is not None:
+        if best_state_dict is None:
+            raise RuntimeError("No valid best checkpoint recorded during training; refusing to save model")
+
+        self._has_valid_checkpoint = True
+        if self.config.restore_best_weights:
             self.model.load_state_dict(best_state_dict)
             logger.info("已恢复早停监控指标最佳时的模型权重")
 
@@ -485,6 +525,8 @@ class TransformerTrainer:
         return all_labels, all_confidences
 
     def save(self, output_dir: str) -> None:
+        if not getattr(self, "_has_valid_checkpoint", False):
+            raise RuntimeError("No valid best checkpoint recorded; refusing to save model")
         output_path = Path(output_dir)
         output_path.mkdir(parents=True, exist_ok=True)
 

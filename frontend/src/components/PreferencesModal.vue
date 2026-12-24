@@ -182,12 +182,14 @@
                       <button
                         type="button"
                         class="glass-pill-btn primary-btn mini-btn"
+                        :disabled="maintenance || Boolean(resolvingPairingId)"
                         @click="$emit('resolve-pairing', req.requestId, true)"
                         :data-testid="'approve-pairing-' + req.requestId"
                       >{{ t.approvePairBtn }}</button>
                       <button
                         type="button"
                         class="glass-pill-btn danger-btn mini-btn"
+                        :disabled="maintenance || Boolean(resolvingPairingId)"
                         @click="$emit('resolve-pairing', req.requestId, false)"
                         :data-testid="'reject-pairing-' + req.requestId"
                       >{{ t.rejectPairBtn }}</button>
@@ -384,20 +386,29 @@
                   <div class="llm-mode-tabs" role="radiogroup" data-testid="llm-provider-switch">
                     <button
                       type="button"
+                      role="radio"
+                      :aria-checked="nutritionDraft.provider === 'disabled'"
                       class="llm-mode-tab"
                       :class="{ active: nutritionDraft.provider === 'disabled' }"
+                      :disabled="maintenance || nutritionSaving"
                       @click="selectLlmProvider('disabled')"
                     >{{ t.llmModeOff }}</button>
                     <button
                       type="button"
+                      role="radio"
+                      :aria-checked="nutritionDraft.provider === 'ollama'"
                       class="llm-mode-tab"
                       :class="{ active: nutritionDraft.provider === 'ollama' }"
+                      :disabled="maintenance || nutritionSaving"
                       @click="selectLlmProvider('ollama')"
                     >{{ t.llmModeOllama }}</button>
                     <button
                       type="button"
+                      role="radio"
+                      :aria-checked="nutritionDraft.provider === 'openai_compatible'"
                       class="llm-mode-tab"
                       :class="{ active: nutritionDraft.provider === 'openai_compatible' }"
+                      :disabled="maintenance || nutritionSaving"
                       @click="selectLlmProvider('openai_compatible')"
                     >{{ t.llmModeCustom }}</button>
                   </div>
@@ -412,6 +423,7 @@
                           v-model="nutritionDraft.baseUrl"
                           type="url"
                           placeholder="http://127.0.0.1:11434"
+                          :disabled="maintenance || nutritionSaving"
                           data-testid="llm-base-url"
                         />
                       </div>
@@ -423,6 +435,7 @@
                           v-model="nutritionDraft.model"
                           list="ollama-models-datalist"
                           placeholder="qwen2.5:3b"
+                          :disabled="maintenance || nutritionSaving"
                           data-testid="llm-model"
                         />
                         <datalist id="ollama-models-datalist">
@@ -430,8 +443,11 @@
                         </datalist>
                       </div>
                     </div>
-                    <p v-if="nutritionConfig?.ollama_detected === true" class="status-micro ok-micro">
-                      {{ t.llmOllamaDetected.replace('{models}', (nutritionConfig.ollama_models || []).slice(0, 4).join(', ') || nutritionDraft.model) }}
+                    <p v-if="nutritionConfig?.ollama_detected === true && (nutritionConfig.ollama_models || []).length > 0" class="status-micro ok-micro">
+                      {{ t.llmOllamaDetected.replace('{models}', nutritionConfig.ollama_models.slice(0, 4).join(', ')) }}
+                    </p>
+                    <p v-else-if="nutritionConfig?.ollama_detected === true" class="status-micro warn-micro">
+                      {{ t.llmOllamaNoModels }}
                     </p>
                     <p v-else-if="nutritionConfig?.ollama_detected === false" class="status-micro warn-micro">
                       {{ t.llmOllamaOffline }}
@@ -445,6 +461,7 @@
                         :key="p.id"
                         type="button"
                         class="micro-pill clickable-preset"
+                        :disabled="maintenance || nutritionSaving"
                         @click="applyPreset(p)"
                       >{{ p.label }}</button>
                     </div>
@@ -457,6 +474,7 @@
                           v-model="nutritionDraft.baseUrl"
                           type="url"
                           placeholder="https://api.deepseek.com/v1"
+                          :disabled="maintenance || nutritionSaving"
                           data-testid="llm-base-url"
                         />
                       </div>
@@ -467,6 +485,7 @@
                           class="glass-input"
                           v-model="nutritionDraft.model"
                           placeholder="deepseek-chat"
+                          :disabled="maintenance || nutritionSaving"
                           data-testid="llm-model"
                         />
                       </div>
@@ -479,12 +498,13 @@
                         v-model="nutritionDraft.apiKey"
                         type="password"
                         autocomplete="off"
-                        :placeholder="nutritionConfig?.has_api_key ? t.llmApiKeySavedPlaceholder.replace('{mask}', nutritionConfig.api_key_masked || '••••') : t.llmApiKeyPlaceholder"
+                        :disabled="maintenance || nutritionSaving"
+                        :placeholder="apiKeyPlaceholder"
                         data-testid="llm-api-key"
                       />
                     </div>
                     <label class="consent-check-row">
-                      <input type="checkbox" v-model="nutritionDraft.allowRemoteApi" data-testid="llm-remote-consent" />
+                      <input type="checkbox" v-model="nutritionDraft.allowRemoteApi" :disabled="maintenance || nutritionSaving" data-testid="llm-remote-consent" />
                       <span>{{ t.llmRemoteConsent }}</span>
                     </label>
                   </template>
@@ -509,7 +529,7 @@
                       v-if="nutritionConfig?.enabled"
                       type="button"
                       class="glass-pill-btn"
-                      :disabled="maintenance || nutritionBatchLoading"
+                      :disabled="maintenance || nutritionSaving || nutritionBatchLoading"
                       @click="$emit('run-batch-nutrition')"
                       data-testid="batch-nutrition"
                     >{{ nutritionBatchLoading ? t.running : t.llmBatchBtn }}</button>
@@ -608,6 +628,7 @@
                     <div class="field-block">
                       <label for="restore-file">{{ t.restoreFile }}</label>
                       <input
+                        ref="restoreInputRef"
                         id="restore-file"
                         class="glass-input file-input"
                         type="file"
@@ -692,6 +713,7 @@ const props = defineProps({
   connectionMessage: { type: String, default: '' },
   pendingPairings: { type: Array, default: null },
   pairingsLoading: { type: Boolean, default: false },
+  resolvingPairingId: { type: String, default: '' },
   maintenance: { type: Boolean, default: false },
   maintenanceMessage: { type: String, default: '' },
   analysisLoading: { type: Boolean, default: false },
@@ -760,6 +782,7 @@ defineEmits([
 
 const modalRef = ref(null)
 const scrollAreaRef = ref(null)
+const restoreInputRef = ref(null)
 const accentPresets = ACCENT_PRESETS
 const defaultFont = DEFAULT_FONT
 const formatDwell = ms => formatDwellDuration(ms)
@@ -771,25 +794,77 @@ const llmPresets = [
   { id: 'lmstudio', label: 'LM Studio (127.0.0.1)', url: 'http://127.0.0.1:1234/v1', model: 'local-model', remote: false },
 ]
 
+function isLoopbackOllamaUrl(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return false
+  try {
+    const parsed = new URL(rawUrl.trim())
+    if (!['http:', 'https:'].includes(parsed.protocol)) return false
+    const host = parsed.hostname.toLowerCase()
+    return ['127.0.0.1', 'localhost', '[::1]'].includes(host)
+      && parsed.port === '11434'
+      && (parsed.pathname === '/' || parsed.pathname === '')
+  } catch {
+    return false
+  }
+}
+
 function selectLlmProvider(provider) {
-  if (!props.nutritionDraft) return
+  if (!props.nutritionDraft || props.nutritionSaving) return
+  if (props.nutritionDraft.provider === provider) return
   props.nutritionDraft.provider = provider
-  if (provider === 'ollama' && (!props.nutritionDraft.baseUrl || props.nutritionDraft.baseUrl.includes('api.'))) {
-    props.nutritionDraft.baseUrl = 'http://127.0.0.1:11434'
-    props.nutritionDraft.model = props.nutritionConfig?.ollama_models?.[0] || 'qwen2.5:3b'
-  } else if (provider === 'openai_compatible' && props.nutritionDraft.baseUrl === 'http://127.0.0.1:11434') {
-    props.nutritionDraft.baseUrl = 'https://api.deepseek.com/v1'
-    props.nutritionDraft.model = 'deepseek-chat'
-    props.nutritionDraft.allowRemoteApi = true
+  props.nutritionDraft.allowRemoteApi = false
+  props.nutritionDraft.apiKey = ''
+  if (provider === 'ollama') {
+    if (!isLoopbackOllamaUrl(props.nutritionDraft.baseUrl)) {
+      props.nutritionDraft.baseUrl = 'http://127.0.0.1:11434'
+    }
+    const availableModels = Array.isArray(props.nutritionConfig?.ollama_models) ? props.nutritionConfig.ollama_models : []
+    if (!availableModels.includes(props.nutritionDraft.model)) {
+      props.nutritionDraft.model = availableModels[0] || 'qwen2.5:3b'
+    }
+  } else if (provider === 'openai_compatible') {
+    if (!props.nutritionDraft.baseUrl || isLoopbackOllamaUrl(props.nutritionDraft.baseUrl)) {
+      props.nutritionDraft.baseUrl = 'https://api.deepseek.com/v1'
+      props.nutritionDraft.model = 'deepseek-chat'
+    }
   }
 }
 
 function applyPreset(preset) {
-  if (!props.nutritionDraft) return
+  if (!props.nutritionDraft || props.nutritionSaving) return
   props.nutritionDraft.baseUrl = preset.url
   props.nutritionDraft.model = preset.model
-  props.nutritionDraft.allowRemoteApi = preset.remote
+  props.nutritionDraft.allowRemoteApi = false
+  props.nutritionDraft.apiKey = ''
 }
+
+function originOfUrl(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return null
+  try {
+    return new URL(rawUrl.trim()).origin.toLowerCase()
+  } catch {
+    return null
+  }
+}
+
+const apiKeyPlaceholder = computed(() => {
+  if (!props.nutritionConfig?.has_api_key) return props.t.llmApiKeyPlaceholder
+  const savedOrigin = originOfUrl(props.nutritionConfig?.base_url)
+  const draftOrigin = originOfUrl(props.nutritionDraft?.baseUrl)
+  if (savedOrigin && draftOrigin !== savedOrigin) {
+    return props.settings.lang === 'zh'
+      ? '接口地址已变更，请重新输入新地址密钥（留空不复用旧密钥）'
+      : 'Endpoint origin changed — enter key for this origin (old key not reused)'
+  }
+  return props.t.llmApiKeySavedPlaceholder.replace('{mask}', props.nutritionConfig.api_key_masked || '••••')
+})
+
+watch(
+  () => props.hasRestoreFile,
+  hasFile => {
+    if (!hasFile && restoreInputRef.value) restoreInputRef.value.value = ''
+  }
+)
 
 const isPresetColor = computed(() => (
   accentPresets.some(p => p.hex.toLowerCase() === String(props.settings.themeColor || '').toLowerCase())

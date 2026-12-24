@@ -15,13 +15,22 @@ export function parseTimezoneOffsetMinutes(label = 'UTC') {
   const match = /^UTC([+-])(\d{2}):(\d{2})$/.exec(label)
   if (!match) return 0
   const sign = match[1] === '+' ? 1 : -1
-  const total = Number(match[2]) * 60 + Number(match[3])
+  const hours = Number(match[2])
+  const minutes = Number(match[3])
+  if (minutes >= 60) return 0
+  const total = hours * 60 + minutes
   return total <= 840 ? sign * total : 0
 }
 
 function shiftedIsoDate(epochMs, offsetMinutes = 0) {
   if (!Number.isFinite(epochMs)) return null
-  return new Date(epochMs + offsetMinutes * 60000).toISOString().slice(0, 10)
+  const dt = new Date(epochMs + offsetMinutes * 60000)
+  if (!Number.isFinite(dt.getTime())) return null
+  try {
+    return dt.toISOString().slice(0, 10)
+  } catch {
+    return null
+  }
 }
 
 function dateNumber(value) {
@@ -250,9 +259,15 @@ export function attentionSummary(payload) {
   const switchPercent = t.rapid_switch_ratio === null ? null : ratioPercent(t.rapid_switch_ratio)
   const channelDwell = {}
   for (const key of CHANNEL_KEYS) {
-    const val = payload.channel_dwell_ms?.[key] ?? 0
-    if (!Number.isSafeInteger(val) || val < 0) throw new Error('Invalid channel dwell')
-    channelDwell[key] = val
+    const raw = payload.channel_dwell_ms && Object.hasOwn(payload.channel_dwell_ms, key)
+      ? payload.channel_dwell_ms[key]
+      : null
+    if (raw === null || raw === undefined) {
+      channelDwell[key] = null
+      continue
+    }
+    if (!Number.isSafeInteger(raw) || raw < 0) throw new Error('Invalid channel dwell')
+    channelDwell[key] = raw
   }
   return {
     uniquePages: t.unique_pages,
@@ -260,7 +275,7 @@ export function attentionSummary(payload) {
     revisitPages: t.revisit_pages,
     totalDwellMs: t.total_dwell_ms,
     measuredVisits: t.measured_visits,
-    avgDwellMs: Number.isSafeInteger(t.avg_dwell_ms) ? t.avg_dwell_ms : null,
+    avgDwellMs: Number.isSafeInteger(t.avg_dwell_ms) && t.avg_dwell_ms >= 0 ? t.avg_dwell_ms : null,
     deepPercent,
     switchPercent,
     channelDwell,
@@ -345,7 +360,7 @@ export function pendingPairingsList(payload) {
       requestId: item.request_id,
       clientName: String(item.client_name || 'Chrome Extension'),
       verificationCode: item.verification_code,
-      expiresIn: Number.isSafeInteger(item.expires_in) ? item.expires_in : 0,
+      expiresIn: Number.isSafeInteger(item.expires_in) && item.expires_in >= 0 ? item.expires_in : 0,
     }))
 }
 
@@ -356,6 +371,26 @@ export function cognitiveMetabolismSnapshot(payload) {
     || !payload.constellation || typeof payload.constellation !== 'object') {
     throw new Error('Invalid cognitive metabolism response')
   }
+  const nonNegFinite = value => (
+    typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null
+  )
+  const cleanHourSlot = slot => {
+    if (!slot || typeof slot !== 'object' || Array.isArray(slot)) return null
+    if (!Number.isInteger(slot.hour) || slot.hour < 0 || slot.hour > 23) return null
+    const cleaned = {
+      ...slot,
+      hour: slot.hour,
+      item_count: nonNegFinite(slot.item_count),
+      visit_count: nonNegFinite(slot.visit_count),
+      dwell_ms: nonNegFinite(slot.dwell_ms),
+      deep_dwell_ms: nonNegFinite(slot.deep_dwell_ms),
+      feed_dwell_ms: nonNegFinite(slot.feed_dwell_ms),
+    }
+    if (Object.hasOwn(slot, 'article_dwell_ms')) {
+      cleaned.article_dwell_ms = nonNegFinite(slot.article_dwell_ms)
+    }
+    return cleaned
+  }
   const cleanRing = ring => {
     if (!ring || typeof ring !== 'object') return { score: null, target: 50 }
     const score = typeof ring.score === 'number' && Number.isFinite(ring.score) && ring.score >= 0 && ring.score <= 100
@@ -364,6 +399,14 @@ export function cognitiveMetabolismSnapshot(payload) {
     const target = typeof ring.target === 'number' && Number.isFinite(ring.target) ? ring.target : 50
     return { ...ring, score, target }
   }
+  const cleanedHours = payload.circadian_hours.length === 24
+    ? payload.circadian_hours.map(cleanHourSlot)
+    : []
+  const validHours = cleanedHours.length === 24
+    && cleanedHours.every(Boolean)
+    && new Set(cleanedHours.map(h => h.hour)).size === 24
+    ? cleanedHours
+    : []
   return {
     generatedAt: payload.generated_at,
     windowDays: payload.window_days,
@@ -373,24 +416,24 @@ export function cognitiveMetabolismSnapshot(payload) {
       focus_calm: cleanRing(payload.rings.focus_calm),
       perspective_entropy: cleanRing(payload.rings.perspective_entropy),
     },
-    circadian_hours: payload.circadian_hours.slice(0, 24),
+    circadian_hours: validHours,
     constellation: {
-      dim: payload.constellation.dim || null,
-      nodeCount: Number(payload.constellation.node_count || 0),
-      edgeCount: Number(payload.constellation.edge_count || 0),
-      crossDomainBridges: Number(payload.constellation.cross_domain_bridges || 0),
+      dim: Number.isSafeInteger(payload.constellation.dim) && payload.constellation.dim > 0 ? payload.constellation.dim : null,
+      nodeCount: nonNegFinite(payload.constellation.node_count),
+      edgeCount: nonNegFinite(payload.constellation.edge_count),
+      crossDomainBridges: nonNegFinite(payload.constellation.cross_domain_bridges),
       nodes: Array.isArray(payload.constellation.nodes) ? payload.constellation.nodes : [],
       edges: Array.isArray(payload.constellation.edges) ? payload.constellation.edges : [],
     },
     serendipity: Array.isArray(payload.serendipity) ? payload.serendipity : [],
     feed_snacking: payload.feed_snacking && typeof payload.feed_snacking === 'object'
       ? {
-          total_dwell_ms: Math.max(0, Number(payload.feed_snacking.total_dwell_ms || 0)),
-          session_count: Math.max(0, Number(payload.feed_snacking.session_count || 0)),
-          scroll_bursts: Math.max(0, Number(payload.feed_snacking.scroll_bursts || 0)),
+          total_dwell_ms: nonNegFinite(payload.feed_snacking.total_dwell_ms),
+          session_count: nonNegFinite(payload.feed_snacking.session_count),
+          scroll_bursts: nonNegFinite(payload.feed_snacking.scroll_bursts),
           top_hosts: Array.isArray(payload.feed_snacking.top_hosts) ? payload.feed_snacking.top_hosts : [],
         }
-      : { total_dwell_ms: 0, session_count: 0, scroll_bursts: 0, top_hosts: [] },
+      : { total_dwell_ms: null, session_count: null, scroll_bursts: null, top_hosts: [] },
     window_delta: payload.window_delta && typeof payload.window_delta === 'object'
       ? {
           has_baseline: Boolean(payload.window_delta.has_baseline),
@@ -403,9 +446,9 @@ export function cognitiveMetabolismSnapshot(payload) {
           feed_dwell_delta_ms: typeof payload.window_delta.feed_dwell_delta_ms === 'number' && Number.isFinite(payload.window_delta.feed_dwell_delta_ms)
             ? payload.window_delta.feed_dwell_delta_ms
             : null,
-          prev_measured_visits: Math.max(0, Number(payload.window_delta.prev_measured_visits || 0)),
+          prev_measured_visits: nonNegFinite(payload.window_delta.prev_measured_visits),
         }
-      : { has_baseline: false, deep_pct_delta: null, focus_calm_delta: null, feed_dwell_delta_ms: null, prev_measured_visits: 0 },
+      : { has_baseline: false, deep_pct_delta: null, focus_calm_delta: null, feed_dwell_delta_ms: null, prev_measured_visits: null },
   }
 }
 
@@ -443,18 +486,20 @@ export function isMediaConsumptionUrl(rawUrl) {
   return false
 }
 
-export function classifyDigestionTier({ url = '', dwellMs = 0, scrollPct = 0, digestionOverride = null } = {}) {
+export function classifyDigestionTier({ url = '', dwellMs = 0, scrollPct = null, digestionOverride = null } = {}) {
   if (digestionOverride === 'deep') return 'deep'
   if (digestionOverride === 'dismissed') return 'steady'
-  const ms = Math.max(0, Number(dwellMs || 0))
-  const sc = typeof scrollPct === 'number' && Number.isFinite(scrollPct) ? scrollPct : 0
+  const hasDwell = typeof dwellMs === 'number' && Number.isFinite(dwellMs) && dwellMs > 0
+  if (!hasDwell) return 'unmeasured'
+  const ms = dwellMs
+  const sc = typeof scrollPct === 'number' && Number.isFinite(scrollPct) && scrollPct >= 0 ? scrollPct : null
   if (isMediaConsumptionUrl(url)) {
     if (ms >= 120_000) return 'deep'
-    if (ms > 0 && ms < 20_000) return 'skim'
+    if (ms < 20_000) return 'skim'
     return 'steady'
   }
-  if ((ms >= 120_000 && sc >= 70) || (ms >= 300_000 && sc >= 45)) return 'deep'
-  if (ms > 0 && ms < 20_000 && sc < 40) return 'skim'
-  if (ms >= 30_000 && sc >= 15 && sc < 70) return 'continue'
+  if (sc !== null && ((ms >= 120_000 && sc >= 70) || (ms >= 300_000 && sc >= 45))) return 'deep'
+  if (ms < 20_000 && (sc === null || sc < 40)) return 'skim'
+  if (sc !== null && ms >= 30_000 && sc >= 15 && sc < 70) return 'continue'
   return 'steady'
 }

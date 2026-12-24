@@ -277,3 +277,40 @@ def test_import_storage_constraint_failure_rolls_back_entire_transaction(client,
     retry = client.post("/import", files=upload)
     assert retry.status_code == 200
     assert retry.json() == {"inserted": 2, "duplicates": 0, "failed": 0}
+
+
+def test_null_bytes_and_surrogates_rejected_and_meta_node_budget_bounded():
+    from src.hyh.models import FeedTelemetryRequest, ItemCurationPayload, PairingRequestPayload, _check_json_value
+    from src.hyh.utils import normalize_url, sanitize_ingest_url
+
+    for bad in ("\x00", "\ud800", "\udfff"):
+        with pytest.raises(ValidationError):
+            IngestItem(**item(title=f"ok{bad}"))
+        with pytest.raises(ValidationError):
+            IngestItem(**item(text=bad))
+        with pytest.raises(ValidationError):
+            IngestItem(**item(lang=bad))
+        with pytest.raises(ValidationError):
+            IngestItem(**item(channel=bad))
+        with pytest.raises(ValidationError):
+            IngestItem(**item(author=bad))
+        with pytest.raises(ValidationError):
+            IngestItem(**item(tags=[bad]))
+        with pytest.raises(ValidationError):
+            FeedTelemetryRequest(url="https://example.invalid/feed", channel=bad, started_at=0, active_dwell_ms=0)
+        with pytest.raises(ValidationError):
+            ItemCurationPayload(item_id=1, custom_category=bad)
+        with pytest.raises(ValidationError):
+            ItemCurationPayload(item_id=1, custom_tags=[bad])
+        with pytest.raises(ValidationError):
+            PairingRequestPayload(client_name=f"ext{bad}", code_challenge="a" * 64)
+
+    with pytest.raises(ValueError, match="at most"):
+        _check_json_value([0] * 5000)
+
+    assert normalize_url("HTTP://user:pass@EXAMPLE.INVALID:80///") == "http://example.invalid/"
+    assert normalize_url("HTTPS://EXAMPLE.INVALID:443/a///") == "https://example.invalid/a"
+    scrubbed = sanitize_ingest_url(
+        "https://example.invalid/p?auth_token=1&phpsessid=2&x-amz-signature=3&email=a@b.com&keep=ok"
+    )
+    assert scrubbed == "https://example.invalid/p?keep=ok"

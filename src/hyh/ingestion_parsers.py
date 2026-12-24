@@ -19,6 +19,11 @@ MAX_TEXT_LEN = 1000
 EMBEDDING_DIM = 128
 EMBEDDING_MODEL = "hash-chargram-v1"
 _WORD_RE = re.compile(r"\w+", re.UNICODE)
+_JSONL_LINE_SPLIT_RE = re.compile(r"\r\n|\n|\r")
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant is not allowed: {token}")
 
 
 def _as_json(value: Any) -> str | None:
@@ -38,7 +43,7 @@ def _parse_tags(value: Any) -> Optional[List[str]]:
             return None
         if stripped.startswith("["):
             try:
-                parsed = json.loads(stripped)
+                parsed = json.loads(stripped, parse_constant=_reject_json_constant)
                 if isinstance(parsed, list):
                     return parsed
             except json.JSONDecodeError:
@@ -58,7 +63,7 @@ def _parse_meta(value: Any) -> Optional[Dict[str, Any]]:
         if not stripped:
             return None
         try:
-            parsed = json.loads(stripped)
+            parsed = json.loads(stripped, parse_constant=_reject_json_constant)
         except json.JSONDecodeError:
             raise ValueError("meta must contain a JSON object or null") from None
         if parsed is None or isinstance(parsed, dict):
@@ -67,10 +72,14 @@ def _parse_meta(value: Any) -> Optional[Dict[str, Any]]:
 
 
 def _coerce_int(value: Any, field: str) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"Invalid {field}: {value!r}")
     if isinstance(value, int):
         return value
-    if isinstance(value, str) and value.strip().isdigit():
-        return int(value.strip())
+    if isinstance(value, str):
+        s = value.strip()
+        if re.fullmatch(r"[0-9]+", s):
+            return int(s)
     raise ValueError(f"Invalid {field}: {value!r}")
 
 
@@ -146,7 +155,7 @@ def _hashed_chargram_embedding(text: str, dim: int = EMBEDDING_DIM) -> List[floa
                 "little",
             )
             idx = h % dim
-            sign = 1.0 if ((h >> 1) & 1) == 0 else -1.0
+            sign = 1.0 if ((h >> 63) & 1) == 0 else -1.0
             vec[idx] += sign
     norm = math.sqrt(sum(v * v for v in vec))
     if norm > 0:
@@ -165,7 +174,7 @@ def _read_upload(file: UploadFile) -> str:
 def _load_items_from_csv(text: str) -> List[Dict[str, Any]]:
     # Excel and several Windows export tools prefix UTF-8 files with a BOM.
     # It is metadata, not part of the first column name.
-    reader = csv.DictReader(io.StringIO(text.lstrip("\ufeff")))
+    reader = csv.DictReader(io.StringIO(text.lstrip("\ufeff"), newline=""))
     rows: List[Dict[str, Any]] = []
     for row in reader:
         cleaned = {k: (v if v != "" else None) for k, v in row.items()}
@@ -178,12 +187,12 @@ def _load_items_from_json(text: str) -> List[Dict[str, Any]]:
     if not stripped:
         return []
     if stripped.startswith("["):
-        payload = json.loads(stripped)
+        payload = json.loads(stripped, parse_constant=_reject_json_constant)
         if not isinstance(payload, list):
             raise HTTPException(status_code=400, detail="JSON array expected.")
         return payload
     if stripped.startswith("{"):
-        payload = json.loads(stripped)
+        payload = json.loads(stripped, parse_constant=_reject_json_constant)
         if isinstance(payload, dict) and "items" in payload:
             items = payload["items"]
             if not isinstance(items, list):
@@ -198,8 +207,8 @@ def _load_items_from_jsonl(text: str) -> List[Dict[str, Any]]:
     if not stripped:
         return []
     items: List[Dict[str, Any]] = []
-    for line in stripped.splitlines():
+    for line in _JSONL_LINE_SPLIT_RE.split(stripped):
         if not line.strip():
             continue
-        items.append(json.loads(line))
+        items.append(json.loads(line, parse_constant=_reject_json_constant))
     return items

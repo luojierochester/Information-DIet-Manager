@@ -47,6 +47,7 @@ MODEL_SUFFIXES = {
     ".pkl", ".pickle", ".h5", ".hdf5",
 }
 DATABASE_NAME = re.compile(r"\.(?:db|sqlite|sqlite3|fts5)(?:-(?:wal|shm|journal)|\.lock)?$")
+LLM_CONFIG_NAME = re.compile(r"(?:^|\.)llm_config\.json(?:\.(?:[0-9a-f]+\.)?tmp)?$")
 ENV_TEMPLATES = {".env.example"}
 LEGACY_ROOT_NPM = {"package.json", "package-lock.json", "npm-shrinkwrap.json"}
 
@@ -87,6 +88,10 @@ def violation_reason(path: str) -> str | None:
         (".credentials.json", ".credentials.json.new")
     ):
         return "local credentials"
+    if LLM_CONFIG_NAME.search(name):
+        return "local LLM configuration"
+    if name.endswith(".lock"):
+        return "local lock file"
     if name not in ENV_TEMPLATES and (name.endswith(".env") or ".env." in name):
         return "environment configuration; only the exact .env.example template is allowed"
     suffix = Path(name).suffix

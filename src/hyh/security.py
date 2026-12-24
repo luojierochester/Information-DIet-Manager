@@ -47,6 +47,7 @@ COLLECTOR_ROUTES = frozenset({
     ("/session", "GET"),
 })
 EXPORT_PATHS = frozenset({"/export/lsj", "/export/lsj/training", "/data/backup"})
+_NUTRITION_ANALYZE_ITEM_RE = re.compile(r"/nutrition/analyze/[0-9]+")
 
 
 def _database_lock_path(db_path: Path) -> Path:
@@ -94,13 +95,16 @@ def credential_path(db_path: Path) -> Path:
     return db_path.with_suffix(".credentials.json")
 
 
-def protect_credential_file(path: Path) -> None:
-    if os.name != "nt":
-        path.chmod(0o600)
+def protect_private_files(paths: list[Path] | tuple[Path, ...]) -> None:
+    existing = [p for p in paths if p.exists()]
+    if not existing:
         return
-    # Windows ignores POSIX mode bits. Give this file an explicit private NTFS ACL.
+    if os.name != "nt":
+        for p in existing:
+            p.chmod(0o600)
+        return
+    # Apply the explicit owner+SYSTEM private NTFS DACL to all files in one PowerShell spawn.
     system32 = Path(os.environ.get("SystemRoot", "C:/Windows")) / "System32"
-    # Replace the DACL in one operation, never reset it to broader inherited rights.
     script = """
 $ErrorActionPreference = 'Stop'
 $acl = [System.Security.AccessControl.FileSecurity]::new()
@@ -111,15 +115,24 @@ foreach ($sid in @($owner, [System.Security.Principal.SecurityIdentifier]::new('
     $rule = [System.Security.AccessControl.FileSystemAccessRule]::new($sid, 'FullControl', 'Allow')
     $acl.AddAccessRule($rule)
 }
-[System.IO.File]::SetAccessControl($env:IDM_CREDENTIAL_FILE, $acl)
+foreach ($target in ($env:IDM_PRIVATE_FILES -split "`n")) {
+    if ($target -and [System.IO.File]::Exists($target)) {
+        [System.IO.File]::SetAccessControl($target, $acl)
+    }
+}
 """
     encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+    payload = "\n".join(str(p) for p in existing)
     result = subprocess.run([str(system32 / "WindowsPowerShell/v1.0/powershell.exe"), "-NoLogo", "-NoProfile",
                              "-NonInteractive", "-EncodedCommand", encoded], capture_output=True,
-                            env={**os.environ, "IDM_CREDENTIAL_FILE": str(path)},
+                            env={**os.environ, "IDM_PRIVATE_FILES": payload},
                             creationflags=subprocess.CREATE_NO_WINDOW, timeout=15)
     if result.returncode:
-        raise RuntimeError("Could not secure credential file permissions; use a private NTFS data directory.")
+        raise RuntimeError("Could not secure private file permissions; use a private NTFS data directory.")
+
+
+def protect_credential_file(path: Path) -> None:
+    protect_private_files([path])
 
 
 def protect_private_directory(path: Path) -> None:
@@ -355,6 +368,11 @@ class LocalAccessMiddleware:
             state = scope["app"].state
             if scope["path"] in {"/dashboard/visualization", "/analyze/run_full"}:
                 gates = [state.analysis_lock]
+            elif (scope["path"] == "/nutrition/analyze_batch"
+                  or _NUTRITION_ANALYZE_ITEM_RE.fullmatch(scope["path"])):
+                # Nutrition routes acquire state.nutrition_lock themselves so slow
+                # outbound LLM calls never block collection, reads, health, or deletes.
+                gates = []
             else:
                 gates = [state.operation_lock]
             acquired = []

@@ -181,6 +181,17 @@ def test_unified_static_ui_path_safety_and_single_use_desktop_bootstrap(tmp_path
         home = unified.get("/")
         assert home.status_code == 200
         assert 'name="idm-same-origin-api"' in home.text
+        assert home.headers["x-frame-options"] == "DENY"
+        assert home.headers["referrer-policy"] == "no-referrer"
+        assert "content-security-policy" not in home.headers
+        assert unified.head("/").status_code == 200
+        (fake_dist / "favicon.svg").write_text("<svg xmlns='http://www.w3.org/2000/svg'></svg>", encoding="utf-8")
+        fav = unified.get("/favicon.svg")
+        assert fav.status_code == 200
+        assert fav.headers["content-security-policy"] == "sandbox"
+        assert fav.headers["x-frame-options"] == "DENY"
+        assert fav.headers["referrer-policy"] == "no-referrer"
+        assert unified.head("/favicon.svg").status_code == 200
         assert unified.get("/assets/app-123.js").status_code == 200
 
         # Traversal attempts never escape fake_dist

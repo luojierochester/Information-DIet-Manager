@@ -134,7 +134,9 @@ def test_ready_cache_preserves_contract_and_force_recomputes(client, monkeypatch
     assert fresh["cached"] is False and fresh["analysis_status"] == "unavailable"
     assert fresh["global"]["time_series"] == []
     with db.get_conn() as conn:
-        assert conn.execute("SELECT status FROM analysis_jobs ORDER BY id DESC LIMIT 1").fetchone()[0] == api.JOB_FAILED
+        row = conn.execute("SELECT status, error FROM analysis_jobs ORDER BY id DESC LIMIT 1").fetchone()
+        assert row["status"] == api.JOB_FAILED
+        assert row["error"]
 
 
 def test_failed_analysis_does_not_prevent_recovery_via_cache(client, monkeypatch):

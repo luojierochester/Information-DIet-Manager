@@ -72,16 +72,23 @@ def get_active_diet_mode(db_path: str | Path) -> dict[str, Any]:
     key = str(db_path)
     with _MODE_LOCK:
         sidecar = _mode_sidecar_path(db_path)
-        if sidecar is not None and sidecar.is_file():
-            try:
-                payload = json.loads(sidecar.read_text(encoding="utf-8"))
-                mode_id = str(payload.get("mode", "balanced"))
-                updated_at = int(payload.get("updated_at", 0))
-                if mode_id in VALID_DIET_MODES:
-                    _MEMORY_MODES[key] = (mode_id, updated_at)
-            except Exception:
-                pass
+        if sidecar is not None:
+            if sidecar.is_file():
+                try:
+                    payload = json.loads(sidecar.read_text(encoding="utf-8"))
+                    mode_id = str(payload.get("mode", "balanced"))
+                    updated_at = int(payload.get("updated_at", 0))
+                    if mode_id in VALID_DIET_MODES:
+                        _MEMORY_MODES[key] = (mode_id, updated_at)
+                except Exception:
+                    pass
+            else:
+                _MEMORY_MODES.pop(key, None)
         mode_id, updated_at = _MEMORY_MODES.get(key, ("balanced", 0))
+    return _format_diet_mode(mode_id, updated_at)
+
+
+def _format_diet_mode(mode_id: str, updated_at: int) -> dict[str, Any]:
     spec = VALID_DIET_MODES.get(mode_id, VALID_DIET_MODES["balanced"])
     return {
         "mode": spec["id"],
@@ -102,7 +109,6 @@ def set_active_diet_mode(db_path: str | Path, mode: str) -> dict[str, Any]:
     now_ms = int(time.time() * 1000)
     key = str(db_path)
     with _MODE_LOCK:
-        _MEMORY_MODES[key] = (clean, now_ms)
         sidecar = _mode_sidecar_path(db_path)
         if sidecar is not None and sidecar.parent.is_dir():
             tmp = sidecar.with_suffix(".tmp")
@@ -117,21 +123,45 @@ def set_active_diet_mode(db_path: str | Path, mode: str) -> dict[str, Any]:
                     tmp.unlink(missing_ok=True)
                 except Exception:
                     pass
-    return get_active_diet_mode(db_path)
+                raise
+        _MEMORY_MODES[key] = (clean, now_ms)
+    return _format_diet_mode(clean, now_ms)
+
+
+def remove_diet_mode_sidecar(db_path: str | Path) -> None:
+    key = str(db_path)
+    with _MODE_LOCK:
+        _MEMORY_MODES.pop(key, None)
+        sidecar = _mode_sidecar_path(db_path)
+        if sidecar is None:
+            return
+        for path in (sidecar, sidecar.with_suffix(".tmp")):
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def _hostname(url: str | None) -> str:
     if not url:
         return ""
     try:
-        return (urlparse(url).hostname or "").lower()
+        host = (urlparse(url).hostname or "").strip().lower().rstrip(".")
+        if host.startswith("www.") and host.count(".") >= 2:
+            host = host[4:]
+        return host
     except Exception:
         return ""
 
 
-def _decode_f32_blob(blob: bytes | memoryview, dim: int) -> list[float] | None:
-    raw = bytes(blob)
-    if dim <= 0 or len(raw) != dim * 4:
+def _decode_f32_blob(blob: bytes | memoryview | None, dim: int) -> list[float] | None:
+    if blob is None or isinstance(dim, bool) or dim <= 0:
+        return None
+    try:
+        raw = bytes(blob)
+    except (TypeError, ValueError):
+        return None
+    if len(raw) != dim * 4:
         return None
     if _np is not None:
         arr = _np.frombuffer(raw, dtype="<f4")
@@ -260,6 +290,8 @@ def compute_cognitive_metabolism(
         f_sessions: int,
         f_dwell: int,
     ) -> tuple[float | None, float | None, float | None]:
+        if v_measured <= 0 or v_dwell <= 0:
+            return None, None, None
         combined_sessions = v_measured + f_sessions
         combined_dwell = v_dwell + f_dwell
         if combined_sessions > 0 and combined_dwell > 0:
@@ -309,17 +341,25 @@ def compute_cognitive_metabolism(
             "deep_pct_delta": None,
             "focus_calm_delta": None,
             "feed_dwell_delta_ms": None,
-            "prev_measured_visits": 0,
+            "prev_measured_visits": prev_measured + prev_feed_sessions,
         }
 
     # 2. Circadian 24h buckets (items + visits + portal feed snacking)
     circadian = [
-        {"hour": h, "item_count": 0, "visit_count": 0, "dwell_ms": 0, "deep_dwell_ms": 0, "feed_dwell_ms": 0}
+        {
+            "hour": h,
+            "item_count": 0,
+            "visit_count": 0,
+            "article_dwell_ms": 0,
+            "dwell_ms": 0,
+            "deep_dwell_ms": 0,
+            "feed_dwell_ms": 0,
+        }
         for h in range(24)
     ]
     item_hour_rows = conn.execute(
         """
-        SELECT CAST((((ts + ?) / 3600000) % 24 + 24) % 24 AS INTEGER) AS hr, COUNT(*) AS cnt
+        SELECT CAST((((ts + ?) % 86400000 + 86400000) % 86400000) / 3600000 AS INTEGER) AS hr, COUNT(*) AS cnt
         FROM items
         WHERE ts IS NOT NULL AND ts >= ? AND ts <= ?
         GROUP BY hr
@@ -334,7 +374,7 @@ def compute_cognitive_metabolism(
     visit_hour_rows = conn.execute(
         """
         SELECT
-            CAST((((visited_at + ?) / 3600000) % 24 + 24) % 24 AS INTEGER) AS hr,
+            CAST((((visited_at + ?) % 86400000 + 86400000) % 86400000) / 3600000 AS INTEGER) AS hr,
             COUNT(*) AS v_cnt,
             COALESCE(SUM(active_dwell_ms), 0) AS d_ms,
             COALESCE(SUM(CASE
@@ -349,8 +389,10 @@ def compute_cognitive_metabolism(
     for row in visit_hour_rows:
         hr = int(row["hr"])
         if 0 <= hr < 24:
+            article_ms = int(row["d_ms"] or 0)
             circadian[hr]["visit_count"] = int(row["v_cnt"] or 0)
-            circadian[hr]["dwell_ms"] = int(row["d_ms"] or 0)
+            circadian[hr]["article_dwell_ms"] = article_ms
+            circadian[hr]["dwell_ms"] = article_ms
             circadian[hr]["deep_dwell_ms"] = int(row["deep_ms"] or 0)
     for hr_key, f_ms in (feed_summary.get("hourly_dwell_ms") or {}).items():
         hr = int(hr_key)
@@ -363,7 +405,7 @@ def compute_cognitive_metabolism(
         """
         SELECT
             i.id, i.url, i.title, SUBSTR(COALESCE(i.text, ''), 1, 1200) AS text_head, i.ts, i.channel,
-            e.dim, e.vector,
+            e.dim, e.vector, e.model,
             COALESCE(v.dwell_sum, 0) AS dwell_ms,
             v.max_scroll AS scroll_pct
         FROM items i
@@ -381,9 +423,10 @@ def compute_cognitive_metabolism(
         (cutoff_ms, current_ms),
     ).fetchall()
 
-    embedded_items: list[dict[str, Any]] = []
-    target_dim: int | None = None
+    decoded_candidates: list[tuple[sqlite3.Row, str, int, list[float], float]] = []
+    group_counts: dict[tuple[str, int], int] = {}
     channel_counts: dict[str, int] = {}
+    total_zero_vectors = 0
 
     for row in window_rows:
         ch = str(row["channel"] or "other")
@@ -391,25 +434,50 @@ def compute_cognitive_metabolism(
         if row["vector"] is None or row["dim"] is None:
             continue
         dim = int(row["dim"])
-        if target_dim is None:
-            target_dim = dim
-        if dim != target_dim:
-            continue
         vec = _decode_f32_blob(row["vector"], dim)
         if vec is None:
             continue
+        model_key = str(row["model"]).strip() if row["model"] is not None else ""
+        norm = math.sqrt(math.fsum(x * x for x in vec))
+        if not math.isfinite(norm):
+            continue
+        if norm <= 1e-9:
+            total_zero_vectors += 1
+        else:
+            key_pair = (model_key, dim)
+            group_counts[key_pair] = group_counts.get(key_pair, 0) + 1
+        decoded_candidates.append((row, model_key, dim, vec, norm))
+
+    target_model: str = ""
+    target_dim: int | None = None
+    if group_counts:
+        # Dict preserves newest-first insertion order; pick highest count, newest on tie.
+        best_pair = max(group_counts.items(), key=lambda item: item[1])[0]
+        target_model, target_dim = best_pair
+
+    embedded_items: list[dict[str, Any]] = []
+    zero_vector_count = 0
+    for row, model_key, dim, vec, norm in decoded_candidates:
+        if target_dim is not None and (dim != target_dim or model_key != target_model):
+            continue
+        if norm <= 1e-9:
+            zero_vector_count += 1
+            continue
+        unit_vec = [x / norm for x in vec]
         embedded_items.append({
             "id": int(row["id"]),
             "url": row["url"],
             "title": row["title"] or "",
             "text": row["text_head"] or "",
             "domain": _hostname(row["url"]),
-            "channel": ch,
+            "channel": str(row["channel"] or "other"),
             "ts": row["ts"],
             "dwell_ms": int(row["dwell_ms"] or 0),
             "scroll_pct": int(row["scroll_pct"]) if row["scroll_pct"] is not None else None,
-            "vec": vec,
+            "vec": unit_vec,
         })
+    if target_dim is None:
+        zero_vector_count = total_zero_vectors
 
     # Compute O(N*D) Perspective Entropy
     perspective_entropy_pct: float | None = None
@@ -418,32 +486,29 @@ def compute_cognitive_metabolism(
     if n_emb >= 3 and target_dim:
         if _np is not None:
             vmat = _np.asarray([it["vec"] for it in embedded_items], dtype=_np.float64)
-            norms = _np.linalg.norm(vmat, axis=1, keepdims=True)
-            norms = _np.where(norms > 1e-9, norms, 1.0)
-            vmat = vmat / norms
             sum_vec = vmat.sum(axis=0)
             sum_norm_sq = float(_np.dot(sum_vec, sum_vec))
         else:
             sum_vec_py = [0.0] * target_dim
             for it in embedded_items:
-                norm = math.sqrt(sum(x * x for x in it["vec"])) or 1.0
                 for d, val in enumerate(it["vec"]):
-                    sum_vec_py[d] += val / norm
-            sum_norm_sq = sum(x * x for x in sum_vec_py)
+                    sum_vec_py[d] += val
+            sum_norm_sq = math.fsum(x * x for x in sum_vec_py)
 
         mean_cos = (sum_norm_sq - n_emb) / (n_emb * (n_emb - 1))
-        mean_cos = max(-1.0, min(1.0, mean_cos))
-        mean_pairwise_similarity = round(mean_cos, 4)
-        angular_diversity = max(0.0, min(1.0, 1.0 - max(0.0, mean_cos)))
+        if math.isfinite(mean_cos):
+            mean_cos = max(-1.0, min(1.0, mean_cos))
+            mean_pairwise_similarity = round(mean_cos, 4)
+            angular_diversity = max(0.0, min(1.0, 1.0 - max(0.0, mean_cos)))
 
-        total_ch = sum(channel_counts.values())
-        if total_ch > 0 and len(channel_counts) > 1:
-            shannon = -sum((c / total_ch) * math.log(c / total_ch) for c in channel_counts.values() if c > 0)
-            norm_shannon = min(1.0, shannon / math.log(5.0))
-        else:
-            norm_shannon = 0.0
+            total_ch = sum(channel_counts.values())
+            if total_ch > 0 and len(channel_counts) > 1:
+                shannon = -sum((c / total_ch) * math.log(c / total_ch) for c in channel_counts.values() if c > 0)
+                norm_shannon = min(1.0, shannon / math.log(5.0))
+            else:
+                norm_shannon = 0.0
 
-        perspective_entropy_pct = round(min(100.0, (0.76 * angular_diversity + 0.24 * norm_shannon) * 100.0), 1)
+            perspective_entropy_pct = round(min(100.0, (0.76 * angular_diversity + 0.24 * norm_shannon) * 100.0), 1)
 
     # 4. Build 256-d Semantic Constellation (up to 120 stars for crisp visual density & full category coverage)
     galaxy_items = embedded_items[:120]
@@ -509,8 +574,8 @@ def compute_cognitive_metabolism(
                     if i == j:
                         continue
                     vj = galaxy_items[j]["vec"]
-                    s_val = sum(x * y for x, y in zip(vi, vj))
-                    if s_val >= 0.28:
+                    s_val = math.fsum(x * y for x, y in zip(vi, vj))
+                    if math.isfinite(s_val) and s_val >= 0.28:
                         row_sims.append((s_val, j))
                 row_sims.sort(reverse=True)
                 for s_val, j in row_sims[:2]:
@@ -518,6 +583,11 @@ def compute_cognitive_metabolism(
                     is_bridge = (
                         galaxy_items[a]["category"] != galaxy_items[b]["category"]
                         or galaxy_items[a]["channel"] != galaxy_items[b]["channel"]
+                        or (
+                            bool(galaxy_items[a]["domain"])
+                            and bool(galaxy_items[b]["domain"])
+                            and galaxy_items[a]["domain"] != galaxy_items[b]["domain"]
+                        )
                     )
                     candidate_edges.append((s_val, a, b, is_bridge))
 
@@ -544,11 +614,10 @@ def compute_cognitive_metabolism(
         recent_focus = embedded_items[: min(5, len(embedded_items))]
         recent_ids = {it["id"] for it in recent_focus}
         if recent_focus:
-            archive_rows = conn.execute(
-                """
+            archive_sql = """
                 SELECT
                     i.id, i.url, i.title, i.ts, i.channel,
-                    e.dim, e.vector,
+                    e.dim, e.vector, e.model,
                     COALESCE(v.dwell_sum, 0) AS dwell_ms,
                     v.max_scroll AS scroll_pct
                 FROM items i
@@ -559,12 +628,19 @@ def compute_cognitive_metabolism(
                     WHERE item_id IS NOT NULL
                     GROUP BY item_id
                 ) v ON v.item_id = i.id
-                WHERE e.dim = ?
+                WHERE e.dim = ? AND e.vector IS NOT NULL
+            """
+            archive_params: list[Any] = [target_dim]
+            if target_model:
+                archive_sql += " AND e.model = ?"
+                archive_params.append(target_model)
+            else:
+                archive_sql += " AND (e.model IS NULL OR TRIM(e.model) = '')"
+            archive_sql += """
                 ORDER BY COALESCE(i.ts, 0) ASC, i.id ASC
                 LIMIT 400
-                """,
-                (target_dim,),
-            ).fetchall()
+            """
+            archive_rows = conn.execute(archive_sql, tuple(archive_params)).fetchall()
 
             curation_by_id = enrich_items_with_curation(
                 db_path, [int(r["id"]) for r in archive_rows]
@@ -574,20 +650,32 @@ def compute_cognitive_metabolism(
                 cand_id = int(row["id"])
                 if cand_id in recent_ids:
                     continue
+                curation = curation_by_id.get(cand_id, {})
+                if curation.get("digestion_override") == "dismissed":
+                    continue
                 cand_vec = _decode_f32_blob(row["vector"], target_dim)
                 if cand_vec is None:
                     continue
+                cand_norm = math.sqrt(math.fsum(x * x for x in cand_vec))
+                if not math.isfinite(cand_norm) or cand_norm <= 1e-9:
+                    continue
+                cand_unit = [x / cand_norm for x in cand_vec]
                 best_sim = -1.0
                 best_anchor_title = ""
                 for anchor in recent_focus:
-                    sim = sum(a * b for a, b in zip(cand_vec, anchor["vec"]))
+                    if anchor["id"] == cand_id:
+                        continue
+                    sim = math.fsum(a * b for a, b in zip(cand_unit, anchor["vec"]))
+                    if not math.isfinite(sim):
+                        continue
+                    sim = max(-1.0, min(1.0, sim))
                     if sim > best_sim:
                         best_sim = sim
                         best_anchor_title = anchor["title"]
                 if best_sim < 0.26:
                     continue
-                dwell_ms = int(row["dwell_ms"] or 0)
-                is_starred = bool(curation_by_id.get(cand_id, {}).get("starred"))
+                dwell_ms = max(0, int(row["dwell_ms"] or 0))
+                is_starred = bool(curation.get("starred"))
                 depth_bonus = (1.0 + 0.12 * math.log1p(dwell_ms / 10000.0)) * (1.18 if is_starred else 1.0)
                 rank_score = best_sim * depth_bonus
                 scored_gems.append((
@@ -638,6 +726,7 @@ def compute_cognitive_metabolism(
                 "target": active_mode["targets"]["target_entropy_pct"],
                 "provenance": "experimental_vector_entropy",
                 "embedded_count": n_emb,
+                "zero_vector_count": zero_vector_count,
             },
         },
         "circadian_hours": circadian,

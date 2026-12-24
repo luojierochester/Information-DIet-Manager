@@ -51,6 +51,7 @@ class NpmAuditPolicyTests(unittest.TestCase):
             check(
                 report(ADVISORY),
                 policy({"url": "https://example.invalid/advisory", "expires": "2026-12-31", "reason": "synthetic"}),
+                today=date(2026, 11, 26),
             )
 
     def test_policy_reason_is_required(self) -> None:
@@ -58,6 +59,7 @@ class NpmAuditPolicyTests(unittest.TestCase):
             check(
                 report(ADVISORY),
                 policy({"url": ADVISORY, "expires": "2026-12-31"}),
+                today=date(2026, 11, 26),
             )
 
     def test_policy_reason_cannot_be_blank(self) -> None:
@@ -65,6 +67,7 @@ class NpmAuditPolicyTests(unittest.TestCase):
             check(
                 report(ADVISORY),
                 policy({"url": ADVISORY, "expires": "2026-12-31", "reason": "  "}),
+                today=date(2026, 11, 26),
             )
 
     def test_explicit_advisory_is_accepted_before_expiry(self) -> None:

@@ -95,32 +95,34 @@ def enrich_items_with_attention(
     conn: Any,
     item_ids: Iterable[int],
 ) -> Dict[int, Dict[str, Any]]:
-    ids = [int(i) for i in item_ids]
+    ids = sorted({int(i) for i in item_ids if int(i) > 0})
     if not ids:
         return {}
-    placeholders = ",".join("?" for _ in ids)
-    rows = conn.execute(
-        f"""
-        SELECT
-            item_id,
-            COUNT(*) AS visit_count,
-            COALESCE(SUM(active_dwell_ms), 0) AS total_dwell_ms,
-            MAX(max_scroll_pct) AS max_scroll_pct,
-            MAX(visited_at) AS last_visited_at
-        FROM page_visits
-        WHERE item_id IN ({placeholders})
-        GROUP BY item_id
-        """,
-        tuple(ids),
-    ).fetchall()
     result: Dict[int, Dict[str, Any]] = {}
-    for row in rows:
-        result[int(row["item_id"])] = {
-            "visit_count": int(row["visit_count"]),
-            "total_dwell_ms": int(row["total_dwell_ms"]),
-            "max_scroll_pct": int(row["max_scroll_pct"]) if row["max_scroll_pct"] is not None else None,
-            "last_visited_at": int(row["last_visited_at"]) if row["last_visited_at"] is not None else None,
-        }
+    for start in range(0, len(ids), 500):
+        chunk = ids[start : start + 500]
+        placeholders = ",".join("?" for _ in chunk)
+        rows = conn.execute(
+            f"""
+            SELECT
+                item_id,
+                COUNT(*) AS visit_count,
+                COALESCE(SUM(active_dwell_ms), 0) AS total_dwell_ms,
+                MAX(max_scroll_pct) AS max_scroll_pct,
+                MAX(visited_at) AS last_visited_at
+            FROM page_visits
+            WHERE item_id IN ({placeholders})
+            GROUP BY item_id
+            """,
+            tuple(chunk),
+        ).fetchall()
+        for row in rows:
+            result[int(row["item_id"])] = {
+                "visit_count": int(row["visit_count"]),
+                "total_dwell_ms": int(row["total_dwell_ms"]),
+                "max_scroll_pct": int(row["max_scroll_pct"]) if row["max_scroll_pct"] is not None else None,
+                "last_visited_at": int(row["last_visited_at"]) if row["last_visited_at"] is not None else None,
+            }
     return result
 
 
@@ -203,7 +205,7 @@ def build_attention_summary(
     hour_rows = conn.execute(
         """
         SELECT
-            ((((visited_at + ?) / 3600000) % 24) + 24) % 24 AS hr,
+            CAST(((((visited_at + ?) % 86400000) + 86400000) % 86400000) / 3600000 AS INTEGER) AS hr,
             COUNT(*) AS cnt
         FROM page_visits
         WHERE visited_at >= ? AND visited_at <= ?
@@ -231,20 +233,37 @@ def build_attention_summary(
     unique_pages = int(page_counts["unique_pages"] or 0)
     revisit_pages = int(page_counts["revisit_pages"] or 0)
 
-    # Index-only LAG scan for rapid context switching
-    rapid_switch_pairs = int(
-        conn.execute(
-            """
-            SELECT COUNT(*) FROM (
-                SELECT v.visited_at - LAG(v.visited_at) OVER (ORDER BY v.visited_at ASC, v.id ASC) AS gap
-                FROM page_visits AS v
-                WHERE v.visited_at >= ? AND v.visited_at <= ?
-            )
-            WHERE gap IS NOT NULL AND gap >= 0 AND gap < ?
-            """,
-            (from_ts, to_ts, RAPID_SWITCH_GAP_MS),
-        ).fetchone()[0]
-    )
+    # Measured plugin transitions only; exclude unmeasured import rows and self-revisits.
+    switch_stats = conn.execute(
+        """
+        SELECT
+            COUNT(*) AS eligible_visits,
+            COALESCE(SUM(
+                CASE
+                    WHEN prev_item_id IS NOT NULL
+                        AND item_id != prev_item_id
+                        AND (visited_at - prev_visited_at) >= 0
+                        AND (visited_at - prev_visited_at) < ?
+                    THEN 1
+                    ELSE 0
+                END
+            ), 0) AS rapid_pairs
+        FROM (
+            SELECT
+                v.item_id AS item_id,
+                v.visited_at AS visited_at,
+                LAG(v.item_id) OVER (ORDER BY v.visited_at ASC, v.id ASC) AS prev_item_id,
+                LAG(v.visited_at) OVER (ORDER BY v.visited_at ASC, v.id ASC) AS prev_visited_at
+            FROM page_visits AS v
+            WHERE v.visited_at >= ? AND v.visited_at <= ?
+                AND v.source = 'plugin'
+                AND v.active_dwell_ms > 0
+        )
+        """,
+        (RAPID_SWITCH_GAP_MS, from_ts, to_ts),
+    ).fetchone()
+    eligible_switch_visits = int(switch_stats["eligible_visits"] or 0)
+    rapid_switch_pairs = int(switch_stats["rapid_pairs"] or 0)
 
     # Top K pages joined with items metadata
     top_rows = conn.execute(
@@ -293,7 +312,9 @@ def build_attention_summary(
     avg_dwell_ms = round(total_dwell_ms / measured_visits) if measured_visits > 0 else None
     deep_visit_ratio = round(deep_visits / measured_visits, 6) if measured_visits > 0 else None
     rapid_switch_ratio = (
-        round(rapid_switch_pairs / (total_visits - 1), 6) if total_visits >= 2 else None
+        round(rapid_switch_pairs / (eligible_switch_visits - 1), 6)
+        if eligible_switch_visits >= 2
+        else None
     )
 
     return {

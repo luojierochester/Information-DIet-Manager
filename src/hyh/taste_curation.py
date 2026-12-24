@@ -27,7 +27,7 @@ import time
 from typing import Any, Dict, Iterable, List, Optional, Sequence
 from urllib.parse import urlsplit
 
-from .security import protect_credential_file
+from .security import protect_private_files
 
 VALID_CURATION_CATEGORIES = frozenset({
     "Learning",
@@ -61,12 +61,14 @@ _CATEGORY_INPUT_MAP: Dict[str, str] = {
 
 VALID_DIGESTION_OVERRIDES = frozenset({"deep", "dismissed"})
 VALID_FEED_CHANNELS = frozenset({"ent", "edu", "news", "soc", "shopping", "tools", "other"})
+_BLOCKED_FEED_SUFFIXES = (".localhost", ".local", ".internal", ".lan", ".home.arpa", ".corp")
 _HOST_RE = re.compile(
     r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\.[a-z]{2,63}$"
 )
 
 _DB_LOCK = threading.RLock()
 _CURATION_CONNS: Dict[str, sqlite3.Connection] = {}
+_MUTATION_SEQ = 0
 
 
 class CurationValidationError(ValueError):
@@ -77,15 +79,54 @@ def curation_sidecar_path(db_path: Path | str) -> Path:
     return Path(f"{Path(db_path)}.curation.sqlite3")
 
 
+def _sidecar_key(db_path: Path | str) -> str:
+    sidecar = curation_sidecar_path(db_path)
+    try:
+        return str(sidecar.resolve())
+    except OSError:
+        return str(sidecar)
+
+
 def _is_memory_db(db_path: Path | str) -> bool:
     raw = str(db_path or "")
     return not raw or raw == ":memory:" or raw.startswith("file::memory:")
 
 
+def _ensure_private_file(path: Path) -> None:
+    if os.name == "nt":
+        try:
+            protect_credential_file(path)
+        except Exception:
+            pass
+        return
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+        os.close(fd)
+    except OSError:
+        pass
+    try:
+        path.chmod(0o600)
+    except OSError:
+        pass
+
+
+def _harden_sidecar_files(base: Path) -> None:
+    candidates = [Path(f"{base}{suffix}") for suffix in ("", "-wal", "-shm", "-journal")]
+    if os.name == "nt":
+        protect_private_files(candidates)
+    else:
+        for candidate in candidates:
+            try:
+                if candidate.exists():
+                    candidate.chmod(0o600)
+            except OSError:
+                pass
+
+
 def close_curation_sidecar(db_path: Path | str) -> None:
     if _is_memory_db(db_path):
         return
-    key = str(curation_sidecar_path(db_path))
+    key = _sidecar_key(db_path)
     with _DB_LOCK:
         conn = _CURATION_CONNS.pop(key, None)
         if conn is not None:
@@ -112,7 +153,7 @@ def _get_curation_conn(db_path: Path | str, *, create_if_missing: bool) -> Optio
     if _is_memory_db(db_path):
         return None
     sidecar = curation_sidecar_path(db_path)
-    key = str(sidecar)
+    key = _sidecar_key(db_path)
     with _DB_LOCK:
         cached = _CURATION_CONNS.get(key)
         if cached is not None and sidecar.exists():
@@ -140,48 +181,47 @@ def _get_curation_conn(db_path: Path | str, *, create_if_missing: bool) -> Optio
                 pass
 
         sidecar.parent.mkdir(parents=True, exist_ok=True)
+        _ensure_private_file(sidecar)
         conn = sqlite3.connect(sidecar, timeout=5.0, check_same_thread=False)
         conn.row_factory = sqlite3.Row
-        if os.name == "nt":
+        try:
+            conn.execute("PRAGMA journal_mode = WAL")
+            conn.execute("PRAGMA synchronous = NORMAL")
+            conn.execute("PRAGMA secure_delete = ON")
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS item_curation (
+                    item_id INTEGER PRIMARY KEY,
+                    starred INTEGER NOT NULL DEFAULT 0 CHECK (starred IN (0, 1)),
+                    digestion_override TEXT CHECK (digestion_override IS NULL OR digestion_override IN ('deep', 'dismissed')),
+                    custom_category TEXT CHECK (custom_category IS NULL OR custom_category IN (
+                        'Learning', 'Entertainment', 'News', 'Social', 'Tools', 'Shopping', 'Other'
+                    )),
+                    custom_tags TEXT,
+                    updated_at INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS feed_sessions (
+                    host TEXT NOT NULL,
+                    channel TEXT NOT NULL,
+                    started_at INTEGER NOT NULL,
+                    active_dwell_ms INTEGER NOT NULL CHECK (active_dwell_ms >= 0 AND active_dwell_ms <= 86400000),
+                    scroll_bursts INTEGER NOT NULL DEFAULT 0 CHECK (scroll_bursts >= 0 AND scroll_bursts <= 10000),
+                    updated_at INTEGER NOT NULL,
+                    PRIMARY KEY (host, started_at)
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_feed_sessions_started_at
+                ON feed_sessions (started_at);
+                """
+            )
+            _harden_sidecar_files(sidecar)
+        except BaseException:
             try:
-                protect_credential_file(sidecar)
+                conn.close()
             except Exception:
                 pass
-        else:
-            try:
-                sidecar.chmod(0o600)
-            except OSError:
-                pass
-        conn.execute("PRAGMA journal_mode = WAL")
-        conn.execute("PRAGMA synchronous = NORMAL")
-        conn.execute("PRAGMA secure_delete = ON")
-        conn.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS item_curation (
-                item_id INTEGER PRIMARY KEY,
-                starred INTEGER NOT NULL DEFAULT 0 CHECK (starred IN (0, 1)),
-                digestion_override TEXT CHECK (digestion_override IS NULL OR digestion_override IN ('deep', 'dismissed')),
-                custom_category TEXT CHECK (custom_category IS NULL OR custom_category IN (
-                    'Learning', 'Entertainment', 'News', 'Social', 'Tools', 'Shopping', 'Other'
-                )),
-                custom_tags TEXT,
-                updated_at INTEGER NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS feed_sessions (
-                host TEXT NOT NULL,
-                channel TEXT NOT NULL,
-                started_at INTEGER NOT NULL,
-                active_dwell_ms INTEGER NOT NULL CHECK (active_dwell_ms >= 0 AND active_dwell_ms <= 86400000),
-                scroll_bursts INTEGER NOT NULL DEFAULT 0 CHECK (scroll_bursts >= 0 AND scroll_bursts <= 10000),
-                updated_at INTEGER NOT NULL,
-                PRIMARY KEY (host, started_at)
-            );
-
-            CREATE INDEX IF NOT EXISTS idx_feed_sessions_started_at
-            ON feed_sessions (started_at);
-            """
-        )
+            raise
         _CURATION_CONNS[key] = conn
         return conn
 
@@ -275,9 +315,11 @@ def upsert_item_curation(
 
     ts_ms = int(now_ms if now_ms is not None else time.time() * 1000)
 
+    global _MUTATION_SEQ
     with _DB_LOCK:
         conn = _get_curation_conn(db_path, create_if_missing=True)
-        assert conn is not None
+        if conn is None:
+            raise CurationValidationError("Item curation requires a file-backed database")
         existing = conn.execute(
             "SELECT * FROM item_curation WHERE item_id = ? LIMIT 1",
             (int(item_id),),
@@ -317,6 +359,7 @@ def upsert_item_curation(
         ):
             conn.execute("DELETE FROM item_curation WHERE item_id = ?", (int(item_id),))
             conn.commit()
+            _MUTATION_SEQ += 1
             return {
                 "item_id": int(item_id),
                 "starred": False,
@@ -341,8 +384,10 @@ def upsert_item_curation(
             (int(item_id), final_starred, final_digestion, final_category, final_tags_json, ts_ms),
         )
         conn.commit()
+        _MUTATION_SEQ += 1
         saved = conn.execute("SELECT * FROM item_curation WHERE item_id = ? LIMIT 1", (int(item_id),)).fetchone()
-        assert saved is not None
+        if saved is None:
+            raise RuntimeError("Failed to read back saved curation record")
         return _row_to_curation_dict(saved)
 
 
@@ -424,12 +469,12 @@ def curation_category_signature(db_path: Path | str) -> Optional[str]:
         cnt = int(row["cnt"] or 0)
         if cnt == 0:
             return None
-        return f"{cnt}:{int(row['max_ts'] or 0)}"
+        return f"{cnt}:{int(row['max_ts'] or 0)}:{_MUTATION_SEQ}"
 
 
 def sanitize_feed_host(url_or_host: str) -> str:
     raw = (url_or_host or "").strip()
-    if not raw or len(raw) > 2048:
+    if not raw or len(raw) > 2048 or any(ord(c) <= 32 or ord(c) == 127 for c in raw):
         raise CurationValidationError("Invalid feed host")
     if "://" in raw:
         parsed = urlsplit(raw)
@@ -440,7 +485,13 @@ def sanitize_feed_host(url_or_host: str) -> str:
         host = raw.lower().strip().rstrip(".")
     if host.startswith("www.") and host.count(".") >= 2:
         host = host[4:]
-    if not host or len(host) > 253 or host == "localhost" or host.endswith((".localhost", ".local")):
+    if (
+        not host
+        or len(host) > 253
+        or "%" in host
+        or host == "localhost"
+        or host.endswith(_BLOCKED_FEED_SUFFIXES)
+    ):
         raise CurationValidationError("Private or invalid feed host")
     ip_obj = None
     try:
@@ -448,7 +499,18 @@ def sanitize_feed_host(url_or_host: str) -> str:
     except ValueError:
         ip_obj = None
     if ip_obj is not None:
-        if not ip_obj.is_global:
+        if (
+            getattr(ip_obj, "scope_id", None) is not None
+            or not ip_obj.is_global
+            or ip_obj.is_private
+            or ip_obj.is_loopback
+            or ip_obj.is_link_local
+            or ip_obj.is_multicast
+            or ip_obj.is_unspecified
+            or ip_obj.is_reserved
+            or getattr(ip_obj, "is_site_local", False)
+            or getattr(ip_obj, "ipv4_mapped", None) is not None
+        ):
             raise CurationValidationError("Non-public IP feed host rejected")
         return host
     if not _HOST_RE.fullmatch(host):
@@ -467,8 +529,11 @@ def record_feed_session(
     now_ms: Optional[int] = None,
 ) -> Dict[str, Any]:
     host = sanitize_feed_host(url_or_host)
-    raw_ch = str(channel or "soc").strip().lower()
-    clean_ch = raw_ch if raw_ch in VALID_FEED_CHANNELS else "soc"
+    if channel is None or not str(channel).strip():
+        clean_ch = "other"
+    else:
+        raw_ch = str(channel).strip().lower()
+        clean_ch = raw_ch if raw_ch in VALID_FEED_CHANNELS else "other"
     dwell = max(0, min(86_400_000, int(active_dwell_ms)))
     bursts = max(0, min(10_000, int(scroll_bursts)))
     start_ts = int(started_at)
@@ -536,7 +601,7 @@ def summarize_feed_snacking(
         hr_rows = conn.execute(
             """
             SELECT
-                CAST((((started_at + ?) / 3600000) % 24 + 24) % 24 AS INTEGER) AS hr,
+                CAST(((((started_at + ?) % 86400000) + 86400000) % 86400000) / 3600000 AS INTEGER) AS hr,
                 COALESCE(SUM(active_dwell_ms), 0) AS d_ms
             FROM feed_sessions
             WHERE started_at >= ? AND started_at <= ?
@@ -571,7 +636,7 @@ def summarize_feed_snacking(
             "top_hosts": [
                 {
                     "host": str(r["host"]),
-                    "channel": str(r["ch"] or "soc"),
+                    "channel": str(r["ch"] or "other"),
                     "sessions": int(r["sessions"] or 0),
                     "dwell_ms": int(r["dwell_ms"] or 0),
                     "scroll_bursts": int(r["bursts"] or 0),
@@ -582,24 +647,36 @@ def summarize_feed_snacking(
 
 
 def evict_item_curation(db_path: Path | str, *, item_id: int) -> None:
+    global _MUTATION_SEQ
     with _DB_LOCK:
         conn = _get_curation_conn(db_path, create_if_missing=False)
         if conn is None:
             return
         try:
-            conn.execute("DELETE FROM item_curation WHERE item_id = ?", (int(item_id),))
+            cursor = conn.execute("DELETE FROM item_curation WHERE item_id = ?", (int(item_id),))
             conn.commit()
+            if cursor.rowcount:
+                _MUTATION_SEQ += 1
         except sqlite3.Error:
             pass
 
 
 def remove_curation_sidecar(db_path: Path | str) -> None:
+    global _MUTATION_SEQ
     if _is_memory_db(db_path):
         return
-    close_curation_sidecar(db_path)
     base = curation_sidecar_path(db_path)
-    for suffix in ("", "-wal", "-shm", "-journal"):
-        try:
-            Path(f"{base}{suffix}").unlink(missing_ok=True)
-        except OSError:
-            pass
+    key = _sidecar_key(db_path)
+    with _DB_LOCK:
+        conn = _CURATION_CONNS.pop(key, None)
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            try:
+                Path(f"{base}{suffix}").unlink(missing_ok=True)
+            except OSError:
+                pass
+        _MUTATION_SEQ += 1

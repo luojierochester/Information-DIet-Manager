@@ -2,7 +2,9 @@
 importScripts('collector-core.js');
 
 const collector = IDMCollector.createCollector({
-  storage: chrome.storage.local, fetchImpl: fetch,
+  storage: chrome.storage.local,
+  sessionStorage: chrome.storage.session,
+  fetchImpl: fetch,
   version: chrome.runtime.getManifest().version,
 });
 const ALARM_NAME = 'idm_flush_alarm';
@@ -39,23 +41,24 @@ async function handleMessage(message, sender) {
   const contentMessage = ['CAN_COLLECT', 'INGEST_ITEM', 'RECORD_VISIT', 'RECORD_FEED', 'CHECK_AMBIENT_NUDGE', 'SNOOZE_AMBIENT_NUDGE'].includes(message.type);
   if (contentMessage ? !isContent(sender) : !isPopup(sender)) return { ok: false, reason: 'unauthorized' };
   await initialize();
-  if (message.type === 'RECORD_VISIT') {
-    return collector.recordVisit(message.payload);
-  }
-  if (message.type === 'RECORD_FEED') {
-    return collector.recordFeedSession(message.payload);
-  }
-  if (message.type === 'CHECK_AMBIENT_NUDGE') {
-    return collector.evaluateNudge(message.payload);
-  }
-  if (message.type === 'SNOOZE_AMBIENT_NUDGE') {
-    return collector.snoozeNudge(message.payload?.minutes);
-  }
   if (contentMessage) {
     // sender.url can remain the original document URL after history.pushState.
-    // Query the browser's current top-level tab URL (host permissions cover this read).
+    // Query the browser's current top-level tab URL and re-verify incognito state.
     const tab = await chrome.tabs.get(sender.tab.id);
-    if (tab.incognito || !tab.url) return { ok: false, reason: 'filtered' };
+    if (!tab || tab.incognito) return { ok: false, reason: 'filtered' };
+    if (message.type === 'RECORD_VISIT') {
+      return collector.recordVisit(message.payload);
+    }
+    if (message.type === 'RECORD_FEED') {
+      return collector.recordFeedSession(message.payload);
+    }
+    if (!tab.url) return { ok: false, reason: 'filtered' };
+    if (message.type === 'CHECK_AMBIENT_NUDGE') {
+      return collector.evaluateNudge(message.payload);
+    }
+    if (message.type === 'SNOOZE_AMBIENT_NUDGE') {
+      return collector.snoozeNudge(message.payload?.minutes);
+    }
     const currentUrl = tab.url;
     const settings = await collector.settings();
     const allowed = IDMCollector.allowedUrl(currentUrl, settings);

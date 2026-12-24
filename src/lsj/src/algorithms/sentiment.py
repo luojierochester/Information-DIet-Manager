@@ -310,6 +310,9 @@ class ModelBackend:
                 attention_mask=attention_mask
             )
             logits = outputs.logits
+            if not torch.isfinite(logits).all():
+                logger.warning("BERT logits 包含非有限值，拒绝 argmax")
+                return None
             prediction = torch.argmax(logits, dim=1).cpu().numpy()[0]
 
         if self.analyzer.label_encoder is not None:
@@ -363,18 +366,15 @@ class ModelBackend:
 
     def load_bert_model(self, model_dir: str) -> bool:
         if not BERT_AVAILABLE:
+            self.analyzer._reset_model_state()
             logger.error("BERT 不可用")
             return False
 
         try:
             model_path = Path(model_dir)
-            self.analyzer.bert_model = BertForSequenceClassification.from_pretrained(model_path)
-            self.analyzer.bert_tokenizer = BertTokenizer.from_pretrained(model_path)
-            self.analyzer.bert_model.to(self.analyzer.device)
-
             metadata_json_path = model_path / 'metadata.json'
             if metadata_json_path.exists():
-                # 通过 api_version 校验训练产物格式，避免旧模型与新代码不兼容。
+                # 通过 api_version 在反序列化权重前校验产物格式，避免不兼容模型被加载。
                 import json
                 with open(metadata_json_path, 'r', encoding='utf-8') as f:
                     metadata_json = json.load(f)
@@ -384,34 +384,63 @@ class ModelBackend:
                         f"模型 api_version 不匹配: model={api_version}, expected={MODEL_API_VERSION}"
                     )
 
+            new_model = BertForSequenceClassification.from_pretrained(
+                model_path,
+                local_files_only=True,
+                trust_remote_code=False,
+                use_safetensors=True,
+            )
+            new_tokenizer = BertTokenizer.from_pretrained(
+                model_path,
+                local_files_only=True,
+                trust_remote_code=False,
+            )
+            new_model.to(self.analyzer.device)
+
+            new_label_encoder = None
+            new_bert_model_name = self.analyzer.bert_model_name
             metadata_path = model_path / 'metadata.pkl'
-            if metadata_path.exists():
+            if metadata_path.exists() and metadata_path.suffix.lower() == '.pkl':
                 with open(metadata_path, 'rb') as f:
                     metadata = pickle.load(f)
-                self.analyzer.label_encoder = metadata.get('label_encoder')
-                self.analyzer.bert_model_name = metadata.get('bert_model_name', 'bert-base-chinese')
+                new_label_encoder = metadata.get('label_encoder')
+                new_bert_model_name = metadata.get('bert_model_name', 'bert-base-chinese')
 
+            self.analyzer._reset_model_state()
+            self.analyzer.bert_model = new_model
+            self.analyzer.bert_tokenizer = new_tokenizer
+            self.analyzer.label_encoder = new_label_encoder
+            self.analyzer.bert_model_name = new_bert_model_name
             self.analyzer.use_bert = True
             return True
         except Exception as e:
+            self.analyzer._reset_model_state()
             logger.exception(f"加载 BERT 模型失败: {e}")
             return False
 
     def load_naive_bayes_model(self, path: str) -> bool:
         try:
-            with open(path, 'rb') as f:
+            path_obj = Path(path)
+            if not path_obj.is_file() or path_obj.suffix.lower() != '.pkl':
+                logger.error(f"朴素贝叶斯模型仅支持 .pkl 文件: {path}")
+                return False
+            with open(path_obj, 'rb') as f:
                 model_data = pickle.load(f)
 
             if isinstance(model_data, dict):
-                self.analyzer.model = model_data.get('model')
-                self.analyzer.vectorizer = model_data.get('vectorizer')
+                new_model = model_data.get('model')
+                new_vectorizer = model_data.get('vectorizer')
             else:
-                self.analyzer.model = model_data
-                self.analyzer.vectorizer = None
+                new_model = model_data
+                new_vectorizer = None
 
+            self.analyzer._reset_model_state()
+            self.analyzer.model = new_model
+            self.analyzer.vectorizer = new_vectorizer
             self.analyzer.use_bert = False
             return True
         except Exception as e:
+            self.analyzer._reset_model_state()
             logger.exception(f"加载朴素贝叶斯模型失败: {e}")
             return False
 # ==================== SentimentAnalyzer 主类 ====================
@@ -489,9 +518,13 @@ class SentimentAnalyzer:
         else:
             self.custom_dict = None
         # ===== 加载模型 =====
+        self._onnx_sentiment = None
         if model_path is not None:
             try:
-                with open(model_path, 'rb') as f:
+                model_path_obj = Path(model_path)
+                if model_path_obj.suffix.lower() != '.pkl':
+                    raise ValueError(f"Only .pkl model files are supported in __init__: {model_path}")
+                with open(model_path_obj, 'rb') as f:
                     data = pickle.load(f)
                 if isinstance(data, dict):
                     self.model = data.get('model')
@@ -847,18 +880,34 @@ class SentimentAnalyzer:
 
         if not result.get('sentiment_valid', False):
             if use_custom_model and onnx_sent is not None:
-                lbl, conf, dist = onnx_sent.predict_batch([str(text)])[0]
-                norm_lbl = str(lbl).strip().capitalize()
-                if norm_lbl not in {'Positive', 'Neutral', 'Negative'}:
-                    norm_lbl = 'Neutral'
-                p_pos = float(dist.get('Positive', dist.get('positive', 0.0)))
-                p_neg = float(dist.get('Negative', dist.get('negative', 0.0)))
+                try:
+                    lbl, conf, dist = onnx_sent.predict_batch([str(text)])[0]
+                    norm_lbl = str(lbl).strip().capitalize()
+                    if norm_lbl not in {'Positive', 'Neutral', 'Negative'} or not isinstance(dist, dict):
+                        return self._empty_result()
+                    p_pos = float(dist.get('Positive', dist.get('positive', 0.0)))
+                    p_neg = float(dist.get('Negative', dist.get('negative', 0.0)))
+                    conf_val = float(conf)
+                    raw_polarity = p_pos - p_neg
+                    if (
+                        not math.isfinite(p_pos)
+                        or not math.isfinite(p_neg)
+                        or not math.isfinite(raw_polarity)
+                        or not math.isfinite(conf_val)
+                        or not (0.0 <= p_pos <= 1.0)
+                        or not (0.0 <= p_neg <= 1.0)
+                        or not (0.0 <= conf_val <= 1.0)
+                    ):
+                        logger.warning("ONNX 情感输出包含非有限或越界值，返回缺失结果")
+                        return self._empty_result()
+                except (TypeError, ValueError, OverflowError, IndexError):
+                    return self._empty_result()
                 out: Dict[str, Any] = {
                     'sentiment': norm_lbl,
-                    'polarity': round(max(-1.0, min(1.0, p_pos - p_neg)), 6),
+                    'polarity': round(max(-1.0, min(1.0, raw_polarity)), 6),
                     'pos_count': 0,
                     'neg_count': 0,
-                    'confidence': round(float(conf), 6),
+                    'confidence': round(conf_val, 6),
                     'sentiment_valid': True,
                 }
                 if include_words:
@@ -1187,9 +1236,19 @@ class SentimentAnalyzer:
             "Please use sentiment_train.run_training_pipeline(...) / sentiment_train.train(...)."
         )
 
+    def _reset_model_state(self) -> None:
+        """Atomically clear all model backends so sequential loads never leave stale state."""
+        self._onnx_sentiment = None
+        self.model = None
+        self.vectorizer = None
+        self.bert_model = None
+        self.bert_tokenizer = None
+        self.label_encoder = None
+        self.use_bert = False
+
     def load_model(self, path: str) -> bool:
         """
-        加载模型（自动识别 BERT 或朴素贝叶斯）
+        加载模型（自动识别 ONNX、BERT 或显式 .pkl 朴素贝叶斯模型）
 
         参数:
             path: 模型文件路径
@@ -1215,26 +1274,31 @@ class SentimentAnalyzer:
                 li_path = Path(__file__).resolve().parents[3] / 'hyh' / 'local_inference.py'
                 spec = _ilu.spec_from_file_location('_idm_local_inference_sent', li_path)
                 if spec is None or spec.loader is None:
+                    self._reset_model_state()
                     return False
                 li_mod = _ilu.module_from_spec(spec)
                 spec.loader.exec_module(li_mod)
-                self._onnx_sentiment = li_mod.OnnxSequenceClassifier(
+                new_onnx = li_mod.OnnxSequenceClassifier(
                     path_obj,
                     default_id2label={0: 'Negative', 1: 'Neutral', 2: 'Positive'},
                     max_length=128,
                 )
+                self._reset_model_state()
+                self._onnx_sentiment = new_onnx
                 return True
 
             # 检查是否是 BERT 模型目录
             if path_obj.is_dir() and (path_obj / 'config.json').exists():
                 return self._load_bert_model(path)
-            elif path_obj.suffix == '.pkl' or path_obj.is_file():
+            elif path_obj.is_file() and path_obj.suffix.lower() == '.pkl':
                 return self._load_naive_bayes_model(path)
             else:
+                self._reset_model_state()
                 logger.error(f"无法识别模型类型: {path}")
                 return False
 
         except Exception as e:
+            self._reset_model_state()
             logger.exception(f"加载模型失败: {e}")
             return False
 

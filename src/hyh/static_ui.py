@@ -26,6 +26,11 @@ _CONTENT_TYPES = {
     ".ico": "image/x-icon",
     ".woff2": "font/woff2",
 }
+_SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+}
 
 
 def ui_serving_enabled() -> bool:
@@ -74,5 +79,12 @@ def serve_ui_asset(path: str) -> Optional[Response]:
             marker += '<meta name="idm-demo-sandbox" content="1">'
         if marker not in html and "<head>" in html:
             html = html.replace("<head>", f"<head>{marker}", 1)
-        return Response(content=html.encode("utf-8"), media_type="text/html; charset=utf-8")
-    return Response(content=raw, media_type=media_type)
+        return Response(
+            content=html.encode("utf-8"),
+            media_type="text/html; charset=utf-8",
+            headers=_SECURITY_HEADERS,
+        )
+    headers = dict(_SECURITY_HEADERS)
+    if suffix == ".svg":
+        headers["Content-Security-Policy"] = "sandbox"
+    return Response(content=raw, media_type=media_type, headers=headers)

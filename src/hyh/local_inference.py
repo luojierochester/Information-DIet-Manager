@@ -15,6 +15,7 @@ from __future__ import annotations
 from collections import Counter
 import hashlib
 import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -46,6 +47,7 @@ LEXICAL_DIMS = DEFAULT_CONCEPT_EMBEDDING_DIM - CONCEPT_DIMS
 _ASCII_TOKEN_RE = re.compile(r"[a-z0-9_+#.-]{2,32}")
 _CJK_SEQ_RE = re.compile(r"[\u4e00-\u9fff]+")
 _MODEL_LOCK = threading.RLock()
+logger = logging.getLogger(__name__)
 
 # 64 curated cross-lingual (ZH/EN) semantic concept clusters mapped into dims 0..63.
 # Spans technical engineering, humanities, cinema, culinary arts, psychology, nature, and daily life.
@@ -140,6 +142,7 @@ class LightweightTokenizer:
         self.model_dir = model_dir
         self.max_length = max(8, int(max_length))
         self._fast: Any = None
+        self._fast_lock = threading.Lock()
         self.vocab: Dict[str, int] = {}
         self.do_lower_case = True
         self.cls_id = 101
@@ -147,6 +150,33 @@ class LightweightTokenizer:
         self.pad_id = 0
         self.unk_id = 100
         self._load()
+
+    def _read_pad_metadata(self) -> Tuple[Optional[int], Optional[str]]:
+        pad_id: Optional[int] = None
+        pad_token: Optional[str] = None
+        for fname in ("tokenizer_config.json", "config.json"):
+            p = self.model_dir / fname
+            if not p.is_file():
+                continue
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if not isinstance(data, dict):
+                continue
+            if pad_id is None:
+                raw_pid = data.get("pad_token_id")
+                if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) and raw_pid >= 0:
+                    pad_id = raw_pid
+            if pad_token is None and fname == "tokenizer_config.json":
+                raw_pt = data.get("pad_token")
+                if isinstance(raw_pt, str) and raw_pt:
+                    pad_token = raw_pt
+                elif isinstance(raw_pt, dict):
+                    content = raw_pt.get("content")
+                    if isinstance(content, str) and content:
+                        pad_token = content
+        return pad_id, pad_token
 
     def _load(self) -> None:
         tok_cfg_path = self.model_dir / "tokenizer_config.json"
@@ -157,28 +187,42 @@ class LightweightTokenizer:
                     self.do_lower_case = cfg["do_lower_case"]
                 if isinstance(cfg.get("model_max_length"), int) and 8 <= cfg["model_max_length"] <= 8192:
                     self.max_length = min(self.max_length, cfg["model_max_length"])
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning(
+                    "Failed to parse tokenizer_config.json (%s)",
+                    type(exc).__name__,
+                )
+
+        cfg_pad_id, cfg_pad_token = self._read_pad_metadata()
 
         tok_json = self.model_dir / "tokenizer.json"
         if _FastTokenizer is not None and tok_json.is_file():
             self._fast = _FastTokenizer.from_file(str(tok_json))
+            self._fast.no_padding()
             self._fast.enable_truncation(max_length=self.max_length)
+            resolved_pad: Optional[int] = cfg_pad_id
+            if resolved_pad is None and cfg_pad_token is not None:
+                resolved_pad = self._fast.token_to_id(cfg_pad_token)
+            if resolved_pad is None:
+                for candidate in ("[PAD]", "<pad>", "<|pad|>", "<|endoftext|>"):
+                    cand_id = self._fast.token_to_id(candidate)
+                    if cand_id is not None:
+                        resolved_pad = int(cand_id)
+                        break
+            self.pad_id = int(resolved_pad) if resolved_pad is not None else 0
             return
 
         if tok_json.is_file():
             raw = json.loads(tok_json.read_text(encoding="utf-8"))
             model_obj = raw.get("model") or {}
+            model_type = str(model_obj.get("type") or "").strip().lower()
             vocab_raw = model_obj.get("vocab")
+            if model_type in {"bpe", "unigram"} or isinstance(vocab_raw, list):
+                raise RuntimeError(
+                    f"Tokenizer model type {model_type or 'unigram'!r} requires the 'tokenizers' package"
+                )
             if isinstance(vocab_raw, dict):
                 self.vocab = {str(k): int(v) for k, v in vocab_raw.items()}
-            elif isinstance(vocab_raw, list):
-                # SentencePiece / Unigram tokenizer.json format: [[piece, score], ...]
-                self.vocab = {
-                    str(entry[0]): idx
-                    for idx, entry in enumerate(vocab_raw)
-                    if isinstance(entry, list) and entry
-                }
             for added in raw.get("added_tokens") or []:
                 if isinstance(added, dict) and "content" in added and "id" in added:
                     self.vocab[str(added["content"])] = int(added["id"])
@@ -194,7 +238,12 @@ class LightweightTokenizer:
 
         self.cls_id = self.vocab.get("[CLS]", self.vocab.get("<s>", 0))
         self.sep_id = self.vocab.get("[SEP]", self.vocab.get("</s>", 0))
-        self.pad_id = self.vocab.get("[PAD]", self.vocab.get("<pad>", 0))
+        if cfg_pad_id is not None:
+            self.pad_id = cfg_pad_id
+        elif cfg_pad_token is not None and cfg_pad_token in self.vocab:
+            self.pad_id = self.vocab[cfg_pad_token]
+        else:
+            self.pad_id = self.vocab.get("[PAD]", self.vocab.get("<pad>", 0))
         self.unk_id = self.vocab.get("[UNK]", self.vocab.get("<unk>", 0))
 
     def _basic_tokens(self, text: str) -> List[str]:
@@ -246,8 +295,9 @@ class LightweightTokenizer:
     def encode_batch(self, texts: Sequence[str], max_length: Optional[int] = None) -> Dict[str, Any]:
         cap = min(self.max_length, int(max_length)) if max_length else self.max_length
         if self._fast is not None:
-            self._fast.enable_truncation(max_length=cap)
-            encodings = self._fast.encode_batch([str(t or "") for t in texts])
+            with self._fast_lock:
+                self._fast.enable_truncation(max_length=cap)
+                encodings = self._fast.encode_batch([str(t or "") for t in texts])
             seq_len = max(1, min(cap, max((len(e.ids) for e in encodings), default=1)))
             ids_rows = []
             mask_rows = []
@@ -345,8 +395,16 @@ class OnnxTextEmbedder:
         meta: Dict[str, Any] = {}
         if meta_path.is_file():
             try:
-                meta = json.loads(meta_path.read_text(encoding="utf-8"))
-            except Exception:
+                parsed_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                if isinstance(parsed_meta, dict):
+                    meta = parsed_meta
+                else:
+                    logger.warning("Ignoring non-object idm_model_meta.json in ONNX embedder")
+            except Exception as exc:
+                logger.warning(
+                    "Failed to parse idm_model_meta.json in ONNX embedder (%s)",
+                    type(exc).__name__,
+                )
                 meta = {}
         self.pooling = str(meta.get("pooling") or "mean").lower()
         configured_dim = meta.get("embedding_dim")
@@ -371,6 +429,8 @@ class OnnxTextEmbedder:
             feed = {name: encoded[name] for name in self.input_names if name in encoded}
             outputs = self.session.run(None, feed)
             primary = _np.asarray(outputs[0], dtype=_np.float32)
+            if not bool(_np.all(_np.isfinite(primary))):
+                raise RuntimeError("Non-finite values in ONNX embedding output")
             if primary.ndim == 3:
                 if self.pooling == "cls":
                     pooled = primary[:, 0, :]
@@ -385,10 +445,14 @@ class OnnxTextEmbedder:
 
             if self._slice_dim is not None and pooled.shape[1] > self._slice_dim:
                 pooled = pooled[:, : self._slice_dim]
+            if not bool(_np.all(_np.isfinite(pooled))):
+                raise RuntimeError("Non-finite values in pooled ONNX embedding")
 
             norms = _np.linalg.norm(pooled, axis=1, keepdims=True)
             safe_norms = _np.where(norms > 1e-12, norms, 1.0)
             normalized = _np.where(norms > 1e-12, pooled / safe_norms, 0.0)
+            if not bool(_np.all(_np.isfinite(normalized))):
+                raise RuntimeError("Non-finite values in normalized ONNX embedding")
             results.extend(row.tolist() for row in normalized)
         return results
 
@@ -423,6 +487,11 @@ class OnnxSequenceClassifier:
             raw_map = raw_cfg.get("id2label")
             if isinstance(raw_map, dict) and raw_map:
                 id2label = {int(k): str(v) for k, v in raw_map.items()}
+        id2label_path = model_dir / "id2label.json"
+        if id2label_path.is_file():
+            raw_id2label = json.loads(id2label_path.read_text(encoding="utf-8"))
+            if isinstance(raw_id2label, dict) and raw_id2label:
+                id2label = {int(k): str(v) for k, v in raw_id2label.items()}
         self.id2label = id2label
 
     def predict_batch(
@@ -439,9 +508,13 @@ class OnnxSequenceClassifier:
             logits = _np.asarray(self.session.run(None, feed)[0], dtype=_np.float64)
             if logits.ndim != 2 or logits.shape[1] == 0:
                 raise RuntimeError("Unsupported ONNX classifier logits shape")
+            if not bool(_np.all(_np.isfinite(logits))):
+                raise RuntimeError("Non-finite values in ONNX classifier logits")
             shifted = logits - _np.max(logits, axis=1, keepdims=True)
             exp_scores = _np.exp(shifted)
             probs = exp_scores / _np.maximum(exp_scores.sum(axis=1, keepdims=True), 1e-12)
+            if not bool(_np.all(_np.isfinite(probs))):
+                raise RuntimeError("Non-finite values in ONNX classifier probabilities")
             for row in probs:
                 best_idx = int(_np.argmax(row))
                 best_conf = float(row[best_idx])
@@ -567,6 +640,34 @@ def configured_embedding_onnx_path(db_path: Optional[Path] = None) -> Optional[P
     return None
 
 
+def _onnx_model_fingerprint(onnx_file: Path, *, include_pooling: bool = False) -> str:
+    st = onnx_file.stat()
+    parts = [f"{onnx_file.name}:{st.st_size}:{st.st_mtime_ns}"]
+    model_dir = onnx_file.parent
+    pooling = "mean"
+    meta_path = model_dir / "idm_model_meta.json"
+    if meta_path.is_file():
+        mst = meta_path.stat()
+        parts.append(f"idm_model_meta.json:{mst.st_size}:{mst.st_mtime_ns}")
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            if isinstance(meta, dict) and meta.get("pooling"):
+                pooling = str(meta["pooling"]).strip().lower()
+        except Exception as exc:
+            logger.warning(
+                "Failed to parse idm_model_meta.json while fingerprinting ONNX model (%s)",
+                type(exc).__name__,
+            )
+    if include_pooling:
+        parts.append(f"pooling={pooling}")
+    for fname in ("config.json", "id2label.json", "tokenizer.json", "tokenizer_config.json", "vocab.txt"):
+        fp = model_dir / fname
+        if fp.is_file():
+            fst = fp.stat()
+            parts.append(f"{fname}:{fst.st_size}:{fst.st_mtime_ns}")
+    return "|".join(parts)
+
+
 def get_active_onnx_embedder(db_path: Optional[Path] = None) -> Optional[OnnxTextEmbedder]:
     """Load or reuse configured ONNX embedder; raise if explicitly configured path is broken."""
     global _CACHED_ONNX_EMBEDDER_KEY, _CACHED_ONNX_EMBEDDER
@@ -584,8 +685,7 @@ def get_active_onnx_embedder(db_path: Optional[Path] = None) -> Optional[OnnxTex
             raise RuntimeError("onnxruntime and numpy are required for configured ONNX embedding model")
         return None
 
-    stat = resolved_file.stat()
-    cache_key = f"{resolved_file.resolve()}:{stat.st_mtime_ns}:{stat.st_size}"
+    cache_key = f"{resolved_file.resolve()}:{_onnx_model_fingerprint(resolved_file, include_pooling=True)}"
     with _MODEL_LOCK:
         if _CACHED_ONNX_EMBEDDER_KEY == cache_key and _CACHED_ONNX_EMBEDDER is not None:
             return _CACHED_ONNX_EMBEDDER
@@ -631,8 +731,7 @@ def active_onnx_analysis_signature(db_path: Optional[Path] = None) -> Optional[D
         cand = Path(raw).expanduser() if raw else (_default_models_root(db_path) / slot)
         onnx_f = resolve_onnx_file(cand)
         if onnx_f is not None:
-            st = onnx_f.stat()
-            sig[slot] = f"{onnx_f.name}:{st.st_size}:{st.st_mtime_ns}"
+            sig[slot] = _onnx_model_fingerprint(onnx_f, include_pooling=(slot == "embedding"))
     return sig or None
 
 

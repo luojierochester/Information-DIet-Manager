@@ -13,6 +13,7 @@ from __future__ import annotations
 """
 
 import json
+import math
 import os
 import pickle
 import random
@@ -92,6 +93,35 @@ logger = setup_logger(__name__, "../../logs/sentiment_train.log")
 MODEL_API_VERSION = "1.0"
 DEFAULT_MODEL_OUTPUT_DIR = str(Path(__file__).resolve().parent / "models")
 DEFAULT_TRAIN_VIS_DIRNAME = "train_vis"
+_WINDOWS_RESERVED_NAMES = frozenset({
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+})
+
+
+def _validate_model_output_name(model_output_name: Any) -> str:
+    """Validate relative model_output_name against traversal and Windows reserved names."""
+    if not isinstance(model_output_name, str) or not model_output_name.strip():
+        raise ValueError("model_output_name must be a non-empty relative name")
+    if "\x00" in model_output_name or ":" in model_output_name:
+        raise ValueError(f"model_output_name contains forbidden characters: {model_output_name!r}")
+    if model_output_name.endswith((" ", ".")):
+        raise ValueError(f"model_output_name must not end with space or dot: {model_output_name!r}")
+    candidate = Path(model_output_name)
+    if candidate.is_absolute() or model_output_name.startswith(("/", "\\")):
+        raise ValueError(f"model_output_name must be a relative path: {model_output_name!r}")
+    if ".." in candidate.parts:
+        raise ValueError(f"model_output_name must not contain '..': {model_output_name!r}")
+    for part in candidate.parts:
+        if part in {"", "."}:
+            raise ValueError(f"model_output_name contains invalid path segment: {model_output_name!r}")
+        if part.endswith((" ", ".")):
+            raise ValueError(f"model_output_name segment must not end with space or dot: {model_output_name!r}")
+        stem = part.split(".", 1)[0].rstrip(" ").upper()
+        if stem in _WINDOWS_RESERVED_NAMES:
+            raise ValueError(f"model_output_name uses a Windows reserved device name: {model_output_name!r}")
+    return model_output_name
 
 
 def _sanitize_model_cache_name(model_name: str) -> str:
@@ -150,8 +180,15 @@ def ensure_model_cached(model_name_or_path: str, token: Optional[str] = None) ->
     if BertTokenizer is None or BertForSequenceClassification is None:
         raise RuntimeError("huggingface_hub unavailable and transformers runtime incomplete.")
 
-    tokenizer_kwargs: Dict[str, Any] = {"cache_dir": str(HF_HUB_CACHE_DIR)}
-    model_kwargs: Dict[str, Any] = {"cache_dir": str(HF_HUB_CACHE_DIR)}
+    tokenizer_kwargs: Dict[str, Any] = {
+        "cache_dir": str(HF_HUB_CACHE_DIR),
+        "trust_remote_code": False,
+    }
+    model_kwargs: Dict[str, Any] = {
+        "cache_dir": str(HF_HUB_CACHE_DIR),
+        "trust_remote_code": False,
+        "use_safetensors": True,
+    }
     if token:
         tokenizer_kwargs["token"] = token
         model_kwargs["token"] = token
@@ -485,12 +522,14 @@ class SentimentTrainer(BaseTrainer, BasePredictor):
 
         tokenizer_common_kwargs: Dict[str, Any] = {
             "cache_dir": str(HF_HUB_CACHE_DIR),
+            "trust_remote_code": False,
         }
         model_common_kwargs: Dict[str, Any] = {
             "num_labels": len(self.label2id),
             "id2label": self.id2label,
             "label2id": self.label2id,
-            "use_safetensors": False,
+            "trust_remote_code": False,
+            "use_safetensors": True,
             "cache_dir": str(HF_HUB_CACHE_DIR),
         }
         if hf_token:
@@ -578,13 +617,20 @@ class SentimentTrainer(BaseTrainer, BasePredictor):
                         label_smoothing=float(cfg.label_smoothing),
                     )
 
+                batch_loss = float(loss.item())
+                if not math.isfinite(batch_loss):
+                    raise RuntimeError(
+                        f"Non-finite training loss detected at epoch {epoch + 1}: batch_loss={batch_loss}"
+                    )
+
                 scaler.scale(loss).backward()
+                scaler.unscale_(optimizer)
                 torch.nn.utils.clip_grad_norm_(model.parameters(), float(cfg.max_grad_norm))
                 scaler.step(optimizer)
                 scaler.update()
                 scheduler.step()
 
-                total_loss += float(loss.item())
+                total_loss += batch_loss
                 batch_pred = torch.argmax(outputs.logits.detach(), dim=1)
                 train_preds.extend(batch_pred.cpu().tolist())
                 train_labels.extend(y.detach().cpu().tolist())
@@ -592,12 +638,18 @@ class SentimentTrainer(BaseTrainer, BasePredictor):
             train_loss = total_loss / max(1, len(train_loader))
             train_accuracy = accuracy_score(train_labels, train_preds) if train_labels else 0.0
             val_metrics = self._evaluate_loader(val_loader)
+            current_val_loss = float(val_metrics["loss"])
+            if not math.isfinite(train_loss) or not math.isfinite(current_val_loss):
+                raise RuntimeError(
+                    f"Non-finite loss detected at epoch {epoch + 1}: "
+                    f"train_loss={train_loss}, val_loss={current_val_loss}"
+                )
             current_lr = float(optimizer.param_groups[0]["lr"])
 
             epoch_record = {
                 "epoch": epoch + 1,
                 "train_loss": train_loss,
-                "val_loss": val_metrics["loss"],
+                "val_loss": current_val_loss,
                 "train_accuracy": train_accuracy,
                 "val_accuracy": val_metrics["accuracy"],
                 "train_metric": train_accuracy,
@@ -612,13 +664,12 @@ class SentimentTrainer(BaseTrainer, BasePredictor):
                 epoch + 1,
                 cfg.epochs,
                 train_loss,
-                float(val_metrics["loss"]),
+                current_val_loss,
                 train_accuracy,
                 float(val_metrics["accuracy"]),
                 current_lr,
             )
 
-            current_val_loss = float(val_metrics["loss"])
             if current_val_loss < (best_val_loss - cfg.early_stopping_min_delta):
                 # 仅在验证损失出现有效改善时刷新最优权重。
                 best_val_loss = current_val_loss
@@ -636,9 +687,10 @@ class SentimentTrainer(BaseTrainer, BasePredictor):
                     )
                     break
 
-        if best_state is not None:
-            # 训练结束后恢复到验证集表现最好的参数，而不是最后一个 epoch。
-            model.load_state_dict(best_state)
+        if best_state is None:
+            raise RuntimeError("No valid best checkpoint recorded during training; refusing to continue")
+        # 训练结束后恢复到验证集表现最好的参数，而不是最后一个 epoch。
+        model.load_state_dict(best_state)
 
         return {
             "best_val_loss": best_val_loss,
@@ -675,7 +727,11 @@ class SentimentTrainer(BaseTrainer, BasePredictor):
     ) -> Path:
         """保存模型权重、配置、评估结果和兼容性元数据。"""
         cfg = self.config
-        save_dir = Path(output_dir) / cfg.model_output_name
+        validated_name = _validate_model_output_name(cfg.model_output_name)
+        output_root = Path(output_dir).resolve()
+        save_dir = (output_root / validated_name).resolve()
+        if not save_dir.is_relative_to(output_root) or save_dir == output_root:
+            raise ValueError(f"model_output_name escapes output_dir: {cfg.model_output_name!r}")
         save_dir.mkdir(parents=True, exist_ok=True)
 
         if self.model is None or self.tokenizer is None:

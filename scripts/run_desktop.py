@@ -12,6 +12,7 @@ Capabilities:
 from __future__ import annotations
 
 import argparse
+import copy
 import ctypes
 from ctypes import wintypes
 import hashlib
@@ -21,14 +22,28 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+import urllib.error
 import urllib.request
 import webbrowser
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
+
+_DEVNULL_STREAMS: list[object] = []
+_LOOPBACK_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _ensure_stdio_streams() -> None:
+    """Prevent pythonw.exe (where sys.stdout/sys.stderr are None) from crashing logging."""
+    for name in ("stdout", "stderr"):
+        if getattr(sys, name, None) is None:
+            stream = open(os.devnull, "w", encoding="utf-8")
+            _DEVNULL_STREAMS.append(stream)
+            setattr(sys, name, stream)
 
 
 def _enable_windows_high_dpi() -> None:
@@ -37,7 +52,9 @@ def _enable_windows_high_dpi() -> None:
         return
     try:
         # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
-        ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_ssize_t(-4))
+        ctypes.windll.user32.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+        ctypes.windll.user32.SetProcessDpiAwarenessContext.restype = wintypes.BOOL
+        ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
         return
     except Exception:
         pass
@@ -55,9 +72,16 @@ def _enable_windows_high_dpi() -> None:
 def _find_free_port(preferred: int = 8000) -> int:
     if preferred > 0:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            if s.connect_ex(("127.0.0.1", preferred)) != 0:
+            if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            try:
+                s.bind(("127.0.0.1", preferred))
                 return preferred
+            except OSError:
+                pass
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
         s.bind(("127.0.0.1", 0))
         return int(s.getsockname()[1])
 
@@ -186,7 +210,9 @@ def create_windows_desktop_shortcut() -> bool:
 
 def _start_embedded_server(port: int):
     import uvicorn
+    import uvicorn.config
 
+    _ensure_stdio_streams()
     os.environ["IDM_SERVE_FRONTEND"] = "1"
     os.environ["IDM_DESKTOP_MODE"] = "1"
     default_origins = (
@@ -196,11 +222,19 @@ def _start_embedded_server(port: int):
     existing = os.environ.get("IDM_FRONTEND_ORIGINS", default_origins)
     os.environ["IDM_FRONTEND_ORIGINS"] = f"{existing},http://127.0.0.1:{port},http://localhost:{port}"
 
+    log_config = copy.deepcopy(uvicorn.config.LOGGING_CONFIG)
+    for formatter in log_config.get("formatters", {}).values():
+        if isinstance(formatter, dict) and "use_colors" in formatter:
+            formatter["use_colors"] = False
+        elif isinstance(formatter, dict) and "()" in formatter:
+            formatter["use_colors"] = False
+
     config = uvicorn.Config(
         "src.backend_api.app:app",
         host="127.0.0.1",
         port=port,
         log_level="warning",
+        log_config=log_config,
         proxy_headers=False,
         timeout_keep_alive=1,
     )
@@ -214,7 +248,7 @@ def _start_embedded_server(port: int):
         if not thread.is_alive():
             raise RuntimeError("Embedded IDM backend exited during startup (check if another instance holds the DB lock).")
         try:
-            with urllib.request.urlopen(health_url, timeout=1.0) as resp:
+            with _LOOPBACK_OPENER.open(health_url, timeout=1.0) as resp:
                 if resp.status == 200:
                     return server, thread
         except Exception:
@@ -227,8 +261,8 @@ def _run_headless_self_check(port: int) -> int:
     """Deterministic non-GUI verification of unified UI + bootstrap + PKCE pairing."""
     import json
     import secrets
-    import tempfile
 
+    _ensure_stdio_streams()
     _enable_windows_high_dpi()
     with tempfile.TemporaryDirectory(prefix="idm-desktop-check-", ignore_cleanup_errors=True) as temp_dir:
         default_dist = PROJECT_ROOT / "frontend" / "dist" / "index.html"
@@ -254,7 +288,7 @@ def _run_headless_self_check(port: int) -> int:
             from src.hyh.pairing import GLOBAL_PAIRING
 
             # 1. Verify unified root HTML includes same-origin marker
-            with urllib.request.urlopen(f"{origin}/", timeout=5.0) as res:
+            with _LOOPBACK_OPENER.open(f"{origin}/", timeout=5.0) as res:
                 html = res.read().decode("utf-8")
                 assert res.status == 200 and 'name="idm-same-origin-api"' in html
 
@@ -266,13 +300,14 @@ def _run_headless_self_check(port: int) -> int:
                 headers={"Content-Type": "application/json", "Origin": origin},
                 method="POST",
             )
-            with urllib.request.urlopen(req, timeout=5.0) as res:
+            with _LOOPBACK_OPENER.open(req, timeout=5.0) as res:
                 admin_token = json.loads(res.read().decode("utf-8"))["admin_token"]
                 assert len(admin_token) >= 43
 
             replay_blocked = False
             try:
-                urllib.request.urlopen(req, timeout=5.0)
+                with _LOOPBACK_OPENER.open(req, timeout=5.0):
+                    pass
             except urllib.error.HTTPError as err:
                 replay_blocked = err.code == 403
             assert replay_blocked, "Bootstrap ticket must be single-use"
@@ -287,7 +322,7 @@ def _run_headless_self_check(port: int) -> int:
                 headers={"Content-Type": "application/json", "Origin": ext_origin},
                 method="POST",
             )
-            with urllib.request.urlopen(pair_req, timeout=5.0) as res:
+            with _LOOPBACK_OPENER.open(pair_req, timeout=5.0) as res:
                 ticket = json.loads(res.read().decode("utf-8"))
 
             approve_req = urllib.request.Request(
@@ -300,7 +335,7 @@ def _run_headless_self_check(port: int) -> int:
                 },
                 method="POST",
             )
-            with urllib.request.urlopen(approve_req, timeout=5.0) as res:
+            with _LOOPBACK_OPENER.open(approve_req, timeout=5.0) as res:
                 assert res.status == 200
 
             claim_req = urllib.request.Request(
@@ -309,7 +344,7 @@ def _run_headless_self_check(port: int) -> int:
                 headers={"Content-Type": "application/json", "Origin": ext_origin},
                 method="POST",
             )
-            with urllib.request.urlopen(claim_req, timeout=5.0) as res:
+            with _LOOPBACK_OPENER.open(claim_req, timeout=5.0) as res:
                 claimed = json.loads(res.read().decode("utf-8"))
                 assert claimed["status"] == "approved" and len(claimed["collector_token"]) >= 43
                 assert claimed["collector_token"] != admin_token
@@ -325,7 +360,7 @@ def _run_headless_self_check(port: int) -> int:
                 },
                 method="POST",
             )
-            with urllib.request.urlopen(mode_req, timeout=5.0) as res:
+            with _LOOPBACK_OPENER.open(mode_req, timeout=5.0) as res:
                 assert json.loads(res.read().decode("utf-8"))["mode"] == "deep_work"
 
             pulse_req = urllib.request.Request(
@@ -333,7 +368,7 @@ def _run_headless_self_check(port: int) -> int:
                 headers={"Authorization": f"Bearer {claimed['collector_token']}"},
                 method="GET",
             )
-            with urllib.request.urlopen(pulse_req, timeout=5.0) as res:
+            with _LOOPBACK_OPENER.open(pulse_req, timeout=5.0) as res:
                 assert json.loads(res.read().decode("utf-8"))["mode"] == "deep_work"
 
             # 5. Verify optional AI Nutritionist sidecar defaults to disabled offline state
@@ -342,7 +377,7 @@ def _run_headless_self_check(port: int) -> int:
                 headers={"Authorization": f"Bearer {admin_token}"},
                 method="GET",
             )
-            with urllib.request.urlopen(nutri_req, timeout=5.0) as res:
+            with _LOOPBACK_OPENER.open(nutri_req, timeout=5.0) as res:
                 nutri_cfg = json.loads(res.read().decode("utf-8"))
                 assert nutri_cfg["provider"] == "disabled" and nutri_cfg["enabled"] is False
 
@@ -384,6 +419,7 @@ def _run_windows_tray_loop(port: int, server) -> None:
     IDI_INFORMATION = 32516
     MB_YESNO = 0x00000004
     MB_ICONQUESTION = 0x00000020
+    MB_DEFBUTTON2 = 0x00000100
     MB_TOPMOST = 0x00040000
     IDYES = 6
 
@@ -403,9 +439,6 @@ def _run_windows_tray_loop(port: int, server) -> None:
 
     LRESULT = ctypes.c_ssize_t
     WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
-
-    user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
-    user32.DefWindowProcW.restype = LRESULT
 
     class WNDCLASSEXW(ctypes.Structure):
         _fields_ = [
@@ -434,37 +467,120 @@ def _run_windows_tray_loop(port: int, server) -> None:
             ("szTip", wintypes.WCHAR * 128),
         ]
 
+    # Explicit 64-bit safe Win32 prototypes so handles/pointers are never truncated to 32-bit c_int.
+    kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+    kernel32.GetModuleHandleW.restype = wintypes.HMODULE
+    user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    user32.DefWindowProcW.restype = LRESULT
+    user32.RegisterClassExW.argtypes = [ctypes.POINTER(WNDCLASSEXW)]
+    user32.RegisterClassExW.restype = wintypes.ATOM
+    user32.CreateWindowExW.argtypes = [
+        wintypes.DWORD,
+        wintypes.LPCWSTR,
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        wintypes.HWND,
+        wintypes.HMENU,
+        wintypes.HINSTANCE,
+        wintypes.LPVOID,
+    ]
+    user32.CreateWindowExW.restype = wintypes.HWND
+    user32.CreatePopupMenu.argtypes = []
+    user32.CreatePopupMenu.restype = wintypes.HMENU
+    user32.AppendMenuW.argtypes = [wintypes.HMENU, wintypes.UINT, ctypes.c_size_t, wintypes.LPCWSTR]
+    user32.AppendMenuW.restype = wintypes.BOOL
+    user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+    user32.GetCursorPos.restype = wintypes.BOOL
+    user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+    user32.SetForegroundWindow.restype = wintypes.BOOL
+    user32.TrackPopupMenu.argtypes = [
+        wintypes.HMENU,
+        wintypes.UINT,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        wintypes.HWND,
+        wintypes.LPVOID,
+    ]
+    user32.TrackPopupMenu.restype = ctypes.c_int
+    user32.DestroyMenu.argtypes = [wintypes.HMENU]
+    user32.DestroyMenu.restype = wintypes.BOOL
+    user32.DestroyWindow.argtypes = [wintypes.HWND]
+    user32.DestroyWindow.restype = wintypes.BOOL
+    user32.PostQuitMessage.argtypes = [ctypes.c_int]
+    user32.PostQuitMessage.restype = None
+    user32.LoadImageW.argtypes = [
+        wintypes.HINSTANCE,
+        wintypes.LPCWSTR,
+        wintypes.UINT,
+        ctypes.c_int,
+        ctypes.c_int,
+        wintypes.UINT,
+    ]
+    user32.LoadImageW.restype = wintypes.HANDLE
+    user32.LoadIconW.argtypes = [wintypes.HINSTANCE, wintypes.LPCWSTR]
+    user32.LoadIconW.restype = wintypes.HICON
+    user32.DestroyIcon.argtypes = [wintypes.HICON]
+    user32.DestroyIcon.restype = wintypes.BOOL
+    user32.SetTimer.argtypes = [wintypes.HWND, ctypes.c_size_t, wintypes.UINT, wintypes.LPVOID]
+    user32.SetTimer.restype = ctypes.c_size_t
+    user32.KillTimer.argtypes = [wintypes.HWND, ctypes.c_size_t]
+    user32.KillTimer.restype = wintypes.BOOL
+    user32.GetMessageW.argtypes = [ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT]
+    user32.GetMessageW.restype = wintypes.BOOL
+    user32.TranslateMessage.argtypes = [ctypes.POINTER(wintypes.MSG)]
+    user32.TranslateMessage.restype = wintypes.BOOL
+    user32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
+    user32.DispatchMessageW.restype = LRESULT
+    user32.MessageBoxW.argtypes = [wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.UINT]
+    user32.MessageBoxW.restype = ctypes.c_int
+    shell32.Shell_NotifyIconW.argtypes = [wintypes.DWORD, ctypes.POINTER(NOTIFYICONDATAW)]
+    shell32.Shell_NotifyIconW.restype = wintypes.BOOL
+
     prompt_busy = False
+    prompt_lock = threading.Lock()
 
     def check_native_pairing_prompt() -> None:
         nonlocal prompt_busy
-        if prompt_busy:
-            return
-        candidate = GLOBAL_PAIRING.next_unprompted_for_native_dialog()
-        if candidate is None:
-            return
-        prompt_busy = True
+        with prompt_lock:
+            if prompt_busy:
+                return
+            candidate = GLOBAL_PAIRING.next_unprompted_for_native_dialog()
+            if candidate is None:
+                return
+            prompt_busy = True
 
         def _ask() -> None:
             nonlocal prompt_busy
             try:
                 msg = (
                     f"检测到浏览器扩展请求连接本机服务：\n\n"
-                    f"来源标识：{candidate['client_name']}\n"
+                    f"客户端名称：{candidate['client_name']}\n"
+                    f"扩展来源（请核对）：{candidate['origin']}\n"
                     f"安全校验码：{candidate['verification_code']}\n\n"
-                    f"是否允许配对？（仅授予只写页面采集 collector 权限，无法读取或删除数据）"
+                    f"是否允许配对？（默认“否”；仅授予只写页面采集 collector 权限，无法读取或删除数据）"
                 )
                 ans = user32.MessageBoxW(
                     None,
                     msg,
                     "Information Diet Manager · 扩展一键配对授权",
-                    MB_YESNO | MB_ICONQUESTION | MB_TOPMOST,
+                    MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_TOPMOST,
                 )
                 GLOBAL_PAIRING.resolve(candidate["request_id"], approve=(ans == IDYES))
             finally:
-                prompt_busy = False
+                with prompt_lock:
+                    prompt_busy = False
 
-        threading.Thread(target=_ask, daemon=True).start()
+        try:
+            threading.Thread(target=_ask, daemon=True).start()
+        except Exception:
+            with prompt_lock:
+                prompt_busy = False
+            raise
 
     def show_tray_menu(hwnd: int) -> None:
         from src.hyh import db
@@ -472,6 +588,8 @@ def _run_windows_tray_loop(port: int, server) -> None:
 
         active_mode = get_active_diet_mode(db.DB_PATH).get("mode", "balanced")
         menu = user32.CreatePopupMenu()
+        if not menu:
+            return
         user32.AppendMenuW(menu, MF_STRING, CMD_OPEN_UI, "打开信息饮食控制台")
         user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
         for cmd_id, mode_key, label in DIET_MENU_ITEMS:
@@ -509,8 +627,11 @@ def _run_windows_tray_loop(port: int, server) -> None:
         elif cmd == CMD_QUIT:
             user32.DestroyWindow(hwnd)
 
+    window_destroyed = False
+
     @WNDPROC
     def wnd_proc(hwnd, msg, wparam, lparam):
+        nonlocal window_destroyed
         if msg == WM_TRAYICON:
             if lparam == WM_LBUTTONDBLCLK:
                 open_desktop_console(port)
@@ -531,33 +652,30 @@ def _run_windows_tray_loop(port: int, server) -> None:
                 user32.DestroyWindow(hwnd)
             return 0
         elif msg == WM_DESTROY:
+            window_destroyed = True
             server.should_exit = True
             user32.PostQuitMessage(0)
             return 0
         return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
 
     hinst = kernel32.GetModuleHandleW(None)
+    if not hinst:
+        raise RuntimeError("Failed to retrieve Win32 module handle for tray host.")
     class_name = f"IDMTrayHost_{os.getpid()}"
     wc = WNDCLASSEXW()
     wc.cbSize = ctypes.sizeof(WNDCLASSEXW)
     wc.lpfnWndProc = wnd_proc
     wc.hInstance = hinst
     wc.lpszClassName = class_name
-    user32.RegisterClassExW(ctypes.byref(wc))
+    if not user32.RegisterClassExW(ctypes.byref(wc)):
+        raise RuntimeError("Failed to register Win32 window class for system tray host.")
 
     hwnd = user32.CreateWindowExW(0, class_name, "IDM Desktop Host", 0, 0, 0, 0, 0, None, None, hinst, None)
+    if not hwnd:
+        raise RuntimeError("Failed to create Win32 hidden window for system tray host.")
     IMAGE_ICON = 1
     LR_LOADFROMFILE = 0x0010
     LR_DEFAULTSIZE = 0x0040
-    user32.LoadImageW.argtypes = [
-        wintypes.HINSTANCE,
-        wintypes.LPCWSTR,
-        wintypes.UINT,
-        ctypes.c_int,
-        ctypes.c_int,
-        wintypes.UINT,
-    ]
-    user32.LoadImageW.restype = wintypes.HANDLE
     custom_ico = PROJECT_ROOT / "assets" / "idm-app.ico"
     loaded_custom_icon = None
     if custom_ico.is_file():
@@ -582,8 +700,18 @@ def _run_windows_tray_loop(port: int, server) -> None:
     nid.hIcon = hicon
     tray_tag = " · 演示沙盒" if demo_mode_enabled() else ""
     nid.szTip = f"Information Diet Manager{tray_tag} (127.0.0.1:{port})"
-    shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid))
-    user32.SetTimer(hwnd, TIMER_PAIRING, 1200, None)
+    if not shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid)):
+        if loaded_custom_icon:
+            user32.DestroyIcon(loaded_custom_icon)
+        user32.DestroyWindow(hwnd)
+        raise RuntimeError("Failed to add Information Diet Manager icon to Windows notification area.")
+    timer_id = user32.SetTimer(hwnd, TIMER_PAIRING, 1200, None)
+    if not timer_id:
+        shell32.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(nid))
+        if loaded_custom_icon:
+            user32.DestroyIcon(loaded_custom_icon)
+        user32.DestroyWindow(hwnd)
+        raise RuntimeError("Failed to start Win32 pairing prompt timer.")
 
     try:
         msg = wintypes.MSG()
@@ -593,11 +721,14 @@ def _run_windows_tray_loop(port: int, server) -> None:
     finally:
         user32.KillTimer(hwnd, TIMER_PAIRING)
         shell32.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(nid))
+        if not window_destroyed and hwnd:
+            user32.DestroyWindow(hwnd)
         if loaded_custom_icon:
             user32.DestroyIcon(loaded_custom_icon)
 
 
 def main() -> int:
+    _ensure_stdio_streams()
     parser = argparse.ArgumentParser(description="Launch Information Diet Manager Desktop App & System Tray")
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--no-open", action="store_true", help="Start tray service without opening initial window")
@@ -605,18 +736,25 @@ def main() -> int:
     parser.add_argument("--headless-check", action="store_true", help="Run automated unified desktop self-verification and exit")
     args = parser.parse_args()
 
+    if not (1 <= args.port <= 65535):
+        parser.error("--port must be between 1 and 65535.")
+
     if args.headless_check:
         return _run_headless_self_check(0 if args.port == 8000 else args.port)
 
     if args.demo:
+        demo_db = (Path(tempfile.gettempdir()) / "InformationDietManager-Demo" / "idm_demo_showcase.sqlite3").resolve()
+        os.environ["IDM_DB_PATH"] = str(demo_db)
+        os.environ["IDM_DEMO_MODE"] = "1"
         from scripts.seed_demo_showcase import default_demo_db_path, seed_isolated_demo_database
         from src.hyh import db
 
         demo_db = default_demo_db_path()
         os.environ["IDM_DB_PATH"] = str(demo_db)
-        os.environ["IDM_DEMO_MODE"] = "1"
         db.DB_PATH = demo_db
         seed_isolated_demo_database(demo_db, force_reset=True)
+    else:
+        os.environ["IDM_DEMO_MODE"] = "0"
 
     _enable_windows_high_dpi()
     _ensure_frontend_dist()

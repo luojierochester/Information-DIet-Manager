@@ -147,3 +147,17 @@ def test_url_identity_validation_remains_inside_preparation_budget(client, monke
     assert response.status_code == 503 and response.headers["retry-after"] == "5"
     assert snapshot() == before
     assert_released(client, connections)
+
+
+def test_backup_sanitizes_legacy_urls_and_delete_all_removes_diet_mode_sidecar(client):
+    from pathlib import Path
+
+    seed(client, ("https://user:pass@example.invalid/doc?auth_token=secret&keep=1#frag",), "null")
+    backup = client.get("/data/backup")
+    assert backup.status_code == 200
+    assert backup.json()["items"][0]["url"] == "https://example.invalid/doc?keep=1"
+
+    mode_file = Path(str(db.DB_PATH) + ".diet_mode.json")
+    mode_file.write_text('{"mode":"detox","updated_at":1}', encoding="utf-8")
+    assert client.delete("/data", headers={"X-IDM-Confirm": "delete-all"}).status_code == 200
+    assert not mode_file.exists()

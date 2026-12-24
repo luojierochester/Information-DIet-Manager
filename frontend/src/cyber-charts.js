@@ -31,6 +31,16 @@ export const TOPIC_COLORS = {
   other: '#64748b',
 }
 const COLORS = TOPIC_COLORS
+const LIGHT_MODE_INK = {
+  '#10b981': '#047857',
+  '#38bdf8': '#0369a1',
+  '#60a5fa': '#1d4ed8',
+  '#818cf8': '#4338ca',
+  '#a78bfa': '#6d28d9',
+  '#f59e0b': '#b45309',
+  '#64748b': '#475569',
+}
+const lightInk = hex => LIGHT_MODE_INK[String(hex || '').toLowerCase()] || hex
 
 const CHANNEL_TO_CATEGORY = {
   edu: 'learning',
@@ -49,7 +59,7 @@ export function resolveStarCategory(star) {
   const rawCat = typeof star?.category === 'string' ? star.category.trim().toLowerCase() : ''
   if (rawCat && Object.hasOwn(COLORS, rawCat)) return rawCat
   const rawCh = typeof star?.channel === 'string' ? star.channel.trim().toLowerCase() : ''
-  return CHANNEL_TO_CATEGORY[rawCh] || 'other'
+  return rawCh && Object.hasOwn(CHANNEL_TO_CATEGORY, rawCh) ? CHANNEL_TO_CATEGORY[rawCh] : 'other'
 }
 
 const percentage = value => typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 100 ? value : null
@@ -217,7 +227,7 @@ function buildConstellationSeries(constellation, category, settings, ui, labels,
 
     let symbolSize = baseSize
     let opacity = 1
-    let shadowBlur = settings.isLightMode ? 6 : 13
+    let shadowBlur = settings.isLightMode ? 0 : 13
     let borderWidth = settings.isLightMode ? 1.5 : 1.2
     let z = 2
     let showLabel = false
@@ -226,7 +236,7 @@ function buildConstellationSeries(constellation, category, settings, ui, labels,
       if (inBridgeSpotlight) {
         symbolSize = baseSize + 2
         opacity = 1
-        shadowBlur = settings.isLightMode ? 10 : 16
+        shadowBlur = settings.isLightMode ? 0 : 16
         borderWidth = 1.8
         z = 4
         showLabel = activeBridgeEndpointIds.size <= 20 || isLandmark
@@ -242,14 +252,14 @@ function buildConstellationSeries(constellation, category, settings, ui, labels,
       if (isMatch) {
         symbolSize = baseSize + 3
         opacity = 1
-        shadowBlur = settings.isLightMode ? 10 : 18
+        shadowBlur = settings.isLightMode ? 0 : 18
         borderWidth = 1.7
         z = 4
         showLabel = showFocusedLabels || isLandmark
       } else if (isNeighbor) {
         symbolSize = Math.max(9, baseSize - 1)
         opacity = 0.62
-        shadowBlur = settings.isLightMode ? 4 : 6
+        shadowBlur = settings.isLightMode ? 0 : 6
         borderWidth = 1.1
         z = 3
         showLabel = false
@@ -264,7 +274,7 @@ function buildConstellationSeries(constellation, category, settings, ui, labels,
     } else {
       if (isLandmark) {
         symbolSize = baseSize + 2
-        shadowBlur = settings.isLightMode ? 9 : 16
+        shadowBlur = settings.isLightMode ? 0 : 16
         borderWidth = 2.0
         z = 3
       }
@@ -288,7 +298,7 @@ function buildConstellationSeries(constellation, category, settings, ui, labels,
         color,
         opacity,
         shadowBlur,
-        shadowColor: settings.isLightMode ? `${color}48` : `${color}99`,
+        shadowColor: settings.isLightMode ? 'transparent' : `${color}99`,
         borderColor: settings.isLightMode ? 'rgba(255,255,255,0.94)' : 'rgba(255,255,255,0.68)',
         borderWidth,
       },
@@ -419,8 +429,10 @@ function buildConstellationSeries(constellation, category, settings, ui, labels,
     tooltip: {
       formatter: params => {
         if (params.dataType === 'edge') {
-          const pct = Math.round(Number(params.data?.value || 0) * 100)
-          return `256D Cos ${pct}%`
+          const dimLabel = Number.isSafeInteger(constellation.dim) && constellation.dim > 0 ? `${constellation.dim}D Cos` : 'Cos'
+          const rawSim = params.data?.value
+          const pct = typeof rawSim === 'number' && Number.isFinite(rawSim) ? `${Math.round(rawSim * 100)}%` : '—'
+          return `${dimLabel} ${pct}`
         }
         const d = params.data || {}
         const catLabel = typeof labels?.categoryName === 'function' ? labels.categoryName(d.starCategory || 'other') : (d.starCategory || '')
@@ -581,7 +593,7 @@ export function buildCyberChartOptions(
       pieGraphics.push({
         type: 'group',
         left: 'center',
-        top: '36%',
+        top: '38%',
         silent: true,
         children: [
           {
@@ -613,11 +625,11 @@ export function buildCyberChartOptions(
     } else {
       const catCount = Number(analysis?.counts?.[category] || 0)
       const pctText = totalPie > 0 ? `${Number(((catCount / totalPie) * 100).toFixed(1))}%` : '0%'
-      const activeHue = colorFor(category, settings)
+      const activeHue = settings.isLightMode ? lightInk(colorFor(category, settings)) : colorFor(category, settings)
       pieGraphics.push({
         type: 'group',
         left: 'center',
-        top: '35.5%',
+        top: '37.5%',
         cursor: 'pointer',
         onclick: () => onSelect('global'),
         children: [
@@ -781,9 +793,9 @@ export function buildCyberChartOptions(
       showSymbol: true,
       showAllSymbol: true,
       symbolSize: 6.5,
-      lineStyle: { color: settings.themeColor, width: 3.2, shadowColor: settings.themeColor, shadowBlur: 15 },
+      lineStyle: { color: settings.themeColor, width: 3.2, shadowColor: settings.themeColor, shadowBlur: settings.isLightMode ? 0 : 15 },
       itemStyle: { color: settings.themeColor, borderWidth: 2, borderColor: settings.isLightMode ? '#ffffff' : '#0b101d' },
-      areaStyle: { color: new graphic.LinearGradient(0, 0, 0, 1, [{ offset: 0, color: `${settings.themeColor}90` }, { offset: 1, color: 'transparent' }]) },
+      areaStyle: { color: new graphic.LinearGradient(0, 0, 0, 1, [{ offset: 0, color: `${settings.themeColor}${settings.isLightMode ? '24' : '90'}` }, { offset: 1, color: 'transparent' }]) },
       markArea: {
         silent: true,
         data: [
@@ -813,7 +825,7 @@ export function buildCyberChartOptions(
             label: {
               show: true,
               position: 'insideEndTop',
-              formatter: labels.echoAlertLine || '35% 连刷警戒',
+              formatter: labels.echoAlertLine || '35% 连刷警戒（实验）',
               color: settings.isLightMode ? '#b45309' : '#fbbf24',
               backgroundColor: settings.isLightMode ? 'rgba(255,251,235,0.92)' : 'rgba(11,16,29,0.86)',
               borderColor: settings.isLightMode ? 'rgba(245,158,11,0.28)' : 'rgba(245,158,11,0.32)',

@@ -14,9 +14,9 @@ const reasons = {
 const MODE_HINTS = {
   sync: '跟随本地工作台联动',
   balanced: '均衡膳食 · 仅在连续短促快刷时轻提醒',
-  deep_work: '原切深读 · 对娱乐与社交短促零食轻提醒',
+  deep_work: '原切深读 · 细嚼慢咽长篇好内容，少吃短促碎片零食',
   exploration: '风味漫游 · 卸下主题设限，自由探索跨界内容',
-  detox: '低钠清淡 · 收敛娱乐、社交与高频资讯过载',
+  detox: '低钠清淡 · 收敛高频秒关连刷与强争议情绪过载',
 };
 const SERVER_MODE_LABELS = {
   balanced: '均衡膳食',
@@ -38,14 +38,21 @@ function request(type, payload) {
 }
 
 let enabled = false;
+let settingsLoaded = false;
+let pairingPollBusy = false;
+let pairingEpoch = 0;
 let currentSettings = structuredClone(IDMCollector.DEFAULT_SETTINGS);
 let activeTabInfo = { url: '', host: '', isHttp: false, isLoopback: false };
 const operations = new Set();
 
 function updateButtons() {
   const busySettings = operations.has('settings');
-  for (const id of ['toggleBtn', 'saveBtn', 'pairBtn']) {
+  for (const id of ['toggleBtn', 'pairBtn', 'smartFilter', 'ambientNudge', 'toggleSiteBlockBtn']) {
     if ($(id)) $(id).disabled = busySettings;
+  }
+  if ($('saveBtn')) $('saveBtn').disabled = !settingsLoaded || busySettings;
+  for (const btn of document.querySelectorAll('#dietModeBar .mode-pill')) {
+    btn.disabled = busySettings;
   }
   for (const id of ['flushBtn', 'retryBtn']) $(id).disabled = operations.has('sync');
   $('clearBtn').disabled = operations.has('clear');
@@ -70,11 +77,16 @@ function findMatchingBlockedRule(host, blockedDomains) {
 async function detectActiveTab() {
   if (!chrome.tabs?.query) return;
   try {
-    const activeTabs = await chrome.tabs.query({ active: true, currentWindow: true });
+    const [activeTabs, selfTab] = await Promise.all([
+      chrome.tabs.query({ active: true, currentWindow: true }),
+      typeof chrome.tabs.getCurrent === 'function' ? chrome.tabs.getCurrent().catch(() => null) : null,
+    ]);
     let candidate = activeTabs?.[0] || null;
-    if (!candidate?.url || candidate.url.startsWith('chrome-extension://')) {
+    // In a real toolbar popup getCurrent() is undefined, so restricted active tabs never fall back.
+    // Only when popup.html is opened directly as a browser tab (e.g. automated checks) do we inspect the latest HTTP(S) tab.
+    if (selfTab && candidate?.id === selfTab.id) {
       const allWindowTabs = await chrome.tabs.query({ currentWindow: true });
-      const httpTab = [...(allWindowTabs || [])].reverse().find(t => /^https?:\/\//i.test(t.url || ''));
+      const httpTab = [...(allWindowTabs || [])].reverse().find(t => t.id !== selfTab.id && /^https?:\/\//i.test(t.url || ''));
       if (httpTab) candidate = httpTab;
     }
     if (!candidate?.url) {
@@ -289,6 +301,7 @@ $('ambientNudge').addEventListener('change', () => action(async () => {
 }));
 
 $('saveBtn').addEventListener('click', () => action(async () => {
+  pairingEpoch++;
   await update({
     endpoint: $('endpoint').value.trim(),
     apiToken: $('apiToken').value.trim(),
@@ -302,6 +315,7 @@ $('saveBtn').addEventListener('click', () => action(async () => {
 }));
 
 $('pairBtn').addEventListener('click', () => action(async () => {
+  pairingEpoch++;
   const res = await request('REQUEST_PAIRING', { endpoint: $('endpoint').value.trim() });
   if (!res.ok) throw new Error(explain(res.reason));
   $('pairHint').textContent = '请在网页工作台点击允许配对 · 校验码：' + res.verificationCode;
@@ -309,19 +323,28 @@ $('pairBtn').addEventListener('click', () => action(async () => {
 }));
 
 async function checkPendingPairing() {
-  const st = await request('PAIRING_STATUS').catch(() => null);
-  if (!st?.ok || !st.pending) return;
-  $('pairHint').textContent = '等待本机确认配对 · 校验码：' + st.verificationCode;
-  const claim = await request('POLL_PAIRING').catch(() => null);
-  if (!claim) return;
-  if (claim.ok && claim.status === 'approved') {
-    populate(claim.settings);
-    $('pairHint').textContent = '已完成本机一键握手配对！';
-    $('result').textContent = '配对成功，采集密钥已自动写入受限存储。';
-    await refresh();
-  } else if (!claim.ok && claim.reason !== 'network_error') {
-    $('pairHint').textContent = '';
-    $('result').textContent = explain(claim.reason);
+  if (pairingPollBusy) return;
+  pairingPollBusy = true;
+  const epoch = pairingEpoch;
+  try {
+    const st = await request('PAIRING_STATUS').catch(() => null);
+    if (epoch !== pairingEpoch || !st?.ok || !st.pending) return;
+    $('pairHint').textContent = '等待本机确认配对 · 校验码：' + st.verificationCode;
+    const claim = await request('POLL_PAIRING').catch(() => null);
+    if (epoch !== pairingEpoch || !claim) return;
+    if (claim.ok && claim.status === 'approved') {
+      settingsLoaded = true;
+      populate(claim.settings);
+      updateButtons();
+      $('pairHint').textContent = '已完成本机一键握手配对！';
+      $('result').textContent = '配对成功，采集密钥已自动写入受限存储。';
+      await refresh();
+    } else if (!claim.ok && !['network_error', 'http_408', 'http_429'].includes(claim.reason) && !/^http_5\d\d$/.test(claim.reason || '')) {
+      $('pairHint').textContent = '';
+      $('result').textContent = explain(claim.reason);
+    }
+  } finally {
+    pairingPollBusy = false;
   }
 }
 
@@ -348,6 +371,7 @@ $('clearBtn').addEventListener('click', () => action(async () => {
   try {
     const response = await request('GET_SETTINGS');
     if (!response.ok) throw new Error(explain(response.reason));
+    settingsLoaded = true;
     populate(response.settings);
     await refresh();
   } catch (error) {

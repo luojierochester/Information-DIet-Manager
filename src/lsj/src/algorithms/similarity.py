@@ -269,11 +269,14 @@ class SimilarityAnalyzer:
             logger.error("没有有效的文本")
             raise ValueError("No valid texts found")
 
-        self._doc_indices = [idx for idx, _ in valid_pairs]
-        self.documents = [txt for _, txt in valid_pairs]
+        doc_indices = [idx for idx, _ in valid_pairs]
+        documents = [txt for _, txt in valid_pairs]
 
-        # 稀疏 TF-IDF 矩阵，仅对有效文本建模。
-        self.tfidf_matrix = self.vectorizer.fit_transform(self.documents)
+        # 稀疏 TF-IDF 矩阵，仅对有效文本建模；成功后原子提交全部状态。
+        tfidf_matrix = self.vectorizer.fit_transform(documents)
+        self._doc_indices = doc_indices
+        self.documents = documents
+        self.tfidf_matrix = tfidf_matrix
 
         logger.info(f"TF-IDF 矩阵形状: {self.tfidf_matrix.shape}")
         return self
@@ -330,7 +333,7 @@ class SimilarityAnalyzer:
         """
         计算编辑距离相似度
         """
-        if text1 is None or text2 is None:
+        if text1 is None or text2 is None or pd.isna(text1) or pd.isna(text2):
             return 0.0
 
         text1 = str(text1)
@@ -644,7 +647,18 @@ class SimilarityAnalyzer:
         返回:
             Dict[str, Any]
         """
-        similarity_cols = [col for col in df.columns if "similarity" in col.lower()]
+        allowed_score_cols = {
+            "similarity",
+            "similarity_to_previous",
+            "cosine_similarity",
+            "semantic_similarity",
+            "edit_similarity",
+        }
+        similarity_cols = [
+            col for col in df.columns
+            if col.lower() in allowed_score_cols
+            and not pd.api.types.is_bool_dtype(df[col])
+        ]
 
         if not similarity_cols:
             logger.error("DataFrame 中没有相似度列")

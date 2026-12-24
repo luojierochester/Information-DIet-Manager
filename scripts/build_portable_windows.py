@@ -19,6 +19,7 @@ from pathlib import Path
 import re
 import shutil
 import ssl
+import stat
 import subprocess
 import sys
 from typing import Iterable, List, Optional
@@ -69,7 +70,7 @@ FORBIDDEN_DIR_NAMES = {
 FORBIDDEN_FILE_PATTERNS = (
     re.compile(r"\.(?:db|sqlite|sqlite3|fts5)(?:-(?:wal|shm|journal)|\.lock)?$", re.IGNORECASE),
     re.compile(r"credentials\.json(?:\.new)?$", re.IGNORECASE),
-    re.compile(r"llm_config\.json(?:\.tmp)?$", re.IGNORECASE),
+    re.compile(r"(?:^|\.)llm_config\.json(?:\.(?:[0-9a-f]+\.)?tmp)?$", re.IGNORECASE),
     re.compile(r"(?:^|\.)env(?:\..+)?$", re.IGNORECASE),
     re.compile(r"\.(?:pyc|pyo|safetensors|onnx|pt|pth|bin)$", re.IGNORECASE),
 )
@@ -120,6 +121,8 @@ def _copy_filtered_tree(src: Path, dst: Path) -> None:
     for entry in sorted(src.iterdir(), key=lambda p: p.name):
         if entry.name in FORBIDDEN_DIR_NAMES or entry.name.startswith("."):
             continue
+        if entry.is_symlink() or (hasattr(entry, "is_junction") and entry.is_junction()):
+            raise RuntimeError(f"Refusing symlink or junction in portable bundle source: {entry}")
         target = dst / entry.name
         if entry.is_dir():
             _copy_filtered_tree(entry, target)
@@ -280,10 +283,13 @@ def provision_embedded_python(
         if actual.lower() != expected_sha256.strip().lower():
             raise RuntimeError(f"Embedded Python SHA-256 mismatch: expected {expected_sha256}, got {actual}")
 
+    embed_root = embed_dir.resolve()
     with zipfile.ZipFile(cache_zip, "r") as zf:
         for member in zf.infolist():
+            if stat.S_ISLNK(member.external_attr >> 16):
+                raise RuntimeError(f"Refusing symlink zip member in embed archive: {member.filename}")
             member_path = (embed_dir / member.filename).resolve()
-            if not str(member_path).startswith(str(embed_dir.resolve())):
+            if not member_path.is_relative_to(embed_root):
                 raise RuntimeError(f"Unsafe zip member path in embed archive: {member.filename}")
         zf.extractall(embed_dir)
 
@@ -311,16 +317,20 @@ def provision_embedded_python(
             str(lock_file),
         ]
     )
-    # Strip __pycache__ from installed site-packages for deterministic clean archive
-    for pycache in list(site_packages.rglob("__pycache__")):
-        shutil.rmtree(pycache, ignore_errors=True)
 
     embedded_py = embed_dir / "python.exe"
     if embedded_py.is_file() and os.name == "nt":
+        clean_env = {k: v for k, v in os.environ.items() if not k.upper().startswith("IDM_")}
         subprocess.check_call(
-            [str(embedded_py), str(staging_dir / "scripts" / "run_desktop.py"), "--headless-check"],
+            [str(embedded_py), "-B", "-I", str(staging_dir / "scripts" / "run_desktop.py"), "--headless-check"],
             cwd=str(staging_dir),
+            env=clean_env,
         )
+    # Strip __pycache__ and bytecode files across staging_dir after the check for a clean deterministic archive.
+    for pycache in list(staging_dir.rglob("__pycache__")):
+        shutil.rmtree(pycache, ignore_errors=True)
+    for bytecode in list(staging_dir.rglob("*.pyc")) + list(staging_dir.rglob("*.pyo")):
+        bytecode.unlink(missing_ok=True)
     return embedded_py
 
 

@@ -17,8 +17,8 @@
         :aria-label="t.spotlightTitle"
         tabindex="-1"
         @keydown.esc.stop.prevent="$emit('close')"
-        @keydown.down.prevent="moveSelection(1)"
-        @keydown.up.prevent="moveSelection(-1)"
+        @keydown.down="onArrowKey($event, 1)"
+        @keydown.up="onArrowKey($event, -1)"
         data-testid="spotlight-modal"
       >
         <!-- Whisper-Clean Dismiss Row (Chanel restraint: zero redundant header text) -->
@@ -67,7 +67,7 @@
               :placeholder="t.searchPlaceholder"
               maxlength="200"
               :disabled="!connected || maintenance"
-              @keydown.enter.prevent="onEnterKey"
+              @keydown.enter="onEnterKey"
               data-testid="records-query"
             />
 
@@ -162,6 +162,7 @@
 
           <!-- Layer 3: Pure Archive Search Results, Recent Saved Pages & Semantic Discovery -->
           <div class="curtain-columns-area">
+            <p v-if="searchError" class="curtain-error-note" role="alert" data-testid="spotlight-search-error">{{ searchError }}</p>
             <p v-if="!connected" class="curtain-quiet-status">{{ t.spotlightDisconnectedNote }}</p>
             <p v-else-if="!items.length && !rankedData" class="curtain-quiet-status">{{ t.spotlightEmptyArchiveNote }}</p>
 
@@ -188,8 +189,8 @@
                   >
                     <span class="arrow-glyph" aria-hidden="true">→</span>
                     <span class="arrow-row-title">{{ hit.title || t.untitled }}</span>
-                    <span class="arrow-row-meta">
-                      {{ hostnameOf(hit.url) }} · {{ hit.search_meta?.score?.toFixed?.(3) ?? rankedData.mode }}
+                    <span class="arrow-row-meta" :title="matchScoreTitle(hit)">
+                      {{ [hostnameOf(hit.url), matchCueLabel(hit, idx)].filter(Boolean).join(' · ') }}
                     </span>
                   </a>
                   <div
@@ -200,7 +201,7 @@
                   >
                     <span class="arrow-glyph" aria-hidden="true">→</span>
                     <span class="arrow-row-title">{{ hit.title || t.untitled }}</span>
-                    <span class="arrow-row-meta">{{ hit.search_meta?.score?.toFixed?.(3) ?? rankedData.mode }}</span>
+                    <span class="arrow-row-meta" :title="matchScoreTitle(hit)">{{ matchCueLabel(hit, idx) }}</span>
                   </div>
                 </li>
               </ul>
@@ -329,6 +330,7 @@ const props = defineProps({
   hasActiveFilters: { type: Boolean, default: false },
   filterDraft: { type: Object, required: true },
   rankedData: { type: Object, default: null },
+  searchError: { type: String, default: '' },
   similarData: { type: Object, default: null },
   items: { type: Array, default: () => [] },
   selectedRecordId: { type: String, default: '' },
@@ -357,6 +359,14 @@ const navigableItems = computed(() => {
   return []
 })
 
+function onArrowKey(event, delta) {
+  if (event.isComposing || event.keyCode === 229) return
+  const tag = event.target?.tagName
+  if (tag === 'SELECT' || tag === 'TEXTAREA') return
+  event.preventDefault()
+  moveSelection(delta)
+}
+
 function moveSelection(delta) {
   const list = navigableItems.value
   if (!list.length) return
@@ -372,7 +382,9 @@ function moveSelection(delta) {
   }
 }
 
-function onEnterKey() {
+function onEnterKey(event) {
+  if (event?.isComposing || event?.keyCode === 229) return
+  event?.preventDefault?.()
   const list = navigableItems.value
   if (activeRowIndex.value >= 0 && list[activeRowIndex.value]) {
     const target = list[activeRowIndex.value]
@@ -398,6 +410,27 @@ const sourceOptions = computed(() => [
   { val: 'plugin', label: props.t.plugin },
   { val: 'import', label: props.t.imported },
 ])
+
+const isZh = computed(() => /[\u4e00-\u9fff]/.test(props.t?.searchResultsTitle || props.t?.spotlightTitle || ''))
+
+function matchCueLabel(hit, idx) {
+  const mode = hit?.search_meta?.match_type || props.rankedData?.mode
+  const modeLabel = (mode && props.t?.searchModes?.[mode]) || mode || ''
+  if (idx === 0 && typeof hit?.search_meta?.score === 'number' && Number.isFinite(hit.search_meta.score)) {
+    return isZh.value ? '最佳匹配' : 'Top match'
+  }
+  return modeLabel
+}
+
+function matchScoreTitle(hit) {
+  const score = hit?.search_meta?.score
+  if (typeof score !== 'number' || !Number.isFinite(score)) return undefined
+  const isRrf = (hit?.search_meta?.match_type || props.rankedData?.mode) === 'hybrid'
+  if (isZh.value) {
+    return `${isRrf ? '原始 RRF 排序分' : '原始匹配分'}：${score.toFixed(3)}`
+  }
+  return `${isRrf ? 'Raw RRF score' : 'Raw match score'}: ${score.toFixed(3)}`
+}
 
 const safeUrl = url => safeHttpUrl(url)
 function hostnameOf(value) {
@@ -439,10 +472,11 @@ watch(
 
 /* Full-Bleed Edge-to-Edge Top Curtain (100vw, pure opaque surface prevents any ghost bleed) */
 .apple-search-curtain {
+  color-scheme: dark;
   --curtain-bg: #0c0f18;
   --curtain-ink: #f5f5f7;
   --curtain-secondary: #94a3b8;
-  --curtain-muted: #64748b;
+  --curtain-muted: #8b9ab0;
   --curtain-hover-bg: rgba(255, 255, 255, 0.055);
   --curtain-hairline: rgba(255, 255, 255, 0.08);
   --curtain-shadow: 0 28px 60px -16px rgba(0, 0, 0, 0.65);
@@ -453,19 +487,39 @@ watch(
   overscroll-behavior: contain;
   scrollbar-gutter: stable;
   scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--curtain-muted) 45%, transparent) transparent;
   background: var(--curtain-bg);
   border-bottom: 1px solid var(--curtain-hairline);
   box-shadow: var(--curtain-shadow);
   color: var(--curtain-ink);
   outline: none;
 }
+.apple-search-curtain::-webkit-scrollbar {
+  width: 8px;
+}
+.apple-search-curtain::-webkit-scrollbar-track {
+  background: transparent;
+  margin: 6px 0;
+}
+.apple-search-curtain::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--curtain-muted) 42%, transparent);
+  border-radius: 999px;
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+.apple-search-curtain::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in srgb, var(--primary-color) 65%, var(--curtain-secondary));
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
 
 /* Light Mode: Exact Apple.com Pure Porcelain Curtain (#fbfbfd) */
 .apple-search-curtain.is-light {
+  color-scheme: light;
   --curtain-bg: #fbfbfd;
   --curtain-ink: #1d1d1f;
   --curtain-secondary: #6e6e73;
-  --curtain-muted: #86868b;
+  --curtain-muted: #66666b;
   --curtain-hover-bg: rgba(0, 0, 0, 0.04);
   --curtain-hairline: rgba(0, 0, 0, 0.065);
   --curtain-shadow: 0 24px 48px -18px rgba(15, 23, 42, 0.09);
@@ -715,6 +769,16 @@ watch(
   font-size: 0.82rem;
   color: var(--curtain-muted);
   line-height: 1.5;
+}
+.curtain-error-note {
+  margin: 0;
+  font-size: 0.82rem;
+  color: #f43f5e;
+  line-height: 1.5;
+}
+.apple-search-curtain.is-light .curtain-error-note,
+.light-mode .curtain-error-note {
+  color: #be123c;
 }
 
 .curtain-dual-columns {

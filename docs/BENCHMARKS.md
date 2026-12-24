@@ -1,8 +1,13 @@
 # Information Diet Manager — Retrieval, Classification & 10k-Scale Benchmarks
 
-> All metrics in this document are deterministic, reproducible locally without network access or personal browsing data, and verified in CI via [`scripts/tests/test_benchmarks.py`](../scripts/tests/test_benchmarks.py).
+> **EXPERIMENTAL / SYNTHETIC REGRESSION FIXTURE ONLY**
 >
-> Reproduce full 10,000-item / 40,000-visit report:
+> These figures are produced from an internal **synthetic 48-document fixture**, **not** an independent human-annotated real-world evaluation set. Do not treat them as production accuracy guarantees:
+> - **Lexicon / rule circularity**: the 64-concept bilingual projection (`hybrid-concept-v2`) and rule-based classifier were designed alongside the same domain vocabulary as the synthetic fixture, so recall/F1 scores primarily check deterministic regression stability rather than out-of-distribution generalization.
+> - **Known `MRR@10` trade-off**: `hybrid` RRF currently scores **`0.8646`** vs `semantic` **`0.9583`** (**`-0.0937` drop**) because partial lexical collisions can still outrank semantic hits inside the top-10.
+> - **CI scope vs. table below**: [`scripts/tests/test_benchmarks.py`](../scripts/tests/test_benchmarks.py) runs **`scale_items=240, query_iterations=12`** with floor/monotonicity assertions — it does **not** verify the exact `10,000`-item / `50`-iteration latency figures reported in Section 3.
+>
+> Reproduce full 10,000-item / 40,000-visit report locally (no network or personal browsing data):
 > ```powershell
 > .\.venv\Scripts\python.exe scripts/run_benchmarks.py --scale 10000 --iterations 50
 > ```
@@ -21,8 +26,8 @@ Evaluated over a balanced 48-document bilingual (`ZH` / `EN`) corpus spanning al
 | **`hybrid`** (Calibrated RRF: `FTS5 BM25` + `256-D Vector`) | **`1.0000`** | **`1.0000`** | **`0.8646`** | **`1.0000`** | **`1.0000`** |
 
 ### Architectural Takeaways
-- **Why `hybrid-concept-v2` (256-D) solves cold-start cross-lingual recall**: Pure lexical FTS5 (`8.33%`) and character n-gram hashing (`8.33%`) fail when a user searches in Chinese (`"电影长镜头蒙太奇与配乐声学设计"` or `"大模型量化与端侧低延迟推理"`) for an English essay (`"Auteur Cinematography..."` or `"INT8 Quantization..."`), or vice versa. Projecting 64 curated bilingual (`ZH ↔ EN`) concept dimensions (`dims 0..63`, scaled `0.60`) orthogonally alongside 192 sublinear-TF word/CJK-bigram projections (`dims 64..255`, scaled `0.80`) delivers out-of-the-box cross-lingual recall with zero model download.
-- **Calibrated RRF Fusion (`src/hyh/search_engine.py`)**: Standard unweighted RRF gives equal rank-1 credit to weak single-token `OR` lexical matches and strong semantic matches. Attenuating partial `OR`-only FTS hits (`0.65x`) relative to exact `AND` lexical matches (`1.08x`) and high-confidence semantic matches (`1.05x`) prevents incidental stopword/bigram overlap from displacing cross-lingual hits.
+- **How `hybrid-concept-v2` (256-D) addresses cold-start cross-lingual recall (experimental)**: Pure lexical FTS5 (`8.33%`) and character n-gram hashing (`8.33%`) fail when a user searches in Chinese (`"电影长镜头蒙太奇与配乐声学设计"` or `"大模型量化与端侧低延迟推理"`) for an English essay (`"Auteur Cinematography..."` or `"INT8 Quantization..."`), or vice versa. Projecting 64 curated bilingual (`ZH ↔ EN`) concept dimensions (`dims 0..63`, scaled `0.60`) orthogonally alongside 192 sublinear-TF word/CJK-bigram projections (`dims 64..255`, scaled `0.80`) improves cross-lingual recall on the synthetic fixture above with zero model download.
+- **Calibrated RRF Fusion (`src/hyh/search_engine.py`)**: Standard unweighted RRF gives equal rank-1 credit to weak single-token `OR` lexical matches and strong semantic matches. Attenuating partial `OR`-only FTS hits (`0.65x`) relative to exact `AND` lexical matches (`1.08x`) and high-confidence semantic matches (`1.05x`) helps reduce incidental stopword/bigram overlap displacing cross-lingual hits (with the `-0.0937` `MRR@10` trade-off vs pure `semantic` noted above).
 
 ---
 

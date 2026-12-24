@@ -14,7 +14,7 @@ from scripts.export_onnx_models import (
     write_synthetic_onnx_classifier_bundle,
     write_synthetic_onnx_embedder_bundle,
 )
-from src.hyh import app as api, db, local_inference, search_engine
+from src.hyh import app as api, db, local_analysis_pipeline, local_inference, search_engine
 from src.hyh.ingestion_parsers import EMBEDDING_DIM, EMBEDDING_MODEL, _hashed_chargram_embedding, _vector_to_blob
 
 ADMIN_TOKEN = "a" * 43
@@ -219,8 +219,8 @@ def test_onnx_tokenizer_and_onnx_embedder_classifier_integration(tmp_path, monke
     write_synthetic_onnx_embedder_bundle(emb_dir, dim=64, quantized_name=True)
     write_synthetic_onnx_classifier_bundle(
         cls_dir,
-        id2label={0: "News", 1: "Entertainment", 2: "Learning", 3: "Social", 4: "Shopping", 5: "Tools", 6: "Other"},
-        positive_tokens_by_class={2: ["rust", "onnx", "算", "法"], 1: ["游", "戏"]},
+        id2label=local_analysis_pipeline.DEFAULT_CLASSIFIER_ID2LABEL,
+        positive_tokens_by_class={1: ["rust", "onnx", "算", "法"], 0: ["游", "戏"]},
     )
     write_synthetic_onnx_classifier_bundle(
         sent_dir,
@@ -318,3 +318,141 @@ def test_onnx_tokenizer_and_onnx_embedder_classifier_integration(tmp_path, monke
     assert report["engine"]["classifier"] == "onnxruntime"
     assert report["engine"]["sentiment"] == "onnxruntime"
     assert report["engine"]["embedding"] == "onnx:bge-micro-zh-int8:64"
+
+
+def test_default_labels_url_rule_hardening_honest_empty_similarity_and_warning_logs(
+    tmp_path, monkeypatch, caplog
+):
+    # 1. Canonical alphabetical label map shared by both pipeline entry points
+    assert local_analysis_pipeline.DEFAULT_CLASSIFIER_ID2LABEL == {
+        0: "Entertainment",
+        1: "Learning",
+        2: "News",
+        3: "Other",
+        4: "Shopping",
+        5: "Social",
+        6: "Tools",
+    }
+
+    # 2. Non-host schemes, path segment boundaries, and longest-domain/path-first precedence
+    assert local_analysis_pipeline._parse_url_host_path("mailto:user@github.com") == ("", "")
+    assert local_analysis_pipeline._parse_url_host_path("javascript:location='github.com'") == ("", "")
+    assert local_analysis_pipeline._classify_by_rules("mailto:user@github.com", "", "") is None
+    assert local_analysis_pipeline._classify_by_rules("https://google.com/search2", "", "") is None
+    assert local_analysis_pipeline._classify_by_rules("https://google.com/search", "", "") == "Tools"
+    assert local_analysis_pipeline._classify_by_rules("https://google.com/search/images", "", "") == "Tools"
+    # mail.qq.com (Tools, len 11) must beat qq.com (Social, len 6) even though Social appears earlier
+    assert local_analysis_pipeline._classify_by_rules("https://mail.qq.com/cgi-bin/frame", "", "") == "Tools"
+    domain_rules, _text_rules = local_analysis_pipeline._load_compiled_default_rules()
+    lengths = [len(d_host) + len(d_path) for _cat, d_host, d_path, _pat in domain_rules]
+    assert lengths == sorted(lengths, reverse=True)
+
+    # 3. Default-path ONNX load/inference failures log warnings; explicit model failure propagates
+    db_file = tmp_path / "warn-test.sqlite3"
+    default_cls_dir = tmp_path / "models" / "classifier"
+    default_cls_dir.mkdir(parents=True)
+    (default_cls_dir / "model.onnx").write_bytes(b"not-a-real-onnx")
+    monkeypatch.delenv("IDM_CLASSIFIER_MODEL_PATH", raising=False)
+
+    def _boom_load(*_args, **_kwargs):
+        raise ValueError("corrupt onnx")
+
+    monkeypatch.setattr(local_analysis_pipeline, "OnnxSequenceClassifier", _boom_load)
+    with caplog.at_level("WARNING", logger=local_analysis_pipeline.__name__):
+        loaded = local_analysis_pipeline._load_optional_onnx_classifier(
+            "IDM_CLASSIFIER_MODEL_PATH",
+            "classifier",
+            local_analysis_pipeline.DEFAULT_CLASSIFIER_ID2LABEL,
+            db_file,
+        )
+    assert loaded is None
+    assert any("Default classifier ONNX model failed to load" in rec.message for rec in caplog.records)
+
+    class _ExplodingClassifier:
+        def __init__(self, *_args, **_kwargs):
+            pass
+
+        def predict_batch(self, _texts):
+            raise RuntimeError("inference boom")
+
+    monkeypatch.setattr(local_analysis_pipeline, "OnnxSequenceClassifier", _ExplodingClassifier)
+    unmatched_rows = [
+        {"id": 1, "ts": BASE_TS, "title": "custom note", "text": "", "url": "https://unmatched.invalid/a", "channel": "web"}
+    ]
+    caplog.clear()
+    with caplog.at_level("WARNING", logger=local_analysis_pipeline.__name__):
+        fallback_cats = local_analysis_pipeline.classify_items_categories(unmatched_rows, db_path=db_file)
+    assert fallback_cats == ["other"]
+    assert any("Default classifier ONNX inference failed" in rec.message for rec in caplog.records)
+
+    explicit_dir = tmp_path / "explicit_cls"
+    explicit_dir.mkdir()
+    (explicit_dir / "model.onnx").write_bytes(b"synthetic")
+    monkeypatch.setenv("IDM_CLASSIFIER_MODEL_PATH", str(explicit_dir))
+    with pytest.raises(RuntimeError, match="inference boom"):
+        local_analysis_pipeline.classify_items_categories(unmatched_rows, db_path=db_file)
+    monkeypatch.delenv("IDM_CLASSIFIER_MODEL_PATH", raising=False)
+
+    # 4. Empty similarity set yields None for similarity-derived metrics and renormalizes overall_score
+    evaluator = local_analysis_pipeline._LocalDietEvaluator(
+        classifier_engine="rules-domain-v2",
+        sentiment_engine="bilingual-lexicon-v2",
+        embedding_model="hybrid-concept-v2",
+    )
+    frame_single = local_analysis_pipeline._LightweightFrame([
+        {
+            "category": "Learning",
+            "sentiment": "Neutral",
+            "polarity": 0.0,
+            "sentiment_valid": True,
+            "similarity": 0.0,
+            "similarity_valid": False,
+        }
+    ])
+    rep_single = evaluator.evaluate(frame_single).to_dict()
+    assert rep_single["diversity"]["similarity_count"] == 0
+    assert rep_single["diversity"]["avg_similarity"] is None
+    assert rep_single["diversity"]["duplicate_ratio"] is None
+    assert rep_single["diversity"]["content_diversity_score"] is None
+    assert rep_single["content_quality"]["content_quality_score"] is None
+    assert rep_single["overall_score"] == 50.0
+
+    # Two distinct categories with invalid similarity (e.g. zero vectors) must not fabricate 90.34
+    frame_two = local_analysis_pipeline._LightweightFrame([
+        {
+            "category": "Learning",
+            "sentiment": "Neutral",
+            "polarity": 0.0,
+            "sentiment_valid": True,
+            "similarity": 0.0,
+            "similarity_valid": False,
+        },
+        {
+            "category": "News",
+            "sentiment": "Neutral",
+            "polarity": 0.0,
+            "sentiment_valid": True,
+            "similarity": None,
+            "similarity_valid": False,
+        },
+    ])
+    rep_two = evaluator.evaluate(frame_two).to_dict()
+    assert rep_two["diversity"]["similarity_count"] == 0
+    assert rep_two["diversity"]["avg_similarity"] is None
+    assert rep_two["diversity"]["content_diversity_score"] is None
+    assert rep_two["content_quality"]["content_quality_score"] is None
+    expected_cat_div = rep_two["diversity"]["category_diversity_score"]
+    assert rep_two["overall_score"] == round(100.0 * ((0.30 * expected_cat_div + 0.30 * 1.0) / 0.60), 2)
+
+    # 5. Corrupt idm_model_meta.json logs a warning in _onnx_model_fingerprint without leaking content
+    bad_model_dir = tmp_path / "bad_meta_model"
+    bad_model_dir.mkdir()
+    onnx_file = bad_model_dir / "model.onnx"
+    onnx_file.write_bytes(b"synthetic")
+    (bad_model_dir / "idm_model_meta.json").write_text("{SECRET_CORRUPT_JSON", encoding="utf-8")
+    caplog.clear()
+    with caplog.at_level("WARNING", logger=local_inference.__name__):
+        fp = local_inference._onnx_model_fingerprint(onnx_file, include_pooling=True)
+    assert "pooling=mean" in fp
+    assert any("Failed to parse idm_model_meta.json" in rec.message for rec in caplog.records)
+    assert all("SECRET_CORRUPT_JSON" not in rec.message for rec in caplog.records)

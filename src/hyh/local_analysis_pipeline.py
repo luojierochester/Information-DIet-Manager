@@ -12,11 +12,13 @@ from __future__ import annotations
 
 from collections import Counter
 import json
+import logging
 import math
 import os
 from pathlib import Path
 import re
 from typing import Any, Dict, List, Optional, Pattern, Sequence, Tuple
+from urllib.parse import urlsplit
 
 from .ingestion_parsers import _embedding_input_text
 from .local_inference import (
@@ -32,8 +34,25 @@ try:
 except ImportError:
     _pd = None
 
-_SHORT_ASCII_TOKEN_RE = re.compile(r"^[a-z0-9]{1,4}$")
+_ASCII_WORD_RE = re.compile(r"^[a-z0-9](?:[a-z0-9 _+-]*[a-z0-9])?$")
+_DOMAIN_RULE_RE = re.compile(r"^[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:/[^\s]*)?$")
+_NON_HOST_SCHEME_RE = re.compile(
+    r"^(?:mailto|javascript|data|about|blob|chrome|edge|file|view-source):",
+    re.IGNORECASE,
+)
 _WORD_SPLIT_RE = re.compile(r"[a-z]+|[\u4e00-\u9fff]")
+logger = logging.getLogger(__name__)
+
+# Canonical alphabetical order matching classifier_train.build_label_mappings() and classifier.py.
+DEFAULT_CLASSIFIER_ID2LABEL: Dict[int, str] = {
+    0: "Entertainment",
+    1: "Learning",
+    2: "News",
+    3: "Other",
+    4: "Shopping",
+    5: "Social",
+    6: "Tools",
+}
 
 _CHANNEL_CATEGORY_FALLBACK = {
     "edu": "Learning",
@@ -57,7 +76,7 @@ _POS_TERMS = (
     "开源", "安全", "提速", "实用", "精读", "解决", "进步", "高质量", "喜悦", "认可",
     "breakthrough", "improved", "efficient", "reliable", "robust", "clear", "innovative",
     "excellent", "accurate", "helpful", "solved", "fast", "clean", "secure", "effective",
-    "success", "great", " insightful", "recommended", "optimal",
+    "success", "great", "insightful", "recommended", "optimal",
 )
 _NEG_TERMS = (
     "焦虑", "崩溃", "愤怒", "谣言", "震惊", "骂战", "骗局", "灾难", "恶化", "暴跌",
@@ -67,9 +86,22 @@ _NEG_TERMS = (
     "anxiety", "outrage", "panic", "failure", "broken", "harmful", "worst", "angry",
     "disaster", "corrupt", "misleading", "fatal",
 )
-_NEGATIONS = ("不", "没", "未", "无", "并非", "毫无", "not ", "never ", "no ", "without ")
+_CLAUSE_SPLIT_RE = re.compile(r"[，。！？；：,.!?;:\n]")
+_ASCII_NEGATION_PREFIX_RE = re.compile(r"(?<![a-z])(?:not|never|no|without)\s+$")
+_CJK_NON_NEGATION_COMPOUNDS = (
+    "不错", "不少", "不过", "不断", "不愧", "不赖", "不凡", "不仅", "不止", "不妨",
+    "未来", "未必", "未尝",
+    "无人机", "无限", "无缝", "无损", "无论", "无疑", "无数", "无敌", "无忧", "无妨",
+    "无条件", "无偿", "无障碍",
+    "没事", "没错",
+)
+_CJK_NON_NEGATION_RE = re.compile("|".join(re.escape(w) for w in _CJK_NON_NEGATION_COMPOUNDS))
+_CJK_NEGATION_PREFIX_RE = re.compile(r"(?:并非|毫无|不|没|未|无)(?:没有|太|够|很|算|真|特别|明显|容易|能|会|再|再也)?$")
 
-_COMPILED_DEFAULT_RULES: Optional[List[Tuple[str, Pattern[str]]]] = None
+_COMPILED_DEFAULT_RULES: Optional[
+    Tuple[List[Tuple[str, str, str, Pattern[str]]], List[Tuple[str, Pattern[str]]]]
+] = None
+_SENTIMENT_TERM_CACHE: Dict[str, Optional[Pattern[str]]] = {}
 
 
 def _keyword_regex_fragment(keyword: str) -> str:
@@ -77,12 +109,16 @@ def _keyword_regex_fragment(keyword: str) -> str:
     if not lowered:
         return ""
     escaped = re.escape(lowered)
-    if _SHORT_ASCII_TOKEN_RE.fullmatch(lowered):
+    if _DOMAIN_RULE_RE.fullmatch(lowered):
+        return rf"(?<![a-z0-9-]){escaped}(?![a-z0-9-]|\.[a-z0-9])"
+    if _ASCII_WORD_RE.fullmatch(lowered):
         return rf"(?<![a-z0-9]){escaped}(?![a-z0-9])"
     return escaped
 
 
-def _load_compiled_default_rules() -> List[Tuple[str, Pattern[str]]]:
+def _load_compiled_default_rules() -> Tuple[
+    List[Tuple[str, str, str, Pattern[str]]], List[Tuple[str, Pattern[str]]]
+]:
     global _COMPILED_DEFAULT_RULES
     if _COMPILED_DEFAULT_RULES is not None:
         return _COMPILED_DEFAULT_RULES
@@ -96,28 +132,112 @@ def _load_compiled_default_rules() -> List[Tuple[str, Pattern[str]]]:
         / "default_classify_rules.json"
     )
     ordered_keys = ("Social", "Learning", "Shopping", "Entertainment", "News", "Tools", "Other")
-    compiled: List[Tuple[str, Pattern[str]]] = []
+    domain_entries: List[Tuple[int, int, str, str, str, Pattern[str]]] = []
+    text_rules: List[Tuple[str, Pattern[str]]] = []
     if rules_path.is_file():
         raw = json.loads(rules_path.read_text(encoding="utf-8"))
-        for cat in ordered_keys:
+        for order_idx, cat in enumerate(ordered_keys):
             kws = raw.get(cat) or []
-            frags = [_keyword_regex_fragment(str(k)) for k in kws if k and str(k).strip()]
-            frags = [f for f in frags if f]
-            if frags:
-                compiled.append((cat, re.compile("|".join(frags), re.IGNORECASE)))
-    _COMPILED_DEFAULT_RULES = compiled
-    return compiled
+            text_frags: List[str] = []
+            for k in kws:
+                lowered = str(k).strip().lower() if k is not None else ""
+                if not lowered:
+                    continue
+                if _DOMAIN_RULE_RE.fullmatch(lowered):
+                    if "/" in lowered:
+                        d_host, rest = lowered.split("/", 1)
+                        d_path = f"/{rest.rstrip('/')}" if rest.strip("/") else ""
+                    else:
+                        d_host, d_path = lowered, ""
+                    dom_key = f"{d_host}{d_path}"
+                    dom_pat = re.compile(
+                        rf"(?<![a-z0-9-]){re.escape(dom_key)}(?![a-z0-9-]|\.[a-z0-9])",
+                        re.IGNORECASE,
+                    )
+                    domain_entries.append(
+                        (-len(d_host) - len(d_path), order_idx, cat, d_host, d_path, dom_pat)
+                    )
+                    continue
+                frag = _keyword_regex_fragment(lowered)
+                if frag:
+                    text_frags.append(frag)
+            if text_frags:
+                text_rules.append((cat, re.compile("|".join(text_frags), re.IGNORECASE)))
+    # Longest domain/path rule wins; ties break by original rule order (matching classifier.py).
+    domain_entries.sort(key=lambda item: (item[0], item[1]))
+    domain_rules = [
+        (cat, d_host, d_path, dom_pat)
+        for _neg_len, _order_idx, cat, d_host, d_path, dom_pat in domain_entries
+    ]
+    _COMPILED_DEFAULT_RULES = (domain_rules, text_rules)
+    return _COMPILED_DEFAULT_RULES
+
+
+def _parse_url_host_path(url: str) -> Tuple[str, str]:
+    raw = url.strip()
+    if not raw or _NON_HOST_SCHEME_RE.match(raw):
+        return ("", "")
+    candidate = (
+        raw
+        if "://" in raw or raw.startswith("//")
+        else (f"//{raw}" if "." in raw and " " not in raw else "")
+    )
+    if not candidate:
+        return ("", "")
+    try:
+        parts = urlsplit(candidate)
+        host = (parts.hostname or "").strip().lower().rstrip(".")
+        path = (parts.path or "").lower()
+        return (host, path)
+    except ValueError:
+        return ("", "")
 
 
 def _classify_by_rules(url: str, title: str, body: str) -> Optional[str]:
-    rules = _load_compiled_default_rules()
-    for field_val in (url.lower(), title.lower(), body.lower()):
+    domain_rules, text_rules = _load_compiled_default_rules()
+    url_lower = url.lower()
+    if url_lower:
+        host, path = _parse_url_host_path(url_lower)
+        if host:
+            for category, d_host, d_path, _dom_pat in domain_rules:
+                if host == d_host or host.endswith(f".{d_host}"):
+                    if not d_path or path == d_path or path.startswith(f"{d_path}/"):
+                        return category
+    for field_val in (title.lower(), body.lower()):
         if not field_val:
             continue
-        for category, pattern in rules:
-            if pattern.search(field_val):
+        for category, _d_host, _d_path, dom_pat in domain_rules:
+            if dom_pat.search(field_val):
+                return category
+        for category, text_pat in text_rules:
+            if text_pat.search(field_val):
                 return category
     return None
+
+
+def _term_match_spans(text: str, term: str) -> List[int]:
+    if term.isascii():
+        pat = _SENTIMENT_TERM_CACHE.get(term)
+        if pat is None:
+            pat = re.compile(rf"(?<![a-z]){re.escape(term)}(?![a-z])")
+            _SENTIMENT_TERM_CACHE[term] = pat
+        return [m.start() for m in pat.finditer(text)]
+    starts: List[int] = []
+    idx = text.find(term)
+    while idx != -1:
+        starts.append(idx)
+        idx = text.find(term, idx + len(term))
+    return starts
+
+
+def _is_negated(lowered: str, idx: int) -> bool:
+    raw_prefix = lowered[max(0, idx - 12) : idx]
+    parts = _CLAUSE_SPLIT_RE.split(raw_prefix)
+    clause_prefix = parts[-1] if parts else raw_prefix
+    if _ASCII_NEGATION_PREFIX_RE.search(clause_prefix):
+        return True
+    cleaned_cjk = _CJK_NON_NEGATION_RE.sub(lambda m: " " * len(m.group(0)), clause_prefix).rstrip()
+    return bool(_CJK_NEGATION_PREFIX_RE.search(cleaned_cjk))
 
 
 def _score_bilingual_sentiment(text: str) -> Tuple[Optional[str], Optional[float], bool]:
@@ -129,31 +249,27 @@ def _score_bilingual_sentiment(text: str) -> Tuple[Optional[str], Optional[float
     neg_score = 0.0
 
     for term in _POS_TERMS:
-        idx = lowered.find(term)
-        while idx != -1:
-            prefix = lowered[max(0, idx - 6) : idx]
-            inverted = any(neg in prefix for neg in _NEGATIONS)
-            if inverted:
+        for idx in _term_match_spans(lowered, term):
+            if _is_negated(lowered, idx):
                 neg_score += 1.0
             else:
                 pos_score += 1.0
-            idx = lowered.find(term, idx + len(term))
 
     for term in _NEG_TERMS:
-        idx = lowered.find(term)
-        while idx != -1:
-            prefix = lowered[max(0, idx - 6) : idx]
-            inverted = any(neg in prefix for neg in _NEGATIONS)
-            if inverted:
+        for idx in _term_match_spans(lowered, term):
+            if _is_negated(lowered, idx):
                 pos_score += 0.7
             else:
                 neg_score += 1.0
-            idx = lowered.find(term, idx + len(term))
 
     total = pos_score + neg_score
     if total == 0.0:
+        # Preserve Neutral/valid contract for zero-hit lexicon entries (locked by test_step2_onnx_and_inference.py).
         return ("Neutral", 0.0, True)
-    polarity = round(max(-1.0, min(1.0, (pos_score - neg_score) / (total + 1.0))), 6)
+    raw_polarity = (pos_score - neg_score) / (total + 1.0)
+    if not math.isfinite(raw_polarity):
+        return (None, None, False)
+    polarity = round(max(-1.0, min(1.0, raw_polarity)), 6)
     if polarity > 0.12:
         return ("Positive", polarity, True)
     if polarity < -0.12:
@@ -237,30 +353,64 @@ class _LocalDietEvaluator:
         else:
             cat_div = 0.0
 
-        sims = [
-            float(r["similarity"])
-            for idx, r in enumerate(records)
-            if idx > 0 and r.get("similarity_valid") is True and isinstance(r.get("similarity"), (int, float))
-        ]
-        avg_sim = round(math.fsum(sims) / len(sims), 4) if sims else 0.0
-        dup_ratio = round(sum(1 for s in sims if s >= 0.85) / len(sims), 4) if sims else 0.0
-        content_div = round(max(0.0, min(1.0, 1.0 - avg_sim)), 4)
+        sims: List[float] = []
+        for idx, r in enumerate(records):
+            if idx <= 0 or r.get("similarity_valid") is not True:
+                continue
+            raw_sim = r.get("similarity")
+            if isinstance(raw_sim, bool) or not isinstance(raw_sim, (int, float)):
+                continue
+            sim_val = float(raw_sim)
+            if math.isfinite(sim_val) and 0.0 <= sim_val <= 1.0:
+                sims.append(sim_val)
+        if sims:
+            avg_sim: Optional[float] = round(math.fsum(sims) / len(sims), 4)
+            dup_ratio: Optional[float] = round(sum(1 for s in sims if s >= 0.85) / len(sims), 4)
+            content_div: Optional[float] = round(max(0.0, min(1.0, 1.0 - avg_sim)), 4)
+        else:
+            avg_sim = None
+            dup_ratio = None
+            content_div = None
 
-        valid_sents = [r for r in records if r.get("sentiment_valid") is True and r.get("sentiment")]
+        valid_sents = [
+            r
+            for r in records
+            if r.get("sentiment_valid") is True
+            and isinstance(r.get("sentiment"), str)
+            and r["sentiment"].strip().lower() in {"positive", "neutral", "negative"}
+            and (
+                r.get("polarity") is None
+                or (
+                    not isinstance(r.get("polarity"), bool)
+                    and isinstance(r.get("polarity"), (int, float))
+                    and math.isfinite(float(r["polarity"]))
+                    and -1.0 <= float(r["polarity"]) <= 1.0
+                )
+            )
+        ]
         if not valid_sents:
             raise ValueError("Incomplete valid sentiment measurements")
-        neg_cnt = sum(1 for r in valid_sents if str(r["sentiment"]).lower() == "negative")
-        pos_cnt = sum(1 for r in valid_sents if str(r["sentiment"]).lower() == "positive")
+        neg_cnt = sum(1 for r in valid_sents if r["sentiment"].strip().lower() == "negative")
+        pos_cnt = sum(1 for r in valid_sents if r["sentiment"].strip().lower() == "positive")
         neu_cnt = len(valid_sents) - neg_cnt - pos_cnt
         neg_ratio = round(neg_cnt / len(valid_sents), 4)
         sent_health = round(max(0.0, min(1.0, 1.0 - neg_ratio * 0.8)), 4)
 
-        learn_tools = (cat_counts.get("Learning", 0) + cat_counts.get("Tools", 0) + cat_counts.get("News", 0)) / max(1, n)
-        quality_score = round(min(1.0, 0.45 + 0.55 * learn_tools), 4)
-        overall_score = round(
-            100.0 * (0.30 * ((cat_div + content_div) / 2.0) + 0.30 * sent_health + 0.40 * quality_score),
-            2,
-        )
+        if content_div is not None and dup_ratio is not None:
+            novelty_score = round(max(0.0, min(1.0, 1.0 - dup_ratio)), 4)
+            quality_score: Optional[float] = round(
+                max(0.0, min(1.0, 0.35 * content_div + 0.35 * novelty_score + 0.30 * sent_health)),
+                4,
+            )
+            overall_score = round(
+                100.0 * (0.30 * ((cat_div + content_div) / 2.0) + 0.30 * sent_health + 0.40 * quality_score),
+                2,
+            )
+        else:
+            # No adjacent similarity pairs measured: omit similarity-derived scores and renormalize
+            # over the measured components (category diversity + sentiment health) without double-counting.
+            quality_score = None
+            overall_score = round(100.0 * ((0.30 * cat_div + 0.30 * sent_health) / 0.60), 2)
         level = (
             "优秀" if overall_score >= 85
             else ("良好" if overall_score >= 70 else ("一般" if overall_score >= 55 else "警告"))
@@ -277,6 +427,7 @@ class _LocalDietEvaluator:
             "diversity": {
                 "category_diversity_score": cat_div,
                 "category_entropy": round(entropy, 4),
+                "similarity_count": len(sims),
                 "content_diversity_score": content_div,
                 "avg_similarity": avg_sim,
                 "duplicate_ratio": dup_ratio,
@@ -320,7 +471,12 @@ def _load_optional_onnx_classifier(
     if resolve_onnx_file(candidate) is not None:
         try:
             return OnnxSequenceClassifier(candidate, default_id2label=default_labels)
-        except Exception:
+        except Exception as exc:
+            logger.warning(
+                "Default %s ONNX model failed to load (%s); falling back to rules",
+                default_subdir,
+                type(exc).__name__,
+            )
             return None
     return None
 
@@ -343,23 +499,13 @@ def classify_items_categories(rows: Sequence[Dict[str, Any]], *, db_path: Path) 
     """Classify item rows into the 7 canonical lowercase dashboard category keys."""
     if not rows:
         return []
-    try:
-        cls_onnx = _load_optional_onnx_classifier(
-            "IDM_CLASSIFIER_MODEL_PATH",
-            "classifier",
-            {
-                0: "News",
-                1: "Entertainment",
-                2: "Learning",
-                3: "Social",
-                4: "Shopping",
-                5: "Tools",
-                6: "Other",
-            },
-            db_path,
-        )
-    except Exception:
-        cls_onnx = None
+    explicit_cls = bool((os.environ.get("IDM_CLASSIFIER_MODEL_PATH") or "").strip())
+    cls_onnx = _load_optional_onnx_classifier(
+        "IDM_CLASSIFIER_MODEL_PATH",
+        "classifier",
+        DEFAULT_CLASSIFIER_ID2LABEL,
+        db_path,
+    )
 
     curated_cats = get_curated_category_map(
         db_path,
@@ -397,8 +543,17 @@ def classify_items_categories(rows: Sequence[Dict[str, Any]], *, db_path: Path) 
                 results[row_idx] = _CANONICAL_CATEGORY_KEYS.get(
                     str(pred_label or "").strip().lower(), "other"
                 )
-        except Exception:
-            pass
+        except Exception as exc:
+            if explicit_cls:
+                logger.warning(
+                    "Configured classifier ONNX inference failed (%s)",
+                    type(exc).__name__,
+                )
+                raise
+            logger.warning(
+                "Default classifier ONNX inference failed (%s); falling back to channel/other",
+                type(exc).__name__,
+            )
 
     return results
 
@@ -413,15 +568,7 @@ def execute_local_lightweight_pipeline(
     cls_onnx = _load_optional_onnx_classifier(
         "IDM_CLASSIFIER_MODEL_PATH",
         "classifier",
-        {
-            0: "News",
-            1: "Entertainment",
-            2: "Learning",
-            3: "Social",
-            4: "Shopping",
-            5: "Tools",
-            6: "Other",
-        },
+        DEFAULT_CLASSIFIER_ID2LABEL,
         db_path,
     )
     sent_onnx = _load_optional_onnx_classifier(
@@ -501,14 +648,39 @@ def execute_local_lightweight_pipeline(
                 prepared[i]["sentiment_valid"] = False
             else:
                 lbl, _conf, dist = by_idx[i]
-                norm_lbl = str(lbl).strip().capitalize()
-                if norm_lbl not in {"Positive", "Neutral", "Negative"}:
-                    norm_lbl = "Neutral"
-                p_pos = float(dist.get("Positive", dist.get("positive", 0.0)))
-                p_neg = float(dist.get("Negative", dist.get("negative", 0.0)))
-                prepared[i]["sentiment"] = norm_lbl
-                prepared[i]["polarity"] = round(max(-1.0, min(1.0, p_pos - p_neg)), 6)
-                prepared[i]["sentiment_valid"] = True
+                canonical_sent = {
+                    "positive": "Positive",
+                    "neutral": "Neutral",
+                    "negative": "Negative",
+                }.get(str(lbl or "").strip().lower())
+                dist_lower: Dict[str, float] = {}
+                dist_ok = True
+                for raw_k, raw_v in dist.items():
+                    if isinstance(raw_v, bool) or not isinstance(raw_v, (int, float)):
+                        dist_ok = False
+                        break
+                    fv = float(raw_v)
+                    if not math.isfinite(fv):
+                        dist_ok = False
+                        break
+                    lk = str(raw_k or "").strip().lower()
+                    dist_lower[lk] = dist_lower.get(lk, 0.0) + fv
+                if canonical_sent is None or not dist_ok:
+                    prepared[i]["sentiment"] = None
+                    prepared[i]["polarity"] = None
+                    prepared[i]["sentiment_valid"] = False
+                else:
+                    p_pos = dist_lower.get("positive", 0.0)
+                    p_neg = dist_lower.get("negative", 0.0)
+                    diff = p_pos - p_neg
+                    if not math.isfinite(diff):
+                        prepared[i]["sentiment"] = None
+                        prepared[i]["polarity"] = None
+                        prepared[i]["sentiment_valid"] = False
+                    else:
+                        prepared[i]["sentiment"] = canonical_sent
+                        prepared[i]["polarity"] = round(max(-1.0, min(1.0, diff)), 6)
+                        prepared[i]["sentiment_valid"] = True
     else:
         for i, txt in enumerate(analysis_texts):
             lbl, pol, is_valid = _score_bilingual_sentiment(txt)
@@ -524,15 +696,27 @@ def execute_local_lightweight_pipeline(
             continue
         prev_vec = vectors[i - 1]
         curr_vec = vectors[i]
-        prev_has_norm = any(v != 0.0 for v in prev_vec)
-        curr_has_norm = any(v != 0.0 for v in curr_vec)
+        prev_finite = all(
+            not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(float(v))
+            for v in prev_vec
+        )
+        curr_finite = all(
+            not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(float(v))
+            for v in curr_vec
+        )
+        prev_has_norm = prev_finite and any(float(v) != 0.0 for v in prev_vec)
+        curr_has_norm = curr_finite and any(float(v) != 0.0 for v in curr_vec)
         if not prev_has_norm or not curr_has_norm:
             prepared[i]["similarity"] = None
             prepared[i]["similarity_valid"] = False
         else:
-            dot = math.fsum(a * b for a, b in zip(prev_vec, curr_vec))
-            prepared[i]["similarity"] = round(max(0.0, min(1.0, dot)), 6)
-            prepared[i]["similarity_valid"] = True
+            dot = math.fsum(float(a) * float(b) for a, b in zip(prev_vec, curr_vec))
+            if not math.isfinite(dot):
+                prepared[i]["similarity"] = None
+                prepared[i]["similarity_valid"] = False
+            else:
+                prepared[i]["similarity"] = round(max(0.0, min(1.0, dot)), 6)
+                prepared[i]["similarity_valid"] = True
 
     frame = _pd.DataFrame(prepared) if _pd is not None else _LightweightFrame(prepared)
     evaluator = _LocalDietEvaluator(

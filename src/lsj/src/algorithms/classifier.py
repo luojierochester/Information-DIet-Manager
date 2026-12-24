@@ -10,9 +10,11 @@
     3. 输入为空、模型未加载或推理失败时，统一回退为 Other。
 """
 import json
+import math
 import re
 from pathlib import Path
 from typing import Dict, List, Optional, Pattern, Tuple, Union
+from urllib.parse import urlsplit
 
 import pandas as pd
 
@@ -32,7 +34,43 @@ except Exception as _import_err:
     logger.info("Transformer 依赖未启用，分类器默认使用本地规则路径 (%s)", type(_import_err).__name__)
 
 _SHORT_ASCII_TOKEN_RE = re.compile(r"^[a-z0-9]{1,4}$")
+_DOMAIN_RULE_RE = re.compile(
+    r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+(?:/[^\s?#]*)?$"
+)
+_NON_HOST_SCHEME_RE = re.compile(
+    r"^(?:mailto|javascript|data|about|blob|chrome|edge|file|view-source):",
+    re.IGNORECASE,
+)
 _DEFAULT_RULES_CACHE: Optional[Dict[str, List[str]]] = None
+
+DomainRule = Tuple[str, str, str, int, Pattern[str]]
+
+
+def _extract_host_and_path(raw_url: str) -> Tuple[str, str]:
+    """Parse hostname and lowercase path from a URL without trusting query/path text."""
+    cleaned = raw_url.strip()
+    if not cleaned or _NON_HOST_SCHEME_RE.match(cleaned):
+        return "", ""
+    if "://" in cleaned or cleaned.startswith("//"):
+        candidate = cleaned
+    else:
+        candidate = f"//{cleaned}"
+    try:
+        parsed = urlsplit(candidate)
+    except ValueError:
+        return "", ""
+    hostname = (parsed.hostname or "").lower().rstrip(".")
+    path = (parsed.path or "").lower()
+    return hostname, path
+
+
+def _parse_domain_rule(keyword: str) -> Optional[Tuple[str, str, int]]:
+    lowered = keyword.strip().lower()
+    if not _DOMAIN_RULE_RE.fullmatch(lowered):
+        return None
+    host, sep, rest = lowered.partition("/")
+    rule_path = f"/{rest.rstrip('/')}" if sep and rest.strip("/") else ""
+    return host, rule_path, len(host) + len(rule_path)
 
 
 def _optional_no_grad(fn):
@@ -85,7 +123,8 @@ class ContentClassifier:
     ):
         self.rules = keyword_dict if keyword_dict is not None else self._load_default_rules()
         self.categories = list(self.rules.keys())
-        self._compiled_rules = self._build_compiled_rules(self.rules)
+        self._compiled_domain_rules, self._compiled_rules = self._build_compiled_rule_sets(self.rules)
+        self._compiled_rules_source = self.rules
 
         self.pretrained_model_name = pretrained_model_name
         self.max_length = max_length if max_length > 0 else 128
@@ -113,25 +152,85 @@ class ContentClassifier:
         logger.info(f"ContentClassifier 初始化完成，设备: {self.device}")
 
     @staticmethod
-    def _build_compiled_rules(rules: Dict[str, List[str]]) -> List[Tuple[str, Pattern[str]]]:
-        compiled: List[Tuple[str, Pattern[str]]] = []
-        for category, keywords in (rules or {}).items():
+    def _build_compiled_rule_sets(
+        rules: Dict[str, List[str]]
+    ) -> Tuple[List[DomainRule], List[Tuple[str, Pattern[str]]]]:
+        domain_entries: List[Tuple[int, int, str, str, str, Pattern[str]]] = []
+        keyword_compiled: List[Tuple[str, Pattern[str]]] = []
+        for order_idx, (category, keywords) in enumerate((rules or {}).items()):
             if not keywords:
                 continue
-            pattern = _compile_category_pattern(keywords)
-            if pattern is not None:
-                compiled.append((category, pattern))
-        return compiled
+            kw_only: List[str] = []
+            for raw_kw in keywords:
+                if not raw_kw or not str(raw_kw).strip():
+                    continue
+                kw = str(raw_kw).strip()
+                parsed_domain = _parse_domain_rule(kw)
+                if parsed_domain is not None:
+                    rule_host, rule_path, match_len = parsed_domain
+                    lowered = f"{rule_host}{rule_path}"
+                    text_pattern = re.compile(
+                        rf"(?<![a-z0-9-]){re.escape(lowered)}(?!(?:[a-z0-9-]|\.[a-z0-9]))",
+                        re.IGNORECASE,
+                    )
+                    domain_entries.append(
+                        (-match_len, order_idx, category, rule_host, rule_path, text_pattern)
+                    )
+                else:
+                    kw_only.append(kw)
+            if kw_only:
+                pattern = _compile_category_pattern(kw_only)
+                if pattern is not None:
+                    keyword_compiled.append((category, pattern))
 
-    def _get_compiled_rules(self) -> List[Tuple[str, Pattern[str]]]:
-        cached = getattr(self, "_compiled_rules", None)
+        # Longest domain/path rule wins; ties break by original rule order.
+        domain_entries.sort(key=lambda item: (item[0], item[1]))
+        domain_compiled: List[DomainRule] = [
+            (cat, host, path, -neg_len, pat)
+            for neg_len, _order_idx, cat, host, path, pat in domain_entries
+        ]
+        return domain_compiled, keyword_compiled
+
+    @classmethod
+    def _build_compiled_rules(cls, rules: Dict[str, List[str]]) -> List[Tuple[str, Pattern[str]]]:
+        _domain_rules, keyword_rules = cls._build_compiled_rule_sets(rules)
+        return keyword_rules
+
+    @staticmethod
+    def _match_url_domain_rule(raw_url: str, domain_rules: List[DomainRule]) -> Optional[str]:
+        hostname, path = _extract_host_and_path(raw_url)
+        if not hostname:
+            return None
+        for category, rule_host, rule_path, _match_len, _pattern in domain_rules:
+            if hostname == rule_host or hostname.endswith(f".{rule_host}"):
+                if not rule_path or path == rule_path or path.startswith(f"{rule_path}/"):
+                    return category
+        return None
+
+    @staticmethod
+    def _match_text_domain_rule(content: str, domain_rules: List[DomainRule]) -> Optional[str]:
+        if not content:
+            return None
+        for category, _rule_host, _rule_path, _match_len, pattern in domain_rules:
+            if pattern.search(content):
+                return category
+        return None
+
+    def _get_compiled_rule_sets(self) -> Tuple[List[DomainRule], List[Tuple[str, Pattern[str]]]]:
+        cached_kw = getattr(self, "_compiled_rules", None)
+        cached_dom = getattr(self, "_compiled_domain_rules", None)
         cached_source = getattr(self, "_compiled_rules_source", None)
         current_rules = getattr(self, "rules", {}) or {}
-        if cached is None or cached_source is not current_rules:
-            cached = self._build_compiled_rules(current_rules)
-            self._compiled_rules = cached
+        if cached_kw is None or cached_dom is None or cached_source is not current_rules:
+            cached_dom, cached_kw = self._build_compiled_rule_sets(current_rules)
+            self._compiled_domain_rules = cached_dom
+            self._compiled_rules = cached_kw
             self._compiled_rules_source = current_rules
-        return cached
+        return cached_dom, cached_kw
+
+    def _get_compiled_rules(self) -> List[Tuple[str, Pattern[str]]]:
+        _domain_rules, keyword_rules = self._get_compiled_rule_sets()
+        return keyword_rules
 
     def _load_default_rules(self) -> Dict[str, List[str]]:
         """加载默认分类规则并做模块级缓存，将配置文件中的类别键映射为类内统一常量。"""
@@ -224,7 +323,19 @@ class ContentClassifier:
 
         df['title'] = df['title'].fillna('').astype(str)
         df['url'] = df['url'].fillna('').astype(str)
-        compiled_rules = self._get_compiled_rules()
+        domain_rules, keyword_rules = self._get_compiled_rule_sets()
+
+        # 1. URL: anchored hostname/path domain rules (longest match wins), then keyword rules.
+        unmatched = df['category'].isna()
+        if unmatched.any() and domain_rules:
+            url_dom_hits = df.loc[unmatched, 'url'].map(
+                lambda val: self._match_url_domain_rule(val, domain_rules)
+            )
+            hit_mask = url_dom_hits.notna()
+            if hit_mask.any():
+                hit_index = url_dom_hits.index[hit_mask]
+                df.loc[hit_index, 'category'] = url_dom_hits.loc[hit_index]
+                df.loc[hit_index, 'confidence'] = 1.0
 
         field_series: List[pd.Series] = [df['url'].str.lower(), df['title'].str.lower()]
         if 'analysis_text' in df.columns:
@@ -232,10 +343,21 @@ class ContentClassifier:
         elif 'text' in df.columns:
             field_series.append(df['text'].fillna('').astype(str).str.lower())
 
-        for series in field_series:
+        for field_idx, series in enumerate(field_series):
             if df['category'].notna().all():
                 break
-            for category, pattern in compiled_rules:
+            if field_idx > 0 and domain_rules:
+                unmatched = df['category'].isna()
+                if unmatched.any():
+                    dom_hits = series.loc[unmatched].map(
+                        lambda val: self._match_text_domain_rule(val, domain_rules)
+                    )
+                    hit_mask = dom_hits.notna()
+                    if hit_mask.any():
+                        hit_index = dom_hits.index[hit_mask]
+                        df.loc[hit_index, 'category'] = dom_hits.loc[hit_index]
+                        df.loc[hit_index, 'confidence'] = 1.0
+            for category, pattern in keyword_rules:
                 unmatched = df['category'].isna()
                 if not unmatched.any():
                     break
@@ -258,16 +380,28 @@ class ContentClassifier:
         body_text: Optional[str] = None,
     ) -> Optional[str]:
         """按“URL -> 标题 -> 可选正文”的三级顺序执行规则匹配，与批量预测保持完全一致。"""
-        compiled_rules = self._get_compiled_rules()
+        domain_rules, keyword_rules = self._get_compiled_rule_sets()
+        url_str = str(url) if url else ""
+        if url_str and domain_rules:
+            matched_cat = self._match_url_domain_rule(url_str, domain_rules)
+            if matched_cat:
+                logger.info(f"URL域名匹配成功 -> {matched_cat}")
+                return matched_cat
+
         candidates = (
-            ("URL", str(url).lower() if url else ""),
+            ("URL", url_str.lower() if url_str else ""),
             ("标题", str(text).lower() if text else ""),
             ("正文", str(body_text).lower() if body_text else ""),
         )
         for label, content in candidates:
             if not content:
                 continue
-            for category, pattern in compiled_rules:
+            if label != "URL" and domain_rules:
+                matched_cat = self._match_text_domain_rule(content, domain_rules)
+                if matched_cat:
+                    logger.info(f"{label}域名匹配成功 -> {matched_cat}")
+                    return matched_cat
+            for category, pattern in keyword_rules:
                 match = pattern.search(content)
                 if match:
                     logger.info(f"{label}匹配成功: '{match.group(0)}' -> {category}")
@@ -305,8 +439,26 @@ class ContentClassifier:
         onnx_clf = getattr(self, "_onnx_classifier", None)
         if onnx_clf is not None:
             onnx_results = onnx_clf.predict_batch(normalized_texts, batch_size=effective_batch_size)
-            labels = [lbl or self.CATEGORY_OTHER for lbl, _conf, _dist in onnx_results]
-            confs = [float(conf) for _lbl, conf, _dist in onnx_results]
+            labels: List[str] = []
+            confs: List[float] = []
+            for lbl, conf, dist in onnx_results:
+                try:
+                    conf_val = float(conf)
+                except (TypeError, ValueError, OverflowError):
+                    conf_val = float("nan")
+                dist_finite = True
+                if isinstance(dist, dict):
+                    try:
+                        dist_finite = all(math.isfinite(float(p)) for p in dist.values())
+                    except (TypeError, ValueError, OverflowError):
+                        dist_finite = False
+                if not math.isfinite(conf_val) or not (0.0 <= conf_val <= 1.0) or not dist_finite:
+                    logger.warning("ONNX 分类输出包含非有限值，回退为 Other")
+                    labels.append(self.CATEGORY_OTHER)
+                    confs.append(0.0)
+                else:
+                    labels.append(lbl or self.CATEGORY_OTHER)
+                    confs.append(conf_val)
             return (labels, confs) if return_confidence else labels
 
         if self.model is None or self.tokenizer is None:
@@ -335,14 +487,27 @@ class ContentClassifier:
             encoded = {key: value.to(self.device) for key, value in encoded.items()}
 
             outputs = self.model(**encoded)
-            probs = torch.softmax(outputs.logits, dim=-1)
+            logits = outputs.logits
+            finite_mask = torch.isfinite(logits).all(dim=-1).detach().cpu().tolist()
+            probs = torch.softmax(logits, dim=-1)
             batch_confidences, batch_pred_ids = torch.max(probs, dim=-1)
 
-            predictions.extend(
-                self.id2label.get(pred_id, self.CATEGORY_OTHER)
-                for pred_id in batch_pred_ids.detach().cpu().tolist()
-            )
-            confidences.extend(batch_confidences.detach().cpu().tolist())
+            for is_finite, pred_id, conf in zip(
+                finite_mask,
+                batch_pred_ids.detach().cpu().tolist(),
+                batch_confidences.detach().cpu().tolist(),
+            ):
+                try:
+                    conf_val = float(conf)
+                except (TypeError, ValueError, OverflowError):
+                    conf_val = float("nan")
+                if not is_finite or not math.isfinite(conf_val) or not (0.0 <= conf_val <= 1.0):
+                    logger.warning("Transformer logits 包含非有限值，拒绝 argmax 并回退为 Other")
+                    predictions.append(self.CATEGORY_OTHER)
+                    confidences.append(0.0)
+                else:
+                    predictions.append(self.id2label.get(pred_id, self.CATEGORY_OTHER))
+                    confidences.append(conf_val)
 
         return (predictions, confidences) if return_confidence else predictions
 
@@ -461,11 +626,21 @@ class ContentClassifier:
         except Exception as e:
             logger.error(f"模型保存失败: {e}")
 
+    def _reset_model_state(self) -> None:
+        """Atomically clear all model backends so sequential loads never leave stale state."""
+        self._onnx_classifier = None
+        self.model = None
+        self.tokenizer = None
+        self.label2id = {}
+        self.id2label = {}
+        self.categories = list(self.rules.keys())
+
     def load_model(self, path: str) -> bool:
         """
         从目录加载训练好的分类模型（优先支持轻量化 ONNX Runtime 模型，其次兼容 PyTorch Transformer）。
         """
         if not path:
+            self._reset_model_state()
             logger.error("模型目录路径为空")
             return False
 
@@ -492,14 +667,15 @@ class ContentClassifier:
                 spec.loader.exec_module(li_mod)
 
                 base_dir = model_dir.parent if model_dir.is_file() else model_dir
+                # Canonical alphabetical order matching classifier_train.build_label_mappings().
                 default_map = {
-                    0: self.CATEGORY_NEWS,
-                    1: self.CATEGORY_ENTERTAINMENT,
-                    2: self.CATEGORY_LEARNING,
-                    3: self.CATEGORY_SOCIAL,
+                    0: self.CATEGORY_ENTERTAINMENT,
+                    1: self.CATEGORY_LEARNING,
+                    2: self.CATEGORY_NEWS,
+                    3: self.CATEGORY_OTHER,
                     4: self.CATEGORY_SHOPPING,
-                    5: self.CATEGORY_TOOLS,
-                    6: self.CATEGORY_OTHER,
+                    5: self.CATEGORY_SOCIAL,
+                    6: self.CATEGORY_TOOLS,
                 }
                 id2label_path = base_dir / "id2label.json"
                 if id2label_path.is_file():
@@ -509,23 +685,28 @@ class ContentClassifier:
                 onnx_clf = li_mod.OnnxSequenceClassifier(
                     model_dir, default_id2label=default_map, max_length=self.max_length
                 )
+                new_id2label = dict(onnx_clf.id2label)
+                new_label2id = {lbl: idx for idx, lbl in new_id2label.items()}
+                self._reset_model_state()
                 self._onnx_classifier = onnx_clf
-                self.id2label = dict(onnx_clf.id2label)
-                self.label2id = {lbl: idx for idx, lbl in self.id2label.items()}
+                self.id2label = new_id2label
+                self.label2id = new_label2id
                 if self.id2label:
                     self.categories = [self.id2label[idx] for idx in sorted(self.id2label.keys())]
                 logger.info("ONNX 分类模型已加载")
                 return True
             except Exception as exc:
-                self._onnx_classifier = None
+                self._reset_model_state()
                 logger.error("ONNX 分类模型加载失败 (%s)", type(exc).__name__)
                 return False
 
         if not TRANSFORMERS_AVAILABLE or AutoTokenizer is None or AutoModelForSequenceClassification is None:
+            self._reset_model_state()
             logger.error("Transformer 依赖不可用，无法加载分类模型")
             return False
 
         if not model_dir.exists() or not model_dir.is_dir():
+            self._reset_model_state()
             logger.error(f"模型目录不存在: {path}")
             return False
 
@@ -533,43 +714,53 @@ class ContentClassifier:
             label2id_path = model_dir / "label2id.json"
             id2label_path = model_dir / "id2label.json"
 
-            self.tokenizer = AutoTokenizer.from_pretrained(model_dir)
-            self.model = AutoModelForSequenceClassification.from_pretrained(model_dir)
-            self.model.to(self.device)
-            self.model.eval()
+            new_tokenizer = AutoTokenizer.from_pretrained(
+                model_dir,
+                local_files_only=True,
+                trust_remote_code=False,
+            )
+            new_model = AutoModelForSequenceClassification.from_pretrained(
+                model_dir,
+                local_files_only=True,
+                trust_remote_code=False,
+                use_safetensors=True,
+            )
+            new_model.to(self.device)
+            new_model.eval()
 
             if label2id_path.exists():
                 with open(label2id_path, 'r', encoding='utf-8') as f:
                     loaded_label2id = json.load(f)
-                self.label2id = {str(k): int(v) for k, v in loaded_label2id.items()}
+                new_label2id = {str(k): int(v) for k, v in loaded_label2id.items()}
             else:
-                self.label2id = {str(k): int(v) for k, v in dict(self.model.config.label2id).items()}
+                new_label2id = {str(k): int(v) for k, v in dict(new_model.config.label2id).items()}
 
             if id2label_path.exists():
                 with open(id2label_path, 'r', encoding='utf-8') as f:
                     raw_id2label = json.load(f)
-                self.id2label = {int(k): str(v) for k, v in raw_id2label.items()}
+                new_id2label = {int(k): str(v) for k, v in raw_id2label.items()}
             else:
-                self.id2label = {int(k): str(v) for k, v in dict(self.model.config.id2label).items()}
+                new_id2label = {int(k): str(v) for k, v in dict(new_model.config.id2label).items()}
 
-            if not self.id2label and self.label2id:
-                self.id2label = {idx: label for label, idx in self.label2id.items()}
-            if not self.label2id and self.id2label:
-                self.label2id = {label: idx for idx, label in self.id2label.items()}
+            if not new_id2label and new_label2id:
+                new_id2label = {idx: label for label, idx in new_label2id.items()}
+            if not new_label2id and new_id2label:
+                new_label2id = {label: idx for idx, label in new_id2label.items()}
 
+            self._reset_model_state()
+            self.tokenizer = new_tokenizer
+            self.model = new_model
+            self.label2id = new_label2id
+            self.id2label = new_id2label
             if self.id2label:
-                ordered_categories = [self.id2label[idx] for idx in sorted(self.id2label.keys())]
-                self.categories = ordered_categories
+                self.categories = [self.id2label[idx] for idx in sorted(self.id2label.keys())]
 
             logger.info(f"✅ Transformer 模型已加载: {path}")
             logger.info(f"当前设备: {self.device}")
             return True
 
         except Exception as e:
-            self.model = None
-            self.tokenizer = None
-            self.label2id = {}
-            self.id2label = {}
+            self._reset_model_state()
             logger.error(f"模型加载失败: {e}")
             return False
 

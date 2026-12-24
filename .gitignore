@@ -100,6 +100,13 @@ credentials.json
 credentials.json.new
 *.credentials.json
 *.credentials.json.new
+llm_config.json
+llm_config.json.tmp
+llm_config.json.*.tmp
+*.llm_config.json
+*.llm_config.json.tmp
+*.llm_config.json.*.tmp
+*.lock
 src/hyh/data/*.lock
 
 # =========================

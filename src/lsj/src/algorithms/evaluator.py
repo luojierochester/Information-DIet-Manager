@@ -6,8 +6,8 @@
     整合分类、情感与相似度分析结果，对用户的信息摄取结构、情绪暴露、内容质量和时间分配进行综合评估。
 
 输出能力：
-    - 识别信息茧房、情绪污染、过度娱乐、时间浪费等风险；
-    - 生成结构化评分、风险警报与个性化建议；
+    - 识别信息茧房、情绪负荷偏高、结构偏重单一类别、浏览节奏失衡等实验性提示；
+    - 生成结构化参考指标、提示信息与均衡摄入建议；
     - 支持 JSON / Markdown / HTML 报告导出。
 """
 import hashlib
@@ -84,13 +84,13 @@ class HealthLevel(Enum):
 
 
 class RiskType(Enum):
-    """风险类型"""
+    """风险/失衡提示类型（实验性）"""
     ECHO_CHAMBER = "信息茧房"
-    TOXIC_CONTENT = "信息毒品"
-    TIME_WASTE = "时间浪费"
-    EMOTION_POLLUTION = "情绪污染"
+    TOXIC_CONTENT = "高刺激/高负面负荷"
+    TIME_WASTE = "浏览节奏失衡"
+    EMOTION_POLLUTION = "情绪负荷偏高"
     CONTENT_MONOTONY = "内容单一"
-    EXCESSIVE_ENTERTAINMENT = "过度娱乐"
+    EXCESSIVE_ENTERTAINMENT = "结构偏重休闲"
 
 
 class Priority(Enum):
@@ -186,9 +186,9 @@ class TimeAllocationMetrics:
     peak_hour_efficiency: float
     off_hour_waste_ratio: float
 
-    # 碎片化程度
-    fragmentation_score: float  # 0-1，越高越碎片化
-    avg_session_duration: float  # 平均会话时长（分钟）
+    # 碎片化程度（样本不足 2 条时为 None，不伪造默认值）
+    fragmentation_score: Optional[float]  # 0-1，越高越碎片化
+    avg_session_duration: Optional[float]  # 平均会话时长（分钟）
 
     # 时间浪费
     low_efficiency_duration: float  # 小时
@@ -228,6 +228,7 @@ DEFAULT_THRESHOLDS: Dict[str, float] = {
     "echo_chamber_similarity": 0.75,
     "dominant_category_ratio": 0.60,
     "negative_ratio_warning": 0.40,
+    # 仅用于观察单类占比是否过于集中（实验性参考），不代表娱乐类别本身价值较低。
     "entertainment_ratio_warning": 0.50,
     "time_waste_off_hour_warning": 0.35,
     "time_waste_off_hour_important": 0.50,
@@ -734,14 +735,18 @@ class InformationQualityEvaluator:
     def _compute_time_waste_severity(
         self,
         off_ratio: float,
-        fragmentation_score: float,
+        fragmentation_score: Optional[float],
         late_night_hours: float,
     ) -> int:
-        """根据时间浪费相关指标计算 1-5 严重度（最低从 3 起）。"""
+        """根据浏览节奏相关指标计算 1-5 提醒等级（最低从 3 起）。"""
+        frag_important = (
+            fragmentation_score is not None
+            and fragmentation_score > self._get_threshold("time_waste_fragment_important")
+        )
         severity = 3
         if (
             off_ratio > self._get_threshold("time_waste_off_hour_important")
-            or fragmentation_score > self._get_threshold("time_waste_fragment_important")
+            or frag_important
             or late_night_hours > self._get_threshold("time_waste_late_night_important_hours")
         ):
             severity = 4
@@ -767,6 +772,7 @@ class InformationQualityEvaluator:
     ) -> Dict[str, Any]:
         """将 quick_evaluate 结果组装为统一行结构。"""
         dims = result["dimension_scores"]
+        time_alloc_val = dims["time_allocation"]
         row = {
             id_key: str(id_value),
             "overall_score": float(result["overall_score"]),
@@ -774,7 +780,7 @@ class InformationQualityEvaluator:
             "diversity": float(dims["diversity"]),
             "sentiment_health": float(dims["sentiment_health"]),
             "content_quality": float(dims["content_quality"]),
-            "time_allocation": float(dims["time_allocation"]),
+            "time_allocation": None if time_alloc_val is None else float(time_alloc_val),
             "total_records": int(result["sample_info"]["total_records"]),
             "valid_records": int(result["sample_info"]["valid_records"]),
         }
@@ -1139,7 +1145,9 @@ class InformationQualityEvaluator:
 
     def _detect_toxic_content(self, df: pd.DataFrame) -> Tuple[bool, float, List[Dict]]:
         """
-        检测信息毒品（负面、成瘾性内容）
+        检测高刺激/高负面负荷暴露（实验性，跨类别中性规则）。
+
+        仅依据情绪极性与高重复度负向暴露判断，不将娱乐类别本身视为负面内容。
 
         返回:
             (是否存在, 严重程度0-1, 问题内容列表)
@@ -1150,26 +1158,30 @@ class InformationQualityEvaluator:
             return False, 0.0, []
 
         work = df.copy()
-        work["category_norm"] = self._normalize_column_with_default(work, "category", "other")
+        polarity = pd.to_numeric(
+            work.get("polarity", pd.Series(index=work.index, dtype=float)),
+            errors="coerce",
+        )
+        similarity = pd.to_numeric(
+            work.get("similarity", pd.Series(index=work.index, dtype=float)),
+            errors="coerce",
+        )
 
-        polarity = pd.to_numeric(work.get("polarity", pd.Series(dtype=float)), errors="coerce")
-
-        neg_mask = polarity < -0.4
-        ent_mask = work["category_norm"].eq("entertainment")
-
-        toxic_mask = neg_mask | ent_mask
-        toxic_df = work.loc[toxic_mask].copy()
+        neg_mask = polarity.notna() & (polarity < -0.4)
+        rep_neg_mask = similarity.notna() & (similarity >= 0.85) & polarity.notna() & (polarity < 0.0)
+        flagged_mask = neg_mask | rep_neg_mask
+        flagged_df = work.loc[flagged_mask].copy()
 
         negative_ratio = float(neg_mask.mean()) if len(work) > 0 else 0.0
-        entertainment_ratio = float(ent_mask.mean()) if len(work) > 0 else 0.0
+        repetitive_negative_ratio = float(rep_neg_mask.mean()) if len(work) > 0 else 0.0
 
-        severity = float(np.clip(0.6 * negative_ratio + 0.4 * entertainment_ratio, 0.0, 1.0))
-        exists = bool((negative_ratio > 0.35) or (entertainment_ratio > 0.5))
+        severity = float(np.clip(0.7 * negative_ratio + 0.3 * repetitive_negative_ratio, 0.0, 1.0))
+        exists = bool((negative_ratio > 0.35) or (repetitive_negative_ratio > 0.35))
 
         examples: List[Dict] = []
-        if not toxic_df.empty:
-            sample_cols = [c for c in ["title", "url", "category", "sentiment", "polarity", "timestamp"] if c in toxic_df.columns]
-            for _, row in toxic_df.head(10)[sample_cols].iterrows():
+        if not flagged_df.empty:
+            sample_cols = [c for c in ["title", "url", "category", "sentiment", "polarity", "timestamp"] if c in flagged_df.columns]
+            for _, row in flagged_df.head(10)[sample_cols].iterrows():
                 examples.append({k: (None if pd.isna(v) else v) for k, v in row.to_dict().items()})
 
         return exists, severity, examples
@@ -1244,7 +1256,11 @@ class InformationQualityEvaluator:
                                    default_weight: float = 0.4,
                                    category_weights: Optional[dict[str, float]] = None) -> float:
         """
-        计算内容质量分数
+        计算内容质量/营养均衡参考分（实验性）。
+
+        当未显式传入 `category_weights` 时，采用跨题材中性的均衡度（香农熵）、
+        新颖度（1 - 平均相似度，仅在存在有效相似度时参与）与情绪缓冲调整，
+        不对学习/娱乐等题材做功利性高低排序。
         """
         if not isinstance(df, pd.DataFrame):
             logger.error("输入数据必须是 pandas.DataFrame")
@@ -1253,17 +1269,6 @@ class InformationQualityEvaluator:
         if df.empty:
             logger.error("输入 DataFrame 为空，无法计算内容质量分数")
             raise ValueError("输入 DataFrame 为空，无法计算内容质量分数")
-
-        if category_weights is None:
-            category_weights = {
-                "learning": 1.0,
-                "news": 0.8,
-                "tools": 0.75,
-                "social": 0.5,
-                "shopping": 0.45,
-                "entertainment": 0.3,
-                "other": 0.4,
-            }
 
         if category_col not in df.columns:
             logger.error("缺少类别列 \'category\'，无法计算类别质量")
@@ -1278,11 +1283,25 @@ class InformationQualityEvaluator:
         category = category.astype(str).str.lower()
         ratios = category.value_counts(normalize=True)
 
-        base_score = 0.0
-        for c, r in ratios.items():
-            c = str(c)
-            w = float(category_weights.get(c, default_weight))
-            base_score += float(r) * float(w)
+        if category_weights is None:
+            entropy = calculate_shannon_entropy(ratios.tolist())
+            variety_score = float(np.clip(entropy / 2.0, 0.0, 1.0))
+            sim_series = (
+                pd.to_numeric(df["similarity"], errors="coerce").dropna().clip(0.0, 1.0)
+                if "similarity" in df.columns
+                else pd.Series([], dtype=float)
+            )
+            if not sim_series.empty:
+                novelty_score = float(np.clip(1.0 - float(sim_series.mean()), 0.0, 1.0))
+                base_score = 0.4 + 0.35 * novelty_score + 0.25 * variety_score
+            else:
+                base_score = 0.4 + 0.6 * variety_score
+        else:
+            base_score = 0.0
+            for c, r in ratios.items():
+                c = str(c)
+                w = float(category_weights.get(c, default_weight))
+                base_score += float(r) * float(w)
 
         adjust = 0.0
         if use_sentiment_adjust and polarity_col in df.columns:
@@ -1384,7 +1403,7 @@ class InformationQualityEvaluator:
         if time_col not in working_df.columns:
             raise ValueError("缺少可用时间列（timestamp/visit_time/ts），无法分析时间分配")
 
-        working_df = working_df.dropna(subset=[time_col]).sort_values(time_col).copy()
+        working_df = working_df.dropna(subset=[time_col]).sort_values(time_col).reset_index(drop=True)
 
         if working_df.empty:
             raise ValueError("可用时间数据为空，无法分析时间分配")
@@ -1430,29 +1449,28 @@ class InformationQualityEvaluator:
         entertainment_mask = category_series.eq("entertainment")
         late_night_entertainment_count = int((off_hour_mask & entertainment_mask).sum())
 
-        # 会话碎片化 通过相邻访问时间差估算
-        avg_session_duration = 5.0  # 默认值（分钟）
-        fragmentation_score = 0.5
+        # 会话碎片化：仅在至少 2 条有效时间记录时估算，样本不足时返回 None 而非伪造默认值
+        avg_session_duration: Optional[float] = None
+        fragmentation_score: Optional[float] = None
         if time_col is not None and len(working_df) >= 2:
             deltas = working_df[time_col].diff().dt.total_seconds().div(60).dropna()
-            # 间隔大于 30 分钟视作新会话切分点
-            boundary_points = deltas[deltas > 30].index.tolist()
+            # 间隔大于 30 分钟视作新会话切分点（使用排序并重置后的整数位置）
+            boundary_pos = deltas[deltas > 30].index.tolist()
 
-            session_starts = [working_df.index.min()] + boundary_points
-            session_ends = boundary_points + [working_df.index.max()]
+            session_starts = [0] + boundary_pos
+            session_ends = [b - 1 for b in boundary_pos] + [len(working_df) - 1]
 
             session_durations = []
-            for s_idx, e_idx in zip(session_starts, session_ends):
-                start_time = working_df.loc[s_idx, time_col]
-                end_time = working_df.loc[e_idx, time_col]
+            for s_pos, e_pos in zip(session_starts, session_ends):
+                start_time = working_df.iloc[s_pos][time_col]
+                end_time = working_df.iloc[e_pos][time_col]
                 duration_min = max((end_time - start_time).total_seconds() / 60.0, 1.0)
                 session_durations.append(duration_min)
 
             if session_durations:
                 avg_session_duration = float(np.mean(session_durations))
-
-            # 平均会话越短，碎片化越高
-            fragmentation_score = float(np.clip(1.0 - (avg_session_duration / 30.0), 0.0, 1.0))
+                # 平均会话越短，碎片化越高
+                fragmentation_score = float(np.clip(1.0 - (avg_session_duration / 30.0), 0.0, 1.0))
 
         # 峰时效率（09:00-18:00 中高价值类别占比）
         productive_categories = {"learning", "news", "tools"}
@@ -1469,21 +1487,32 @@ class InformationQualityEvaluator:
         low_efficiency_duration = float(off_hour_count * minutes_per_record / 60.0)
         late_night_entertainment_duration = float(late_night_entertainment_count * minutes_per_record / 60.0)
 
-        # 8) 综合分 惩罚项越高分越低
+        # 8) 综合分：仅对已测量项加权，避免用虚构碎片化值污染结果
         late_night_ratio = float(late_night_entertainment_count / len(working_df))
-        time_allocation_score = 1.0 - (
-            0.45 * off_hour_waste_ratio +
-            0.30 * fragmentation_score +
-            0.25 * late_night_ratio
-        )
+        if fragmentation_score is None:
+            time_allocation_score = 1.0 - (
+                (0.45 * off_hour_waste_ratio + 0.25 * late_night_ratio) / 0.70
+            )
+        else:
+            time_allocation_score = 1.0 - (
+                0.45 * off_hour_waste_ratio +
+                0.30 * fragmentation_score +
+                0.25 * late_night_ratio
+            )
         time_allocation_score = float(np.clip(time_allocation_score, 0.0, 1.0))
 
         return {
             "time_allocation_score": time_allocation_score,
             "peak_hour_efficiency": float(np.clip(peak_hour_efficiency, 0.0, 1.0)),
             "off_hour_waste_ratio": float(np.clip(off_hour_waste_ratio, 0.0, 1.0)),
-            "fragmentation_score": float(np.clip(fragmentation_score, 0.0, 1.0)),
-            "avg_session_duration": float(avg_session_duration),
+            "fragmentation_score": (
+                None
+                if fragmentation_score is None
+                else float(np.clip(fragmentation_score, 0.0, 1.0))
+            ),
+            "avg_session_duration": (
+                None if avg_session_duration is None else float(avg_session_duration)
+            ),
             "low_efficiency_duration": float(max(low_efficiency_duration, 0.0)),
             "late_night_entertainment_duration": float(max(late_night_entertainment_duration, 0.0)),
             "category_time_ratios": category_time_ratios,
@@ -1504,34 +1533,36 @@ class InformationQualityEvaluator:
         alerts: List[RiskAlert] = []
 
         off_ratio = float(time_info.get("off_hour_waste_ratio", 0.0))
-        frag = float(time_info.get("fragmentation_score", 0.0))
+        frag_raw = time_info.get("fragmentation_score")
+        frag = None if frag_raw is None else float(frag_raw)
         late_night_ent = float(time_info.get("late_night_entertainment_duration", 0.0))
 
         if (
             off_ratio > self._get_threshold("time_waste_off_hour_warning")
-            or frag > self._get_threshold("time_waste_fragment_warning")
+            or (frag is not None and frag > self._get_threshold("time_waste_fragment_warning"))
             or late_night_ent > self._get_threshold("time_waste_late_night_warning_hours")
         ):
             severity = self._compute_time_waste_severity(off_ratio, frag, late_night_ent)
+            frag_text = f"{frag:.2f}" if frag is not None else "样本不足"
 
             alerts.append(
                 RiskAlert(
                     risk_type=RiskType.TIME_WASTE,
                     severity=severity,
-                    brief_description="时间使用效率偏低",
+                    brief_description="浏览节奏偏碎片化或深夜偏多（实验性提示）",
                     detailed_description=(
-                        f"低效时段占比 {off_ratio:.1%}，碎片化评分 {frag:.2f}，"
-                        f"深夜娱乐时长约 {late_night_ent:.2f} 小时。"
+                        f"深夜/非活跃时段占比 {off_ratio:.1%}，碎片化评分 {frag_text}，"
+                        f"深夜休闲浏览估算约 {late_night_ent:.2f} 小时。"
                     ),
                     evidence=Evidence(key_statistics={
                         "off_hour_waste_ratio": off_ratio,
                         "fragmentation_score": frag,
                         "late_night_entertainment_duration": late_night_ent,
                     }),
-                    impact_analysis="长期低效浏览会压缩高质量输入时间并影响作息。",
+                    impact_analysis="连续碎片化切换或深夜刷屏可能影响阅读消化深度与休息作息。",
                     suggestions=[
-                        "给娱乐内容设置每日截止时间。",
-                        "把高价值阅读固定在白天高注意力时段。",
+                        "为睡前浏览留出放松缓冲时间，避免临睡前连续刷屏。",
+                        "遇到感兴趣的话题时，可留出 20-30 分钟从容消化。",
                     ],
                     priority=Priority.IMPORTANT if severity >= 4 else Priority.NORMAL,
                 )
@@ -1600,11 +1631,11 @@ class InformationQualityEvaluator:
         if len(trend_df) >= 3:
             last3 = trend_df.tail(3)
             if float(last3["negative_ratio"].mean()) > 0.4:
-                predictions.append("近期负面情绪暴露较高，建议控制负面来源。")
+                predictions.append("（实验性提示）近期负面情绪暴露偏高，可适当穿插轻松或中性内容以缓冲情绪负荷。")
             if float(last3["entertainment_ratio"].mean()) > 0.5:
-                predictions.append("近期娱乐占比较高，建议增加学习/工具类输入。")
+                predictions.append("（实验性提示）近期休闲娱乐占比较高，如希望信息饮食更均衡，可按兴趣搭配深度长文、资讯或科普。")
             if float(last3["diversity"].mean()) < 0.35:
-                predictions.append("近期信息多样性偏低，存在内容单一风险。")
+                predictions.append("（实验性提示）近期信息多样性偏低，可尝试探索不同视角或主题。")
 
         return {
             "series": trend_df.to_dict("records"),
@@ -1633,25 +1664,36 @@ class InformationQualityEvaluator:
         r1 = self.quick_evaluate(df1)
         r2 = self.quick_evaluate(df2)
 
+        def _opt_float(value: Any) -> Optional[float]:
+            return None if value is None else float(value)
+
         m1 = {
             "overall_score": float(r1["overall_score"]),
             "diversity": float(r1["dimension_scores"]["diversity"]),
             "sentiment_health": float(r1["dimension_scores"]["sentiment_health"]),
             "content_quality": float(r1["dimension_scores"]["content_quality"]),
-            "time_allocation": float(r1["dimension_scores"]["time_allocation"]),
+            "time_allocation": _opt_float(r1["dimension_scores"]["time_allocation"]),
         }
         m2 = {
             "overall_score": float(r2["overall_score"]),
             "diversity": float(r2["dimension_scores"]["diversity"]),
             "sentiment_health": float(r2["dimension_scores"]["sentiment_health"]),
             "content_quality": float(r2["dimension_scores"]["content_quality"]),
-            "time_allocation": float(r2["dimension_scores"]["time_allocation"]),
+            "time_allocation": _opt_float(r2["dimension_scores"]["time_allocation"]),
         }
 
         changes = {}
         for k in m1.keys():
             base = m1[k]
             curr = m2[k]
+            if base is None or curr is None:
+                changes[k] = {
+                    "period1": base,
+                    "period2": curr,
+                    "abs_change": None,
+                    "change_rate_pct": None,
+                }
+                continue
             abs_change = curr - base
             change_rate = (abs_change / base * 100.0) if abs(base) > 1e-6 else None
             changes[k] = {
@@ -1663,7 +1705,8 @@ class InformationQualityEvaluator:
 
         significant = [
             k for k, v in changes.items()
-            if abs(v["abs_change"]) >= (5.0 if k == "overall_score" else 3.0)
+            if v["abs_change"] is not None
+            and abs(v["abs_change"]) >= (5.0 if k == "overall_score" else 3.0)
         ]
 
         return {
@@ -1715,8 +1758,8 @@ class InformationQualityEvaluator:
                         "avg_similarity": avg_similarity,
                     },
                     suggestions=[
-                        "主动增加学习/新闻/工具类内容比例",
-                        "每周设定至少 2 个新主题进行探索",
+                        "主动尝试平时较少接触的领域或观点",
+                        "每周探索至少 2 个不同题材的新话题",
                     ],
                 )
             )
@@ -1747,7 +1790,7 @@ class InformationQualityEvaluator:
                 )
             )
 
-        # 过度娱乐：娱乐内容占比高
+        # 结构偏重休闲（实验性均衡提示，不对休闲题材本身做价值贬低）
         entertainment_ratio = float(metrics.content_quality.entertainment_ratio)
         entertainment_limit = self._get_threshold("entertainment_ratio_warning")
         if entertainment_ratio > entertainment_limit:
@@ -1757,29 +1800,34 @@ class InformationQualityEvaluator:
                 self._build_alert(
                     risk_type=RiskType.EXCESSIVE_ENTERTAINMENT,
                     severity=severity,
-                    brief_description="娱乐内容消费偏高，影响信息质量",
+                    brief_description="近期内容结构偏重单一休闲类别（实验性提示）",
                     detailed_description=(
-                        f"娱乐类占比 {entertainment_ratio:.1%}，超过预警阈值 {entertainment_limit:.1%}。"
+                        f"娱乐/休闲类占比 {entertainment_ratio:.1%}，超过当前均衡参考阈值 {entertainment_limit:.1%}。"
+                        "（休闲本身无好坏之分，此项仅用于观察摄入多样性。）"
                     ),
-                    impact_analysis="高娱乐占比会稀释高价值信息摄入。",
+                    impact_analysis="若长期集中于单一轻松题材，可能减少不同视角与深度内容的接触机会。",
                     key_statistics={
                         "entertainment_ratio": entertainment_ratio,
                         "learning_ratio": float(metrics.content_quality.learning_ratio),
                     },
                     suggestions=[
-                        "设定娱乐内容每日时长上限",
-                        "将学习类内容固定到高注意力时段",
+                        "按自身兴趣与节奏搭配不同题材（如科普、评论、纪实、工具或长文）",
+                        "若近期以快速刷屏为主，可适时安排几段从容的深度阅读",
                     ],
                 )
             )
 
-        # 时间浪费：非高效时段与碎片化显著
+        # 浏览节奏失衡：深夜浏览或碎片化切换显著
         off_hour_waste_ratio = float(metrics.time_allocation.off_hour_waste_ratio)
-        fragmentation_score = float(metrics.time_allocation.fragmentation_score)
+        fragmentation_raw = metrics.time_allocation.fragmentation_score
+        fragmentation_score = None if fragmentation_raw is None else float(fragmentation_raw)
         late_night_ent_duration = float(metrics.time_allocation.late_night_entertainment_duration)
         if (
             off_hour_waste_ratio > self._get_threshold("time_waste_off_hour_warning")
-            or fragmentation_score > self._get_threshold("time_waste_fragment_warning")
+            or (
+                fragmentation_score is not None
+                and fragmentation_score > self._get_threshold("time_waste_fragment_warning")
+            )
             or late_night_ent_duration > self._get_threshold("time_waste_late_night_warning_hours")
         ):
             severity = self._compute_time_waste_severity(
@@ -1787,26 +1835,27 @@ class InformationQualityEvaluator:
                 fragmentation_score,
                 late_night_ent_duration,
             )
+            frag_text = f"{fragmentation_score:.2f}" if fragmentation_score is not None else "样本不足"
 
             risks.append(
                 self._build_alert(
                     risk_type=RiskType.TIME_WASTE,
                     severity=severity,
-                    brief_description="时间利用效率偏低，存在明显浪费",
+                    brief_description="浏览节奏偏碎片化或深夜偏多（实验性提示）",
                     detailed_description=(
-                        f"低效时段占比 {off_hour_waste_ratio:.1%}，"
-                        f"碎片化评分 {fragmentation_score:.2f}，"
-                        f"深夜娱乐时长约 {late_night_ent_duration:.2f} 小时。"
+                        f"深夜/非活跃时段占比 {off_hour_waste_ratio:.1%}，"
+                        f"碎片化评分 {frag_text}，"
+                        f"深夜休闲浏览估算约 {late_night_ent_duration:.2f} 小时。"
                     ),
-                    impact_analysis="碎片化和深夜浏览会降低专注力并压缩高质量输入时间。",
+                    impact_analysis="过于碎片化或深夜连续浏览可能影响信息消化深度与作息休息。",
                     key_statistics={
                         "off_hour_waste_ratio": off_hour_waste_ratio,
                         "fragmentation_score": fragmentation_score,
                         "late_night_entertainment_duration": late_night_ent_duration,
                     },
                     suggestions=[
-                        "将高价值阅读安排在白天固定时段",
-                        "晚间设置娱乐截止时间，减少睡前连续刷屏",
+                        "为睡前浏览留出放松缓冲，减少临睡前连续刷屏",
+                        "若想深入阅读某类主题，可尝试留出 20-30 分钟的连续消化时段",
                     ],
                 )
             )
@@ -1827,8 +1876,8 @@ class InformationQualityEvaluator:
                         "category_count": int(metrics.diversity.category_count),
                     },
                     suggestions=[
-                        "按周制定跨类别内容计划（学习/新闻/工具）",
-                        "降低单一类别连续浏览时长",
+                        "尝试按兴趣探索更多元的主题与题材",
+                        "避免长时间停留在单一信息渠道",
                     ],
                 )
             )
@@ -1854,34 +1903,34 @@ class InformationQualityEvaluator:
                 "suggestions": ["扩展不同领域信息源", "主动阅读与既有偏好相反的观点"],
             },
             RiskType.TOXIC_CONTENT: {
-                "brief": "存在信息毒品风险",
-                "detail": "负面或高刺激内容暴露较多。",
-                "impact": "可能增加情绪负担并影响注意力。",
-                "suggestions": ["减少高刺激内容连续浏览", "提高高质量内容占比"],
+                "brief": "存在高刺激/高负面负荷倾向（实验性提示）",
+                "detail": "高负面情绪或高重复度负向内容暴露较多。",
+                "impact": "可能增加情绪负担并干扰阅读消化节奏。",
+                "suggestions": ["适当减少连续浏览高负面内容", "穿插轻松、中性或深度解析类内容以缓冲情绪"],
             },
             RiskType.TIME_WASTE: {
-                "brief": "存在时间浪费风险",
-                "detail": "低效时段使用偏高或碎片化明显。",
-                "impact": "会挤压高质量输入与休息时间。",
-                "suggestions": ["固定专注时段", "设置晚间浏览截止时间"],
+                "brief": "存在浏览节奏失衡倾向（实验性提示）",
+                "detail": "深夜浏览偏多或切换较为碎片化。",
+                "impact": "可能影响专注消化与作息休息。",
+                "suggestions": ["为深入阅读留出整块时间", "给睡前浏览设置轻松的休息缓冲"],
             },
             RiskType.EMOTION_POLLUTION: {
-                "brief": "存在情绪污染风险",
+                "brief": "存在情绪负荷偏高倾向（实验性提示）",
                 "detail": "负面内容比例偏高。",
                 "impact": "可能导致焦虑、疲惫等负面体验。",
-                "suggestions": ["降低负面来源订阅频率", "增加中性/积极内容"],
+                "suggestions": ["适度减少高负面信息源暴露", "增加中性或温和积极内容以平衡负荷"],
             },
             RiskType.CONTENT_MONOTONY: {
                 "brief": "内容结构单一",
                 "detail": "类别多样性不足。",
-                "impact": "信息面窄，不利于综合判断。",
-                "suggestions": ["制定跨类别摄入计划", "减少单一类别连续阅读"],
+                "impact": "信息面较窄，视角相对单一。",
+                "suggestions": ["尝试跨题材阅读与探索", "减少长时间停留在单一类别"],
             },
             RiskType.EXCESSIVE_ENTERTAINMENT: {
-                "brief": "娱乐消费过高",
-                "detail": "娱乐内容占比超过建议范围。",
-                "impact": "可能影响学习与深度思考投入。",
-                "suggestions": ["设定娱乐时长上限", "将学习内容前置"],
+                "brief": "内容结构偏重单一休闲类别（实验性提示）",
+                "detail": "娱乐/休闲类占比高于均衡参考值；休闲本身无好坏之分。",
+                "impact": "可能减少其他题材与深度内容的接触机会。",
+                "suggestions": ["按兴趣穿插不同题材与长文阅读", "结合节奏需要保留从容的深度浏览时段"],
             },
         }
 
@@ -1929,13 +1978,13 @@ class InformationQualityEvaluator:
 
         if not merged:
             if metrics.diversity.category_diversity_score < 0.5:
-                add_suggestion("增加跨类别信息摄入（学习/新闻/工具），降低单一内容连续浏览。")
+                add_suggestion("尝试增加跨题材摄入，平衡单一类别连续浏览的节奏。")
             if metrics.sentiment_health.negative_ratio > 0.35:
-                add_suggestion("减少高负面信息源暴露，增加中性与积极内容比例。")
+                add_suggestion("适度减少高负面信息源暴露，穿插中性与温和积极内容。")
             if metrics.content_quality.entertainment_ratio > 0.45:
-                add_suggestion("设置娱乐内容时长上限，将高价值内容前置到白天。")
+                add_suggestion("（实验性提示）若希望信息饮食更均衡，可按兴趣搭配不同题材与深度阅读。")
             if metrics.time_allocation.off_hour_waste_ratio > 0.35:
-                add_suggestion("减少深夜浏览，固定高效阅读时段并控制碎片化使用。")
+                add_suggestion("深夜浏览占比较高，可适当留出睡前缓冲并保持从容的阅读节奏。")
 
         if not merged:
             add_suggestion("当前信息摄取结构总体稳定，建议每周复盘一次并保持多样化输入。")
@@ -1956,23 +2005,23 @@ class InformationQualityEvaluator:
 
         suggestions: List[str] = []
         if float(ratio.get("learning", 0.0)) < 0.20:
-            suggestions.append("学习类内容占比较低，建议提升至 20% 以上。")
+            suggestions.append("学习/知识类当前占比较少（实验性参考），如有感兴趣的新领域可适度探索。")
         if float(ratio.get("news", 0.0)) < 0.10:
-            suggestions.append("新闻类输入偏少，建议增加权威资讯来源。")
+            suggestions.append("新闻资讯类输入较少，可按需要关注多元可靠的信息源。")
         if float(ratio.get("tools", 0.0)) < 0.10:
-            suggestions.append("工具类内容较少，可增加效率工具与方法论内容。")
+            suggestions.append("工具/指南类内容较少，可按实际需求补充参考资料。")
         if float(ratio.get("entertainment", 0.0)) > 0.45:
-            suggestions.append("娱乐类内容偏高，建议设置每日上限并分配到低优先级时段。")
+            suggestions.append("休闲娱乐类占比偏高（实验性参考），可按兴趣穿插纪实、评论、科普或长文以丰富结构。")
 
         if not suggestions:
-            suggestions.append("当前类别结构相对均衡，保持跨类别输入即可。")
+            suggestions.append("当前类别结构相对均衡，保持多元且从容的阅读节奏即可。")
 
         return suggestions
 
 
     def _generate_time_management_suggestions(self, df: pd.DataFrame) -> List[str]:
         """
-        生成时间管理建议
+        生成浏览节奏与时间分配建议
         """
         if not isinstance(df, pd.DataFrame):
             raise TypeError("df 必须是 pandas.DataFrame")
@@ -1987,21 +2036,22 @@ class InformationQualityEvaluator:
         suggestions: List[str] = []
 
         off_ratio = float(time_info.get("off_hour_waste_ratio", 0.0))
-        frag = float(time_info.get("fragmentation_score", 0.0))
+        frag_raw = time_info.get("fragmentation_score")
+        frag = None if frag_raw is None else float(frag_raw)
         late_night_ent = float(time_info.get("late_night_entertainment_duration", 0.0))
         peak_eff = float(time_info.get("peak_hour_efficiency", 0.0))
 
         if off_ratio > self._get_threshold("time_waste_off_hour_warning"):
-            suggestions.append("深夜时段使用偏高，建议 23:00 后减少非必要浏览。")
-        if frag > self._get_threshold("time_waste_fragment_warning"):
-            suggestions.append("碎片化浏览明显，建议采用番茄钟或固定阅读块（20-30 分钟）。")
+            suggestions.append("深夜时段浏览偏高，建议 23:00 后留出休息缓冲。")
+        if frag is not None and frag > self._get_threshold("time_waste_fragment_warning"):
+            suggestions.append("单次浏览间隔较短、切换偏频繁（实验性参考），如想更好消化内容可留出 20-30 分钟阅读块。")
         if late_night_ent > self._get_threshold("time_waste_late_night_warning_hours"):
-            suggestions.append("深夜娱乐时长偏高，建议设置娱乐内容截止时间。")
+            suggestions.append("深夜休闲浏览估算偏多（实验性参考），可为睡前留出屏幕冷却时间。")
         if peak_eff < 0.4:
-            suggestions.append("白天高效时段利用不足，建议把学习/工具内容前置到 9:00-18:00。")
+            suggestions.append("（实验性参考）白天时段深度/资讯类占比相对较少，可根据自己的精力节奏安排想仔细消化的话题。")
 
         if not suggestions:
-            suggestions.append("当前时间分配较合理，建议继续保持固定高价值输入时段。")
+            suggestions.append("当前浏览节奏较为平稳，继续保持适合自己的消化频率即可。")
 
         return suggestions
 
@@ -2100,12 +2150,14 @@ class InformationQualityEvaluator:
         )
 
         # 4) TimeAllocationMetrics
+        frag_val = time_alloc.get("fragmentation_score")
+        avg_sess_val = time_alloc.get("avg_session_duration")
         time_metrics = TimeAllocationMetrics(
             time_allocation_score=float(time_alloc.get("time_allocation_score", 0.0)),
             peak_hour_efficiency=float(time_alloc.get("peak_hour_efficiency", 0.0)),
             off_hour_waste_ratio=float(time_alloc.get("off_hour_waste_ratio", 0.0)),
-            fragmentation_score=float(time_alloc.get("fragmentation_score", 0.0)),
-            avg_session_duration=float(time_alloc.get("avg_session_duration", 0.0)),
+            fragmentation_score=None if frag_val is None else float(frag_val),
+            avg_session_duration=None if avg_sess_val is None else float(avg_sess_val),
             low_efficiency_duration=float(time_alloc.get("low_efficiency_duration", 0.0)),
             late_night_entertainment_duration=float(time_alloc.get("late_night_entertainment_duration", 0.0)),
             category_time_ratios=dict(time_alloc.get("category_time_ratios", {})),
@@ -2196,11 +2248,10 @@ class InformationQualityEvaluator:
             config_info=self.config.to_dict(),
         )
 
-    def _compute_quick_dimension_scores(self, processed_df: pd.DataFrame) -> Dict[str, float]:
-        """计算快速评估四维分数（0-1）。"""
+    def _compute_quick_dimension_scores(self, processed_df: pd.DataFrame) -> Dict[str, Optional[float]]:
+        """计算快速评估四维分数（0-1）；缺失时间列时 time_allocation 返回 None，绝不用相似度伪造时间分。"""
         category_norm = self._normalize_existing_column(processed_df, "category")
         sentiment_norm = self._normalize_existing_column(processed_df, "sentiment")
-        similarity_num = pd.to_numeric(processed_df["similarity"], errors="coerce").dropna().clip(0.0, 1.0)
 
         category_counts = category_norm.value_counts()
         category_probs = (category_counts / category_counts.sum()).tolist()
@@ -2212,11 +2263,22 @@ class InformationQualityEvaluator:
         negative_ratio = float((sentiment_norm == "negative").mean())
         sentiment_health_score = float(np.clip(1.0 - negative_ratio, 0.0, 1.0))
 
-        entertainment_ratio = float((category_norm == "entertainment").mean())
-        content_quality_score = float(np.clip(1.0 - entertainment_ratio, 0.0, 1.0))
+        # 实验性跨题材中性指标：不按题材高低打分，改用均衡度与新颖度（1 - 平均相似度）。
+        variety_score = float(np.clip(entropy / 2.0, 0.0, 1.0))
+        sim_series = (
+            pd.to_numeric(processed_df["similarity"], errors="coerce").dropna().clip(0.0, 1.0)
+            if "similarity" in processed_df.columns
+            else pd.Series([], dtype=float)
+        )
+        if not sim_series.empty:
+            novelty_score = float(np.clip(1.0 - float(sim_series.mean()), 0.0, 1.0))
+            content_quality_score = float(np.clip(0.4 + 0.35 * novelty_score + 0.25 * variety_score, 0.0, 1.0))
+        else:
+            content_quality_score = float(np.clip(0.4 + 0.6 * variety_score, 0.0, 1.0))
 
-        avg_similarity = float(similarity_num.mean()) if not similarity_num.empty else 0.0
-        time_allocation_score = float(np.clip(1.0 - avg_similarity, 0.0, 1.0))
+        time_allocation_score: Optional[float] = None
+        if "timestamp" in processed_df.columns and processed_df["timestamp"].notna().any():
+            time_allocation_score = float(self._analyze_time_allocation(processed_df)["time_allocation_score"])
 
         return {
             "diversity": diversity_score,
@@ -2299,7 +2361,16 @@ class InformationQualityEvaluator:
         processed_df = self._preprocess_data(df)
 
         dimension_scores = self._compute_quick_dimension_scores(processed_df)
-        overall_0_1 = weighted_average(dimension_scores, self.config.weights)
+        measured_scores = {k: v for k, v in dimension_scores.items() if v is not None}
+        active_weights = {k: self.config.weights.get(k, 0.0) for k in measured_scores}
+        try:
+            weight_sum = math.fsum(active_weights.values())
+        except OverflowError as exc:
+            raise ValueError("已测维度权重之和必须是有限正数") from exc
+        if not math.isfinite(weight_sum) or weight_sum <= 0:
+            raise ValueError("已测维度权重之和必须是有限正数")
+        norm_weights = {k: w / weight_sum for k, w in active_weights.items()}
+        overall_0_1 = weighted_average(measured_scores, norm_weights)
         overall_score = round(overall_0_1 * 100, 2)
 
         level = self._determine_health_level(overall_score).value
@@ -2311,7 +2382,11 @@ class InformationQualityEvaluator:
                 "diversity": round(dimension_scores["diversity"] * 100, 2),
                 "sentiment_health": round(dimension_scores["sentiment_health"] * 100, 2),
                 "content_quality": round(dimension_scores["content_quality"] * 100, 2),
-                "time_allocation": round(dimension_scores["time_allocation"] * 100, 2),
+                "time_allocation": (
+                    None
+                    if dimension_scores["time_allocation"] is None
+                    else round(dimension_scores["time_allocation"] * 100, 2)
+                ),
             },
             "sample_info": {
                 "total_records": int(len(df)),
@@ -2559,7 +2634,7 @@ class InformationQualityEvaluator:
         # 1) min_records
         if "min_records" in config:
             min_records = config["min_records"]
-            if not isinstance(min_records, int) or min_records <= 0:
+            if isinstance(min_records, bool) or not isinstance(min_records, int) or min_records <= 0:
                 raise ValueError("min_records 必须是正整数")
             current.min_records = min_records
 
@@ -2575,11 +2650,14 @@ class InformationQualityEvaluator:
                 raise ValueError(f"未知阈值配置项: {sorted(unknown_keys)}")
 
             for k, v in thresholds.items():
-                if not isinstance(v, (int, float)):
+                if isinstance(v, bool) or not isinstance(v, (int, float)):
                     raise TypeError(f"thresholds['{k}'] 必须是数值")
                 v = float(v)
-                if v < 0 or v > 1:
-                    raise ValueError(f"thresholds['{k}'] 必须在 [0,1] 区间")
+                if not math.isfinite(v):
+                    raise ValueError(f"thresholds['{k}'] 必须是有限数值")
+                upper = 24.0 if k.endswith("_hours") else 1.0
+                if v < 0.0 or v > upper:
+                    raise ValueError(f"thresholds['{k}'] 必须在 [0,{upper:g}] 区间")
                 current.thresholds[k] = v
 
         # 3) weights
@@ -2594,16 +2672,19 @@ class InformationQualityEvaluator:
 
             cleaned_weights = {}
             for k, v in weights.items():
-                if not isinstance(v, (int, float)):
+                if isinstance(v, bool) or not isinstance(v, (int, float)):
                     raise TypeError(f"weights['{k}'] 必须是数值")
                 v = float(v)
-                if v < 0:
-                    raise ValueError(f"weights['{k}'] 不能为负数")
+                if not math.isfinite(v) or v < 0:
+                    raise ValueError(f"weights['{k}'] 必须是非负有限数值")
                 cleaned_weights[k] = v
 
-            total = sum(cleaned_weights.values())
-            if total <= 0:
-                raise ValueError("weights 总和必须大于 0")
+            try:
+                total = math.fsum(cleaned_weights.values())
+            except OverflowError as exc:
+                raise ValueError("weights 总和必须是有限正数") from exc
+            if not math.isfinite(total) or total <= 0:
+                raise ValueError("weights 总和必须是有限正数")
 
             current.weights = {k: v / total for k, v in cleaned_weights.items()}
 
@@ -2658,9 +2739,12 @@ def weighted_average(scores: Dict[str, float], weights: Dict[str, float]) -> flo
     """
     计算加权平均
     """
-    total_weight = sum(weights.values())
+    try:
+        total_weight = math.fsum(weights.values())
+    except OverflowError as exc:
+        raise ValueError("权重之和必须为 1") from exc
 
-    if abs(total_weight - 1.0) > 1e-6:
+    if not math.isfinite(total_weight) or abs(total_weight - 1.0) > 1e-6:
         raise ValueError("权重之和必须为 1")
 
     weighted_sum = 0.0

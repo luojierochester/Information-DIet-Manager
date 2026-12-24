@@ -7,7 +7,9 @@ Safety Invariant:
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
+import re
 import tempfile
 import time
 from typing import Any, Dict, List, Optional, Tuple
@@ -15,9 +17,11 @@ from typing import Any, Dict, List, Optional, Tuple
 from src.hyh import db
 from src.hyh.app import insert_items
 from src.hyh.attention_metrics import upsert_page_visit
+from src.hyh.cognitive_metabolism import remove_diet_mode_sidecar
 from src.hyh.db import _default_db_path, get_conn, init_db
 from src.hyh.llm_nutrition import _get_nutrition_conn, close_nutrition_sidecar, remove_nutrition_sidecar
 from src.hyh.models import IngestItem
+from src.hyh.security import credential_path, process_ownership
 from src.hyh.taste_curation import (
     close_curation_sidecar,
     record_feed_session,
@@ -25,6 +29,8 @@ from src.hyh.taste_curation import (
     upsert_item_curation,
 )
 from src.hyh.utils import normalize_text, sha256_hex
+
+_DEMO_FILENAME_MARKER_RE = re.compile(r"(?:^|[_.-])demo(?:[_.-]|\.)", re.IGNORECASE)
 
 
 def default_demo_db_path() -> Path:
@@ -36,11 +42,16 @@ def _assert_safe_demo_path(target: Path) -> Path:
     personal_default = _default_db_path().resolve()
     if resolved == personal_default:
         raise RuntimeError("Refusing to seed synthetic demo data into the personal default database.")
+    env_db_raw = os.environ.get("IDM_DB_PATH", "").strip()
+    if env_db_raw:
+        env_db = Path(env_db_raw).expanduser().resolve()
+        if resolved == env_db and resolved != default_demo_db_path():
+            raise RuntimeError("Refusing to seed synthetic demo data into the configured IDM_DB_PATH database.")
     temp_root = Path(tempfile.gettempdir()).resolve()
     in_temp = resolved.is_relative_to(temp_root)
-    has_demo_marker = "demo" in resolved.name.lower() or any("demo" in p.lower() for p in resolved.parts)
-    if not (in_temp or has_demo_marker):
-        raise RuntimeError("Demo database path must reside in OS temp directory or include 'demo' in its path.")
+    has_demo_marker = bool(_DEMO_FILENAME_MARKER_RE.search(resolved.name))
+    if not (in_temp and has_demo_marker):
+        raise RuntimeError("Demo database path must reside in OS temp directory or include 'demo' as a dedicated filename marker.")
     return resolved
 
 
@@ -127,168 +138,186 @@ def seed_isolated_demo_database(
     demo_db = _assert_safe_demo_path(target_db or default_demo_db_path())
     demo_db.parent.mkdir(parents=True, exist_ok=True)
 
-    if force_reset:
-        remove_nutrition_sidecar(demo_db)
-        remove_curation_sidecar(demo_db)
-        for suffix in ("", "-wal", "-shm", "-journal", ".fts5", ".fts5-wal", ".fts5-shm"):
-            Path(str(demo_db) + suffix).unlink(missing_ok=True)
-
     prev_db = db.DB_PATH
     base_now = int(now_ms if now_ms is not None else time.time() * 1000)
-    try:
-        db.DB_PATH = demo_db
-        schema_path = Path(__file__).resolve().parents[1] / "src" / "hyh" / "schema.sql"
-        init_db(schema_path)
+    with process_ownership(demo_db):
+        if force_reset:
+            remove_nutrition_sidecar(demo_db)
+            remove_curation_sidecar(demo_db)
+            remove_diet_mode_sidecar(demo_db)
+            for suffix in (
+                "",
+                "-wal",
+                "-shm",
+                "-journal",
+                ".fts5",
+                ".fts5-wal",
+                ".fts5-shm",
+                ".fts5-journal",
+                ".diet_mode.tmp",
+                ".llm_config.json",
+                ".credentials.json",
+                ".credentials.json.new",
+            ):
+                Path(str(demo_db) + suffix).unlink(missing_ok=True)
+            cred_file = credential_path(demo_db)
+            cred_file.unlink(missing_ok=True)
+            cred_file.with_name(cred_file.name + ".new").unlink(missing_ok=True)
 
-        ingest_batch: List[IngestItem] = []
-        visit_specs: List[Tuple[str, int, int, Optional[int]]] = []
-        day_ms = 86_400_000
+        try:
+            db.DB_PATH = demo_db
+            schema_path = Path(__file__).resolve().parents[1] / "src" / "hyh" / "schema.sql"
+            init_db(schema_path)
 
-        for idx, (days_ago, hour, url, title, channel, author, tags, text, dwell_ms, scroll_pct) in enumerate(_DEMO_ENTRIES):
-            item_ts = base_now - days_ago * day_ms - ((18 - hour) * 3_600_000) + idx * 1000
-            item_ts = min(base_now - (len(_DEMO_ENTRIES) - idx) * 60_000, item_ts)
-            ingest_batch.append(
-                IngestItem(
-                    url=url,
-                    title=title,
-                    text=text,
-                    ts=item_ts,
-                    source="plugin",
-                    lang="zh-CN" if any("\u4e00" <= c <= "\u9fff" for c in title) else "en",
-                    channel=channel,
-                    author=author,
-                    tags=tags,
-                    meta={"demoSeed": True},
+            ingest_batch: List[IngestItem] = []
+            visit_specs: List[Tuple[str, int, int, Optional[int]]] = []
+            day_ms = 86_400_000
+
+            for idx, (days_ago, hour, url, title, channel, author, tags, text, dwell_ms, scroll_pct) in enumerate(_DEMO_ENTRIES):
+                item_ts = base_now - days_ago * day_ms - ((18 - hour) * 3_600_000) + idx * 1000
+                item_ts = min(base_now - (len(_DEMO_ENTRIES) - idx) * 60_000, item_ts)
+                ingest_batch.append(
+                    IngestItem(
+                        url=url,
+                        title=title,
+                        text=text,
+                        ts=item_ts,
+                        source="plugin",
+                        lang="zh-CN" if any("\u4e00" <= c <= "\u9fff" for c in title) else "en",
+                        channel=channel,
+                        author=author,
+                        tags=tags,
+                        meta={"demoSeed": True},
+                    )
                 )
+                visit_specs.append((url, item_ts, dwell_ms, scroll_pct))
+
+            inserted, duplicates = insert_items(ingest_batch)
+
+            seeded_curations = 0
+            with get_conn() as conn:
+                url_to_row = {
+                    str(r["url"]): (int(r["id"]), str(r["content_hash"] or ""))
+                    for r in conn.execute("SELECT id, url, content_hash FROM items").fetchall()
+                }
+                for url, visited_at, dwell_ms, scroll_pct in visit_specs:
+                    hit = url_to_row.get(url)
+                    if hit is not None:
+                        upsert_page_visit(
+                            conn,
+                            item_id=hit[0],
+                            visited_at=visited_at,
+                            active_dwell_ms=dwell_ms,
+                            max_scroll_pct=scroll_pct,
+                            source="plugin",
+                            now_ms=base_now,
+                        )
+                # Prior-window baseline visits (9-10 days ago) so week-over-week rhythm delta lights up immediately
+                prior_baseline_specs = (
+                    ("https://www.sqlite.org/wal.html", base_now - 10 * day_ms + 3_600_000, 95_000, 52),
+                    ("https://weibo.com/hot/1009001", base_now - 10 * day_ms + 7_200_000, 8_000, 14),
+                    ("https://weibo.com/hot/1009002", base_now - 10 * day_ms + 7_212_000, 6_500, 12),
+                    ("https://x.com/techdrama/status/19000123", base_now - 9 * day_ms + 5_400_000, 9_500, 16),
+                )
+                for url, visited_at, dwell_ms, scroll_pct in prior_baseline_specs:
+                    hit = url_to_row.get(url)
+                    if hit is not None:
+                        upsert_page_visit(
+                            conn,
+                            item_id=hit[0],
+                            visited_at=visited_at,
+                            active_dwell_ms=dwell_ms,
+                            max_scroll_pct=scroll_pct,
+                            source="plugin",
+                            now_ms=base_now,
+                        )
+
+                # Seed Taste Curation gems (starred favorites + Priority-0 human category correction)
+                curation_specs = (
+                    ("https://www.sqlite.org/wal.html", True, None, None, ["WAL并发", "存储内幕"]),
+                    ("https://movie.douban.com/review/15800211/", True, None, "Entertainment", ["电影声学", "IMAX构图"]),
+                    ("https://www.youtube.com/watch?v=demoSoundEssay9", True, "deep", None, None),
+                )
+                for url, starred, dig_override, custom_cat, custom_tags in curation_specs:
+                    hit = url_to_row.get(url)
+                    if hit is not None:
+                        upsert_item_curation(
+                            conn,
+                            demo_db,
+                            item_id=hit[0],
+                            starred=starred,
+                            digestion_override=dig_override,
+                            custom_category=custom_cat,
+                            custom_tags=custom_tags,
+                            now_ms=base_now,
+                        )
+                        seeded_curations += 1
+
+            # Seed sanitized portal feed snacking sessions (separate from curated article archive)
+            feed_specs = (
+                ("https://weibo.com/", "soc", base_now - 5 * day_ms + 18_000_000, 260_000, 14),
+                ("https://www.zhihu.com/", "soc", base_now - 3 * day_ms + 14_400_000, 195_000, 9),
+                ("https://x.com/home", "soc", base_now - 1 * day_ms + 19_800_000, 165_000, 11),
             )
-            visit_specs.append((url, item_ts, dwell_ms, scroll_pct))
+            seeded_feeds = 0
+            for feed_url, feed_ch, start_ts, f_dwell, f_bursts in feed_specs:
+                record_feed_session(
+                    demo_db,
+                    url_or_host=feed_url,
+                    channel=feed_ch,
+                    started_at=start_ts,
+                    active_dwell_ms=f_dwell,
+                    scroll_bursts=f_bursts,
+                    now_ms=base_now,
+                )
+                seeded_feeds += 1
 
-        inserted, duplicates = insert_items(ingest_batch)
+            n_conn = _get_nutrition_conn(demo_db, create_if_missing=True)
+            seeded_nutrition = 0
+            if n_conn is not None:
+                for url, card in _DEMO_NUTRITION_CARDS.items():
+                    hit = url_to_row.get(url)
+                    if hit is None:
+                        continue
+                    item_id, c_hash = hit
+                    if not c_hash:
+                        c_hash = sha256_hex(normalize_text(url, ""))
+                    n_conn.execute(
+                        """
+                        INSERT OR REPLACE INTO item_nutrition (
+                            item_id, content_hash, diet_quality, sodium_level, category,
+                            refined_tags, one_line_essence, digestion_tip, provider, model, analyzed_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            item_id,
+                            c_hash,
+                            card["diet_quality"],
+                            card["sodium_level"],
+                            card["category"],
+                            json.dumps(card["refined_tags"], ensure_ascii=False),
+                            card["one_line_essence"],
+                            card["digestion_tip"],
+                            "demo_sample",
+                            "sample-nutrition-v1",
+                            base_now,
+                        ),
+                    )
+                    seeded_nutrition += 1
+                n_conn.commit()
 
-        seeded_curations = 0
-        with get_conn() as conn:
-            url_to_row = {
-                str(r["url"]): (int(r["id"]), str(r["content_hash"] or ""))
-                for r in conn.execute("SELECT id, url, content_hash FROM items").fetchall()
+            return {
+                "db_path": str(demo_db),
+                "inserted": inserted,
+                "duplicates": duplicates,
+                "seeded_nutrition": seeded_nutrition,
+                "seeded_curations": seeded_curations,
+                "seeded_feeds": seeded_feeds,
             }
-            for url, visited_at, dwell_ms, scroll_pct in visit_specs:
-                hit = url_to_row.get(url)
-                if hit is not None:
-                    upsert_page_visit(
-                        conn,
-                        item_id=hit[0],
-                        visited_at=visited_at,
-                        active_dwell_ms=dwell_ms,
-                        max_scroll_pct=scroll_pct,
-                        source="plugin",
-                        now_ms=base_now,
-                    )
-            # Prior-window baseline visits (9-10 days ago) so week-over-week rhythm delta lights up immediately
-            prior_baseline_specs = (
-                ("https://www.sqlite.org/wal.html", base_now - 10 * day_ms + 3_600_000, 95_000, 52),
-                ("https://weibo.com/hot/1009001", base_now - 10 * day_ms + 7_200_000, 8_000, 14),
-                ("https://weibo.com/hot/1009002", base_now - 10 * day_ms + 7_212_000, 6_500, 12),
-                ("https://x.com/techdrama/status/19000123", base_now - 9 * day_ms + 5_400_000, 9_500, 16),
-            )
-            for url, visited_at, dwell_ms, scroll_pct in prior_baseline_specs:
-                hit = url_to_row.get(url)
-                if hit is not None:
-                    upsert_page_visit(
-                        conn,
-                        item_id=hit[0],
-                        visited_at=visited_at,
-                        active_dwell_ms=dwell_ms,
-                        max_scroll_pct=scroll_pct,
-                        source="plugin",
-                        now_ms=base_now,
-                    )
-
-            # Seed Taste Curation gems (starred favorites + Priority-0 human category correction)
-            curation_specs = (
-                ("https://www.sqlite.org/wal.html", True, None, None, ["WAL并发", "存储内幕"]),
-                ("https://movie.douban.com/review/15800211/", True, None, "Entertainment", ["电影声学", "IMAX构图"]),
-                ("https://www.youtube.com/watch?v=demoSoundEssay9", True, "deep", None, None),
-            )
-            for url, starred, dig_override, custom_cat, custom_tags in curation_specs:
-                hit = url_to_row.get(url)
-                if hit is not None:
-                    upsert_item_curation(
-                        conn,
-                        demo_db,
-                        item_id=hit[0],
-                        starred=starred,
-                        digestion_override=dig_override,
-                        custom_category=custom_cat,
-                        custom_tags=custom_tags,
-                        now_ms=base_now,
-                    )
-                    seeded_curations += 1
-
-        # Seed sanitized portal feed snacking sessions (separate from curated article archive)
-        feed_specs = (
-            ("https://weibo.com/", "soc", base_now - 5 * day_ms + 18_000_000, 260_000, 14),
-            ("https://www.zhihu.com/", "soc", base_now - 3 * day_ms + 14_400_000, 195_000, 9),
-            ("https://x.com/home", "soc", base_now - 1 * day_ms + 19_800_000, 165_000, 11),
-        )
-        seeded_feeds = 0
-        for feed_url, feed_ch, start_ts, f_dwell, f_bursts in feed_specs:
-            record_feed_session(
-                demo_db,
-                url_or_host=feed_url,
-                channel=feed_ch,
-                started_at=start_ts,
-                active_dwell_ms=f_dwell,
-                scroll_bursts=f_bursts,
-                now_ms=base_now,
-            )
-            seeded_feeds += 1
-
-        n_conn = _get_nutrition_conn(demo_db, create_if_missing=True)
-        seeded_nutrition = 0
-        if n_conn is not None:
-            for url, card in _DEMO_NUTRITION_CARDS.items():
-                hit = url_to_row.get(url)
-                if hit is None:
-                    continue
-                item_id, c_hash = hit
-                if not c_hash:
-                    c_hash = sha256_hex(normalize_text(url, ""))
-                n_conn.execute(
-                    """
-                    INSERT OR REPLACE INTO item_nutrition (
-                        item_id, content_hash, diet_quality, sodium_level, category,
-                        refined_tags, one_line_essence, digestion_tip, provider, model, analyzed_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        item_id,
-                        c_hash,
-                        card["diet_quality"],
-                        card["sodium_level"],
-                        card["category"],
-                        json.dumps(card["refined_tags"], ensure_ascii=False),
-                        card["one_line_essence"],
-                        card["digestion_tip"],
-                        "demo_sample",
-                        "sample-nutrition-v1",
-                        base_now,
-                    ),
-                )
-                seeded_nutrition += 1
-            n_conn.commit()
-
-        close_nutrition_sidecar(demo_db)
-        close_curation_sidecar(demo_db)
-        return {
-            "db_path": str(demo_db),
-            "inserted": inserted,
-            "duplicates": duplicates,
-            "seeded_nutrition": seeded_nutrition,
-            "seeded_curations": seeded_curations,
-            "seeded_feeds": seeded_feeds,
-        }
-    finally:
-        db.DB_PATH = prev_db
+        finally:
+            close_nutrition_sidecar(demo_db)
+            close_curation_sidecar(demo_db)
+            db.DB_PATH = prev_db
 
 
 if __name__ == "__main__":

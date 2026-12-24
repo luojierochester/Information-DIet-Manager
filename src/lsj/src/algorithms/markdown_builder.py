@@ -7,10 +7,10 @@ Markdown 构建与报告生成模块。
     2. 基于评估结果对象生成结构化的健康评估报告。
 """
 import html
+import math
 import re
 from pathlib import Path
 from typing import List, Dict, Any, Optional, TYPE_CHECKING
-from urllib.parse import quote
 
 from utils.logger import setup_logger
 
@@ -24,6 +24,40 @@ if TYPE_CHECKING:
         SentimentHealthMetrics, ContentQualityMetrics,
         TimeAllocationMetrics
     )
+
+
+def _coerce_finite_float(value: Any, scale: float = 1.0) -> Optional[float]:
+    """Convert value to a finite float (rejecting booleans); return None otherwise."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(num):
+        return None
+    scaled = num * scale
+    return scaled if math.isfinite(scaled) else None
+
+
+def _fmt_num(value: Any, fmt: str = ".1f", *, scale: float = 1.0, fallback: str = "N/A") -> str:
+    """Format a finite numeric value without emitting nan/inf or crashing on None/bool."""
+    num = _coerce_finite_float(value, scale=scale)
+    if num is None:
+        return fallback
+    if abs(num) >= 1e6:
+        return f"{num:.2e}"
+    return f"{num:{fmt}}"
+
+
+def _fmt_pct(value: Any, fmt: str = ".1f", *, scale: float = 100.0, fallback: str = "N/A") -> str:
+    """Format a ratio or percentage safely without appending '%' to missing values."""
+    num = _coerce_finite_float(value, scale=scale)
+    if num is None:
+        return fallback
+    if abs(num) >= 1e6:
+        return f"{num:.2e}%"
+    return f"{num:{fmt}}%"
 
 
 def escape_markdown_text(value: Any) -> str:
@@ -114,29 +148,39 @@ class MarkdownBuilder:
         return self
 
     def add_badge(self, label: str, value: str, color: str = "blue") -> str:
-        """生成徽章（GitHub风格）"""
-        # 统一做 URL 编码，避免中文、空格等字符导致徽章链接失效。
-        safe_label = quote(str(label))
-        safe_value = quote(str(value))
-        safe_color = quote(str(color))
-        return f"![{label}](https://img.shields.io/badge/{safe_label}-{safe_value}-{safe_color})"
+        """生成本地纯文本 Markdown 徽章（避免外部追踪请求与未转义 alt 文本注入）。"""
+        del color
+        return f"**{escape_markdown_text(label)}**: {escape_markdown_text(value)}"
 
     def add_progress_bar(self, value: float, max_value: float = 100, width: int = 20) -> str:
         """生成进度条"""
-        # 容错处理，避免外部传入非法上限值导致除零。
-        if max_value <= 0:
-            max_value = 100
+        # 校验并裁剪进度条宽度，拒绝 bool 与非整数输入。
+        if isinstance(width, bool) or not isinstance(width, int):
+            return f"`{'░' * 20}` N/A"
+        width = max(1, min(100, width))
+
+        # 容错处理，拒绝 bool、非法上限值或非有限值，避免误导性满条。
+        if isinstance(value, bool) or isinstance(max_value, bool):
+            return f"`{'░' * width}` N/A"
+        try:
+            raw_value = float(value)
+            raw_max = float(max_value)
+        except (TypeError, ValueError, OverflowError):
+            return f"`{'░' * width}` N/A"
+        if not math.isfinite(raw_value) or not math.isfinite(raw_max) or raw_max <= 0:
+            return f"`{'░' * width}` N/A"
+
         # 将值限制在合法范围内，防止进度条长度越界。
-        safe_value = max(0.0, min(float(value), float(max_value)))
-        # 计算百分比
-        percentage = safe_value / max_value
-        # 计算已填充和未填充长度
+        safe_value = max(0.0, min(raw_value, raw_max))
+        # 计算百分比与填充长度
+        percentage = safe_value / raw_max
         filled = int(percentage * width)
         empty = width - filled
-        # 构建条形图
         bar = "█" * filled + "░" * empty
+        value_text = f"{raw_value:.2e}" if abs(raw_value) >= 1e6 else f"{raw_value:.1f}"
+        max_text = f"{raw_max:.2e}" if abs(raw_max) >= 1e6 else f"{raw_max:g}"
         # 使用裁剪后的数值计算填充长度，但显示原始值，便于发现异常输入。
-        return f"`{bar}` {value:.1f}/{max_value}"
+        return f"`{bar}` {value_text}/{max_text}"
 
     def build(self) -> str:
         """构建最终的 Markdown 文本"""
@@ -252,7 +296,7 @@ class ReportMarkdownGenerator:
         self.md.add_line()
         self.md.add_paragraph("**维度权重配置**:")
         for dimension, weight in report.metrics.dimension_weights.items():
-            self.md.add_list_item(f"{dimension}: {weight * 100:.0f}%")
+            self.md.add_list_item(f"{escape_markdown_text(dimension)}: {_fmt_pct(weight, '.0f')}")
         self.md.add_line()
         # 补充使用说明，强调该报告用于行为分析而非医学诊断。
         self.md.add_paragraph("**说明**:")
@@ -292,11 +336,11 @@ class ReportMarkdownGenerator:
 
         level_emoji = self._get_health_level_emoji(report.health_status.level)
         self.md.add_paragraph(
-            f"{level_emoji} **等级**: {report.health_status.level.value} | "
-            f"**分数**: {report.health_status.score:.1f}/100"
+            f"{level_emoji} **等级**: {escape_markdown_text(report.health_status.level.value)} | "
+            f"**分数**: {_fmt_num(report.health_status.score, '.1f')}/100"
         )
 
-        self.md.add_blockquote(report.health_status.justification)
+        self.md.add_blockquote(escape_markdown_text(report.health_status.justification))
         self.md.add_horizontal_rule()
 
     def _add_metrics(self, report: 'EvaluationReport') -> None:
@@ -308,27 +352,27 @@ class ReportMarkdownGenerator:
         rows = [
             [
                 "多样性",
-                f"{report.metrics.diversity.category_diversity_score * 100:.1f}",
+                _fmt_num(report.metrics.diversity.category_diversity_score, ".1f", scale=100),
                 self._get_score_status(report.metrics.diversity.category_diversity_score),
                 f"类别数: {report.metrics.diversity.category_count}"
             ],
             [
                 "情感健康",
-                f"{report.metrics.sentiment_health.sentiment_health_score * 100:.1f}",
+                _fmt_num(report.metrics.sentiment_health.sentiment_health_score, ".1f", scale=100),
                 self._get_score_status(report.metrics.sentiment_health.sentiment_health_score),
-                f"积极比例: {report.metrics.sentiment_health.positive_ratio * 100:.1f}%"
+                f"积极比例: {_fmt_pct(report.metrics.sentiment_health.positive_ratio, '.1f')}"
             ],
             [
                 "内容质量",
-                f"{report.metrics.content_quality.content_quality_score * 100:.1f}",
+                _fmt_num(report.metrics.content_quality.content_quality_score, ".1f", scale=100),
                 self._get_score_status(report.metrics.content_quality.content_quality_score),
-                f"学习占比: {report.metrics.content_quality.learning_ratio * 100:.1f}%"
+                f"学习占比: {_fmt_pct(report.metrics.content_quality.learning_ratio, '.1f')}"
             ],
             [
                 "时间分配",
-                f"{report.metrics.time_allocation.time_allocation_score * 100:.1f}",
+                _fmt_num(report.metrics.time_allocation.time_allocation_score, ".1f", scale=100),
                 self._get_score_status(report.metrics.time_allocation.time_allocation_score),
-                f"碎片化: {report.metrics.time_allocation.fragmentation_score * 100:.1f}%"
+                f"碎片化: {_fmt_pct(report.metrics.time_allocation.fragmentation_score, '.1f')}"
             ]
         ]
 
@@ -407,7 +451,7 @@ class ReportMarkdownGenerator:
             )
 
             for emotion, count in sorted_emotions[:5]:
-                self.md.add_list_item(f"{emotion}: {count} 次")
+                self.md.add_list_item(f"{escape_markdown_text(emotion)}: {count} 次")
 
         self.md.add_line()
 
@@ -428,9 +472,10 @@ class ReportMarkdownGenerator:
         ]
 
         for name, ratio, emoji in categories:
-            if ratio > 0:
-                bar = self.md.add_progress_bar(ratio * 100, 100, width=15)
-                self.md.add_list_item(f"{emoji} {name}: {ratio * 100:.1f}% {bar}")
+            num_ratio = _coerce_finite_float(ratio)
+            if num_ratio is not None and num_ratio > 0:
+                bar = self.md.add_progress_bar(num_ratio * 100, 100, width=15)
+                self.md.add_list_item(f"{emoji} {name}: {_fmt_pct(num_ratio, '.1f')} {bar}")
 
         self.md.add_line()
 
@@ -444,15 +489,15 @@ class ReportMarkdownGenerator:
         """添加时间分配指标详情"""
         self.md.add_heading("⏰ 时间分配分析", level=3)
 
-        self.md.add_paragraph(f"**时间分配合理性**: {time_alloc.time_allocation_score * 100:.1f}/100")
+        self.md.add_paragraph(f"**时间分配合理性**: {_fmt_num(time_alloc.time_allocation_score, '.1f', scale=100)}/100")
         self.md.add_line()
 
         self.md.add_paragraph("**关键指标**:")
-        self.md.add_list_item(f"平均会话时长: {time_alloc.avg_session_duration:.1f} 分钟")
-        self.md.add_list_item(f"碎片化程度: {time_alloc.fragmentation_score * 100:.1f}%")
-        self.md.add_list_item(f"高峰时段效率: {time_alloc.peak_hour_efficiency * 100:.1f}%")
-        self.md.add_list_item(f"低效浏览时长: {time_alloc.low_efficiency_duration:.1f} 小时")
-        self.md.add_list_item(f"深夜娱乐时长: {time_alloc.late_night_entertainment_duration:.1f} 小时")
+        self.md.add_list_item(f"平均会话时长: {_fmt_num(time_alloc.avg_session_duration, '.1f')} 分钟")
+        self.md.add_list_item(f"碎片化程度: {_fmt_pct(time_alloc.fragmentation_score, '.1f')}")
+        self.md.add_list_item(f"高峰时段效率: {_fmt_pct(time_alloc.peak_hour_efficiency, '.1f')}")
+        self.md.add_list_item(f"低效浏览时长: {_fmt_num(time_alloc.low_efficiency_duration, '.1f')} 小时")
+        self.md.add_list_item(f"深夜娱乐时长: {_fmt_num(time_alloc.late_night_entertainment_duration, '.1f')} 小时")
 
         self.md.add_line()
 
@@ -491,28 +536,32 @@ class ReportMarkdownGenerator:
         """添加单个风险详情"""
         severity_emoji = "🔴" if risk.severity >= 4 else "🟡" if risk.severity >= 2 else "🟢"
         self.md.add_heading(
-            f"{severity_emoji} {risk.risk_type.value} (严重度: {risk.severity}/5)",
+            f"{severity_emoji} {escape_markdown_text(risk.risk_type.value)} (严重度: {risk.severity}/5)",
             level=4
         )
 
-        self.md.add_paragraph(f"**问题**: {risk.brief_description}")
-        self.md.add_blockquote(risk.detailed_description)
+        self.md.add_paragraph(f"**问题**: {escape_markdown_text(risk.brief_description)}")
+        self.md.add_blockquote(escape_markdown_text(risk.detailed_description))
 
         if risk.evidence.key_statistics:
             self.md.add_paragraph("**关键数据**:")
             for key, value in risk.evidence.key_statistics.items():
-                if isinstance(value, float):
-                    self.md.add_list_item(f"{key}: {value:.2f}")
+                safe_key = escape_markdown_text(key)
+                if isinstance(value, bool):
+                    rendered = escape_markdown_text(value)
+                elif isinstance(value, float):
+                    rendered = _fmt_num(value, ".2f")
                 else:
-                    self.md.add_list_item(f"{key}: {value}")
+                    rendered = escape_markdown_text(value)
+                self.md.add_list_item(f"{safe_key}: {rendered}")
             self.md.add_line()
 
-        self.md.add_paragraph(f"**影响**: {risk.impact_analysis}")
+        self.md.add_paragraph(f"**影响**: {escape_markdown_text(risk.impact_analysis)}")
 
         if risk.suggestions:
             self.md.add_paragraph("**建议措施**:")
             for i, suggestion in enumerate(risk.suggestions, 1):
-                self.md.add_numbered_item(suggestion, i)
+                self.md.add_numbered_item(escape_markdown_text(suggestion), i)
             self.md.add_line()
 
         self.md.add_line()
@@ -543,9 +592,9 @@ class ReportMarkdownGenerator:
             for category, stats in analysis.distribution_table.items():
                 rows.append([
                     escape_markdown_text(category),
-                    stats.get('count', 0),
-                    f"{stats.get('ratio', 0) * 100:.1f}%",
-                    f"{stats.get('duration', 0):.1f}"
+                    escape_markdown_text(stats.get('count', 0)),
+                    _fmt_pct(stats.get('ratio', 0), ".1f"),
+                    _fmt_num(stats.get('duration', 0), ".1f"),
                 ])
 
             self.md.add_table(headers, rows)
@@ -562,7 +611,7 @@ class ReportMarkdownGenerator:
                 title = content.get('title', '未知')
                 polarity = content.get('polarity', 0)
                 self.md.add_numbered_item(
-                    f"{escape_markdown_text(title)} (极性: {polarity:.2f})", i
+                    f"{escape_markdown_text(title)} (极性: {_fmt_num(polarity, '.2f')})", i
                 )
             self.md.add_line()
 
@@ -572,7 +621,7 @@ class ReportMarkdownGenerator:
                 title = content.get('title', '未知')
                 polarity = content.get('polarity', 0)
                 self.md.add_numbered_item(
-                    f"{escape_markdown_text(title)} (极性: {polarity:.2f})", i
+                    f"{escape_markdown_text(title)} (极性: {_fmt_num(polarity, '.2f')})", i
                 )
             self.md.add_line()
 
@@ -594,8 +643,8 @@ class ReportMarkdownGenerator:
             weekday = analysis.weekday_vs_weekend.get('weekday', {})
             weekend = analysis.weekday_vs_weekend.get('weekend', {})
 
-            self.md.add_list_item(f"工作日平均: {weekday.get('avg_count', 0):.1f} 条/天")
-            self.md.add_list_item(f"周末平均: {weekend.get('avg_count', 0):.1f} 条/天")
+            self.md.add_list_item(f"工作日平均: {_fmt_num(weekday.get('avg_count', 0), '.1f')} 条/天")
+            self.md.add_list_item(f"周末平均: {_fmt_num(weekend.get('avg_count', 0), '.1f')} 条/天")
             self.md.add_line()
 
         self.md.add_line()
@@ -626,11 +675,11 @@ class ReportMarkdownGenerator:
         difficulty_emoji = {"容易": "🟢", "中等": "🟡", "困难": "🔴"}.get(rec.difficulty.value, "⚪")
 
         self.md.add_paragraph(
-            f"**{number}. {rec.action}** {difficulty_emoji} ({rec.difficulty.value})"
+            f"**{number}. {escape_markdown_text(rec.action)}** {difficulty_emoji} ({escape_markdown_text(rec.difficulty.value)})"
         )
 
-        self.md.add_list_item(f"原因: {rec.reason}", level=1)
-        self.md.add_list_item(f"预期改善: {rec.expected_improvement * 100:.0f}%", level=1)
+        self.md.add_list_item(f"原因: {escape_markdown_text(rec.reason)}", level=1)
+        self.md.add_list_item(f"预期改善: {_fmt_pct(rec.expected_improvement, '.0f')}", level=1)
         self.md.add_line()
 
     def _add_trend_analysis(self, report: 'EvaluationReport') -> None:
@@ -640,28 +689,39 @@ class ReportMarkdownGenerator:
         trend = report.trend_analysis
 
         self.md.add_heading("历史对比", level=3)
-        self.md.add_paragraph(f"**对比周期**: {trend.historical_comparison.comparison_period}")
+        self.md.add_paragraph(f"**对比周期**: {escape_markdown_text(trend.historical_comparison.comparison_period)}")
 
         if trend.historical_comparison.metric_changes:
             self.md.add_paragraph("**指标变化**:")
 
             for metric, change in trend.historical_comparison.metric_changes.items():
-                change_emoji = "📈" if change > 0 else "📉" if change < 0 else "➡️"
-                change_text = f"+{change:.1f}%" if change > 0 else f"{change:.1f}%"
-                self.md.add_list_item(f"{change_emoji} {metric}: {change_text}")
+                num = _coerce_finite_float(change)
+                if num is None:
+                    change_emoji = "⚪"
+                    change_text = "N/A"
+                elif num > 0:
+                    change_emoji = "📈"
+                    change_text = f"+{_fmt_num(num, '.1f')}%"
+                elif num < 0:
+                    change_emoji = "📉"
+                    change_text = f"{_fmt_num(num, '.1f')}%"
+                else:
+                    change_emoji = "➡️"
+                    change_text = "0.0%"
+                self.md.add_list_item(f"{change_emoji} {escape_markdown_text(metric)}: {change_text}")
 
             self.md.add_line()
 
         if trend.historical_comparison.improvement_trends:
             self.md.add_paragraph("**改善趋势** ✅:")
             for item in trend.historical_comparison.improvement_trends:
-                self.md.add_list_item(item)
+                self.md.add_list_item(escape_markdown_text(item))
             self.md.add_line()
 
         if trend.historical_comparison.deterioration_trends:
             self.md.add_paragraph("**恶化趋势** ⚠️:")
             for item in trend.historical_comparison.deterioration_trends:
-                self.md.add_list_item(item)
+                self.md.add_list_item(escape_markdown_text(item))
             self.md.add_line()
 
         if trend.milestones:
@@ -670,13 +730,13 @@ class ReportMarkdownGenerator:
             if trend.milestones.best_performance_date:
                 self.md.add_list_item(
                     f"🏆 最佳表现: {trend.milestones.best_performance_date.strftime('%Y-%m-%d')} "
-                    f"(得分: {trend.milestones.best_performance_score:.1f})"
+                    f"(得分: {_fmt_num(trend.milestones.best_performance_score, '.1f')})"
                 )
 
             if trend.milestones.worst_performance_date:
                 self.md.add_list_item(
                     f"⚠️ 最差表现: {trend.milestones.worst_performance_date.strftime('%Y-%m-%d')} "
-                    f"(得分: {trend.milestones.worst_performance_score:.1f})"
+                    f"(得分: {_fmt_num(trend.milestones.worst_performance_score, '.1f')})"
                 )
 
             self.md.add_line()
@@ -724,11 +784,15 @@ class ReportMarkdownGenerator:
         根据 0~1 分数返回状态文案
         例如：0.82 -> 良好 ✅
         """
-        # 非法输入一律视为 0 分，保证状态判断稳定。
+        # 非法、布尔或非有限输入一律返回未知，避免 NaN/bool 被误判为有效等级。
+        if isinstance(score, bool):
+            return "未知 ⚪"
         try:
             s = float(score)
-        except Exception:
-            s = 0.0
+        except (TypeError, ValueError, OverflowError):
+            return "未知 ⚪"
+        if not math.isfinite(s):
+            return "未知 ⚪"
         # 限制到 0~1 区间，避免上游传入异常值影响展示。
         s = max(0.0, min(1.0, s))
         if s >= 0.90:
@@ -749,23 +813,25 @@ class ReportMarkdownGenerator:
         findings: List[str] = []
         # 1) 总体结论
         findings.append(
-            f"综合健康等级为「{report.health_status.level.value}」，总体得分 {report.health_status.score:.1f}/100。"
+            f"综合健康等级为「{escape_markdown_text(report.health_status.level.value)}」，总体得分 {_fmt_num(report.health_status.score, '.1f')}/100。"
         )
-        # 2) 提取最强与最弱维度，帮助读者快速判断优先级。
+        # 2) 提取最强与最弱维度，跳过缺失或非有限值。
         dimension_scores = {
-            "多样性": report.metrics.diversity.category_diversity_score,
-            "情感健康": report.metrics.sentiment_health.sentiment_health_score,
-            "内容质量": report.metrics.content_quality.content_quality_score,
-            "时间分配": report.metrics.time_allocation.time_allocation_score,
+            "多样性": _coerce_finite_float(report.metrics.diversity.category_diversity_score),
+            "情感健康": _coerce_finite_float(report.metrics.sentiment_health.sentiment_health_score),
+            "内容质量": _coerce_finite_float(report.metrics.content_quality.content_quality_score),
+            "时间分配": _coerce_finite_float(report.metrics.time_allocation.time_allocation_score),
         }
-        best_dim = max(dimension_scores, key=dimension_scores.get)
-        worst_dim = min(dimension_scores, key=dimension_scores.get)
-        findings.append(
-            f"表现最佳维度为「{best_dim}」({dimension_scores[best_dim] * 100:.1f}/100)。"
-        )
-        findings.append(
-            f"相对薄弱维度为「{worst_dim}」({dimension_scores[worst_dim] * 100:.1f}/100)，建议优先优化。"
-        )
+        valid_dims = {k: v for k, v in dimension_scores.items() if v is not None}
+        if valid_dims:
+            best_dim = max(valid_dims, key=valid_dims.get)
+            worst_dim = min(valid_dims, key=valid_dims.get)
+            findings.append(
+                f"表现最佳维度为「{best_dim}」({_fmt_num(valid_dims[best_dim], '.1f', scale=100)}/100)。"
+            )
+            findings.append(
+                f"相对薄弱维度为「{worst_dim}」({_fmt_num(valid_dims[worst_dim], '.1f', scale=100)}/100)，建议优先优化。"
+            )
         # 3) 风险总览用于快速感知问题数量与严重程度。
         risk_count = len(report.risk_alerts) if report.risk_alerts else 0
         critical_count = len([r for r in report.risk_alerts if r.severity >= 4]) if report.risk_alerts else 0

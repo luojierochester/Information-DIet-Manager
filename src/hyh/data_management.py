@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import sqlite3
 import time
 from contextlib import closing
@@ -12,8 +13,9 @@ from typing import Literal, Optional
 from fastapi import HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from . import db, export_io
-from .db import get_conn, wal_enabled
+from . import cognitive_metabolism, db, export_io
+from .db import get_conn
+from .ingestion_parsers import _reject_json_constant
 from .models import IngestItem, MAX_INGEST_TS
 from .owned_work import run_owned_sync
 from .llm_nutrition import evict_item_nutrition, remove_nutrition_sidecar
@@ -54,14 +56,32 @@ def clear_all(conn):
     conn.execute("DELETE FROM items")
 
 
+def _is_wal_mode(conn: sqlite3.Connection) -> bool:
+    mode_row = conn.execute("PRAGMA journal_mode").fetchone()
+    return mode_row is not None and str(mode_row[0]).strip().lower() == "wal"
+
+
 def _checkpoint_wal_after_delete() -> None:
-    if not wal_enabled():
-        return
     try:
         with get_conn(timeout=1.0) as conn:
-            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            if not _is_wal_mode(conn):
+                return
+            result = None
+            for attempt in range(3):
+                result = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+                busy = int(result[0]) if result is not None else 0
+                if busy == 0:
+                    return
+                if attempt < 2:
+                    time.sleep(0.05)
+            logging.getLogger("uvicorn.error").warning(
+                "SQLite WAL checkpoint after delete remained busy (state=%s)",
+                tuple(result) if result is not None else None,
+            )
     except sqlite3.OperationalError:
-        pass
+        logging.getLogger("uvicorn.error").warning(
+            "SQLite WAL checkpoint after delete failed due to OperationalError"
+        )
 
 
 def require_confirmation(request: Request, value: str):
@@ -146,6 +166,8 @@ def _read_backup_items(conn, budget, *, from_ts: Optional[int] = None, to_ts: Op
                 row = values.fetchone()
             budget.check_time()
             record = {key: row[key] for key in FIELDS}
+            if isinstance(record.get("url"), str):
+                record["url"] = sanitize_ingest_url(record["url"])
             for key in ("tags", "meta"):
                 budget.check_time()
                 record[key] = json.loads(record[key]) if record[key] is not None else None
@@ -227,6 +249,7 @@ def _delete_item_sync(item_id: int):
         new_max_id = int(
             conn.execute("SELECT COALESCE(MAX(id), 0) FROM items").fetchone()[0]
         )
+        is_wal = _is_wal_mode(conn)
     evict_item_from_search_index(
         db.DB_PATH,
         item_id=item_id,
@@ -237,7 +260,8 @@ def _delete_item_sync(item_id: int):
     )
     evict_item_nutrition(db.DB_PATH, item_id=item_id)
     evict_item_curation(db.DB_PATH, item_id=item_id)
-    _checkpoint_wal_after_delete()
+    if is_wal:
+        _checkpoint_wal_after_delete()
     return {"deleted": 1, "analysis_cleared": True}
 
 
@@ -246,10 +270,13 @@ def _delete_all_sync():
         conn.execute("BEGIN IMMEDIATE")
         count = conn.execute("SELECT COUNT(*) FROM items").fetchone()[0]
         clear_all(conn)
+        is_wal = _is_wal_mode(conn)
     remove_search_index(db.DB_PATH)
     remove_nutrition_sidecar(db.DB_PATH)
     remove_curation_sidecar(db.DB_PATH)
-    _checkpoint_wal_after_delete()
+    cognitive_metabolism.remove_diet_mode_sidecar(db.DB_PATH)
+    if is_wal:
+        _checkpoint_wal_after_delete()
     return {"deleted": count, "analysis_cleared": True}
 
 
@@ -284,25 +311,27 @@ def install_data_routes(app, insert_items):
         mode: Literal["replace", "merge"] = Query("replace"),
     ):
         require_confirmation(request, "merge-records" if mode == "merge" else "replace-records")
-        try:
-            raw = await request.json()
-            if not isinstance(raw, dict) or type(raw.get("version")) is not int:
-                raise ValueError()
-            backup = PageBackup.model_validate(raw)
-            digest = hashlib.sha256(canonical_items(raw["items"])).hexdigest()
-            if digest != backup.sha256:
-                raise ValueError()
-        except (ValueError, TypeError, KeyError, UnicodeError, RecursionError):
-            raise HTTPException(422, "Invalid, unsupported or damaged page-record backup") from None
-
-        seen_url_hashes = {
-            sha256_hex(normalize_url(sanitize_ingest_url(str(item.url))))
-            for item in backup.items
-        }
-        if len(seen_url_hashes) != len(backup.items):
-            raise HTTPException(422, "Backup contains duplicate normalized page URLs; nothing changed")
+        body = await request.body()
 
         def apply_restore():
+            try:
+                raw = json.loads(body, parse_constant=_reject_json_constant)
+                if not isinstance(raw, dict) or type(raw.get("version")) is not int:
+                    raise ValueError()
+                backup = PageBackup.model_validate(raw)
+                digest = hashlib.sha256(canonical_items(raw["items"])).hexdigest()
+                if digest != backup.sha256:
+                    raise ValueError()
+            except (ValueError, TypeError, KeyError, UnicodeError, RecursionError):
+                raise HTTPException(422, "Invalid, unsupported or damaged page-record backup") from None
+
+            seen_url_hashes = {
+                sha256_hex(normalize_url(sanitize_ingest_url(str(item.url))))
+                for item in backup.items
+            }
+            if len(seen_url_hashes) != len(backup.items):
+                raise HTTPException(422, "Backup contains duplicate normalized page URLs; nothing changed")
+
             with get_conn() as conn:
                 conn.execute("BEGIN IMMEDIATE")
                 if mode == "replace":
@@ -312,11 +341,14 @@ def install_data_routes(app, insert_items):
                     raise HTTPException(422, "Backup contains duplicate normalized page URLs; nothing changed")
                 if mode == "merge" and inserted > 0:
                     clear_derived(conn)
+                is_wal = _is_wal_mode(conn) if mode == "replace" else False
             if mode == "replace":
                 remove_search_index(db.DB_PATH)
                 remove_nutrition_sidecar(db.DB_PATH)
                 remove_curation_sidecar(db.DB_PATH)
-                _checkpoint_wal_after_delete()
+                cognitive_metabolism.remove_diet_mode_sidecar(db.DB_PATH)
+                if is_wal:
+                    _checkpoint_wal_after_delete()
                 return {"restored": inserted, "analysis_cleared": True}
             return {
                 "restored": inserted,

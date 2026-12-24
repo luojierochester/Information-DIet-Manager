@@ -363,9 +363,10 @@
       :has-active-filters="hasActiveFilters"
       :filter-draft="filterDraft"
       :ranked-data="rankedData"
+      :search-error="rankedError"
       :similar-data="similarData"
       :items="records.items"
-      :selected-record-id="deleteRecordId"
+      :selected-record-id="similarRecordId"
       :t="t"
       @close="showSpotlight = false"
       @update-query="val => { filterDraft.q = val }"
@@ -373,7 +374,7 @@
       @update-source="val => { filterDraft.source = val }"
       @apply-filter="applyRecordFilters"
       @clear-filter="clearRecordFilters"
-      @select-record="val => { deleteRecordId = val }"
+      @select-record="val => { similarRecordId = val }"
       @find-similar="loadSimilarRecords"
     />
 
@@ -392,6 +393,7 @@
       :connection-message="connectionMessage"
       :pending-pairings="pendingPairings"
       :pairings-loading="pairingsLoading"
+      :resolving-pairing-id="resolvingPairingId"
       :maintenance="maintenance"
       :maintenance-message="maintenanceMessage"
       :analysis-loading="analysis.status === 'loading'"
@@ -586,9 +588,14 @@ try {
 
 const serviceOnline = ref(null), healthChecking = ref(false)
 async function probeHealth() {
-  if (!api || healthChecking.value) { if (!api) serviceOnline.value = false; return }
+  if (disposed || !api || healthChecking.value) { if (!disposed && !api) serviceOnline.value = false; return }
   healthChecking.value = true
-  try { serviceOnline.value = await api.health() } finally { healthChecking.value = false }
+  try {
+    const ok = await api.health()
+    if (!disposed) serviceOnline.value = ok
+  } finally {
+    if (!disposed) healthChecking.value = false
+  }
 }
 
 const connected = ref(false), pairing = ref(false), keyDraft = ref(''), connectionMessage = ref('')
@@ -609,9 +616,10 @@ const activeFilterSummary = computed(() => {
 const summaryData = ref(null), summaryLoading = ref(false), historyData = ref(null), historyLoading = ref(false), summaryError = ref('')
 const attentionData = ref(null), attentionLoading = ref(false)
 const inferenceData = ref(null), inferenceLoading = ref(false)
-const pendingPairings = ref(null), pairingsLoading = ref(false)
-const rankedData = ref(null), rankedLoading = ref(false)
+const pendingPairings = ref(null), pairingsLoading = ref(false), resolvingPairingId = ref('')
+const rankedData = ref(null), rankedLoading = ref(false), rankedError = ref('')
 const similarData = ref(null), similarLoading = ref(false)
+const similarRecordId = ref('')
 const drawerResonanceMap = reactive({})
 const drawerResonanceLoadingId = ref(null)
 const nutritionConfig = ref(null)
@@ -635,7 +643,8 @@ const analysis = ref(emptyAnalysis()), category = ref('global'), drawerOpen = re
 const recordsDialog = ref(null), recordsButton = ref(null), settingsButton = ref(null)
 const deleteRecordId = ref('')
 const pieRef = ref(null), graphRef = ref(null), repeatRef = ref(null), sentimentRef = ref(null)
-let recordController, analysisController, metabolismController, liveSearchController, liveSearchTimer, timer, charts
+let recordController, analysisController, metabolismController, searchController, liveSearchTimer, timer, charts
+let searchSeq = 0
 let recordBackground = false
 let disposed = false
 
@@ -837,24 +846,43 @@ const formatZoneTime = (value, tzLabel = 'UTC') => {
   return new Date(value + offset * 60000).toISOString().replace('T', ' ').slice(0, 16)
 }
 
-function resetData({ preserveFilters = false } = {}) {
-  dataGeneration++; clearTimeout(liveSearchTimer); liveSearchController?.abort()
-  recordController?.abort(); analysisController?.abort(); metabolismController?.abort()
-  recordController = undefined; liveSearchController = undefined; recordBackground = false
-  Object.assign(records, emptyRecords())
-  recordsLoading.value = false; recordsError.value = false; recordsUpdatedAt.value = null; recordsRefreshed.value = false
-  analysis.value = emptyAnalysis(); category.value = 'global'; deleteRecordId.value = ''
+function cancelPendingSearch() {
+  clearTimeout(liveSearchTimer)
+  liveSearchTimer = undefined
+  searchSeq++
+  searchController?.abort()
+  searchController = undefined
+  rankedLoading.value = false
+}
+
+function clearSecondaryCaches() {
   summaryData.value = null; historyData.value = null; summaryError.value = ''
-  attentionData.value = null; inferenceData.value = null; pendingPairings.value = null; rankedData.value = null; similarData.value = null
+  attentionData.value = null; inferenceData.value = null
+  summaryLoading.value = false; attentionLoading.value = false; historyLoading.value = false; inferenceLoading.value = false
+  similarLoading.value = false
+  rankedData.value = null; rankedError.value = ''; similarData.value = null; similarRecordId.value = ''
   for (const k of Object.keys(drawerResonanceMap)) delete drawerResonanceMap[k]
   drawerResonanceLoadingId.value = null
   drawerNutritionLoadingId.value = null
-  nutritionConfig.value = null
-  nutritionMessage.value = ''
-  nutritionDraft.apiKey = ''
   metabolismData.value = null
   constellationBridgeOnly.value = false
   highlightedRecordId.value = null
+}
+
+function resetData({ preserveFilters = false } = {}) {
+  dataGeneration++; cancelPendingSearch()
+  recordController?.abort(); analysisController?.abort(); metabolismController?.abort()
+  recordController = undefined; analysisController = undefined; metabolismController = undefined; recordBackground = false
+  Object.assign(records, emptyRecords())
+  recordsLoading.value = false; recordsError.value = false; recordsUpdatedAt.value = null; recordsRefreshed.value = false
+  analysis.value = emptyAnalysis(); category.value = 'global'; deleteRecordId.value = ''
+  pairingsLoading.value = false; resolvingPairingId.value = ''
+  nutritionSaving.value = false; nutritionBatchLoading.value = false
+  pendingPairings.value = null
+  clearSecondaryCaches()
+  nutritionConfig.value = null
+  nutritionMessage.value = ''
+  nutritionDraft.apiKey = ''
   if (!preserveFilters) {
     filterDraft.q = ''; filterDraft.source = ''; filterDraft.mode = 'snapshot'
     activeFilters.q = ''; activeFilters.source = ''
@@ -887,35 +915,43 @@ async function refreshMetabolism() {
 async function selectDietMode(modeId) {
   if (!DIET_MODES.some(m => m.id === modeId)) return
   settings.dietMode = modeId
-  if (!connected.value || !api) return
+  if (disposed || !connected.value || !api) return
+  const epoch = dataGeneration
   try {
     await api.post('/diet/mode', { mode: modeId })
   } catch { /* Keep local UI preset even if offline */ }
-  await refreshMetabolism()
+  if (!disposed && epoch === dataGeneration && connected.value) {
+    await refreshMetabolism()
+  }
 }
 
 function disconnect() {
-  api?.disconnect(); connected.value = false; keyDraft.value = ''; resetData()
+  api?.disconnect(); connected.value = false; keyDraft.value = ''; maintenance.value = false; resetData()
   restoreFile.value = null; importFile.value = null; maintenanceMessage.value = ''
   drawerOpen.value = false; showSpotlight.value = false
   activePrefTab.value = 'connection'; showSettings.value = true
 }
 
 async function connect() {
-  if (pairing.value || connected.value) return
+  if (disposed || pairing.value || connected.value) return
   pairing.value = true; connectionMessage.value = ''; resetData()
+  const epoch = dataGeneration
   try {
     if (!api) throw new Error('INVALID_LOCAL_API')
     await api.pair(keyDraft.value.trim())
+    if (disposed || epoch !== dataGeneration) return
     connected.value = true; serviceOnline.value = true; keyDraft.value = ''
     await fetchRecords()
+    if (disposed || epoch !== dataGeneration || !connected.value) return
     refreshMetabolism()
     loadNutritionConfig()
   } catch {
-    connected.value = false
-    connectionMessage.value = t.value.keyError
+    if (!disposed && epoch === dataGeneration) {
+      connected.value = false
+      connectionMessage.value = t.value.keyError
+    }
   } finally {
-    pairing.value = false
+    if (!disposed) pairing.value = false
   }
 }
 
@@ -938,23 +974,28 @@ function triggerBrowserDownload(blob, filename) {
 }
 
 async function dataAction(task, successMessage, { clearView = true } = {}) {
-  if (!connected.value || maintenance.value) return
+  if (disposed || !connected.value || maintenance.value) return
   maintenance.value = true; maintenanceMessage.value = ''
   if (clearView) resetData({ preserveFilters: true })
   const epoch = dataGeneration
   try {
     const dynamicMsg = await task()
-    if (epoch === dataGeneration) maintenanceMessage.value = typeof dynamicMsg === 'string' ? dynamicMsg : successMessage
+    if (!disposed && epoch === dataGeneration) maintenanceMessage.value = typeof dynamicMsg === 'string' ? dynamicMsg : successMessage
   } catch (error) {
-    if (epoch === dataGeneration) {
+    if (!disposed && epoch === dataGeneration) {
       if (error.message === 'HTTP_401') { disconnect(); connectionMessage.value = t.value.keyError }
       else maintenanceMessage.value = t.value.failedOperation
     }
   } finally {
-    maintenance.value = false
-    if (connected.value && clearView) {
-      await fetchRecords()
-      refreshMetabolism()
+    if (!disposed && epoch === dataGeneration) {
+      maintenance.value = false
+      if (connected.value && clearView) {
+        await fetchRecords()
+        if (!disposed && epoch === dataGeneration && connected.value) {
+          refreshMetabolism()
+          loadNutritionConfig()
+        }
+      }
     }
   }
 }
@@ -967,7 +1008,7 @@ async function downloadBackup() {
       : undefined
     const { data } = await api.get('/data/backup', { params, responseType: 'blob' })
     triggerBrowserDownload(data, 'idm-pages-backup.json')
-  }, t.value.backupDone)
+  }, t.value.backupDone, { clearView: false })
 }
 
 async function submitImport() {
@@ -1005,19 +1046,23 @@ async function restoreBackup() {
   const isMerge = backupOptions.restoreMode === 'merge'
   if (!restoreFile.value || !window.confirm(isMerge ? t.value.confirmMergeRestore : t.value.confirmRestore)) return
   const file = restoreFile.value
-  if (!isMerge) {
-    await dataAction(() => api.post('/data/restore', file, { headers: { 'X-IDM-Confirm': 'replace-records' } }), t.value.restoreDone)
-    return
+  try {
+    if (!isMerge) {
+      await dataAction(() => api.post('/data/restore', file, { headers: { 'X-IDM-Confirm': 'replace-records' } }), t.value.restoreDone)
+      return
+    }
+    await dataAction(async () => {
+      const { data } = await api.post('/data/restore', file, {
+        params: { mode: 'merge' },
+        headers: { 'X-IDM-Confirm': 'merge-records' },
+      })
+      return t.value.restoreMergeDone
+        .replace('{restored}', Number(data?.restored ?? 0))
+        .replace('{duplicates}', Number(data?.duplicates ?? 0))
+    }, '')
+  } finally {
+    restoreFile.value = null
   }
-  await dataAction(async () => {
-    const { data } = await api.post('/data/restore', file, {
-      params: { mode: 'merge' },
-      headers: { 'X-IDM-Confirm': 'merge-records' },
-    })
-    return t.value.restoreMergeDone
-      .replace('{restored}', Number(data?.restored ?? 0))
-      .replace('{duplicates}', Number(data?.duplicates ?? 0))
-  }, '')
 }
 
 async function deleteAll() {
@@ -1034,73 +1079,76 @@ async function deleteRecord(id) {
 }
 
 async function runLibrarySummary() {
-  if (!connected.value || maintenance.value || summaryLoading.value) return
+  if (disposed || !connected.value || maintenance.value || summaryLoading.value) return
   summaryLoading.value = true; summaryError.value = ''
   const epoch = dataGeneration
   try {
     const { data } = await api.get('/dashboard/summary')
-    if (epoch === dataGeneration) summaryData.value = librarySummary(data)
+    if (!disposed && epoch === dataGeneration) summaryData.value = librarySummary(data)
   } catch (error) {
-    if (epoch === dataGeneration && error.message === 'HTTP_401') { disconnect(); connectionMessage.value = t.value.keyError }
-    else if (epoch === dataGeneration && error.name !== 'AbortError') summaryError.value = t.value.failedOperation
+    if (!disposed && epoch === dataGeneration && error.message === 'HTTP_401') { disconnect(); connectionMessage.value = t.value.keyError }
+    else if (!disposed && epoch === dataGeneration && error.name !== 'AbortError') summaryError.value = t.value.failedOperation
   } finally {
-    summaryLoading.value = false
+    if (!disposed && epoch === dataGeneration) summaryLoading.value = false
   }
 }
 
 async function loadAnalysisHistory() {
-  if (!connected.value || maintenance.value || historyLoading.value) return
+  if (disposed || !connected.value || maintenance.value || historyLoading.value) return
   historyLoading.value = true; summaryError.value = ''
   const epoch = dataGeneration
   try {
     const { data } = await api.get('/analyze/history', { params: { limit: 5 } })
-    if (epoch === dataGeneration) historyData.value = analysisHistory(data)
+    if (!disposed && epoch === dataGeneration) historyData.value = analysisHistory(data)
   } catch (error) {
-    if (epoch === dataGeneration && error.message === 'HTTP_401') { disconnect(); connectionMessage.value = t.value.keyError }
-    else if (epoch === dataGeneration && error.name !== 'AbortError') summaryError.value = t.value.failedOperation
+    if (!disposed && epoch === dataGeneration && error.message === 'HTTP_401') { disconnect(); connectionMessage.value = t.value.keyError }
+    else if (!disposed && epoch === dataGeneration && error.name !== 'AbortError') summaryError.value = t.value.failedOperation
   } finally {
-    historyLoading.value = false
+    if (!disposed && epoch === dataGeneration) historyLoading.value = false
   }
 }
 
 async function runAttentionSummary() {
-  if (!connected.value || maintenance.value || attentionLoading.value) return
+  if (disposed || !connected.value || maintenance.value || attentionLoading.value) return
   attentionLoading.value = true; summaryError.value = ''
   const epoch = dataGeneration
   const params = { days: analysisOptions.days }
   if (analysisOptions.timezone === 'local') params.tz_offset_minutes = -new Date().getTimezoneOffset()
   try {
     const { data } = await api.get('/dashboard/attention', { params })
-    if (epoch === dataGeneration) attentionData.value = attentionSummary(data)
+    if (!disposed && epoch === dataGeneration) attentionData.value = attentionSummary(data)
   } catch (error) {
-    if (epoch === dataGeneration && error.message === 'HTTP_401') { disconnect(); connectionMessage.value = t.value.keyError }
-    else if (epoch === dataGeneration && error.name !== 'AbortError') summaryError.value = t.value.failedOperation
+    if (!disposed && epoch === dataGeneration && error.message === 'HTTP_401') { disconnect(); connectionMessage.value = t.value.keyError }
+    else if (!disposed && epoch === dataGeneration && error.name !== 'AbortError') summaryError.value = t.value.failedOperation
   } finally {
-    attentionLoading.value = false
+    if (!disposed && epoch === dataGeneration) attentionLoading.value = false
   }
 }
 
 async function loadInferenceStatus() {
-  if (!connected.value || maintenance.value || inferenceLoading.value) return
+  if (disposed || !connected.value || maintenance.value || inferenceLoading.value) return
   inferenceLoading.value = true; summaryError.value = ''
   const epoch = dataGeneration
   try {
     const { data } = await api.get('/inference/status')
-    if (epoch === dataGeneration) inferenceData.value = inferenceEngineStatus(data)
+    if (!disposed && epoch === dataGeneration) inferenceData.value = inferenceEngineStatus(data)
   } catch (error) {
-    if (epoch === dataGeneration && error.message === 'HTTP_401') { disconnect(); connectionMessage.value = t.value.keyError }
-    else if (epoch === dataGeneration && error.name !== 'AbortError') summaryError.value = t.value.failedOperation
+    if (!disposed && epoch === dataGeneration && error.message === 'HTTP_401') { disconnect(); connectionMessage.value = t.value.keyError }
+    else if (!disposed && epoch === dataGeneration && error.name !== 'AbortError') summaryError.value = t.value.failedOperation
   } finally {
-    inferenceLoading.value = false
+    if (!disposed && epoch === dataGeneration) inferenceLoading.value = false
   }
 }
 
 async function reindexEmbeddings() {
   await dataAction(async () => {
+    const epoch = dataGeneration
     const { data } = await api.post('/embeddings/reindex', null, { params: { force: true } })
     const ack = reindexAcknowledgement(data)
     const statusRes = await api.get('/inference/status')
-    inferenceData.value = inferenceEngineStatus(statusRes.data)
+    if (!disposed && epoch === dataGeneration) {
+      inferenceData.value = inferenceEngineStatus(statusRes.data)
+    }
     return t.value.reindexDone
       .replace('{reindexed}', ack.reindexed)
       .replace('{model}', ack.model)
@@ -1119,30 +1167,31 @@ function syncNutritionDraftFromConfig(cfg) {
 }
 
 async function loadNutritionConfig(probe = false) {
-  if (!connected.value || !api) return
+  if (disposed || !connected.value || !api) return
   const epoch = dataGeneration
   try {
     const { data } = await api.get('/nutrition/config', { params: probe ? { probe_ollama: true } : undefined })
-    if (epoch === dataGeneration) syncNutritionDraftFromConfig(data)
+    if (!disposed && epoch === dataGeneration) syncNutritionDraftFromConfig(data)
   } catch { /* Optional sidecar endpoint: ignore silently when unavailable */ }
 }
 
 async function probeOllamaModels() {
-  if (!connected.value || !api || nutritionSaving.value) return
+  if (disposed || !connected.value || !api || nutritionSaving.value) return
   nutritionSaving.value = true
   nutritionMessage.value = ''
+  const epoch = dataGeneration
   try {
     await loadNutritionConfig(true)
-    if (nutritionConfig.value?.ollama_models?.length && !nutritionDraft.model) {
+    if (!disposed && epoch === dataGeneration && nutritionConfig.value?.ollama_models?.length && !nutritionDraft.model) {
       nutritionDraft.model = nutritionConfig.value.ollama_models[0]
     }
   } finally {
-    nutritionSaving.value = false
+    if (!disposed && epoch === dataGeneration) nutritionSaving.value = false
   }
 }
 
 async function saveNutritionConfig() {
-  if (!connected.value || !api || maintenance.value || nutritionSaving.value) return
+  if (disposed || !connected.value || !api || maintenance.value || nutritionSaving.value) return
   nutritionSaving.value = true
   nutritionMessage.value = ''
   const epoch = dataGeneration
@@ -1157,30 +1206,30 @@ async function saveNutritionConfig() {
     const { data } = await api.post('/nutrition/config', payload, {
       headers: { 'X-IDM-Confirm': 'update-llm-config' },
     })
-    if (epoch === dataGeneration) {
+    if (!disposed && epoch === dataGeneration) {
       syncNutritionDraftFromConfig(data)
       nutritionMessage.value = t.value.llmSavedMsg
     }
   } catch (error) {
-    if (epoch === dataGeneration && error.message === 'HTTP_401') {
+    if (!disposed && epoch === dataGeneration && error.message === 'HTTP_401') {
       disconnect()
       connectionMessage.value = t.value.keyError
-    } else if (epoch === dataGeneration) {
+    } else if (!disposed && epoch === dataGeneration) {
       nutritionMessage.value = t.value.failedOperation
     }
   } finally {
-    nutritionSaving.value = false
+    if (!disposed && epoch === dataGeneration) nutritionSaving.value = false
   }
 }
 
 async function runBatchNutrition() {
-  if (!connected.value || !api || maintenance.value || nutritionBatchLoading.value) return
+  if (disposed || !connected.value || !api || maintenance.value || nutritionBatchLoading.value) return
   nutritionBatchLoading.value = true
   nutritionMessage.value = ''
   const epoch = dataGeneration
   try {
     const { data } = await api.post('/nutrition/analyze_batch', { limit: 8, scope: 'priority', force: false })
-    if (epoch === dataGeneration) {
+    if (!disposed && epoch === dataGeneration) {
       if (Array.isArray(data?.items)) {
         const byId = new Map(data.items.map(card => [Number(card.item_id), card]))
         for (const item of records.items) {
@@ -1191,32 +1240,50 @@ async function runBatchNutrition() {
       if (nutritionConfig.value && typeof data?.analyzed_total === 'number') {
         nutritionConfig.value.analyzed_count = data.analyzed_total
       }
-      nutritionMessage.value = t.value.llmBatchDone
-        .replace('{analyzed}', Number(data?.analyzed ?? 0))
-        .replace('{cached}', Number(data?.cached ?? 0))
-        .replace('{total}', Number(data?.analyzed_total ?? 0))
+      const analyzedCount = Number(data?.analyzed ?? 0)
+      const cachedCount = Number(data?.cached ?? 0)
+      const totalCount = Number(data?.analyzed_total ?? 0)
+      const failedCount = Number(data?.failed ?? 0)
+      const skippedPrivacyCount = Number(data?.skipped_privacy ?? 0)
+      const lastError = typeof data?.last_error === 'string' && data.last_error.trim()
+        ? data.last_error.trim()
+        : ''
+      if (failedCount > 0 || skippedPrivacyCount > 0 || lastError) {
+        const details = []
+        if (failedCount > 0) details.push(settings.lang === 'zh' ? `失败 ${failedCount} 篇` : `${failedCount} failed`)
+        if (skippedPrivacyCount > 0) details.push(settings.lang === 'zh' ? `隐私跳过 ${skippedPrivacyCount} 篇` : `${skippedPrivacyCount} skipped (privacy)`)
+        if (lastError) details.push(settings.lang === 'zh' ? `最近错误：${lastError}` : `last error: ${lastError}`)
+        nutritionMessage.value = settings.lang === 'zh'
+          ? `营养精析部分完成：新生成 ${analyzedCount} 篇，复用缓存 ${cachedCount} 篇（全库累计 ${totalCount} 篇）；${details.join('，')}。`
+          : `Nutrition pass completed with issues: ${analyzedCount} enriched, ${cachedCount} cached (${totalCount} total); ${details.join(', ')}.`
+      } else {
+        nutritionMessage.value = t.value.llmBatchDone
+          .replace('{analyzed}', analyzedCount)
+          .replace('{cached}', cachedCount)
+          .replace('{total}', totalCount)
+      }
     }
   } catch (error) {
-    if (epoch === dataGeneration && error.message === 'HTTP_401') {
+    if (!disposed && epoch === dataGeneration && error.message === 'HTTP_401') {
       disconnect()
       connectionMessage.value = t.value.keyError
-    } else if (epoch === dataGeneration) {
+    } else if (!disposed && epoch === dataGeneration) {
       nutritionMessage.value = t.value.failedOperation
     }
   } finally {
-    nutritionBatchLoading.value = false
+    if (!disposed && epoch === dataGeneration) nutritionBatchLoading.value = false
   }
 }
 
 async function analyzeItemNutrition(itemId, force = false) {
-  if (!connected.value || !api || !itemId || drawerNutritionLoadingId.value) return
+  if (disposed || !connected.value || !api || !itemId || drawerNutritionLoadingId.value) return
   drawerNutritionLoadingId.value = itemId
   const epoch = dataGeneration
   try {
-    const { data } = await api.post(`/nutrition/analyze/${itemId}`, null, {
+    const { data } = await api.post(`/nutrition/analyze/${encodeURIComponent(itemId)}`, null, {
       params: force ? { force: true } : undefined,
     })
-    if (epoch === dataGeneration && data?.nutrition) {
+    if (!disposed && epoch === dataGeneration && data?.nutrition) {
       const target = records.items.find(it => Number(it.id) === Number(itemId))
       if (target) target.nutrition = data.nutrition
       if (nutritionConfig.value && !data.cached) {
@@ -1224,23 +1291,23 @@ async function analyzeItemNutrition(itemId, force = false) {
       }
     }
   } catch (error) {
-    if (epoch === dataGeneration && error.message === 'HTTP_401') {
+    if (!disposed && epoch === dataGeneration && error.message === 'HTTP_401') {
       disconnect()
       connectionMessage.value = t.value.keyError
     }
   } finally {
-    if (drawerNutritionLoadingId.value === itemId) drawerNutritionLoadingId.value = null
+    if (!disposed && epoch === dataGeneration && drawerNutritionLoadingId.value === itemId) drawerNutritionLoadingId.value = null
   }
 }
 
 async function updateItemCuration(patch) {
-  if (!connected.value || !api || maintenance.value || !patch?.item_id) return
+  if (disposed || !connected.value || !api || maintenance.value || !patch?.item_id) return
   const epoch = dataGeneration
   try {
     const { data } = await api.post('/curation/item', patch, {
       headers: { 'X-IDM-Confirm': 'update-curation' },
     })
-    if (epoch === dataGeneration && data?.curation) {
+    if (!disposed && epoch === dataGeneration && data?.curation) {
       const target = records.items.find(it => Number(it.id) === Number(patch.item_id))
       if (target) target.curation = data.curation
       if (Array.isArray(rankedData.value?.items)) {
@@ -1252,82 +1319,108 @@ async function updateItemCuration(patch) {
       }
     }
   } catch (error) {
-    if (epoch === dataGeneration && error.message === 'HTTP_401') {
+    if (!disposed && epoch === dataGeneration && error.message === 'HTTP_401') {
       disconnect()
       connectionMessage.value = t.value.keyError
     }
   }
 }
 
-async function loadPendingPairings() {
-  if (!connected.value || maintenance.value || pairingsLoading.value) return
-  pairingsLoading.value = true; connectionMessage.value = ''
+async function loadPendingPairings({ preserveMessage = false } = {}) {
+  if (disposed || !connected.value || maintenance.value || pairingsLoading.value) return
+  pairingsLoading.value = true
+  if (!preserveMessage) connectionMessage.value = ''
   const epoch = dataGeneration
   try {
     const { data } = await api.get('/pair/pending')
-    if (epoch === dataGeneration) pendingPairings.value = pendingPairingsList(data)
+    if (!disposed && epoch === dataGeneration) pendingPairings.value = pendingPairingsList(data)
   } catch (error) {
-    if (epoch === dataGeneration && error.message === 'HTTP_401') { disconnect(); connectionMessage.value = t.value.keyError }
-    else if (epoch === dataGeneration && error.name !== 'AbortError') connectionMessage.value = t.value.failedOperation
+    if (!disposed && epoch === dataGeneration && error.message === 'HTTP_401') { disconnect(); connectionMessage.value = t.value.keyError }
+    else if (!disposed && epoch === dataGeneration && error.name !== 'AbortError') connectionMessage.value = t.value.failedOperation
   } finally {
-    pairingsLoading.value = false
+    if (!disposed && epoch === dataGeneration) pairingsLoading.value = false
   }
 }
 
 async function resolvePairing(requestId, approve) {
-  if (!connected.value || maintenance.value) return
+  if (disposed || !connected.value || maintenance.value || !requestId || resolvingPairingId.value) return
+  resolvingPairingId.value = requestId
+  const epoch = dataGeneration
   try {
-    const route = approve ? `/pair/approve/${requestId}` : `/pair/reject/${requestId}`
+    const safeId = encodeURIComponent(requestId)
+    const route = approve ? `/pair/approve/${safeId}` : `/pair/reject/${safeId}`
     const confirmHeader = approve ? 'approve-pairing' : 'reject-pairing'
     await api.post(route, undefined, { headers: { 'X-IDM-Confirm': confirmHeader } })
+    if (disposed || epoch !== dataGeneration) return
     connectionMessage.value = approve ? t.value.pairApprovedMsg : t.value.pairRejectedMsg
-    await loadPendingPairings()
-  } catch {
-    connectionMessage.value = t.value.failedOperation
+    await loadPendingPairings({ preserveMessage: true })
+  } catch (error) {
+    if (disposed || epoch !== dataGeneration) return
+    if (error.message === 'HTTP_401') {
+      disconnect()
+      connectionMessage.value = t.value.keyError
+    } else {
+      connectionMessage.value = t.value.failedOperation
+    }
+  } finally {
+    if (!disposed && epoch === dataGeneration) resolvingPairingId.value = ''
   }
 }
 
 async function loadDrawerItemResonance(id) {
-  if (!connected.value || maintenance.value || !id || drawerResonanceLoadingId.value) return
-  if (drawerResonanceMap[id]) return
+  if (disposed || !connected.value || maintenance.value || !id) return
+  const existing = drawerResonanceMap[id]
+  if (existing && (existing.status === 'loading' || existing.status === 'ready')) return
+  drawerResonanceMap[id] = { status: 'loading', items: [] }
   drawerResonanceLoadingId.value = id
   const epoch = dataGeneration
   try {
-    const { data } = await api.get(`/items/${id}/similar`, { params: { limit: 3 } })
-    if (epoch === dataGeneration) drawerResonanceMap[id] = similarItemsList(data).items || []
+    const { data } = await api.get(`/items/${encodeURIComponent(id)}/similar`, { params: { limit: 3 } })
+    if (!disposed && epoch === dataGeneration) {
+      drawerResonanceMap[id] = { status: 'ready', items: similarItemsList(data).items || [] }
+    }
   } catch (error) {
-    if (epoch === dataGeneration && error.message === 'HTTP_401') {
+    if (disposed || epoch !== dataGeneration) return
+    if (error.message === 'HTTP_401') {
       disconnect()
       connectionMessage.value = t.value.keyError
+    } else {
+      drawerResonanceMap[id] = { status: 'error', items: [] }
     }
   } finally {
-    if (drawerResonanceLoadingId.value === id) drawerResonanceLoadingId.value = null
+    if (!disposed && epoch === dataGeneration && drawerResonanceLoadingId.value === id) drawerResonanceLoadingId.value = null
   }
 }
 
 async function loadSimilarRecords(id) {
-  if (!connected.value || maintenance.value || !id || similarLoading.value) return
+  if (disposed || !connected.value || maintenance.value || !id || similarLoading.value) return
   similarLoading.value = true
   const epoch = dataGeneration
   try {
-    const { data } = await api.get(`/items/${id}/similar`, { params: { limit: 5 } })
-    if (epoch === dataGeneration) similarData.value = similarItemsList(data)
+    const { data } = await api.get(`/items/${encodeURIComponent(id)}/similar`, { params: { limit: 5 } })
+    if (!disposed && epoch === dataGeneration) similarData.value = similarItemsList(data)
   } catch (error) {
-    if (epoch === dataGeneration && error.message === 'HTTP_401') { disconnect(); connectionMessage.value = t.value.keyError }
-    else if (epoch === dataGeneration && error.name !== 'AbortError') maintenanceMessage.value = t.value.failedOperation
+    if (!disposed && epoch === dataGeneration && error.message === 'HTTP_401') { disconnect(); connectionMessage.value = t.value.keyError }
+    else if (!disposed && epoch === dataGeneration && error.name !== 'AbortError') maintenanceMessage.value = t.value.failedOperation
   } finally {
-    similarLoading.value = false
+    if (!disposed && epoch === dataGeneration) similarLoading.value = false
   }
 }
 
 async function runLiveSearchPreview() {
   if (disposed || !showSpotlight.value || !connected.value || maintenance.value || !api) return
   const query = filterDraft.q.trim()
-  if (query.length < 2) return
-  liveSearchController?.abort()
+  if (query.length < 2) {
+    rankedData.value = null
+    rankedError.value = ''
+    return
+  }
+  searchController?.abort()
   const controller = new AbortController()
-  liveSearchController = controller
+  searchController = controller
+  const seq = ++searchSeq
   const epoch = dataGeneration
+  rankedError.value = ''
   try {
     const params = {
       q: query,
@@ -1337,71 +1430,85 @@ async function runLiveSearchPreview() {
     }
     if (filterDraft.source) params.source = filterDraft.source
     const { data } = await api.get('/items/search', { params, signal: controller.signal })
-    if (!disposed && epoch === dataGeneration && liveSearchController === controller && !controller.signal.aborted) {
+    if (!disposed && epoch === dataGeneration && seq === searchSeq && searchController === controller && !controller.signal.aborted) {
       rankedData.value = rankedSearchResults(data)
     }
   } catch (error) {
-    if (epoch === dataGeneration && error.message === 'HTTP_401') {
+    if (disposed || epoch !== dataGeneration || seq !== searchSeq || searchController !== controller || controller.signal.aborted) return
+    if (error.message === 'HTTP_401') {
       disconnect()
       connectionMessage.value = t.value.keyError
+    } else if (error.name !== 'AbortError') {
+      rankedError.value = t.value.failedOperation
     }
   } finally {
-    if (liveSearchController === controller) liveSearchController = undefined
+    if (!disposed && seq === searchSeq && searchController === controller) searchController = undefined
   }
 }
+
+watch(showSpotlight, open => {
+  if (!open) cancelPendingSearch()
+})
 
 watch(
   [() => filterDraft.q, () => filterDraft.mode, () => filterDraft.source],
   ([rawQuery]) => {
-    clearTimeout(liveSearchTimer)
-    liveSearchController?.abort()
-    liveSearchController = undefined
+    cancelPendingSearch()
     if (!showSpotlight.value || !connected.value || maintenance.value) return
     const query = (rawQuery || '').trim()
-    if (!query) {
-      if (!hasActiveFilters.value) rankedData.value = null
+    if (query.length < 2) {
+      rankedData.value = null
+      rankedError.value = ''
       return
     }
-    if (query.length >= 2) {
-      liveSearchTimer = setTimeout(runLiveSearchPreview, 200)
-    }
+    liveSearchTimer = setTimeout(runLiveSearchPreview, 200)
   }
 )
 
 async function applyRecordFilters() {
-  if (!connected.value || maintenance.value) return
-  clearTimeout(liveSearchTimer); liveSearchController?.abort(); liveSearchController = undefined
+  if (disposed || !connected.value || maintenance.value) return
+  cancelPendingSearch()
   const query = filterDraft.q.trim()
-  deleteRecordId.value = ''; similarData.value = null
+  rankedError.value = ''
+  similarRecordId.value = ''; similarData.value = null
   if (filterDraft.mode !== 'snapshot' && query) {
     rankedLoading.value = true
+    const controller = new AbortController()
+    searchController = controller
+    const seq = ++searchSeq
     const epoch = dataGeneration
     try {
       const params = { q: query, mode: filterDraft.mode, limit: 20, include_curation: true }
       if (filterDraft.source) params.source = filterDraft.source
-      const { data } = await api.get('/items/search', { params })
-      if (epoch === dataGeneration) rankedData.value = rankedSearchResults(data)
+      const { data } = await api.get('/items/search', { params, signal: controller.signal })
+      if (!disposed && epoch === dataGeneration && seq === searchSeq && searchController === controller && !controller.signal.aborted) {
+        rankedData.value = rankedSearchResults(data)
+      }
     } catch (error) {
-      if (epoch === dataGeneration && error.message === 'HTTP_401') { disconnect(); connectionMessage.value = t.value.keyError }
-      else if (epoch === dataGeneration && error.name !== 'AbortError') recordsError.value = true
+      if (disposed || epoch !== dataGeneration || seq !== searchSeq || searchController !== controller || controller.signal.aborted) return
+      if (error.message === 'HTTP_401') { disconnect(); connectionMessage.value = t.value.keyError }
+      else if (error.name !== 'AbortError') rankedError.value = t.value.failedOperation
     } finally {
-      rankedLoading.value = false
+      if (!disposed && seq === searchSeq && searchController === controller) {
+        searchController = undefined
+        rankedLoading.value = false
+      }
     }
     return
   }
   rankedData.value = null
   activeFilters.q = query
   activeFilters.source = filterDraft.source
-  await fetchRecords(false, false)
+  await fetchRecords(false, false, { force: true })
 }
 
 async function clearRecordFilters() {
-  if (!connected.value || maintenance.value) return
-  clearTimeout(liveSearchTimer); liveSearchController?.abort(); liveSearchController = undefined
+  if (disposed || !connected.value || maintenance.value) return
+  cancelPendingSearch()
   filterDraft.q = ''; filterDraft.source = ''; filterDraft.mode = 'snapshot'
   activeFilters.q = ''; activeFilters.source = ''
-  rankedData.value = null; similarData.value = null; deleteRecordId.value = ''
-  await fetchRecords(false, false)
+  rankedData.value = null; rankedError.value = ''; similarData.value = null; similarRecordId.value = ''
+  await fetchRecords(false, false, { force: true })
 }
 
 function buildItemsParams(append) {
@@ -1412,10 +1519,10 @@ function buildItemsParams(append) {
   return params
 }
 
-async function fetchRecords(append = false, background = false) {
+async function fetchRecords(append = false, background = false, { force = false } = {}) {
   if (disposed || !connected.value || maintenance.value || (append && !records.hasMore)) return
   if (recordController) {
-    if (background || !recordBackground) return
+    if (!force && (background || !recordBackground)) return
     recordController.abort()
   }
   recordsLoading.value = !background
@@ -1429,9 +1536,13 @@ async function fetchRecords(append = false, background = false) {
       response = await api.get('/items', { params: buildItemsParams(append), signal: controller.signal })
     } catch (error) {
       if (!append || error.code !== 'items_snapshot_expired' || !current()) throw error
-      dataGeneration++; epoch = dataGeneration; analysisController?.abort()
+      dataGeneration++; epoch = dataGeneration
+      analysisController?.abort(); analysisController = undefined
+      metabolismController?.abort(); metabolismController = undefined
+      cancelPendingSearch()
       Object.assign(records, emptyRecords()); recordsUpdatedAt.value = null
       deleteRecordId.value = ''; analysis.value = emptyAnalysis(); category.value = 'global'
+      clearSecondaryCaches()
       recordsRefreshed.value = false; refreshed = true; append = false
       response = await api.get('/items', { params: buildItemsParams(false), signal: controller.signal })
     }
@@ -1441,8 +1552,10 @@ async function fetchRecords(append = false, background = false) {
     Object.assign(records, append ? mergeRecordsPage(records, page) : page)
     if (!append) recordsRefreshed.value = refreshed
     if (!records.items.some(item => String(item.id) === deleteRecordId.value)) deleteRecordId.value = ''
+    if (!records.items.some(item => String(item.id) === similarRecordId.value)) similarRecordId.value = ''
     recordsUpdatedAt.value = Date.now()
     recordsError.value = false
+    if (refreshed) refreshMetabolism()
   } catch (error) {
     if (current() && error.message === 'HTTP_401') { disconnect(); connectionMessage.value = t.value.keyError }
     else if (current() && error.name !== 'AbortError') recordsError.value = true
@@ -1454,11 +1567,12 @@ async function fetchRecords(append = false, background = false) {
 }
 
 async function runAnalysis() {
-  if (!connected.value || maintenance.value || analysis.value.status === 'loading') return
+  if (disposed || !connected.value || maintenance.value || analysis.value.status === 'loading') return
   analysis.value = emptyAnalysis('loading')
   category.value = 'global'
   const epoch = dataGeneration
-  analysisController = new AbortController()
+  const controller = new AbortController()
+  analysisController = controller
   const params = {
     days: analysisOptions.days,
     force: analysisOptions.cacheMode !== 'reuse',
@@ -1467,15 +1581,19 @@ async function runAnalysis() {
     params.tz_offset_minutes = -new Date().getTimezoneOffset()
   }
   try {
-    const response = await api.get('/dashboard/visualization', { params, signal: analysisController.signal })
-    if (epoch === dataGeneration) {
+    const response = await api.get('/dashboard/visualization', { params, signal: controller.signal })
+    if (!disposed && epoch === dataGeneration && analysisController === controller) {
       analysis.value = analysisSnapshot(response.data)
       refreshMetabolism()
     }
   } catch (error) {
-    if (epoch === dataGeneration && error.message === 'HTTP_401') { disconnect(); connectionMessage.value = t.value.keyError }
-    else if (epoch === dataGeneration && error.code === 'analysis_snapshot_expired') analysis.value = emptyAnalysis('snapshot_expired')
-    else if (epoch === dataGeneration && error.name !== 'AbortError') analysis.value = emptyAnalysis('request_error')
+    if (!disposed && epoch === dataGeneration && analysisController === controller) {
+      if (error.message === 'HTTP_401') { disconnect(); connectionMessage.value = t.value.keyError }
+      else if (error.code === 'analysis_snapshot_expired') analysis.value = emptyAnalysis('snapshot_expired')
+      else if (error.name !== 'AbortError') analysis.value = emptyAnalysis('request_error')
+    }
+  } finally {
+    if (analysisController === controller) analysisController = undefined
   }
 }
 
@@ -1584,22 +1702,30 @@ onMounted(() => {
 
   const rawHash = window.location.hash || ''
   if (rawHash.startsWith('#idm-bootstrap=')) {
-    const bootstrapCode = decodeURIComponent(rawHash.slice('#idm-bootstrap='.length)).trim()
     window.history.replaceState(null, '', window.location.pathname + window.location.search)
+    let bootstrapCode = ''
+    try {
+      bootstrapCode = decodeURIComponent(rawHash.slice('#idm-bootstrap='.length)).trim()
+    } catch {
+      bootstrapCode = ''
+    }
     if (api && bootstrapCode) {
       pairing.value = true
+      const epoch = dataGeneration
       api.exchangeDesktopBootstrap(bootstrapCode)
         .then(async () => {
+          if (disposed || epoch !== dataGeneration) return
           connected.value = true; serviceOnline.value = true
           await fetchRecords()
+          if (disposed || epoch !== dataGeneration || !connected.value) return
           refreshMetabolism()
           loadNutritionConfig()
           if (runtimeDemoSandbox) {
             runAnalysis()
           }
         })
-        .catch(() => { probeHealth() })
-        .finally(() => { pairing.value = false })
+        .catch(() => { if (!disposed) probeHealth() })
+        .finally(() => { if (!disposed) pairing.value = false })
     } else {
       probeHealth()
     }
@@ -1616,8 +1742,7 @@ onUnmounted(() => {
   restoreBodyScroll?.(); restoreBodyScroll = undefined
   api?.disconnect()
   clearInterval(timer)
-  clearTimeout(liveSearchTimer)
-  liveSearchController?.abort()
+  cancelPendingSearch()
   recordController?.abort()
   analysisController?.abort()
   metabolismController?.abort()

@@ -268,8 +268,10 @@ def test_overdeep_finite_window_cache_is_recomputed_and_preserved(client, monkey
         ).fetchone()
     stored = json.loads(jobs["result_payload"])
     if mode == "dashboard":
-        assert stored["cached"] is True
-        assert stored["reused_from_job_id"] == jobs["id"] - 1
+        # Cache hits on /dashboard/visualization return cached payloads without inserting duplicate jobs.
+        assert cached.json()["reused_from_job_id"] == jobs["id"]
+        assert stored["cached"] is False
+        assert "reused_from_job_id" not in stored
     else:
         assert stored == refreshed.json()["result"]
         assert stored["cached"] is False

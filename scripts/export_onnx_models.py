@@ -280,6 +280,24 @@ def write_synthetic_onnx_classifier_bundle(
 # Offline HuggingFace -> ONNX FP32 / INT8 Quantization CLI
 # ---------------------------------------------------------------------------
 
+def _detect_pooling_mode(model_id: str, pooling: str) -> str:
+    if pooling != "auto":
+        return pooling
+    pool_cfg = Path(model_id) / "1_Pooling" / "config.json"
+    if pool_cfg.is_file():
+        try:
+            cfg = json.loads(pool_cfg.read_text(encoding="utf-8"))
+            if cfg.get("pooling_mode_cls_token"):
+                return "cls"
+            if cfg.get("pooling_mode_mean_tokens"):
+                return "mean"
+            if cfg.get("pooling_mode_lasttoken"):
+                return "last_token"
+        except (OSError, ValueError, TypeError):
+            pass
+    return "mean"
+
+
 def export_huggingface_to_onnx(
     *,
     task: str,
@@ -287,18 +305,25 @@ def export_huggingface_to_onnx(
     output_dir: Path,
     quantize_int8: bool = True,
     max_length: int = 256,
+    pooling: str = "auto",
+    revision: Optional[str] = None,
+    use_safetensors: bool = True,
 ) -> Path:
     import torch  # type: ignore
     from transformers import AutoModel, AutoModelForSequenceClassification, AutoTokenizer  # type: ignore
 
     output_dir.mkdir(parents=True, exist_ok=True)
-    tokenizer = AutoTokenizer.from_pretrained(model_id)
+    load_kwargs: Dict[str, object] = {}
+    if revision:
+        load_kwargs["revision"] = revision
+    tokenizer = AutoTokenizer.from_pretrained(model_id, **load_kwargs)
     tokenizer.save_pretrained(output_dir)
 
+    model_kwargs: Dict[str, object] = {**load_kwargs, "use_safetensors": use_safetensors}
     if task == "embedding":
-        model = AutoModel.from_pretrained(model_id)
+        model = AutoModel.from_pretrained(model_id, **model_kwargs)
     else:
-        model = AutoModelForSequenceClassification.from_pretrained(model_id)
+        model = AutoModelForSequenceClassification.from_pretrained(model_id, **model_kwargs)
         model.config.save_pretrained(output_dir)
     model.eval()
 
@@ -321,7 +346,7 @@ def export_huggingface_to_onnx(
         dynamic_axes["token_type_ids"] = {0: "batch", 1: "seq"}
 
     output_name = "last_hidden_state" if task == "embedding" else "logits"
-    dynamic_axes[output_name] = {0: "batch"}
+    dynamic_axes[output_name] = {0: "batch", 1: "seq"} if task == "embedding" else {0: "batch"}
 
     fp32_path = output_dir / "model.onnx"
     with torch.no_grad():
@@ -337,10 +362,10 @@ def export_huggingface_to_onnx(
         )
 
     final_path = fp32_path
+    int8_path = output_dir / "model_quantized.onnx"
     if quantize_int8:
         from onnxruntime.quantization import QuantType, quantize_dynamic  # type: ignore
 
-        int8_path = output_dir / "model_quantized.onnx"
         quantize_dynamic(
             model_input=str(fp32_path),
             model_output=str(int8_path),
@@ -348,15 +373,19 @@ def export_huggingface_to_onnx(
         )
         fp32_path.unlink(missing_ok=True)
         final_path = int8_path
+    else:
+        int8_path.unlink(missing_ok=True)
 
+    resolved_pooling = _detect_pooling_mode(model_id, pooling) if task == "embedding" else None
     digest = hashlib.sha256(final_path.read_bytes()).hexdigest()
     (output_dir / "idm_model_meta.json").write_text(
         json.dumps(
             {
                 "task": task,
                 "model_name": Path(model_id).name,
+                "revision": revision,
                 "quantized_int8": quantize_int8,
-                "pooling": "mean" if task == "embedding" else None,
+                "pooling": resolved_pooling,
                 "sha256": digest,
             },
             ensure_ascii=False,
@@ -372,6 +401,8 @@ def main() -> None:
     parser.add_argument("--task", choices=("embedding", "classifier", "sentiment"), required=True)
     parser.add_argument("--model-id", required=True, help="Local directory or HuggingFace model ID")
     parser.add_argument("--output-dir", required=True, type=Path)
+    parser.add_argument("--pooling", choices=("auto", "mean", "cls", "last_token"), default="auto")
+    parser.add_argument("--revision", default=None, help="Optional pinned HuggingFace commit/tag revision")
     parser.add_argument("--no-quantize", action="store_true", help="Keep FP32 weights instead of INT8")
     args = parser.parse_args()
     out = export_huggingface_to_onnx(
@@ -379,6 +410,8 @@ def main() -> None:
         model_id=args.model_id,
         output_dir=args.output_dir,
         quantize_int8=not args.no_quantize,
+        pooling=args.pooling,
+        revision=args.revision,
     )
     print(f"Exported ONNX bundle: {out}")
 

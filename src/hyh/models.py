@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 from typing import Annotated, Dict, List, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, HttpUrl, StringConstraints, field_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, HttpUrl, StringConstraints, field_validator
 
 
 MAX_INGEST_TS = 253402300799999  # 9999-12-31T23:59:59.999Z
@@ -11,26 +11,49 @@ MAX_TAGS = 10
 MAX_TAG_LENGTH = 40
 MAX_META_BYTES = 8192
 MAX_META_DEPTH = 8
+MAX_META_NODES = MAX_META_BYTES // 2
 MAX_BATCH_COLLECT_ITEMS = 50
 
-Title = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=300)]
-Tag = Annotated[str, StringConstraints(max_length=MAX_TAG_LENGTH)]
+
+def _reject_bad_chars(value: str) -> str:
+    if any(0xD800 <= ord(ch) <= 0xDFFF or ch == "\x00" for ch in value):
+        raise ValueError("String must not contain null bytes or lone Unicode surrogates")
+    return value
 
 
-def _check_json_value(value: object, depth: int = 1) -> None:
-    """Bound container nesting before serialization, including cyclic Python inputs."""
+def _reject_optional_bad_chars(value: Optional[str]) -> Optional[str]:
+    if value is not None:
+        _reject_bad_chars(value)
+    return value
+
+
+Title = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=300), AfterValidator(_reject_bad_chars)]
+Tag = Annotated[str, StringConstraints(max_length=MAX_TAG_LENGTH), AfterValidator(_reject_bad_chars)]
+
+
+def _check_json_value(value: object, depth: int = 1, budget: Optional[List[int]] = None) -> None:
+    """Bound container nesting and node count before serialization, including cyclic Python inputs."""
+    if budget is None:
+        budget = [0]
+    budget[0] += 1
+    if budget[0] > MAX_META_NODES:
+        raise ValueError(f"meta must contain at most {MAX_META_NODES} JSON values")
     if isinstance(value, (dict, list)):
         if depth > MAX_META_DEPTH:
             raise ValueError(f"meta must have at most {MAX_META_DEPTH} container levels")
         if isinstance(value, dict):
-            if not all(isinstance(key, str) for key in value):
-                raise ValueError("meta object keys must be strings")
+            for key in value:
+                if not isinstance(key, str):
+                    raise ValueError("meta object keys must be strings")
+                _reject_bad_chars(key)
             children = value.values()
         else:
             children = value
         for child in children:
-            _check_json_value(child, depth + 1)
-    elif value is not None and not isinstance(value, (str, int, float, bool)):
+            _check_json_value(child, depth + 1, budget)
+    elif isinstance(value, str):
+        _reject_bad_chars(value)
+    elif value is not None and not isinstance(value, (int, float, bool)):
         raise ValueError("meta values must be JSON serializable")
 
 
@@ -50,6 +73,11 @@ class IngestItem(BaseModel):
     author: Optional[str] = Field(default=None, max_length=120)
     tags: Optional[List[Tag]] = Field(default=None, max_length=MAX_TAGS)
     meta: Optional[Dict[str, object]] = None
+
+    @field_validator("text", "lang", "channel", "author")
+    @classmethod
+    def validate_optional_strings(cls, value: Optional[str]) -> Optional[str]:
+        return _reject_optional_bad_chars(value)
 
     @field_validator("meta")
     @classmethod
@@ -103,6 +131,11 @@ class PairingRequestPayload(BaseModel):
     client_name: str = Field(default="Chrome Extension", min_length=1, max_length=48)
     code_challenge: str = Field(..., min_length=64, max_length=64, pattern=r"^[a-fA-F0-9]{64}$")
 
+    @field_validator("client_name")
+    @classmethod
+    def validate_client_name(cls, value: str) -> str:
+        return _reject_bad_chars(value)
+
 
 class PairingClaimPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -129,6 +162,11 @@ class NutritionConfigPayload(BaseModel):
     api_key: Optional[str] = Field(default=None, max_length=256)
     clear_api_key: bool = False
 
+    @field_validator("base_url", "model", "api_key")
+    @classmethod
+    def validate_optional_strings(cls, value: Optional[str]) -> Optional[str]:
+        return _reject_optional_bad_chars(value)
+
 
 class NutritionBatchPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -144,6 +182,11 @@ class FeedTelemetryRequest(BaseModel):
     started_at: int = Field(..., strict=True, ge=0, le=MAX_INGEST_TS)
     active_dwell_ms: int = Field(..., strict=True, ge=0, le=86_400_000)
     scroll_bursts: int = Field(default=0, strict=True, ge=0, le=10_000)
+
+    @field_validator("channel")
+    @classmethod
+    def validate_channel(cls, value: Optional[str]) -> Optional[str]:
+        return _reject_optional_bad_chars(value)
 
 
 class FeedTelemetryAck(BaseModel):
@@ -161,6 +204,11 @@ class ItemCurationPayload(BaseModel):
     clear_custom_category: bool = False
     custom_tags: Optional[List[Tag]] = Field(default=None, max_length=8)
     clear_custom_tags: bool = False
+
+    @field_validator("custom_category")
+    @classmethod
+    def validate_custom_category(cls, value: Optional[str]) -> Optional[str]:
+        return _reject_optional_bad_chars(value)
 
 
 

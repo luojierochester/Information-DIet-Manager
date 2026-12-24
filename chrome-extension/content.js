@@ -6,10 +6,12 @@
   let feedUrl = '', feedStartedAt = 0, feedVisibleSince = 0, feedDwellMs = 0;
   let feedScrollBursts = 0, feedLastBurstY = 0, feedLastFlushedDwellMs = 0, feedLastFlushedAt = 0, feedNudged = false;
   let busy = false, pending = false, timer = null, firstScheduled = 0;
-  let lastAttempt = 0, retryDelay = 5000, observedUrl = location.href;
+  let lastAttempt = 0, retryDelay = 5000, retryUntil = 0, observedUrl = location.href;
+  const MAX_DWELL_TICK_MS = 60000;
   let capsuleHost = null, capsuleTimer = null, dismissedForUrl = '';
   const supportsShadowDom = typeof HTMLElement !== 'undefined' && typeof document.createElement === 'function';
   const clean = value => String(value || '').replace(/\s+/g, ' ').trim();
+  const sliceChars = (value, max) => Array.from(String(value || '')).slice(0, max).join('');
   const cleanUrl = value => String(value || '').split('#')[0];
   const CHANNEL_RULES = [
     ['edu', ['github.com', 'gitlab.com', 'stackoverflow.com', 'leetcode.com', 'leetcode.cn', 'arxiv.org', 'scholar.google.com', 'wikipedia.org', 'developer.mozilla.org', 'docs.python.org', 'coursera.org', 'edx.org', 'juejin.cn', 'csdn.net']],
@@ -286,7 +288,7 @@
     if (!acknowledgedUrl || !acknowledgedTs) return;
     const now = Date.now();
     if (visibleSince > 0) {
-      accumulatedDwellMs += Math.max(0, now - visibleSince);
+      accumulatedDwellMs += Math.min(MAX_DWELL_TICK_MS, Math.max(0, now - visibleSince));
       visibleSince = (!resetSession && document.visibilityState === 'visible') ? now : 0;
     }
     const dwell = Math.min(86400000, Math.trunc(accumulatedDwellMs));
@@ -300,6 +302,7 @@
       });
     }
     if (resetSession) {
+      acknowledgedUrl = ''; lastAcknowledged = '';
       acknowledgedTs = 0; visibleSince = 0; accumulatedDwellMs = 0; maxScrollPct = null;
       lastFlushedDwellMs = 0; lastFlushedScrollPct = null; lastFlushedAt = 0;
     }
@@ -308,7 +311,7 @@
     if (!feedUrl || !feedStartedAt) return;
     const now = Date.now();
     if (feedVisibleSince > 0) {
-      feedDwellMs += Math.max(0, now - feedVisibleSince);
+      feedDwellMs += Math.min(MAX_DWELL_TICK_MS, Math.max(0, now - feedVisibleSince));
       feedVisibleSince = (!resetSession && document.visibilityState === 'visible') ? now : 0;
     }
     const dwell = Math.min(86400000, Math.trunc(feedDwellMs));
@@ -349,22 +352,24 @@
       feedScrollBursts = 0; feedLastBurstY = 0; feedLastFlushedDwellMs = 0; feedLastFlushedAt = 0; feedNudged = false;
     }
   }
-  function schedule(delay = 1200) {
+  function schedule(delay = 1200, force = false) {
     const cleanHref = cleanUrl(location.href);
     if (document.visibilityState !== 'visible' || cleanHref === acknowledgedUrl || cleanHref === feedUrl) return;
     const now = Date.now();
+    if (!force && retryUntil > now) return;
+    if (force) retryUntil = 0;
     if (!firstScheduled) firstScheduled = now;
     clearTimeout(timer);
     // Debounce a changing DOM, but do not starve indefinitely on busy pages.
-    const due = Math.max(lastAttempt + 5000, Math.min(now + delay, firstScheduled + 5000));
+    const due = Math.max(force ? now : lastAttempt + 5000, Math.min(now + delay, firstScheduled + 5000));
     timer = setTimeout(capture, Math.max(0, due - now));
   }
   function extract() {
-    // Skip password pages and remove form/editable content before extracting text.
+    // Skip password pages and remove form/editable/script content before reading any signals or text.
     if (document.querySelector('input[type="password"]')) return null;
     const cloned = document.cloneNode(true);
-    const signals = collectRawDomSignals(cloned);
     cloned.querySelectorAll('form,input,textarea,select,[contenteditable],[role="textbox"],script,style,noscript').forEach(node => node.remove());
+    const signals = collectRawDomSignals(cloned);
     const mediaPage = isMediaWatchUrl(location.href);
     const fallback = cloned.querySelector('article,main,[role="main"]') || cloned.body;
     const fallbackText = clean(fallback?.textContent);
@@ -372,15 +377,15 @@
     if (!mediaPage) {
       try { if (typeof Readability !== 'undefined') article = new Readability(cloned).parse(); } catch { /* bounded fallback below */ }
     }
-    const rawTitle = clean(article?.title || document.title).slice(0, 300);
+    const rawTitle = sliceChars(clean(article?.title || document.title), 300);
     // Strip trailing platform suffix noise on media titles while keeping real title
     const title = mediaPage
-      ? clean(rawTitle.replace(/\s*[-_|]\s*(哔哩哔哩_bilibili|bilibili|YouTube|小宇宙.*)\s*$/i, '')).slice(0, 300) || rawTitle
+      ? sliceChars(clean(rawTitle.replace(/\s*[-_|]\s*(哔哩哔哩_bilibili|bilibili|YouTube|小宇宙.*)\s*$/i, '')), 300) || rawTitle
       : rawTitle;
     if (mediaPage && (!title || GENERIC_TAG_STOPWORDS.has(title.toLowerCase()))) {
       return null;
     }
-    const author = clean(article?.byline || signals.author).slice(0, 120) || null;
+    const author = sliceChars(clean(article?.byline || signals.author), 120) || null;
     let bodyText;
     if (mediaPage) {
       const synopsis = clean(signals.mediaDesc || signals.metaDesc);
@@ -405,7 +410,7 @@
     }
     return {
       url: location.href, title,
-      text: bodyText.slice(0, 1000), ts: Date.now(),
+      text: sliceChars(bodyText, 1000), ts: Date.now(),
       lang: document.documentElement.lang || navigator.language || 'zh-CN',
       channel: inferChannel(location.href),
       author,
@@ -413,7 +418,7 @@
     };
   }
   async function capture() {
-    timer = null; firstScheduled = 0;
+    timer = null; firstScheduled = 0; retryUntil = 0;
     if (busy) { pending = true; return; }
     const cleanHref = cleanUrl(location.href);
     if (document.visibilityState !== 'visible' || cleanHref === acknowledgedUrl || cleanHref === feedUrl) return;
@@ -462,9 +467,10 @@
     } finally {
       busy = false;
       if (pending || url !== location.href) {
-        pending = false; schedule(300);
+        pending = false; schedule(300, true);
       } else if (retry) {
         clearTimeout(timer); firstScheduled = 0;
+        retryUntil = Date.now() + retryDelay;
         timer = setTimeout(capture, retryDelay);
         retryDelay = Math.min(60000, retryDelay * 2);
       }
@@ -473,8 +479,17 @@
   chrome.runtime.onMessage.addListener(msg => {
     if (msg?.type === 'COLLECTION_SETTINGS_CHANGED') {
       removeAmbientCapsule();
-      flushFeedTelemetry(true);
-      schedule(0);
+      retryUntil = 0;
+      if (acknowledgedUrl || feedUrl) {
+        message({ type: 'CAN_COLLECT' }).then(policy => {
+          if (!policy?.ok) return;
+          if (!policy.enabled || !policy.allowed) flushVisitTelemetry(true);
+          if (!policy.enabled || !policy.feedMode) flushFeedTelemetry(true);
+          if (policy.enabled && (policy.allowed || policy.feedMode)) schedule(1200, true);
+        });
+      } else {
+        schedule(1200, true);
+      }
     }
   });
   document.addEventListener('visibilitychange', () => {
@@ -498,7 +513,7 @@
     const cleanHref = cleanUrl(location.href);
     if (acknowledgedUrl && cleanHref !== acknowledgedUrl) flushVisitTelemetry(true);
     if (feedUrl && cleanHref !== feedUrl) flushFeedTelemetry(true);
-    schedule(300);
+    schedule(300, true);
   });
   new MutationObserver(() => schedule()).observe(document.documentElement, { childList: true, subtree: true, characterData: true });
   // Content scripts run in an isolated world: patching history here does not intercept page-world SPA navigation.
@@ -508,7 +523,7 @@
       if (acknowledgedUrl && cleanHref !== acknowledgedUrl) flushVisitTelemetry(true);
       if (feedUrl && cleanHref !== feedUrl) flushFeedTelemetry(true);
       observedUrl = location.href;
-      if (document.visibilityState === 'visible') schedule(300);
+      if (document.visibilityState === 'visible') schedule(300, true);
     } else if (document.visibilityState === 'visible') {
       if (acknowledgedUrl && cleanHref === acknowledgedUrl && Date.now() - lastFlushedAt >= 30000) {
         flushVisitTelemetry(false);

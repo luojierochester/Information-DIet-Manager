@@ -9,6 +9,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import re
 import secrets
 import shutil
 import sqlite3
@@ -32,8 +33,15 @@ PREPARE_SECONDS = 15
 DOWNLOAD_SECONDS = 30
 CHUNK_BYTES = 64 * 1024
 _clock = time.monotonic
+_CSV_FORMULA_RE = re.compile(r"^[\s\ufeff]*[=+\-@\t\r\n]")
 FIELDS = ("id", "url", "title", "text", "ts", "source", "lang", "channel",
           "author", "tags", "meta", "created_at")
+
+
+def _neutralize_csv_cell(value):
+    if isinstance(value, str) and _CSV_FORMULA_RE.match(value):
+        return "'" + value
+    return value
 
 _private_export_dir: Path | None = None
 _private_export_dir_lock = threading.Lock()
@@ -162,8 +170,10 @@ def _encode(stream, budget, rows, fmt, columns, metadata):
         if row is None:
             csv_writer.writeheader()
         else:
-            csv_writer.writerow({key: _json(value) if isinstance(value, (dict, list)) else value
-                                 for key, value in row.items()})
+            csv_writer.writerow({
+                key: _json(value) if isinstance(value, (dict, list)) else _neutralize_csv_cell(value)
+                for key, value in row.items()
+            })
         writer.write(csv_buffer.getvalue())
 
     if fmt == "json":
