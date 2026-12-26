@@ -80,7 +80,10 @@ def _require_finite_float(value: Any, name: str) -> float:
         raise ValueError(
             f"{name} must be a finite real number (not bool), got {type(value).__name__}"
         )
-    out = float(value)
+    try:
+        out = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"{name} must be finite, got {value!r}") from exc
     if not math.isfinite(out):
         raise ValueError(f"{name} must be finite, got {value!r}")
     return out
@@ -402,7 +405,10 @@ class RoutingCalibrationConfig:
         def _reject_constant(token: str) -> Any:
             raise ValueError(f"Non-finite JSON constant not allowed: {token}")
 
-        parsed = json.loads(payload, parse_constant=_reject_constant)
+        try:
+            parsed = json.loads(payload, parse_constant=_reject_constant)
+        except RecursionError as exc:
+            raise ValueError("JSON payload exceeds maximum nesting depth") from exc
         return cls.from_dict(parsed)
 
 
@@ -624,7 +630,7 @@ def route_sample(
                 fallback_probs=(),
                 fallback_logits=(),
                 fallback_conf=None,
-                escalated_from=escalated_from or "tier1",
+                escalated_from=escalated_from or "unavailable",
             )
         return RoutingDecision(
             label=None,

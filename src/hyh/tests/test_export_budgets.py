@@ -279,3 +279,68 @@ def test_oversized_row_in_chunk_rejected_without_loading_chunk(client, monkeypat
     assert not any("WHERE id IN (" in q for q in queries)
     assert not any("WHERE id = " in q for q in queries)
     assert all(stream.closed for stream in files)
+
+
+def test_export_lsj_training_research_meta_uses_single_read_connection(client, monkeypatch):
+    from contextlib import contextmanager
+
+    http, files = client
+    total = 265
+    for i in range(total):
+        collect(http, i, ts=1000 + i, text=f"Distinct research body {i}")
+
+    with db.get_conn() as conn:
+        conn.execute(
+            "INSERT INTO page_visits (item_id, visited_at, active_dwell_ms, max_scroll_pct, source, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (1, 2000, 12000, 50, "plugin", 2000),
+        )
+        conn.execute(
+            "INSERT INTO page_visits (item_id, visited_at, active_dwell_ms, max_scroll_pct, source, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (total, 2001, 45000, 90, "plugin", 2001),
+        )
+
+    export_conns = []
+    api_conns = []
+    attention_conns = []
+    real_export_get_conn = export_io.get_conn
+    real_api_get_conn = api.get_conn
+    real_enrich_attention = api.enrich_items_with_attention
+
+    @contextmanager
+    def spy_export_conn():
+        with real_export_get_conn() as conn:
+            export_conns.append(conn)
+            yield conn
+
+    @contextmanager
+    def spy_api_conn():
+        with real_api_get_conn() as conn:
+            api_conns.append(conn)
+            yield conn
+
+    def spy_enrich_attention(conn, item_ids):
+        attention_conns.append((conn, conn.in_transaction, len(item_ids)))
+        return real_enrich_attention(conn, item_ids)
+
+    monkeypatch.setattr(export_io, "get_conn", spy_export_conn)
+    monkeypatch.setattr(api, "get_conn", spy_api_conn)
+    monkeypatch.setattr(api, "enrich_items_with_attention", spy_enrich_attention)
+
+    response = http.get(
+        "/export/lsj/training",
+        params={"fmt": "json", "include_research_meta": "true", "limit_rows": 500},
+    )
+    assert response.status_code == 200
+    rows = response.json()
+    assert len(rows) == total
+    assert len(export_conns) == 1
+    assert len(api_conns) == 0
+    assert len(attention_conns) == 2
+    assert all(conn is export_conns[0] and in_tx for conn, in_tx, _ in attention_conns)
+    by_id = {row["item_id"]: row for row in rows}
+    assert by_id[1]["active_dwell_ms"] == 12000 and by_id[1]["max_scroll_pct"] == 50
+    assert by_id[total]["active_dwell_ms"] == 45000 and by_id[total]["max_scroll_pct"] == 90
+    assert by_id[1]["url_hash"] and by_id[total]["content_hash"]
+    assert all(stream.closed for stream in files)

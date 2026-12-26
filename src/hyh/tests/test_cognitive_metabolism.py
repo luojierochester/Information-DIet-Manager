@@ -253,3 +253,413 @@ def test_set_active_diet_mode_uses_exclusive_unique_private_temp_file_and_cleans
     assert not sidecar.exists()
     assert not stale_legacy.exists()
     assert not stale_unique.exists()
+
+
+def test_diet_mode_sidecar_hardening_database_id_corrupt_and_missing_parent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import json as json_mod
+    import sqlite3
+    from src.hyh import cognitive_metabolism as cm
+
+    db_file = tmp_path / "mode_hardened.sqlite3"
+    sidecar = cm._mode_sidecar_path(db_file)
+    assert sidecar is not None
+
+    # Create a real SQLite DB with items_revision.database_id = "db-one"
+    with sqlite3.connect(db_file) as conn:
+        conn.execute(
+            "CREATE TABLE items_revision (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), database_id TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 0)"
+        )
+        conn.execute("INSERT INTO items_revision (singleton, database_id, revision) VALUES (1, 'db-one', 0)")
+
+    # Spy on protect_private_files + os.replace order across initial write and overwrite.
+    events: list[tuple[str, Path]] = []
+    real_protect = cm.protect_private_files
+    real_replace = cm.os.replace
+
+    def spy_protect(paths):
+        for p in paths:
+            events.append(("protect", Path(p)))
+        return real_protect(paths)
+
+    def spy_replace(src, dst):
+        events.append(("replace", Path(src)))
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(cm, "protect_private_files", spy_protect)
+    monkeypatch.setattr(cm.os, "replace", spy_replace)
+
+    cm.set_active_diet_mode(db_file, "deep_work")
+    assert events[0][0] == "protect"
+    assert events[1][0] == "replace"
+    assert events[0][1] == events[1][1]
+    assert events[0][1] != sidecar
+    assert events[0][1].name.endswith(".tmp")
+    assert json_mod.loads(sidecar.read_text(encoding="utf-8"))["database_id"] == "db-one"
+
+    # Overwriting a pre-existing sidecar MUST still harden the temp file before replace.
+    events.clear()
+    cm.set_active_diet_mode(db_file, "exploration")
+    assert events[0][0] == "protect"
+    assert events[1][0] == "replace"
+    assert events[0][1] == events[1][1]
+
+    # Failure in protect_private_files aborts cleanly without updating cache or sidecar; retry succeeds.
+    def fail_protect(_paths):
+        raise RuntimeError("acl failed")
+
+    monkeypatch.setattr(cm, "protect_private_files", fail_protect)
+    with pytest.raises(RuntimeError, match="acl failed"):
+        cm.set_active_diet_mode(db_file, "detox")
+    assert cm.get_active_diet_mode(db_file)["mode"] == "exploration"
+    assert list(tmp_path.glob("*.tmp")) == []
+
+    monkeypatch.setattr(cm, "protect_private_files", spy_protect)
+    events.clear()
+    cm.set_active_diet_mode(db_file, "detox")
+    assert [name for name, _ in events] == ["protect", "replace"]
+    assert cm.get_active_diet_mode(db_file)["mode"] == "detox"
+
+    # Relative path and resolved path share the exact same _MEMORY_MODES key.
+    monkeypatch.chdir(tmp_path)
+    rel_db = Path("mode_hardened.sqlite3")
+    assert cm._mode_cache_key(rel_db) == cm._mode_cache_key(db_file)
+    assert cm.get_active_diet_mode(rel_db)["mode"] == "detox"
+
+    # Explicit database_id mismatch resets cache, removes stale sidecar, and returns balanced.
+    assert cm.get_active_diet_mode(db_file, database_id="db-other")["mode"] == "balanced"
+    assert not sidecar.exists()
+    assert cm._mode_cache_key(db_file) not in cm._MEMORY_MODES
+
+    # Automatic items_revision.database_id mismatch detection when DB file is replaced.
+    cm.set_active_diet_mode(db_file, "deep_work", database_id="db-one")
+    with sqlite3.connect(db_file) as conn:
+        conn.execute("UPDATE items_revision SET database_id = 'db-two' WHERE singleton = 1")
+    res_auto = cm.get_active_diet_mode(db_file)
+    assert res_auto["mode"] == "balanced"
+    assert res_auto["updated_at"] == 0
+    assert not sidecar.exists()
+
+    # Legacy sidecar without database_id stays backward-compatible.
+    sidecar.write_text('{"mode": "exploration", "updated_at": 1234}', encoding="utf-8")
+    res_legacy = cm.get_active_diet_mode(db_file, database_id="db-two")
+    assert res_legacy["mode"] == "exploration"
+    assert res_legacy["updated_at"] == 1234
+
+    # Corrupt JSON or invalid updated_at/mode/database_id resets cache instead of returning stale mode.
+    bad_payloads = [
+        "{broken json",
+        "[]",
+        '{"mode": "invalid_mode", "updated_at": 100}',
+        '{"mode": "detox", "updated_at": true}',
+        '{"mode": "detox", "updated_at": false}',
+        '{"mode": "detox", "updated_at": 12.5}',
+        '{"mode": "detox", "updated_at": -1}',
+        '{"mode": "detox", "updated_at": null}',
+        '{"mode": "detox", "updated_at": "100"}',
+        '{"mode": "detox", "updated_at": 100, "database_id": ""}',
+        '{"mode": "detox", "updated_at": 100, "database_id": 42}',
+    ]
+    for raw in bad_payloads:
+        cm.set_active_diet_mode(db_file, "detox")
+        sidecar.write_text(raw, encoding="utf-8")
+        res_bad = cm.get_active_diet_mode(db_file)
+        assert res_bad["mode"] == "balanced", f"failed for payload: {raw}"
+        assert res_bad["updated_at"] == 0, f"failed for payload: {raw}"
+        assert cm._mode_cache_key(db_file) not in cm._MEMORY_MODES
+
+    # Missing parent directory raises OSError/FileNotFoundError and does not pollute cache.
+    missing_db = tmp_path / "does_not_exist" / "vault.sqlite3"
+    with pytest.raises(FileNotFoundError):
+        cm.set_active_diet_mode(missing_db, "deep_work")
+    assert cm._mode_cache_key(missing_db) not in cm._MEMORY_MODES
+
+    # Bracket characters in filename are cleaned safely by remove_diet_mode_sidecar.
+    bracket_db = tmp_path / "vault[1].sqlite3"
+    bracket_sidecar = cm._mode_sidecar_path(bracket_db)
+    assert bracket_sidecar is not None
+    cm.set_active_diet_mode(bracket_db, "deep_work")
+    stale_tmp = bracket_sidecar.with_name(f"{bracket_sidecar.name}.abc123.tmp")
+    stale_tmp.write_text("stale", encoding="utf-8")
+    cm.remove_diet_mode_sidecar(bracket_db)
+    assert not bracket_sidecar.exists()
+    assert not stale_tmp.exists()
+
+
+def test_metabolism_channel_canonicalization_window_truncation_and_visit_bounds(
+    tmp_path: Path,
+):
+    import math
+    import sqlite3
+    import struct
+    from src.hyh.cognitive_metabolism import compute_cognitive_metabolism
+
+    db_file = tmp_path / "meta_bounds.sqlite3"
+    now_ms = 1_760_000_000_000
+    day_ms = 86_400_000
+
+    def pack_vec(vals: list[float]) -> bytes:
+        return struct.pack(f"<{len(vals)}f", *vals)
+
+    with sqlite3.connect(db_file) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.executescript(
+            """
+            CREATE TABLE items (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                url TEXT NOT NULL,
+                title TEXT NOT NULL,
+                text TEXT,
+                ts INTEGER,
+                source TEXT NOT NULL DEFAULT 'plugin',
+                channel TEXT
+            );
+            CREATE TABLE embeddings (
+                item_id INTEGER PRIMARY KEY,
+                vector BLOB,
+                model TEXT,
+                dim INTEGER
+            );
+            CREATE TABLE page_visits (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                item_id INTEGER NOT NULL,
+                visited_at INTEGER NOT NULL,
+                active_dwell_ms INTEGER NOT NULL,
+                max_scroll_pct INTEGER
+            );
+            """
+        )
+        # 3 aliases of learning with identical orthogonal vec -> 1 canonical channel ("learning")
+        # + 1 entertainment item with same url domain -> 2 distinct channels total.
+        # Add 1 NULL-ts item that MUST be excluded from window_rows.
+        rows = [
+            ("https://shared.example/a", "Note A", now_ms - 10_000, "edu", [1.0, 0.0, 0.0, 0.0]),
+            ("https://shared.example/b", "Note B", now_ms - 20_000, "Learning", [0.0, 1.0, 0.0, 0.0]),
+            ("https://shared.example/c", "Note C", now_ms - 30_000, "学习", [0.0, 0.0, 1.0, 0.0]),
+            ("https://shared.example/d", "Clip D", now_ms - 40_000, "ENT", [0.0, 0.0, 0.0, 1.0]),
+            ("https://shared.example/null", "Undated", None, "news", [0.5, 0.5, 0.5, 0.5]),
+        ]
+        for url, title, ts, channel, vec in rows:
+            cur = conn.execute(
+                "INSERT INTO items (url, title, text, ts, channel) VALUES (?, ?, '', ?, ?)",
+                (url, title, ts, channel),
+            )
+            conn.execute(
+                "INSERT INTO embeddings (item_id, vector, model, dim) VALUES (?, ?, 'test-m', 4)",
+                (cur.lastrowid, pack_vec(vec)),
+            )
+        # Record one in-window visit and one older pre-cutoff visit for Note A.
+        conn.execute(
+            "INSERT INTO page_visits (item_id, visited_at, active_dwell_ms, max_scroll_pct) VALUES (1, ?, 100000, 40)",
+            (now_ms - 5_000,),
+        )
+        conn.execute(
+            "INSERT INTO page_visits (item_id, visited_at, active_dwell_ms, max_scroll_pct) VALUES (1, ?, 500000, 99)",
+            (now_ms - 20 * day_ms,),
+        )
+        snap = compute_cognitive_metabolism(conn, db_file, days=7, now_ms=now_ms)
+
+        # NULL-ts item excluded -> 4 embedded nodes, not 5.
+        assert snap["window_truncated"] is False
+        assert snap["rings"]["perspective_entropy"]["embedded_count"] == 4
+        # Orthogonal unit vectors => mean_cos = 0 => angular_diversity = 1.0.
+        # Canonical channels: 3 learning + 1 entertainment => Shannon = -(0.75 ln 0.75 + 0.25 ln 0.25).
+        expected_shannon = -(0.75 * math.log(0.75) + 0.25 * math.log(0.25))
+        expected_entropy = round(min(100.0, (0.76 * 1.0 + 0.24 * min(1.0, expected_shannon / math.log(5.0))) * 100.0), 1)
+        assert snap["rings"]["perspective_entropy"]["score"] == expected_entropy
+
+        # Constellation node dwell_ms/scroll_pct excludes pre-cutoff visit.
+        note_a = next(n for n in snap["constellation"]["nodes"] if n["url"] == "https://shared.example/a")
+        assert note_a["dwell_ms"] == 100_000
+        assert note_a["scroll_pct"] == 40
+
+        # Identical channel aliases ("edu" vs "Learning") do not create false channel bridges.
+        conn.execute("DELETE FROM items")
+        conn.execute("DELETE FROM embeddings")
+        conn.execute("DELETE FROM page_visits")
+        for idx, ch in enumerate(("edu", "Learning", "学习")):
+            cur = conn.execute(
+                "INSERT INTO items (url, title, text, ts, channel) VALUES (?, ?, '', ?, ?)",
+                (f"https://same.example/{idx}", f"Doc {idx}", now_ms - (idx + 1) * 1000, ch),
+            )
+            conn.execute(
+                "INSERT INTO embeddings (item_id, vector, model, dim) VALUES (?, ?, 'test-m', 4)",
+                (cur.lastrowid, pack_vec([1.0, 0.0, 0.0, 0.0])),
+            )
+        snap_alias = compute_cognitive_metabolism(conn, db_file, days=7, now_ms=now_ms)
+        assert snap_alias["constellation"]["edge_count"] >= 1
+        assert snap_alias["constellation"]["cross_domain_bridges"] == 0
+
+        # Exact 160 items -> window_truncated False; 161 items -> window_truncated True.
+        conn.execute("DELETE FROM items")
+        conn.execute("DELETE FROM embeddings")
+        for idx in range(160):
+            conn.execute(
+                "INSERT INTO items (url, title, text, ts, channel) VALUES (?, ?, '', ?, 'edu')",
+                (f"https://cap.example/{idx}", f"Item {idx}", now_ms - (idx + 1) * 1000),
+            )
+        assert compute_cognitive_metabolism(conn, db_file, days=7, now_ms=now_ms)["window_truncated"] is False
+        conn.execute(
+            "INSERT INTO items (url, title, text, ts, channel) VALUES (?, ?, '', ?, 'edu')",
+            ("https://cap.example/160", "Item 160", now_ms - 161_000),
+        )
+        assert compute_cognitive_metabolism(conn, db_file, days=7, now_ms=now_ms)["window_truncated"] is True
+
+
+def test_metabolism_window_delta_rounding_serendipity_and_pca_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import math
+    import sqlite3
+    import struct
+    from src.hyh import cognitive_metabolism as cm
+    from src.hyh.taste_curation import record_feed_session, remove_curation_sidecar
+
+    db_file = tmp_path / "meta_p1_6.sqlite3"
+    now_ms = 1_760_000_000_000
+    day_ms = 86_400_000
+
+    def pack_vec(vals: list[float]) -> bytes:
+        return struct.pack(f"<{len(vals)}f", *vals)
+
+    with sqlite3.connect(db_file) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.executescript(
+            """
+            CREATE TABLE items (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                url TEXT NOT NULL,
+                title TEXT NOT NULL,
+                text TEXT,
+                ts INTEGER NOT NULL,
+                source TEXT NOT NULL DEFAULT 'plugin',
+                channel TEXT
+            );
+            CREATE TABLE embeddings (
+                item_id INTEGER PRIMARY KEY,
+                vector BLOB,
+                model TEXT,
+                dim INTEGER
+            );
+            CREATE TABLE page_visits (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                item_id INTEGER NOT NULL,
+                visited_at INTEGER NOT NULL,
+                active_dwell_ms INTEGER NOT NULL,
+                max_scroll_pct INTEGER
+            );
+            """
+        )
+        # 1. Exact unrounded delta test:
+        #    curr deep = 100_000 / 995_600 = 10.04419% -> rounds to 10.0
+        #    prev deep = 100_000 / 1_004_500 = 9.95520% -> rounds to 10.0
+        #    round(curr - prev, 1) == 0.1 (whereas round(curr) - round(prev) == 0.0).
+        item_ids = []
+        for idx, (url, ts, vec) in enumerate([
+            ("https://old.example/gem", now_ms - 12 * day_ms, [1.0, 0.0, 0.0, 0.0]),
+            ("https://curr.example/a", now_ms - 10_000, [1.0, 0.0, 0.0, 0.0]),
+            ("https://curr.example/b", now_ms - 20_000, [1.0, 0.0, 0.0, 0.0]),
+            ("https://curr.example/c", now_ms - 30_000, [1.0, 0.0, 0.0, 0.0]),
+            ("https://curr.example/d", now_ms - 40_000, [1.0, 0.0, 0.0, 0.0]),
+            ("https://curr.example/e", now_ms - 50_000, [1.0, 0.0, 0.0, 0.0]),
+            ("https://curr.example/in-window-candidate", now_ms - 3 * day_ms, [1.0, 0.0, 0.0, 0.0]),
+        ]):
+            cur = conn.execute(
+                "INSERT INTO items (url, title, text, ts, channel) VALUES (?, ?, '', ?, 'edu')",
+                (url, f"Doc {idx}", ts),
+            )
+            iid = cur.lastrowid
+            item_ids.append(iid)
+            conn.execute(
+                "INSERT INTO embeddings (item_id, vector, model, dim) VALUES (?, ?, 'test-m', 4)",
+                (iid, pack_vec(vec)),
+            )
+        # Current window: 1 deep visit (100_000ms) + 20 non-deep visits totaling 895_600ms (max_scroll_pct 10)
+        conn.execute(
+            "INSERT INTO page_visits (item_id, visited_at, active_dwell_ms, max_scroll_pct) VALUES (?, ?, 100000, 80)",
+            (item_ids[1], now_ms - 5_000),
+        )
+        for k in range(20):
+            dwell = 44_780
+            conn.execute(
+                "INSERT INTO page_visits (item_id, visited_at, active_dwell_ms, max_scroll_pct) VALUES (?, ?, ?, 10)",
+                (item_ids[2], now_ms - 6_000 - k, dwell),
+            )
+        # Previous window: 1 deep visit (100_000ms) + 20 non-deep visits totaling 904_500ms (max_scroll_pct 10)
+        prev_base = now_ms - 10 * day_ms
+        conn.execute(
+            "INSERT INTO page_visits (item_id, visited_at, active_dwell_ms, max_scroll_pct) VALUES (?, ?, 100000, 80)",
+            (item_ids[0], prev_base),
+        )
+        for k in range(20):
+            dwell = 45_225
+            conn.execute(
+                "INSERT INTO page_visits (item_id, visited_at, active_dwell_ms, max_scroll_pct) VALUES (?, ?, ?, 10)",
+                (item_ids[0], prev_base - 1_000 - k, dwell),
+            )
+
+        snap = cm.compute_cognitive_metabolism(conn, db_file, days=7, now_ms=now_ms)
+        assert snap["rings"]["deep_signal"]["score"] == 10.0
+        assert snap["window_delta"]["has_baseline"] is True
+        assert snap["window_delta"]["deep_pct_delta"] == 0.1
+
+        # 2. Serendipity excludes in-window candidate when older archive item qualifies,
+        #    and allows genuine similarity_pct == 100.
+        assert [g["url"] for g in snap["serendipity"]] == ["https://old.example/gem"]
+        assert snap["serendipity"][0]["similarity_pct"] == 100
+
+        # 3. Feed-only previous window (prev_measured == 0) has_baseline MUST be False.
+        conn.execute("DELETE FROM page_visits WHERE visited_at < ?", (now_ms - 7 * day_ms,))
+        record_feed_session(
+            db_file,
+            url_or_host="https://weibo.com/hot",
+            channel="soc",
+            started_at=prev_base,
+            active_dwell_ms=60_000,
+            scroll_bursts=5,
+            now_ms=now_ms,
+        )
+        snap_feed_only = cm.compute_cognitive_metabolism(conn, db_file, days=7, now_ms=now_ms)
+        assert snap_feed_only["window_delta"]["has_baseline"] is False
+        assert snap_feed_only["window_delta"]["prev_measured_visits"] == 1
+
+        # 4. NumPy constellation edge loop skips non-finite similarities cleanly.
+        if cm._np is not None:
+            real_np = cm._np
+            real_asarray = real_np.asarray
+
+            def nan_f32_asarray(data, dtype=None, *args, **kwargs):
+                arr = real_asarray(data, dtype=dtype, *args, **kwargs)
+                if dtype is real_np.float32:
+                    out = arr.copy()
+                    out[0, 0] = real_np.nan
+                    return out
+                return arr
+
+            monkeypatch.setattr(real_np, "asarray", nan_f32_asarray)
+            snap_nan = cm.compute_cognitive_metabolism(conn, db_file, days=7, now_ms=now_ms)
+            nan_node_id = snap_nan["constellation"]["nodes"][0]["id"]
+            assert all(math.isfinite(e["similarity"]) for e in snap_nan["constellation"]["edges"])
+            assert all(
+                e["source"] != nan_node_id and e["target"] != nan_node_id
+                for e in snap_nan["constellation"]["edges"]
+            )
+            monkeypatch.setattr(real_np, "asarray", real_asarray)
+
+        remove_curation_sidecar(db_file)
+
+    # 4. _project_pca_2d falls back cleanly on np.linalg.LinAlgError.
+    if cm._np is not None:
+        def boom_svd(*_args, **_kwargs):
+            raise cm._np.linalg.LinAlgError("SVD did not converge")
+
+        monkeypatch.setattr(cm._np.linalg, "svd", boom_svd)
+        coords = cm._project_pca_2d([
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ])
+        assert len(coords) == 3
+        assert all(-1.0 <= x <= 1.0 and -1.0 <= y <= 1.0 for x, y in coords)
+

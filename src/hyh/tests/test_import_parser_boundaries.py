@@ -154,3 +154,71 @@ def test_hashed_chargram_sign_bit_is_uncorrelated_with_bucket_index():
     odd_bit1 = [vec[i] for i in range(EMBEDDING_DIM) if ((i >> 1) & 1) == 1]
     assert any(v < 0 for v in even_bit1) and any(v > 0 for v in even_bit1)
     assert any(v < 0 for v in odd_bit1) and any(v > 0 for v in odd_bit1)
+
+
+@pytest.mark.parametrize("kind", ["csv", "json_array", "json_items", "jsonl"])
+def test_import_exceeding_max_record_count_rejected_as_413(client, kind):
+    from src.hyh.ingestion_parsers import MAX_IMPORT_ITEMS
+
+    count = MAX_IMPORT_ITEMS + 1
+    before = snapshot()
+    if kind == "csv":
+        filename = "too-many.csv"
+        header = "url,title,ts,source\n"
+        payload = header + "".join(f"https://e.invalid/{i},t,1,import\n" for i in range(count))
+    elif kind == "json_array":
+        filename = "too-many.json"
+        payload = "[" + ",".join('{"url":"https://e.invalid/1","title":"t","ts":1,"source":"import"}' for _ in range(count)) + "]"
+    elif kind == "json_items":
+        filename = "too-many.json"
+        payload = '{"items":[' + ",".join('{"url":"https://e.invalid/1","title":"t","ts":1,"source":"import"}' for _ in range(count)) + "]}"
+    else:
+        filename = "too-many.jsonl"
+        payload = "\n".join('{"url":"https://e.invalid/1","title":"t","ts":1,"source":"import"}' for _ in range(count))
+
+    response = client.post("/import", files=upload(filename, payload))
+    assert response.status_code == 413
+    assert response.json() == {"detail": f"Import exceeds maximum allowed record count ({MAX_IMPORT_ITEMS})."}
+    assert snapshot() == before
+
+
+def test_import_parsers_stop_early_at_max_record_count():
+    from src.hyh.ingestion_parsers import (
+        MAX_IMPORT_ITEMS,
+        _load_items_from_csv,
+        _load_items_from_json,
+        _load_items_from_jsonl,
+    )
+
+    msg = f"Import exceeds maximum allowed record count ({MAX_IMPORT_ITEMS})."
+    jsonl = "\n".join(["{}"] * (MAX_IMPORT_ITEMS + 1) + ["{malformed"])
+    with pytest.raises(ValueError, match=r"^" + msg.replace("(", r"\(").replace(")", r"\)").replace(".", r"\.") + r"$"):
+        _load_items_from_jsonl(jsonl)
+
+    csv_text = "a\n" + "1\n" * (MAX_IMPORT_ITEMS + 1)
+    with pytest.raises(ValueError, match=r"^" + msg.replace("(", r"\(").replace(")", r"\)").replace(".", r"\.") + r"$"):
+        _load_items_from_csv(csv_text)
+
+    json_text = "[" + ",".join(["{}"] * (MAX_IMPORT_ITEMS + 1)) + "]"
+    with pytest.raises(ValueError, match=r"^" + msg.replace("(", r"\(").replace(")", r"\)").replace(".", r"\.") + r"$"):
+        _load_items_from_json(json_text)
+
+
+def test_read_upload_enforces_byte_cap(monkeypatch):
+    from fastapi import HTTPException, UploadFile
+    from src.hyh import ingestion_parsers
+
+    monkeypatch.setattr(ingestion_parsers, "MAX_IMPORT_BYTES", 16)
+    file = UploadFile(filename="synthetic.json", file=io.BytesIO(b"x" * 17))
+    with pytest.raises(HTTPException) as exc_info:
+        ingestion_parsers._read_upload(file)
+    assert exc_info.value.status_code == 413
+    assert exc_info.value.detail == "Import file too large."
+
+
+@pytest.mark.parametrize("bad_dim", [0, -1, -128, False, True, 1.5])
+def test_hashed_chargram_embedding_rejects_invalid_dim(bad_dim):
+    from src.hyh.ingestion_parsers import _hashed_chargram_embedding
+
+    with pytest.raises(ValueError):
+        _hashed_chargram_embedding("hello world", dim=bad_dim)

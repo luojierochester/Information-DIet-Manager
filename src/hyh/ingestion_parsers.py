@@ -16,10 +16,16 @@ from .models import IngestItem
 from .utils import normalize_text
 
 MAX_TEXT_LEN = 1000
+MAX_IMPORT_ITEMS = 10_000
+MAX_IMPORT_BYTES = 10 * 1024 * 1024
 EMBEDDING_DIM = 128
 EMBEDDING_MODEL = "hash-chargram-v1"
 _WORD_RE = re.compile(r"\w+", re.UNICODE)
 _JSONL_LINE_SPLIT_RE = re.compile(r"\r\n|\n|\r")
+
+
+class ImportLimitError(ValueError):
+    """Raised when an import payload exceeds configured record limits."""
 
 
 def _reject_json_constant(token: str) -> Any:
@@ -139,6 +145,8 @@ def _vector_to_blob(vector: List[float]) -> bytes:
 
 
 def _hashed_chargram_embedding(text: str, dim: int = EMBEDDING_DIM) -> List[float]:
+    if isinstance(dim, bool) or not isinstance(dim, int) or dim <= 0:
+        raise ValueError(f"Embedding dimension must be a positive integer, got {dim!r}")
     vec = [0.0] * dim
     tokens = _WORD_RE.findall(text)
     if not tokens:
@@ -164,7 +172,9 @@ def _hashed_chargram_embedding(text: str, dim: int = EMBEDDING_DIM) -> List[floa
 
 
 def _read_upload(file: UploadFile) -> str:
-    raw = file.file.read()
+    raw = file.file.read(MAX_IMPORT_BYTES + 1)
+    if len(raw) > MAX_IMPORT_BYTES:
+        raise HTTPException(status_code=413, detail="Import file too large.")
     try:
         return raw.decode("utf-8")
     except UnicodeDecodeError:
@@ -177,6 +187,10 @@ def _load_items_from_csv(text: str) -> List[Dict[str, Any]]:
     reader = csv.DictReader(io.StringIO(text.lstrip("\ufeff"), newline=""))
     rows: List[Dict[str, Any]] = []
     for row in reader:
+        if len(rows) >= MAX_IMPORT_ITEMS:
+            raise ImportLimitError(
+                f"Import exceeds maximum allowed record count ({MAX_IMPORT_ITEMS})."
+            )
         cleaned = {k: (v if v != "" else None) for k, v in row.items()}
         rows.append(cleaned)
     return rows
@@ -190,6 +204,10 @@ def _load_items_from_json(text: str) -> List[Dict[str, Any]]:
         payload = json.loads(stripped, parse_constant=_reject_json_constant)
         if not isinstance(payload, list):
             raise HTTPException(status_code=400, detail="JSON array expected.")
+        if len(payload) > MAX_IMPORT_ITEMS:
+            raise ImportLimitError(
+                f"Import exceeds maximum allowed record count ({MAX_IMPORT_ITEMS})."
+            )
         return payload
     if stripped.startswith("{"):
         payload = json.loads(stripped, parse_constant=_reject_json_constant)
@@ -197,6 +215,10 @@ def _load_items_from_json(text: str) -> List[Dict[str, Any]]:
             items = payload["items"]
             if not isinstance(items, list):
                 raise HTTPException(status_code=400, detail="`items` must be a list.")
+            if len(items) > MAX_IMPORT_ITEMS:
+                raise ImportLimitError(
+                    f"Import exceeds maximum allowed record count ({MAX_IMPORT_ITEMS})."
+                )
             return items
         return [payload]
     raise HTTPException(status_code=400, detail="Unsupported JSON format.")
@@ -210,5 +232,9 @@ def _load_items_from_jsonl(text: str) -> List[Dict[str, Any]]:
     for line in _JSONL_LINE_SPLIT_RE.split(stripped):
         if not line.strip():
             continue
+        if len(items) >= MAX_IMPORT_ITEMS:
+            raise ImportLimitError(
+                f"Import exceeds maximum allowed record count ({MAX_IMPORT_ITEMS})."
+            )
         items.append(json.loads(line, parse_constant=_reject_json_constant))
     return items

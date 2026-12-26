@@ -58,16 +58,14 @@ def seed(client):
 
 
 @pytest.mark.parametrize("params", [
-    {"page": 2**63 - 1, "page_size": 1}, {"page": 2**63, "page_size": 200},
-    {"page": 10**100, "page_size": 200}, {"page": 10**100, "limit": 3},
+    {"page": 100_001, "page_size": 1}, {"page": 2**63 - 1, "page_size": 1},
+    {"page": 2**63, "page_size": 200}, {"page": 10**100, "page_size": 200},
+    {"page": 10**100, "limit": 3},
 ])
-def test_legacy_pagination_extreme_offsets_are_safe_empty_pages(client, params):
+def test_legacy_pagination_extreme_offsets_are_rejected(client, params):
     seed(client)
     response = client.get("/items", params=params)
-    assert response.status_code == 200
-    result = response.json()
-    assert result["page"] == params["page"] and result["total"] == 3 and result["items"] == []
-    assert result["page_size"] == params.get("limit", params.get("page_size"))
+    assert response.status_code == 422
 
 
 def test_normal_legacy_pages_and_invalid_page_still_use_existing_contract(client):
@@ -81,6 +79,22 @@ def test_normal_legacy_pages_and_invalid_page_still_use_existing_contract(client
 
 
 def test_cursor_pagination_still_rejects_page_number_parameters(client):
-    response = client.get("/items", params={"pagination": "cursor", "page": 10**100})
+    response = client.get("/items", params={"pagination": "cursor", "page": 2})
     assert response.status_code == 400
     assert response.json() == {"detail": "Cursor pagination uses page_size and cursor only."}
+    assert client.get("/items", params={"pagination": "cursor", "page": 10**100}).status_code == 422
+
+
+def test_dashboard_metabolism_runs_in_read_transaction_and_rolls_back(client, monkeypatch):
+    observed = []
+    real_compute = api.compute_cognitive_metabolism
+
+    def spy_compute(conn, db_path, **kwargs):
+        observed.append((conn, conn.in_transaction))
+        return real_compute(conn, db_path, **kwargs)
+
+    monkeypatch.setattr(api, "compute_cognitive_metabolism", spy_compute)
+    response = client.get("/dashboard/metabolism")
+    assert response.status_code == 200
+    assert len(observed) == 1
+    assert observed[0][1] is True

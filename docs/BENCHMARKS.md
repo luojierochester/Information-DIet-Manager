@@ -7,7 +7,7 @@
 > - **Disclosed URL token overlaps (2 of 12 cross-lingual pairs)**: [`scripts/paper_retrieval_eval.py`](../scripts/paper_retrieval_eval.py) `validate_zero_overlap` confirms **0 `title`/`text` overlaps** across all 12 cross-lingual pairs, but flags **2 URL-segment overlaps** (`coffee-pourover` / `66coffee01` → `coffee`, and `bauhaus-arch` / `Bauhaus_Architecture` → `architecture`). See Section 1.1 below.
 > - **Known `MRR@10` trade-off**: `hybrid` RRF currently scores **`0.8854`** vs `semantic` **`0.9583`** (**`-0.0729` drop**) because partial lexical collisions can still outrank semantic hits inside the top-10 (4 cross-lingual queries shift rank `1→2` or `2→4`).
 > - **CI scope vs. table below**: [`scripts/tests/test_benchmarks.py`](../scripts/tests/test_benchmarks.py) runs **`scale_items=240, query_iterations=12`** with floor/monotonicity assertions — it does **not** assert the exact `10,000`-item / `50`-iteration latency figures reported in Section 3.
-> - **Provenance (this run)**: commit `12fe42eced87c4e52b60f2e760c665485ae01134` (tracked tree clean: `git status --porcelain --untracked-files=no` empty; raw script reports `git_dirty=true` solely because the pre-existing untracked local directory `docs/audit-2026-09-24/` is present), Python `3.12.5`, SQLite `3.45.3`, NumPy `2.5.3` (`numpy_accelerated=true`), `Windows-11-10.0.26300-SP0`, `Intel64 Family 6 Model 183 Stepping 1, GenuineIntel` (`32` logical CPUs), `scale_items=10000`, `query_iterations=50`, `wal_mode=true` (scale DB) / `journal_mode=delete` (golden DB).
+> - **Provenance (this run)**: commit `b23111cf6a5dc2ae32a14cb311cd84689e61d7d0` (tracked tree clean: `git status --porcelain --untracked-files=no` empty; raw script reports `git_dirty=true` solely because the pre-existing untracked local directory `docs/audit-2026-09-24/` is present and remains untracked), Python `3.12.5`, SQLite `3.45.3`, NumPy `2.5.3` (`numpy_accelerated=true`), `Windows-11-10.0.26300-SP0`, `Intel64 Family 6 Model 183 Stepping 1, GenuineIntel` (`32` logical CPUs), `scale_items=10000`, `query_iterations=50`, `wal_mode=true` (scale DB) / `journal_mode=delete` (golden DB). Prior baseline: `12fe42eced87c4e52b60f2e760c665485ae01134` (`7` commits earlier; see Section 3.1 for side-by-side deltas).
 >
 > Reproduce full 10,000-item / 40,000-visit report locally (no network or personal browsing data):
 > ```powershell
@@ -82,26 +82,47 @@ Evaluated with `channel="unknown"` (preventing ingestion channel metadata from l
 2. **URL-vs-Intent conflict**: `hard-gh-rant` (`github.com/.../discussions`) matches `github.com → Learning` before body inspection.
 3. **Closed-loop resolution**: Priority 0 human taste curation (`POST /curation/item`) overrides rule/model predictions, while the local ONNX / adaptive routing protocol is documented in [`docs/research/PAPER_PROTOCOL.md`](./research/PAPER_PROTOCOL.md).
 
+*(All golden retrieval, overlap-audit, 7-category classification, and sentiment metrics match `12fe42e` identically — zero regression across `12fe42e..b23111c`.)*
+
 ---
 
 ## 3. Scale & Latency Benchmark (`10,000` Items / `40,000` Attention Visits)
 
-Measured in this exact run on Windows 11 (`Windows-11-10.0.26300-SP0`, CPython `3.12.5` AMD64, SQLite `3.45.3` WAL mode + disposable `.fts5` sidecar, NumPy `2.5.3`, `50` diverse bilingual query iterations; wall-clock timings reflect host load during execution and are not isolated-machine microbenchmark guarantees):
+Measured in this exact run on commit `b23111c` (`Windows-11-10.0.26300-SP0`, CPython `3.12.5` AMD64, SQLite `3.45.3` WAL mode + disposable `.fts5` sidecar, NumPy `2.5.3`, `50` diverse bilingual query iterations; wall-clock timings reflect host load during execution and are not isolated-machine microbenchmark guarantees):
 
 ### Throughput & Resource Footprint
-- **Bulk Archive Write (`10,000` items + `10,000` 256-D vectors + `40,000` visits)**: `464.55 ms` (`21,526.2 items/s`)
-- **Cold FTS5 Sidecar Index Build (`fts_lexical` + `fts_trigram`)**: `805.60 ms` (one-time build; single-item deletes use surgical eviction)
-- **7-Day Cognitive Metabolism + `120`-Node Constellation Projection**: `139.53 ms`
+- **Bulk Archive Write (`10,000` items + `10,000` 256-D vectors + `40,000` visits)**: `462.42 ms` (`21,625.4 items/s`)
+- **Cold FTS5 Sidecar Index Build (`fts_lexical` + `fts_trigram`)**: `506.06 ms` (one-time build; single-item deletes use surgical eviction)
+- **7-Day Cognitive Metabolism + `120`-Node Constellation Projection**: `139.56 ms`
 - **Total Disk Footprint (`.sqlite3` + `-wal` + `.fts5` + `.fts5-wal`)**: `53.00 MiB` (incl. covering partial index `idx_embeddings_state`)
-- **Warm Vector Cache RSS Delta**: `+66.49 MiB` (`89.04 MiB` baseline → `155.53 MiB` warm)
+- **Warm Vector Cache RSS Delta**: `+66.64 MiB` (`88.65 MiB` baseline → `155.29 MiB` warm)
 
 ### Steady-State Query Latency (`ms`)
 
 | Operation (`10,000` items / `40,000` visits) | `P50` | `P95` | `P99` |
 | :--- | :---: | :---: | :---: |
-| **Keyset Cursor Page (`50` items + `page_visits` aggregate join)** | `0.12 ms` | `0.14 ms` | `0.20 ms` |
-| **FTS5 BM25 Lexical Search (`mode=fts`, top-20)** | `2.72 ms` | `3.35 ms` | `3.41 ms` |
-| **256-D Semantic Vector Search (`mode=semantic`, top-20)** | `4.72 ms` | `5.58 ms` | `5.93 ms` |
-| **Calibrated Hybrid RRF Search (`mode=hybrid`, top-20)** | `6.41 ms` | `7.43 ms` | `8.27 ms` |
+| **Keyset Cursor Page (`50` items + `page_visits` aggregate join)** | `0.12 ms` | `0.16 ms` | `0.28 ms` |
+| **FTS5 BM25 Lexical Search (`mode=fts`, top-20)** | `2.82 ms` | `3.48 ms` | `3.61 ms` |
+| **256-D Semantic Vector Search (`mode=semantic`, top-20)** | `4.82 ms` | `5.50 ms` | `5.91 ms` |
+| **Calibrated Hybrid RRF Search (`mode=hybrid`, top-20)** | `6.49 ms` | `7.72 ms` | `8.07 ms` |
 
-*(Adding the covering partial index `idx_embeddings_state` on `embeddings(model, dim, id, item_id, created_at) WHERE vector IS NOT NULL` eliminated per-query full-table BLOB scans in `_read_embedding_state`, cutting `semantic` P95 from `45.26 ms` / `29.00 ms` down to `5.58 ms` (`5.24 ms` in the Round 2 `44dd311` run) and `hybrid` P95 from `48.21 ms` down to `7.43 ms` (`7.14 ms` in Round 2); small run-to-run differences reflect host wall-clock variance.)*
+*(Raw 3-decimal JSON latencies on `b23111c`: `cursor_page_50` = `0.121 / 0.162 / 0.282 ms`, `fts5_bm25` = `2.819 / 3.479 / 3.609 ms`, `semantic_256d` = `4.823 / 5.501 / 5.912 ms`, `hybrid_rrf` = `6.488 / 7.724 / 8.074 ms`. Adding the covering partial index `idx_embeddings_state` on `embeddings(model, dim, id, item_id, created_at) WHERE vector IS NOT NULL` eliminated per-query full-table BLOB scans in `_read_embedding_state`, cutting `semantic` P95 from `45.26 ms` / `29.00 ms` down to `5.50 ms` (`5.58 ms` on `12fe42e`, `5.24 ms` in Round 2 `44dd311`) and `hybrid` P95 from `48.21 ms` down to `7.72 ms` (`7.43 ms` on `12fe42e`, `7.14 ms` in Round 2); small run-to-run differences reflect host wall-clock variance.)*
+
+### 3.1 Comparison vs. `12fe42e` Baseline
+
+| Metric | `12fe42e` | `b23111c` | Delta |
+| :--- | :---: | :---: | :---: |
+| **Golden Retrieval (`Recall@5` / `Hit@5` / `MRR@10`)** | `fts 0.5208 / 0.5417 / 0.5104`; `chargram-v1 0.4583 / 0.5000 / 0.5000`; `semantic 0.9583 / 1.0000 / 0.9583`; `hybrid 0.9792 / 1.0000 / 0.8854` | Identical | `0.0000` |
+| **Classification / Sentiment (`Acc` / `Macro-F1`)** | `87.50% / 0.8789` · `93.75% / 0.9351` | Identical | `0.0000` |
+| **Cross-Lingual Overlap Audit (`text` / `url`)** | `0` / `2` | `0` / `2` | Unchanged |
+| **Bulk Archive Write (`10k` items + `40k` visits)** | `464.55 ms` (`21,526.2 items/s`) | `462.42 ms` (`21,625.4 items/s`) | `-2.13 ms` (`+99.2 items/s`) |
+| **Cold FTS5 Sidecar Index Build** | `805.60 ms` | `506.06 ms` | `-299.54 ms` |
+| **7-Day Metabolism + `120`-Node Constellation** | `139.53 ms` | `139.56 ms` | `+0.03 ms` |
+| **Disk Footprint (`.sqlite3` + `-wal` + `.fts5` + `.fts5-wal`)** | `53.00 MiB` | `53.00 MiB` | `0.00 MiB` |
+| **Warm Vector Cache RSS Delta** | `+66.49 MiB` (`89.04 → 155.53 MiB`) | `+66.64 MiB` (`88.65 → 155.29 MiB`) | `+0.15 MiB` |
+| **Cursor Page (`50` items) `P50 / P95 / P99`** | `0.12 / 0.14 / 0.20 ms` | `0.12 / 0.16 / 0.28 ms` | `0.00 / +0.02 / +0.08 ms` |
+| **FTS5 BM25 (`mode=fts`) `P50 / P95 / P99`** | `2.72 / 3.35 / 3.41 ms` | `2.82 / 3.48 / 3.61 ms` | `+0.10 / +0.13 / +0.20 ms` |
+| **Semantic 256-D (`mode=semantic`) `P50 / P95 / P99`** | `4.72 / 5.58 / 5.93 ms` | `4.82 / 5.50 / 5.91 ms` | `+0.10 / -0.08 / -0.02 ms` |
+| **Hybrid RRF (`mode=hybrid`) `P50 / P95 / P99`** | `6.41 / 7.43 / 8.27 ms` | `6.49 / 7.72 / 8.07 ms` | `+0.08 / +0.29 / -0.20 ms` |
+
+*(No retrieval or schema change altered golden accuracy between `12fe42e` and `b23111c`. Sub-millisecond query shifts and the lower cold FTS5 build time reflect single-run host wall-clock variance on the same machine.)*

@@ -74,6 +74,8 @@ def read_cursor_page(
     Inserts after the first page are outside its upper ID boundary. Deletion or
     update invalidates the snapshot through transactional database triggers.
     """
+    if not isinstance(page_size, int) or isinstance(page_size, bool) or not 1 <= page_size <= 200:
+        raise ValueError("page_size must be an integer between 1 and 200.")
     current = conn.execute("SELECT database_id, revision FROM items_revision WHERE singleton = 1").fetchone()
     filtered = filter_hash is not None
     if cursor is None:

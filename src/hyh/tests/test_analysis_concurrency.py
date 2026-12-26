@@ -469,3 +469,69 @@ def test_analysis_nonfinite_legacy_cache_recomputes_without_removing_history(mon
             assert_gates_released()
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("mode", ENDPOINTS)
+def test_curation_change_midflight_expires_snapshot_instead_of_poisoning_cache(monkeypatch, mode):
+    inference = install(monkeypatch, mode)
+
+    async def scenario():
+        async with api.app.router.lifespan_context(api.app):
+            await seed()
+            task = asyncio.create_task(request(*ENDPOINTS[mode]))
+            try:
+                await inference.wait()
+                curate = await request(
+                    "POST",
+                    "/curation/item",
+                    headers={"X-IDM-Confirm": "update-curation"},
+                    payload={"item_id": 1, "custom_category": "Learning"},
+                )
+                assert curate.status == 200, curate.body
+                inference.release.set()
+                response = await task
+                assert response.status == 409
+                assert response.json()["detail"]["code"] == "analysis_snapshot_expired"
+                jobs = rows_from("analysis_jobs")
+                assert len(jobs) == 1 and jobs[0]["status"] == api.JOB_FAILED
+                assert jobs[0]["result_payload"] is None
+                assert jobs[0]["error"] == "analysis snapshot expired"
+                assert not rows_from("analysis_runs")
+                retried = await request(*ENDPOINTS[mode])
+                assert retried.status == 200 and retried.json()["cached"] is False
+                cached = await request(*ENDPOINTS[mode])
+                assert cached.status == 200 and cached.json()["cached"] is True
+                assert len(inference.calls) == 2
+            finally:
+                await finish(task, inference)
+            assert_gates_released()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("mode", ENDPOINTS)
+def test_onnx_signature_change_midflight_expires_snapshot(monkeypatch, mode):
+    inference = install(monkeypatch, mode)
+    current_sig = {"value": {"classifier": "v1"}}
+    monkeypatch.setattr(api, "active_onnx_analysis_signature", lambda _db_path: current_sig["value"])
+
+    async def scenario():
+        async with api.app.router.lifespan_context(api.app):
+            await seed()
+            task = asyncio.create_task(request(*ENDPOINTS[mode]))
+            try:
+                await inference.wait()
+                current_sig["value"] = {"classifier": "v2"}
+                inference.release.set()
+                response = await task
+                assert response.status == 409
+                assert response.json()["detail"]["code"] == "analysis_snapshot_expired"
+                jobs = rows_from("analysis_jobs")
+                assert len(jobs) == 1 and jobs[0]["status"] == api.JOB_FAILED
+                assert jobs[0]["result_payload"] is None
+                assert not rows_from("analysis_runs")
+            finally:
+                await finish(task, inference)
+            assert_gates_released()
+
+    asyncio.run(scenario())

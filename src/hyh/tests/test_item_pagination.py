@@ -112,5 +112,15 @@ def test_changed_page_size_or_mixed_pagination_is_rejected(client):
     assert client.get("/items?pagination=cursor&limit=50").status_code == 400
 
 
-def test_huge_legacy_page_is_empty_instead_of_sql_overflow(client):
-    assert client.get("/items", params={"page": 2**64}).json()["items"] == []
+def test_huge_legacy_page_is_rejected(client):
+    assert client.get("/items", params={"page": 100_000}).status_code == 200
+    assert client.get("/items", params={"page": 100_000}).json()["items"] == []
+    assert client.get("/items", params={"page": 100_001}).status_code == 422
+    assert client.get("/items", params={"page": 2**64}).status_code == 422
+
+
+@pytest.mark.parametrize("bad_size", [0, -1, 201, False, True, "10"])
+def test_read_cursor_page_rejects_invalid_page_size(client, bad_size):
+    with db.get_conn() as conn:
+        with pytest.raises(ValueError):
+            item_pagination.read_cursor_page(conn, page_size=bad_size, cursor=None)

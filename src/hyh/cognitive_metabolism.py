@@ -7,6 +7,7 @@ vector/semantic dispersion, never fabricating values when inputs are absent.
 
 from __future__ import annotations
 
+import glob
 import json
 import math
 import os
@@ -20,7 +21,13 @@ from urllib.parse import urlparse
 
 from .local_analysis_pipeline import classify_items_categories
 from .security import protect_private_files
-from .taste_curation import enrich_items_with_curation, summarize_feed_snacking
+from .taste_curation import (
+    _CATEGORY_INPUT_MAP,
+    _read_current_database_id,
+    _read_db_id_from_conn,
+    enrich_items_with_curation,
+    summarize_feed_snacking,
+)
 
 try:
     import numpy as _np
@@ -60,34 +67,113 @@ VALID_DIET_MODES: dict[str, dict[str, Any]] = {
 }
 
 _MODE_LOCK = threading.Lock()
-_MEMORY_MODES: dict[str, tuple[str, int]] = {}
+_MEMORY_MODES: dict[str, tuple[str, int, str | None]] = {}
+
+
+def _is_memory_db(db_path: str | Path) -> bool:
+    raw = str(db_path or "")
+    return not raw or raw == ":memory:" or raw.startswith("file::memory:")
+
+
+def _mode_cache_key(db_path: str | Path) -> str:
+    raw = str(db_path or "")
+    if _is_memory_db(raw):
+        return raw
+    try:
+        return str(Path(raw).expanduser().resolve())
+    except OSError:
+        return str(Path(raw))
+
+
+def _normalize_database_id(database_id: str | None) -> str | None:
+    if database_id is None:
+        return None
+    if not isinstance(database_id, str):
+        raise ValueError("database_id must be a str or None")
+    clean = database_id.strip()
+    return clean or None
+
+
+def _canonical_metabolism_channel(raw: Any) -> str:
+    if raw is None:
+        return "other"
+    cleaned = str(raw).strip().lower()
+    if not cleaned:
+        return "other"
+    mapped = _CATEGORY_INPUT_MAP.get(cleaned)
+    return mapped.lower() if mapped is not None else "other"
 
 
 def _mode_sidecar_path(db_path: str | Path) -> Path | None:
     raw = str(db_path or "")
-    if not raw or raw == ":memory:" or raw.startswith("file::memory:"):
+    if _is_memory_db(raw):
         return None
     p = Path(raw)
     return p.with_name(f"{p.name}.diet_mode.json")
 
 
-def get_active_diet_mode(db_path: str | Path) -> dict[str, Any]:
-    key = str(db_path)
+def get_active_diet_mode(
+    db_path: str | Path,
+    *,
+    database_id: str | None = None,
+) -> dict[str, Any]:
+    key = _mode_cache_key(db_path)
+    sidecar = _mode_sidecar_path(db_path)
+    expected_db_id = _normalize_database_id(database_id)
+    if expected_db_id is None and sidecar is not None:
+        expected_db_id = _read_current_database_id(db_path)
     with _MODE_LOCK:
-        sidecar = _mode_sidecar_path(db_path)
         if sidecar is not None:
             if sidecar.is_file():
                 try:
                     payload = json.loads(sidecar.read_text(encoding="utf-8"))
-                    mode_id = str(payload.get("mode", "balanced"))
-                    updated_at = int(payload.get("updated_at", 0))
-                    if mode_id in VALID_DIET_MODES:
-                        _MEMORY_MODES[key] = (mode_id, updated_at)
-                except Exception:
-                    pass
+                    if not isinstance(payload, dict):
+                        raise ValueError("diet_mode sidecar must be a JSON object")
+                    raw_mode = payload.get("mode")
+                    if not isinstance(raw_mode, str) or raw_mode not in VALID_DIET_MODES:
+                        raise ValueError("diet_mode sidecar mode is invalid")
+                    raw_updated_at = payload.get("updated_at", 0)
+                    if (
+                        isinstance(raw_updated_at, bool)
+                        or not isinstance(raw_updated_at, int)
+                        or raw_updated_at < 0
+                    ):
+                        raise ValueError("diet_mode sidecar updated_at is invalid")
+                    stored_db_id: str | None = None
+                    if "database_id" in payload and payload["database_id"] is not None:
+                        raw_db_id = payload["database_id"]
+                        if not isinstance(raw_db_id, str) or not raw_db_id.strip():
+                            raise ValueError("diet_mode sidecar database_id is invalid")
+                        stored_db_id = raw_db_id.strip()
+                    if (
+                        stored_db_id is not None
+                        and expected_db_id is not None
+                        and stored_db_id != expected_db_id
+                    ):
+                        _MEMORY_MODES.pop(key, None)
+                        try:
+                            sidecar.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                        return _format_diet_mode("balanced", 0)
+                    _MEMORY_MODES[key] = (raw_mode, raw_updated_at, stored_db_id)
+                except (OSError, UnicodeDecodeError, ValueError, TypeError):
+                    _MEMORY_MODES.pop(key, None)
+                    return _format_diet_mode("balanced", 0)
             else:
                 _MEMORY_MODES.pop(key, None)
-        mode_id, updated_at = _MEMORY_MODES.get(key, ("balanced", 0))
+                return _format_diet_mode("balanced", 0)
+        cached = _MEMORY_MODES.get(key)
+        if cached is None:
+            return _format_diet_mode("balanced", 0)
+        mode_id, updated_at, stored_db_id = cached
+        if (
+            stored_db_id is not None
+            and expected_db_id is not None
+            and stored_db_id != expected_db_id
+        ):
+            _MEMORY_MODES.pop(key, None)
+            return _format_diet_mode("balanced", 0)
     return _format_diet_mode(mode_id, updated_at)
 
 
@@ -105,17 +191,30 @@ def _format_diet_mode(mode_id: str, updated_at: int) -> dict[str, Any]:
     }
 
 
-def set_active_diet_mode(db_path: str | Path, mode: str) -> dict[str, Any]:
+def set_active_diet_mode(
+    db_path: str | Path,
+    mode: str,
+    *,
+    database_id: str | None = None,
+) -> dict[str, Any]:
     clean = str(mode or "").strip().lower()
     if clean not in VALID_DIET_MODES:
         raise ValueError(f"Unsupported diet mode: {mode!r}")
     now_ms = int(time.time() * 1000)
-    key = str(db_path)
-    protect_target: Path | None = None
+    key = _mode_cache_key(db_path)
+    sidecar = _mode_sidecar_path(db_path)
+    resolved_db_id = _normalize_database_id(database_id)
+    if resolved_db_id is None and sidecar is not None:
+        resolved_db_id = _read_current_database_id(db_path)
+    payload: dict[str, Any] = {"mode": clean, "updated_at": now_ms}
+    if resolved_db_id is not None:
+        payload["database_id"] = resolved_db_id
     with _MODE_LOCK:
-        sidecar = _mode_sidecar_path(db_path)
-        if sidecar is not None and sidecar.parent.is_dir():
-            is_new = not sidecar.exists()
+        if sidecar is not None:
+            if not sidecar.parent.is_dir():
+                raise FileNotFoundError(
+                    f"Cannot persist diet mode; database directory does not exist: {sidecar.parent}"
+                )
             tmp = sidecar.with_name(f"{sidecar.name}.{secrets.token_hex(6)}.tmp")
             created = False
             replaced = False
@@ -128,9 +227,12 @@ def set_active_diet_mode(db_path: str | Path, mode: str) -> dict[str, Any]:
                     os.close(fd)
                     raise
                 with stream:
-                    json.dump({"mode": clean, "updated_at": now_ms}, stream, ensure_ascii=False)
+                    json.dump(payload, stream, ensure_ascii=False)
                     stream.flush()
                     os.fsync(stream.fileno())
+                # Harden permissions on the temp file before atomic swap so lax
+                # pre-existing sidecars and retry-after-failure always end private.
+                protect_private_files([tmp])
                 os.replace(tmp, sidecar)
                 replaced = True
             finally:
@@ -139,18 +241,12 @@ def set_active_diet_mode(db_path: str | Path, mode: str) -> dict[str, Any]:
                         tmp.unlink(missing_ok=True)
                     except OSError:
                         pass
-            # Harden Windows NTFS ACL once on initial creation outside _MODE_LOCK to avoid
-            # PowerShell subprocess overhead on every tray/UI mode toggle.
-            if is_new and os.name == "nt":
-                protect_target = sidecar
-        _MEMORY_MODES[key] = (clean, now_ms)
-    if protect_target is not None:
-        protect_private_files([protect_target])
+        _MEMORY_MODES[key] = (clean, now_ms, resolved_db_id)
     return _format_diet_mode(clean, now_ms)
 
 
 def remove_diet_mode_sidecar(db_path: str | Path) -> None:
-    key = str(db_path)
+    key = _mode_cache_key(db_path)
     with _MODE_LOCK:
         _MEMORY_MODES.pop(key, None)
         sidecar = _mode_sidecar_path(db_path)
@@ -158,7 +254,7 @@ def remove_diet_mode_sidecar(db_path: str | Path) -> None:
             return
         targets = [sidecar, sidecar.with_suffix(".tmp")]
         if sidecar.parent.is_dir():
-            targets.extend(sidecar.parent.glob(f"{sidecar.name}.*.tmp"))
+            targets.extend(sidecar.parent.glob(f"{glob.escape(sidecar.name)}.*.tmp"))
         for path in targets:
             try:
                 path.unlink(missing_ok=True)
@@ -199,6 +295,26 @@ def _decode_f32_blob(blob: bytes | memoryview | None, dim: int) -> list[float] |
     return vals
 
 
+def _project_orthogonal_halves(vectors: list[list[float]]) -> list[tuple[float, float]]:
+    """Deterministic pure-Python fallback: project onto two orthogonal halves of centered dimensions."""
+    n = len(vectors)
+    dim = len(vectors[0])
+    mean = [sum(row[d] for row in vectors) / n for d in range(dim)]
+    half = max(1, dim // 2)
+    raw_xy = []
+    for row in vectors:
+        cx = sum((row[d] - mean[d]) for d in range(half))
+        cy = sum((row[d] - mean[d]) for d in range(half, dim))
+        raw_xy.append((cx, cy))
+    peak_x = max(max(abs(x) for x, _ in raw_xy), 1e-9)
+    peak_y = max(max(abs(y) for _, y in raw_xy), 1e-9)
+    return [
+        (round(x / peak_x, 4) if math.isfinite(x / peak_x) else 0.0,
+         round(y / peak_y, 4) if math.isfinite(y / peak_y) else 0.0)
+        for x, y in raw_xy
+    ]
+
+
 def _project_pca_2d(vectors: list[list[float]]) -> list[tuple[float, float]]:
     """Deterministic 2D PCA projection with canonical sign orientation in [-1, 1]."""
     n = len(vectors)
@@ -212,6 +328,8 @@ def _project_pca_2d(vectors: list[list[float]]) -> list[tuple[float, float]]:
     if _np is not None:
         mat = _np.asarray(vectors, dtype=_np.float64)
         centered = mat - mat.mean(axis=0, keepdims=True)
+        if not bool(_np.all(_np.isfinite(centered))):
+            return _project_orthogonal_halves(vectors)
         max_abs = float(_np.max(_np.abs(centered)))
         if max_abs < 1e-9:
             # Identical embeddings: arrange cleanly on a small tight cluster ring
@@ -219,7 +337,10 @@ def _project_pca_2d(vectors: list[list[float]]) -> list[tuple[float, float]]:
                 (round(0.18 * math.cos(2 * math.pi * i / n), 4), round(0.18 * math.sin(2 * math.pi * i / n), 4))
                 for i in range(n)
             ]
-        u, s, _vt = _np.linalg.svd(centered, full_matrices=False)
+        try:
+            u, s, _vt = _np.linalg.svd(centered, full_matrices=False)
+        except _np.linalg.LinAlgError:
+            return _project_orthogonal_halves(vectors)
         coords = u[:, :2] * s[:2]
         if coords.shape[1] < 2:
             coords = _np.pad(coords, ((0, 0), (0, 2 - coords.shape[1])))
@@ -232,20 +353,11 @@ def _project_pca_2d(vectors: list[list[float]]) -> list[tuple[float, float]]:
             peak = float(_np.max(_np.abs(coords[:, col])))
             if peak > 1e-9:
                 coords[:, col] = coords[:, col] / peak
+        if not bool(_np.all(_np.isfinite(coords))):
+            return _project_orthogonal_halves(vectors)
         return [(round(float(coords[i, 0]), 4), round(float(coords[i, 1]), 4)) for i in range(n)]
 
-    # Pure-Python fallback: project onto two orthogonal halves of centered dimensions
-    dim = len(vectors[0])
-    mean = [sum(row[d] for row in vectors) / n for d in range(dim)]
-    half = max(1, dim // 2)
-    raw_xy = []
-    for row in vectors:
-        cx = sum((row[d] - mean[d]) for d in range(half))
-        cy = sum((row[d] - mean[d]) for d in range(half, dim))
-        raw_xy.append((cx, cy))
-    peak_x = max(max(abs(x) for x, _ in raw_xy), 1e-9)
-    peak_y = max(max(abs(y) for _, y in raw_xy), 1e-9)
-    return [(round(x / peak_x, 4), round(y / peak_y, 4)) for x, y in raw_xy]
+    return _project_orthogonal_halves(vectors)
 
 
 def compute_cognitive_metabolism(
@@ -263,7 +375,8 @@ def compute_cognitive_metabolism(
     cutoff_ms = current_ms - clamped_days * 86_400_000
     offset_ms = int(tz_offset_minutes) * 60_000
 
-    active_mode = get_active_diet_mode(db_path)
+    current_db_id = _read_db_id_from_conn(conn)
+    active_mode = get_active_diet_mode(db_path, database_id=current_db_id)
     if diet_mode and diet_mode in VALID_DIET_MODES:
         spec = VALID_DIET_MODES[diet_mode]
         active_mode = {
@@ -306,7 +419,7 @@ def compute_cognitive_metabolism(
             int(agg["shallow_visits"] or 0),
         )
 
-    def _compute_ring_rates(
+    def _compute_ring_rates_raw(
         v_measured: int,
         v_dwell: int,
         v_deep_dwell: int,
@@ -321,10 +434,10 @@ def compute_cognitive_metabolism(
         combined_sessions = v_measured + f_sessions
         combined_dwell = v_dwell + f_dwell
         if combined_sessions > 0 and combined_dwell > 0:
-            d_pct = round(min(100.0, (v_deep_dwell / combined_dwell) * 100.0), 1)
-            r_pct = round(((v_shallow + f_sessions) / combined_sessions) * 100.0, 1)
-            c_pct = round(max(0.0, 100.0 - r_pct), 1)
-            return d_pct, r_pct, c_pct
+            d_raw = min(100.0, (v_deep_dwell / combined_dwell) * 100.0)
+            r_raw = ((v_shallow + f_sessions) / combined_sessions) * 100.0
+            c_raw = max(0.0, 100.0 - r_raw)
+            return d_raw, r_raw, c_raw
         return None, None, None
 
     total_visits, measured_visits, total_dwell_ms, deep_dwell_ms, deep_visits, shallow_visits = (
@@ -339,9 +452,12 @@ def compute_cognitive_metabolism(
     feed_dwell_ms = int(feed_summary["total_dwell_ms"] or 0)
     feed_sessions_count = int(feed_summary["session_count"] or 0)
 
-    deep_signal_pct, rapid_switch_pct, focus_calm_pct = _compute_ring_rates(
+    deep_raw, rapid_raw, calm_raw = _compute_ring_rates_raw(
         measured_visits, total_dwell_ms, deep_dwell_ms, shallow_visits, feed_sessions_count, feed_dwell_ms
     )
+    deep_signal_pct = round(deep_raw, 1) if deep_raw is not None else None
+    rapid_switch_pct = round(rapid_raw, 1) if rapid_raw is not None else None
+    focus_calm_pct = round(calm_raw, 1) if calm_raw is not None else None
 
     prev_from_ms = cutoff_ms - clamped_days * 86_400_000
     prev_to_ms = cutoff_ms - 1
@@ -349,15 +465,21 @@ def compute_cognitive_metabolism(
     prev_feed = summarize_feed_snacking(db_path, from_ts=prev_from_ms, to_ts=prev_to_ms, tz_offset_minutes=tz_offset_minutes)
     prev_feed_dwell = int(prev_feed["total_dwell_ms"] or 0)
     prev_feed_sessions = int(prev_feed["session_count"] or 0)
-    prev_deep_pct, _, prev_calm_pct = _compute_ring_rates(
+    prev_deep_raw, _, prev_calm_raw = _compute_ring_rates_raw(
         prev_measured, prev_dwell, prev_deep_dwell, prev_shallow, prev_feed_sessions, prev_feed_dwell
     )
 
-    if prev_deep_pct is not None and deep_signal_pct is not None and focus_calm_pct is not None and prev_calm_pct is not None:
+    if (
+        prev_measured >= 1
+        and prev_deep_raw is not None
+        and deep_raw is not None
+        and calm_raw is not None
+        and prev_calm_raw is not None
+    ):
         window_delta: dict[str, Any] = {
             "has_baseline": True,
-            "deep_pct_delta": round(deep_signal_pct - prev_deep_pct, 1),
-            "focus_calm_delta": round(focus_calm_pct - prev_calm_pct, 1),
+            "deep_pct_delta": round(deep_raw - prev_deep_raw, 1),
+            "focus_calm_delta": round(calm_raw - prev_calm_raw, 1),
             "feed_dwell_delta_ms": feed_dwell_ms - prev_feed_dwell,
             "prev_measured_visits": prev_measured + prev_feed_sessions,
         }
@@ -439,15 +561,19 @@ def compute_cognitive_metabolism(
         LEFT JOIN (
             SELECT item_id, SUM(active_dwell_ms) AS dwell_sum, MAX(max_scroll_pct) AS max_scroll
             FROM page_visits
-            WHERE item_id IS NOT NULL
+            WHERE item_id IS NOT NULL AND visited_at >= ? AND visited_at <= ?
             GROUP BY item_id
         ) v ON v.item_id = i.id
-        WHERE (i.ts IS NULL OR (i.ts >= ? AND i.ts <= ?))
-        ORDER BY COALESCE(i.ts, 0) DESC, i.id DESC
-        LIMIT 160
+        WHERE i.ts IS NOT NULL AND i.ts >= ? AND i.ts <= ?
+        ORDER BY i.ts DESC, i.id DESC
+        LIMIT 161
         """,
-        (cutoff_ms, current_ms),
+        (cutoff_ms, current_ms, cutoff_ms, current_ms),
     ).fetchall()
+    window_truncated = len(window_rows) > 160
+    if window_truncated:
+        window_rows = window_rows[:160]
+    window_item_ids = {int(row["id"]) for row in window_rows}
 
     decoded_candidates: list[tuple[sqlite3.Row, str, int, list[float], float]] = []
     group_counts: dict[tuple[str, int], int] = {}
@@ -455,7 +581,7 @@ def compute_cognitive_metabolism(
     total_zero_vectors = 0
 
     for row in window_rows:
-        ch = str(row["channel"] or "other")
+        ch = _canonical_metabolism_channel(row["channel"])
         channel_counts[ch] = channel_counts.get(ch, 0) + 1
         if row["vector"] is None or row["dim"] is None:
             continue
@@ -497,6 +623,7 @@ def compute_cognitive_metabolism(
             "text": row["text_head"] or "",
             "domain": _hostname(row["url"]),
             "channel": str(row["channel"] or "other"),
+            "canonical_channel": _canonical_metabolism_channel(row["channel"]),
             "ts": row["ts"],
             "dwell_ms": int(row["dwell_ms"] or 0),
             "scroll_pct": int(row["scroll_pct"]) if row["scroll_pct"] is not None else None,
@@ -577,14 +704,14 @@ def compute_cognitive_metabolism(
                     if i == j:
                         continue
                     s_val = float(sim_mat[i, j])
-                    if s_val >= 0.28:
+                    if math.isfinite(s_val) and s_val >= 0.28:
                         row_sims.append((s_val, j))
                 row_sims.sort(reverse=True)
                 for s_val, j in row_sims[:2]:
                     a, b = (i, j) if i < j else (j, i)
                     is_bridge = (
                         galaxy_items[a]["category"] != galaxy_items[b]["category"]
-                        or galaxy_items[a]["channel"] != galaxy_items[b]["channel"]
+                        or galaxy_items[a]["canonical_channel"] != galaxy_items[b]["canonical_channel"]
                         or (
                             bool(galaxy_items[a]["domain"])
                             and bool(galaxy_items[b]["domain"])
@@ -608,7 +735,7 @@ def compute_cognitive_metabolism(
                     a, b = (i, j) if i < j else (j, i)
                     is_bridge = (
                         galaxy_items[a]["category"] != galaxy_items[b]["category"]
-                        or galaxy_items[a]["channel"] != galaxy_items[b]["channel"]
+                        or galaxy_items[a]["canonical_channel"] != galaxy_items[b]["canonical_channel"]
                         or (
                             bool(galaxy_items[a]["domain"])
                             and bool(galaxy_items[b]["domain"])
@@ -671,10 +798,14 @@ def compute_cognitive_metabolism(
             curation_by_id = enrich_items_with_curation(
                 db_path, [int(r["id"]) for r in archive_rows]
             )
-            scored_gems: list[tuple[float, dict[str, Any]]] = []
+            older_gems: list[tuple[float, dict[str, Any]]] = []
+            fallback_gems: list[tuple[float, dict[str, Any]]] = []
             for row in archive_rows:
                 cand_id = int(row["id"])
                 if cand_id in recent_ids:
+                    continue
+                cand_ts = row["ts"]
+                if cand_ts is not None and int(cand_ts) > current_ms:
                     continue
                 curation = curation_by_id.get(cand_id, {})
                 if curation.get("digestion_override") == "dismissed":
@@ -704,7 +835,7 @@ def compute_cognitive_metabolism(
                 is_starred = bool(curation.get("starred"))
                 depth_bonus = (1.0 + 0.12 * math.log1p(dwell_ms / 10000.0)) * (1.18 if is_starred else 1.0)
                 rank_score = best_sim * depth_bonus
-                scored_gems.append((
+                entry = (
                     rank_score,
                     {
                         "id": cand_id,
@@ -713,20 +844,31 @@ def compute_cognitive_metabolism(
                         "domain": _hostname(row["url"]),
                         "channel": str(row["channel"] or "other"),
                         "ts": row["ts"],
-                        "similarity_pct": int(round(min(99.0, max(1.0, best_sim * 100.0)))),
+                        "similarity_pct": int(round(min(100.0, max(1.0, best_sim * 100.0)))),
                         "anchor_title": best_anchor_title,
                         "dwell_ms": dwell_ms,
                         "scroll_pct": int(row["scroll_pct"]) if row["scroll_pct"] is not None else None,
                         "starred": is_starred,
                     },
-                ))
-            scored_gems.sort(key=lambda item: item[0], reverse=True)
-            serendipity_gems = [item[1] for item in scored_gems[:3]]
+                )
+                is_older = (
+                    cand_id not in window_item_ids
+                    and cand_ts is not None
+                    and int(cand_ts) < cutoff_ms
+                )
+                if is_older:
+                    older_gems.append(entry)
+                else:
+                    fallback_gems.append(entry)
+            chosen_pool = older_gems if older_gems else fallback_gems
+            chosen_pool.sort(key=lambda item: item[0], reverse=True)
+            serendipity_gems = [item[1] for item in chosen_pool[:3]]
 
     return {
         "schema_version": 1,
         "generated_at": current_ms,
         "window_days": clamped_days,
+        "window_truncated": window_truncated,
         "diet_mode": active_mode,
         "rings": {
             "deep_signal": {

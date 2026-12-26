@@ -31,6 +31,8 @@ from .global_statistics_contract import valid_global_statistics_cache
 from .ingestion_parsers import (
     EMBEDDING_DIM,
     EMBEDDING_MODEL,
+    ImportLimitError,
+    MAX_IMPORT_ITEMS,
     MAX_TEXT_LEN,
     _WORD_RE,
     _as_json,
@@ -280,6 +282,14 @@ def _backfill_missing_embeddings(conn: Any, limit: int = 2000) -> int:
         """,
         (limit,),
     ).fetchall()
+    if not rows:
+        return 0
+    if _upsert_embedding is _DEFAULT_UPSERT_EMBEDDING:
+        _upsert_embeddings_batch(
+            conn,
+            [(int(row["id"]), row["title"], row["text"]) for row in rows],
+        )
+        return len(rows)
     count = 0
     for row in rows:
         _upsert_embedding(conn, int(row["id"]), row["title"], row["text"])
@@ -1009,6 +1019,11 @@ def _import_items_sync(file: UploadFile) -> IngestAck:
             raw_items = _load_items_from_json(text)
         else:
             raise HTTPException(status_code=400, detail="Unsupported file type.")
+    except ImportLimitError:
+        raise HTTPException(
+            status_code=413,
+            detail=f"Import exceeds maximum allowed record count ({MAX_IMPORT_ITEMS}).",
+        ) from None
     except (ValueError, csv.Error, RecursionError):
         raise HTTPException(
             status_code=400, detail="Invalid file contents."
@@ -1102,7 +1117,7 @@ def _build_items_filter(
 
 @app.get("/items")
 def list_items(
-    page: int = Query(1, ge=1),
+    page: int = Query(1, ge=1, le=100_000),
     page_size: int = Query(20, ge=1, le=200),
     limit: Optional[int] = Query(None, ge=1, le=200),
     pagination: str = Query("offset", pattern="^(offset|cursor)$"),
@@ -1583,7 +1598,13 @@ def _run_full_analysis_snapshot(*, force, from_ts, to_ts, limit_rows):
 
     with get_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
-        _require_analysis_revision(conn, revision, job_id=job_id)
+        _require_analysis_revision(
+            conn,
+            revision,
+            job_id=job_id,
+            expected_curation_sig=curation_sig,
+            expected_onnx_sig=onnx_sig,
+        )
         if failure is not None:
             return _failed_analysis_response(conn, job_id, started_at, input_count, *failure)
         conn.execute("SAVEPOINT legacy_analysis_result")
@@ -1642,7 +1663,13 @@ def _run_full_analysis_snapshot(*, force, from_ts, to_ts, limit_rows):
                 # A whole-transaction rollback removes the savepoint and
                 # releases the writer; another change may now own this data.
                 conn.execute("BEGIN IMMEDIATE")
-                _require_analysis_revision(conn, revision, job_id=job_id)
+                _require_analysis_revision(
+                    conn,
+                    revision,
+                    job_id=job_id,
+                    expected_curation_sig=curation_sig,
+                    expected_onnx_sig=onnx_sig,
+                )
             return _failed_analysis_response(
                 conn, job_id, started_at, input_count, 500,
                 "Legacy analysis failed; no valid result was produced.",
@@ -1683,11 +1710,29 @@ async def dashboard_summary() -> Dict[str, Any]:
 
 
 # 以下路由用于“后端->逻辑”的接口
-def _require_analysis_revision(conn: Any, expected: Dict[str, Any], *, job_id: Optional[int] = None) -> None:
+_UNCHECKED_SIG: Any = object()
+
+
+def _require_analysis_revision(
+    conn: Any,
+    expected: Dict[str, Any],
+    *,
+    job_id: Optional[int] = None,
+    expected_curation_sig: Any = _UNCHECKED_SIG,
+    expected_onnx_sig: Any = _UNCHECKED_SIG,
+) -> None:
     actual = dict(conn.execute("SELECT database_id, revision FROM items_revision WHERE singleton = 1").fetchone())
     job = None if job_id is None else conn.execute("SELECT status FROM analysis_jobs WHERE id = ?", (job_id,)).fetchone()
     job_inactive = job_id is not None and (job is None or job["status"] != JOB_RUNNING)
-    if actual != expected or job_inactive:
+    curation_changed = (
+        expected_curation_sig is not _UNCHECKED_SIG
+        and curation_category_signature(db.DB_PATH) != expected_curation_sig
+    )
+    onnx_changed = (
+        expected_onnx_sig is not _UNCHECKED_SIG
+        and active_onnx_analysis_signature(db.DB_PATH) != expected_onnx_sig
+    )
+    if actual != expected or job_inactive or curation_changed or onnx_changed:
         if job_id is not None:
             # A delete/restore may already have removed this job: UPDATE never
             # recreates it. Direct external updates can leave it present; finish
@@ -1777,7 +1822,12 @@ def _dashboard_visualization_snapshot(*, days, from_ts, to_ts, limit_rows, force
     # Release the read snapshot before writing job/cache metadata.
     with get_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
-        _require_analysis_revision(conn, revision)
+        _require_analysis_revision(
+            conn,
+            revision,
+            expected_curation_sig=curation_sig,
+            expected_onnx_sig=onnx_sig,
+        )
         if not force:
             cached = conn.execute(
                 """
@@ -1830,7 +1880,13 @@ def _dashboard_visualization_snapshot(*, days, from_ts, to_ts, limit_rows, force
     payload["cached"] = False
     with get_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
-        _require_analysis_revision(conn, revision, job_id=job_id)
+        _require_analysis_revision(
+            conn,
+            revision,
+            job_id=job_id,
+            expected_curation_sig=curation_sig,
+            expected_onnx_sig=onnx_sig,
+        )
         conn.execute("SAVEPOINT visualization_result")
         try:
             # Validate the persisted JSON representation: hourly keys are
@@ -1864,7 +1920,13 @@ def _dashboard_visualization_snapshot(*, days, from_ts, to_ts, limit_rows, force
                 # SQLite can abort the entire transaction (including its
                 # savepoints). Reacquire and recheck before recording failure.
                 conn.execute("BEGIN IMMEDIATE")
-                _require_analysis_revision(conn, revision, job_id=job_id)
+                _require_analysis_revision(
+                    conn,
+                    revision,
+                    job_id=job_id,
+                    expected_curation_sig=curation_sig,
+                    expected_onnx_sig=onnx_sig,
+                )
             return _failed_analysis_response(
                 conn, job_id, started_at, input_count, 500,
                 "Visualization analysis failed; no valid result was produced.",
@@ -2066,13 +2128,18 @@ def dashboard_cognitive_metabolism(
     diet_mode: Optional[str] = Query(None, pattern=r"^(balanced|deep_work|exploration|detox)$"),
 ) -> Dict[str, Any]:
     with get_conn() as conn:
-        return compute_cognitive_metabolism(
-            conn,
-            db.DB_PATH,
-            days=days,
-            tz_offset_minutes=tz_offset_minutes,
-            diet_mode=diet_mode,
-        )
+        conn.execute("BEGIN")
+        try:
+            return compute_cognitive_metabolism(
+                conn,
+                db.DB_PATH,
+                days=days,
+                tz_offset_minutes=tz_offset_minutes,
+                diet_mode=diet_mode,
+            )
+        finally:
+            if conn.in_transaction:
+                conn.rollback()
 
 
 @app.post("/diet/mode")
@@ -2276,7 +2343,11 @@ async def export_lsj_training(
             status_code=400, detail="from_ts cannot be greater than to_ts"
         )
 
-    def _transform_training(rows: Iterable[Dict[str, Any]], budget: Any) -> Iterable[Dict[str, Any]]:
+    def _transform_training(
+        rows: Iterable[Dict[str, Any]],
+        budget: Any,
+        meta_conn: Any,
+    ) -> Iterable[Dict[str, Any]]:
         # Load curation inside the export preparation snapshot (under operation_lock) to avoid skew.
         curated_map = get_all_curated_categories(db.DB_PATH) if label_field == "curated" else None
         if not include_research_meta:
@@ -2302,20 +2373,18 @@ async def export_lsj_training(
             attention_meta: Dict[int, Dict[str, Any]] = {}
             hashes_by_id: Dict[int, Tuple[Any, Any]] = {}
             if batch_ids:
-                with get_conn() as meta_conn:
-                    meta_conn.execute("BEGIN")
-                    att_raw = enrich_items_with_attention(meta_conn, batch_ids)
-                    for item_id, info in att_raw.items():
-                        attention_meta[item_id] = {
-                            "active_dwell_ms": info.get("total_dwell_ms"),
-                            "max_scroll_pct": info.get("max_scroll_pct"),
-                        }
-                    placeholders = ",".join("?" for _ in batch_ids)
-                    for hr in meta_conn.execute(
-                        f"SELECT id, url_hash, content_hash FROM items WHERE id IN ({placeholders})",
-                        tuple(batch_ids),
-                    ).fetchall():
-                        hashes_by_id[int(hr["id"])] = (hr["url_hash"], hr["content_hash"])
+                att_raw = enrich_items_with_attention(meta_conn, batch_ids)
+                for item_id, info in att_raw.items():
+                    attention_meta[item_id] = {
+                        "active_dwell_ms": info.get("total_dwell_ms"),
+                        "max_scroll_pct": info.get("max_scroll_pct"),
+                    }
+                placeholders = ",".join("?" for _ in batch_ids)
+                for hr in meta_conn.execute(
+                    f"SELECT id, url_hash, content_hash FROM items WHERE id IN ({placeholders})",
+                    tuple(batch_ids),
+                ).fetchall():
+                    hashes_by_id[int(hr["id"])] = (hr["url_hash"], hr["content_hash"])
             enriched_batch: List[Dict[str, Any]] = []
             for r in batch:
                 item_id = r.get("id")
@@ -2349,6 +2418,7 @@ async def export_lsj_training(
 
     return await export_io.prepare_export_response(
         transform=_transform_training,
+        pass_conn=True,
         from_ts=from_ts, to_ts=to_ts, limit_rows=limit_rows, fmt=fmt,
         columns=TRAINING_RESEARCH_CSV_COLUMNS if include_research_meta else TRAINING_CSV_COLUMNS,
         metadata=None if bare else {"label_field": label_field, "from_ts": from_ts, "to_ts": to_ts},

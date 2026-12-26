@@ -279,7 +279,7 @@ class PreparedExportResponse(StreamingResponse):
         _close_file(self.stream)
 
 
-def prepare_export(*, transform, from_ts, to_ts, limit_rows, fmt, columns, metadata, filename):
+def prepare_export(*, transform, from_ts, to_ts, limit_rows, fmt, columns, metadata, filename, pass_conn=False):
     """Complete a bounded artifact before sending 200; never emit partial success."""
     stream = None
     budget = PreparationBudget()
@@ -291,7 +291,8 @@ def prepare_export(*, transform, from_ts, to_ts, limit_rows, fmt, columns, metad
             conn.set_progress_handler(lambda: int(_clock() >= budget.deadline), 1000)
             rows = _rows(conn, budget, from_ts, to_ts, limit_rows)
             try:
-                size = _encode(stream, budget, transform(rows, budget), fmt, columns, metadata)
+                transformed = transform(rows, budget, conn) if pass_conn else transform(rows, budget)
+                size = _encode(stream, budget, transformed, fmt, columns, metadata)
             finally:
                 rows.close()
                 conn.set_progress_handler(None, 0)

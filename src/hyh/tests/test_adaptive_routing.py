@@ -434,3 +434,37 @@ def test_route_sample_energy_and_vector_scaling() -> None:
     assert d_vs.tier_used == "tier1"
     assert d_vs.label == "Tools"
     assert d_vs.raw_logits == tuple(strong)
+
+
+def test_overflow_recursion_and_unavailable_tier1_escalation() -> None:
+    huge_int = 10**400
+    with pytest.raises(ValueError, match="finite"):
+        softmax_temperature([huge_int, 0.0])  # type: ignore[list-item]
+    with pytest.raises(ValueError, match="finite"):
+        energy_score([huge_int, 0.0])  # type: ignore[list-item]
+    with pytest.raises(ValueError, match="finite"):
+        RoutingCalibrationConfig(temperature_t1=huge_int)  # type: ignore[arg-type]
+
+    nested = "[" * 6000 + "]" * 6000
+    with pytest.raises(ValueError, match="nesting depth"):
+        RoutingCalibrationConfig.from_json(nested)
+
+    cfg = RoutingCalibrationConfig(
+        tau_rule_accept=0.9,
+        domain_rule_priors={"noisy.blog": 0.6},
+    )
+    # Neither Tier-0 nor Tier-1 ran: escalated_from must honestly say "unavailable", not "tier1".
+    d_unavail = route_sample(None, None, cfg, t2_fn=lambda: "Tools")
+    assert d_unavail.tier_used == "tier2"
+    assert d_unavail.escalated_from == "unavailable"
+    assert d_unavail.label == "Tools"
+
+    # Tier-0 ran and missed prior threshold, then Tier-1 was absent: keep escalated_from="tier0".
+    d_from_t0 = route_sample(
+        {"label": "News", "rule_key": "noisy.blog"},
+        None,
+        cfg,
+        t2_fn=lambda: "Tools",
+    )
+    assert d_from_t0.tier_used == "tier2"
+    assert d_from_t0.escalated_from == "tier0"
