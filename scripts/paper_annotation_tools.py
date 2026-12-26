@@ -80,6 +80,14 @@ STRIPPED_FIELDS: frozenset[str] = frozenset(
         "prediction",
         "predicted_category",
         "model_pred",
+        "native_label",
+        "mapped_7_label",
+        "metadata",
+        "score",
+        "confidence",
+        "probs",
+        "logits",
+        "prior",
     }
 )
 HIDE_URL_FIELDS: frozenset[str] = frozenset({"url", "domain_group"})
@@ -771,12 +779,13 @@ def cmd_merge_gold(args: argparse.Namespace) -> int:
     adjudicated_by_uid: Dict[str, Dict[str, Any]] = {}
     if args.adjudicated:
         adj_path = Path(args.adjudicated)
-        if adj_path.exists():
-            for row in read_jsonl(adj_path):
-                uid = str(row.get("doc_uid") or "").strip()
-                if not uid:
-                    raise ValueError(f"{adj_path}: missing doc_uid")
-                adjudicated_by_uid[uid] = row
+        if not adj_path.is_file():
+            raise FileNotFoundError(f"Adjudicated file not found: {adj_path}")
+        for row in read_jsonl(adj_path):
+            uid = str(row.get("doc_uid") or "").strip()
+            if not uid:
+                raise ValueError(f"{adj_path}: missing doc_uid")
+            adjudicated_by_uid[uid] = row
 
     gold_rows: List[Dict[str, Any]] = []
     cat_counts: Counter[str] = Counter()
@@ -1172,6 +1181,15 @@ def build_group_splits(
         raise RuntimeError(
             f"Leakage audit failed (doc={doc_overlap}, url={url_overlap}, content={content_overlap}, "
             f"neardup={nd_overlap}, domain={dom_overlap}, domain_enforced={domain_enforced})"
+        )
+
+    if ratios[1] > 0 and not assigned_idx["cal"]:
+        raise ValueError(
+            "Group split produced an empty 'cal' split; adjust ratios, seed, or domain grouping."
+        )
+    if ratios[2] > 0 and not assigned_idx["test"]:
+        raise ValueError(
+            "Group split produced an empty 'test' split; adjust ratios, seed, or domain grouping."
         )
 
     split_balance = {}

@@ -22,7 +22,7 @@ def _make_synthetic_items() -> list[dict]:
         items.append(
             {
                 "item_id": 100 + i,
-                "url": f"https://sub{i % 3}.domain{i}.example.org/post/{i}?utm_source=feed",
+                "url": f"https://sub{i % 3}.domain{i}.example/post/{i}?utm_source=feed",
                 "title": f"Unique Synthetic Item Number {i} About Topic {cat} Alpha {i * 37}",
                 "text": (
                     f"This is synthetic document body {i} discussing distinct concepts "
@@ -48,7 +48,7 @@ def _make_synthetic_items() -> list[dict]:
         {
             **items[0],
             "item_id": 200,
-            "url": "https://www.sub0.domain0.example.org/post/0/?utm_campaign=repost",
+            "url": "https://www.sub0.domain0.example/post/0/?utm_campaign=repost",
             "title": "Mirror copy with tracking query stripped",
             "ts": 1_795_000_000_000 + 20 * 86_400_000,
         }
@@ -257,6 +257,8 @@ def test_export_blind_iaa_merge_and_zero_leakage_splits(tmp_path: Path):
         split_obj = json.loads(split_out.read_text(encoding="utf-8"))
         audit = split_obj["leakage_audit"]
         assert audit["all_checks_passed"] is True
+        assert split_obj["balance"]["cal"]["count"] > 0
+        assert split_obj["balance"]["test"]["count"] > 0
         assert audit["doc_uid_cross_split_overlap"] == 0
         assert audit["canonical_url_hash_cross_split_overlap"] == 0
         assert audit["content_hash_cross_split_overlap"] == 0

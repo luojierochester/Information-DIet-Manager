@@ -39,6 +39,21 @@ def _reject_json_constant(token: str) -> None:
     raise ValueError(f"Invalid JSON numeric constant: {token}")
 
 
+def _require_unsafe_pickle(allow_unsafe_pickle: bool, artifact_label: str) -> None:
+    """Gate pickle.load behind explicit keyword-only opt-in."""
+    if not allow_unsafe_pickle:
+        raise ValueError(
+            f"Refusing to unpickle {artifact_label}. "
+            "Pass allow_unsafe_pickle=True only for trusted local artifacts."
+        )
+    warnings.warn(
+        f"Unpickling {artifact_label} is unsafe and deprecated; "
+        "use load_portable_model() instead.",
+        DeprecationWarning,
+        stacklevel=3,
+    )
+
+
 def _create_private_temp_file(target_path: Path) -> Tuple[Path, int]:
     """Create a unique sibling temp file with O_EXCL and mode 0o600."""
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
@@ -934,14 +949,13 @@ class SimilarityAnalyzer:
         except Exception as e:
             logger.error(f"保存模型失败: {e}")
 
-    def load_model(self, path: str) -> bool:
-        """[DEPRECATED] 加载已保存的相似度分析模型及其内部状态（请改用 load_portable_model）。"""
-        warnings.warn(
-            "SimilarityAnalyzer.load_model() uses unsafe pickle; "
-            "it is deprecated. Use load_portable_model() instead.",
-            DeprecationWarning,
-            stacklevel=2,
-        )
+    def load_model(self, path: str, *, allow_unsafe_pickle: bool = False) -> bool:
+        """[DEPRECATED] 加载已保存的相似度分析模型及其内部状态（请改用 load_portable_model）。
+
+        出于反序列化安全考虑，默认拒绝调用 pickle.load；仅对本地可信产物显式
+        传入 allow_unsafe_pickle=True 方可加载。
+        """
+        _require_unsafe_pickle(allow_unsafe_pickle, "SimilarityAnalyzer pickle model")
         if not Path(path).exists():
             logger.error(f"模型文件不存在: {path}")
             return False

@@ -11,7 +11,9 @@
 """
 import json
 import math
+import os
 import re
+import secrets
 from pathlib import Path
 from typing import Dict, List, Optional, Pattern, Tuple, Union
 from urllib.parse import urlsplit
@@ -46,6 +48,19 @@ _DISALLOWED_MODEL_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\ud
 _DEFAULT_RULES_CACHE: Optional[Dict[str, List[str]]] = None
 _FORMAT_CLASSIFIER_INPUT_FN = None
 _FORMAT_CLASSIFIER_INPUT_LOADED = False
+
+
+def _create_private_temp_file(target_path: Path) -> Tuple[Path, int]:
+    """Create a unique sibling temp file with O_EXCL and mode 0o600."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    for _ in range(32):
+        candidate = target_path.with_name(f".{target_path.name}.{secrets.token_hex(8)}.tmp")
+        try:
+            fd = os.open(candidate, flags, 0o600)
+        except FileExistsError:
+            continue
+        return candidate, fd
+    raise RuntimeError(f"Failed to allocate unique temp file for {target_path.name}")
 
 
 def _get_format_classifier_input():
@@ -648,7 +663,9 @@ class ContentClassifier:
         对整批浏览记录执行分类。
 
         当前实现保留了并行相关参数，但核心流程仍是：
-        先批量规则匹配，再仅对未命中的样本做模型推理。
+        1. 先批量规则匹配（按 URL -> title -> analysis_text/text 顺序）；
+        2. 仅对未命中的样本做模型推理（模型输入固定为 title + url，与单条
+           predict() / 训练输入格式一致，不拼接 analysis_text/text 正文）。
         """
         import time
 
@@ -720,19 +737,58 @@ class ContentClassifier:
         output_path = Path(path)
         output_path.mkdir(parents=True, exist_ok=True)
 
+        tmp_label2id: Optional[Path] = None
+        tmp_id2label: Optional[Path] = None
+        label2id_fd: Optional[int] = None
+        id2label_fd: Optional[int] = None
         try:
             self.model.save_pretrained(output_path)
             self.tokenizer.save_pretrained(output_path)
 
-            with open(output_path / "label2id.json", "w", encoding="utf-8") as f:
-                json.dump(self.label2id, f, ensure_ascii=False, indent=2)
+            label2id_path = output_path / "label2id.json"
+            id2label_path = output_path / "id2label.json"
 
-            with open(output_path / "id2label.json", "w", encoding="utf-8") as f:
-                json.dump({str(k): v for k, v in self.id2label.items()}, f, ensure_ascii=False, indent=2)
+            tmp_label2id, label2id_fd = _create_private_temp_file(label2id_path)
+            with os.fdopen(label2id_fd, "w", encoding="utf-8", newline="\n") as f:
+                label2id_fd = None
+                json.dump(self.label2id, f, ensure_ascii=False, indent=2, allow_nan=False)
+                f.flush()
+                os.fsync(f.fileno())
+
+            tmp_id2label, id2label_fd = _create_private_temp_file(id2label_path)
+            with os.fdopen(id2label_fd, "w", encoding="utf-8", newline="\n") as f:
+                id2label_fd = None
+                json.dump(
+                    {str(k): v for k, v in self.id2label.items()},
+                    f,
+                    ensure_ascii=False,
+                    indent=2,
+                    allow_nan=False,
+                )
+                f.flush()
+                os.fsync(f.fileno())
+
+            os.replace(tmp_label2id, label2id_path)
+            tmp_label2id = None
+            os.replace(tmp_id2label, id2label_path)
+            tmp_id2label = None
 
             logger.info(f"✅ Transformer 模型已保存到: {output_path}")
         except Exception as e:
             logger.error(f"模型保存失败: {e}")
+        finally:
+            for fd in (label2id_fd, id2label_fd):
+                if fd is not None:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+            for leftover in (tmp_label2id, tmp_id2label):
+                if leftover is not None:
+                    try:
+                        leftover.unlink(missing_ok=True)
+                    except OSError:
+                        pass
 
     def _reset_model_state(self) -> None:
         """Atomically clear all model backends so sequential loads never leave stale state."""

@@ -6,28 +6,66 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Changed
+- Refreshed [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) with fresh `10,000`-item / `40,000`-visit / `50`-iteration measurements on commit `12fe42eced87c4e52b60f2e760c665485ae01134` (semantic P95 `5.58 ms`, hybrid P95 `7.43 ms`, cold FTS5 build `805.60 ms`, `53.00 MiB` disk; tracked tree clean, noting untracked local `docs/audit-2026-09-24/`).
+- Rebuilt and verified deterministic 17-file `output/cws/information-diet-manager-0.5.0.zip` (`110,339` bytes, SHA-256 `96545cbecdd13216579aeba23d3a94f25bffd8e0fa4fd7e181cecc39acbe9dc4`) across two isolated temporary builds and the default output path.
+- Verified read-only lockfile `npm audit --registry=https://registry.npmjs.org --package-lock-only --include=dev --include=optional --include=peer --audit-level=low` returning `0 vulnerabilities` for both `frontend/` and `chrome-extension/` (default `registry.npmmirror.com` mirror returns `404 [NOT_IMPLEMENTED]` for bulk audit).
+- Updated [`docs/quality-status-2026-12-27.md`](docs/quality-status-2026-12-27.md) with all five pushed milestones (`7e4d8f7`, `44dd311`, `7aa569f`, `812591e`, `12fe42e`), exact verified test boundaries, and explicit unverified items.
+
+## [0.5.0] - 2026-12-27 (Commit `12fe42e`)
+
+### Security & Hardening
+- `src/hyh/security.py`: switched `write_new_credentials` to unique `O_EXCL 0o600` temp files with `fsync` and failure cleanup.
+- `src/hyh/taste_curation.py`, `src/hyh/llm_nutrition.py`, `src/hyh/data_management.py`: bound sidecars to the main DB `database_id` via `sidecar_meta`, rotating `database_id` on non-empty replace-restore / delete-all, auto-resetting stale sidecars, and returning `409` on mid-flight rotation.
+- `src/lsj/src/algorithms/sentiment.py`: gated all `pickle.load` paths behind keyword-only `allow_unsafe_pickle=False` (`ValueError` by default, `DeprecationWarning` when opted in).
+- `src/lsj/src/algorithms/similarity.py`, `src/lsj/src/algorithms/evaluator.py`, `src/lsj/src/algorithms/markdown_builder.py`: rejected bool/negative emotion counts, returned `None` on similarity error/overflow and empty diversity (removing mutable `self._cache`), dropped `Inf`/`-Inf` instead of clipping at all 6 evaluator sites, hardened `save_portable_model` atomic `0o600` writes, clamped `kmeans` `n_clusters`, checked `np.isfinite`, and rejected `NaN`/`Inf` JSON in `load_portable_model`. Added 18 regression tests in `src/lsj/tests/test_r5_2_hardening.py`.
+
+### Fixed & Polished
+- `src/hyh/search_engine.py`, `src/hyh/db.py`: capped `_VECTOR_CACHE` LRU at 4, fixed `ts IS NULL` handling for `from_ts=0`, logged unlink `OSError`s, stripped DEL/C1 controls in custom tags, gated `synchronous=NORMAL` on active `wal` mode, and updated `src/hyh/CONTRACT.md` for `model_changed` recount.
+- `frontend/`: unified Receipt and Constellation cross-topic bridge counting, restricted dashed edges to cross-category links, added live `forced-colors` chart/equalizer palettes and `prefers-contrast: more` opaque backgrounds, refined `390×844` mobile topbar and 2×2 diet-mode grid, prevented constellation right-edge label clipping, expanded the 3-ring Metabolism hollow core, and refreshed ZH/EN copy (`349/349` parity).
+- `scripts/png_to_rgb.py`: added atomic temp-replace Windows lock retries; refreshed CWS screenshots 1–4 (`1280×800` 24-bit RGB) and all 5 README showcase PNGs.
+- `docs/research/references.bib`, `docs/research/paper_draft/main_lncs.tex`: resolved 6 of 8 `references.bib` TODOs, clarified SCRC prediction-set scope, and re-verified 15-page TeX Live 2025 LNCS build (`0` errors, `0` BibTeX warnings, `0` Overfull hboxes, `46/46` citations, `verify_paper_draft.py ok: true`).
+
+### Verification Snapshot (`12fe42e`)
+- `pytest src/hyh/tests src/lsj/tests scripts/tests -q`: `2,057 passed, 195 subtests passed, 0 failed` (`1` intentional NumPy `overflow` warning in `test_r5_2_hardening.py`).
+- `frontend`: `43/43` unit tests, `339ms / 0 warnings` Vite build, `36/36` real Chromium E2E tests, `349/349` ZH/EN key parity.
+- `chrome-extension`: `59/59` unit tests, `17/17` real Chromium E2E tests.
+- Real ML/ONNX/Ollama inference, real dual-annotated corpus evaluation, remote GitHub Actions CI run status, and CWS manual review remain unverified.
+
+## [0.5.0-round4] - 2026-12-27 (Commit `812591e`)
+
 ### Added
-- Pure-stdlib Chrome Web Store graphic asset generator (`scripts/generate_store_assets.py`) and verification tests (`scripts/tests/test_store_assets.py`) producing `store-icon-128.png` (128×128 RGBA with exact 96×96 centered artwork), `promo-small-440x280.png` (24-bit RGB, no alpha), and `promo-marquee-1400x560.png` (24-bit RGB, no alpha).
-- Open-source governance & contributor scaffolding: `CONTRIBUTING.md`, `SECURITY.md`, `CODE_OF_CONDUCT.md`, `CHANGELOG.md`, `pyproject.toml` (minimal `[tool.ruff]` configuration), `.github/ISSUE_TEMPLATE/`, `.github/pull_request_template.md`, `.github/dependabot.yml`, and `README.en.md`.
-- CI workflow checks in `.github/workflows/quality.yml` for CWS archive determinism, desktop headless self-check, portable layout verification, and Route B synthetic smoke CLI verification.
-- Updated quality snapshot (`docs/quality-status-2026-12-27.md`) superseding `docs/quality-status-2026-11-26.md`.
+- `scripts/png_to_rgb.py`, `scripts/capture_showcase_and_store_screenshots.cjs`, and `scripts/tests/test_cws_screenshots.py`: generated `5 × 1280×800` full-bleed 24-bit RGB no-alpha CWS screenshots and refreshed all `5` landscape `docs/assets/showcase-*.png` images.
+- `docs/research/paper_draft/main_lncs.tex`, `ARTIFACT_EVALUATION.md`, `README.md`, `scripts/verify_paper_draft.py`, and `scripts/tests/test_paper_draft.py`: double-blind Springer LNCS draft skeleton with explicit `\TBD{}` placeholders and static leak/citation verification.
+
+### Fixed
+- Switched `cognitive_metabolism.py` diet-mode sidecar temp writes to unique `O_EXCL 0o600` files with failure cleanup and stale temp sweeps.
+- Tracked `model_changed` and active spec recount in `/embeddings/reindex`.
+- Disabled remaining `5` extension popup inputs until `GET_SETTINGS` completes and cleared `background.js` `tabUrlHistory` immediately when collection is disabled.
+
+## [0.5.0-round3] - 2026-12-27 (Commit `7aa569f`)
+
+### Added
+- Route B calibration, conformal risk control (CRC/LTT), exact DP Wilcoxon/Clopper-Pearson/FDR stats, pre-query temporal decay and reading-depth priors, Okabe-Ito SVG/PGFPlots generator (`scripts/paper_figures.py`), `46` verified BibTeX entries (`references.bib`), and `8` zero-network dataset loaders under `scripts/paper_datasets/`.
+- Pure-stdlib CWS graphic asset generator (`scripts/generate_store_assets.py`) producing `store-icon-128.png` (`16px` transparent margin), `promo-small-440x280.png`, and `promo-marquee-1400x560.png` (24-bit RGB, no alpha).
+- Open-source governance & CI scaffolding: `CONTRIBUTING.md`, `SECURITY.md`, `CODE_OF_CONDUCT.md`, `CHANGELOG.md`, `pyproject.toml`, `.github/ISSUE_TEMPLATE/`, `.github/pull_request_template.md`, `.github/dependabot.yml`, `README.en.md`, and CI steps in `.github/workflows/quality.yml`.
 
 ### Changed
-- Expanded `CWS_ALLOWLIST` in `scripts/build_extension_cws.py` from 16 to **17 files** by adding the bundled local privacy policy page (`privacy.html`).
-- Updated `docs/dependency-audit-policy.md` and `docs/local-security-and-recovery.md` to reflect the cleared `scripts/npm-audit-allowlist.json` (`allowed: []`), `vite 8.4.1`, and the latest quality-status document.
-- Updated `README.md` with a loopback-only Mermaid architecture diagram, accurate `docs/BENCHMARKS.md` wording, English README link, and community/security documentation links.
+- Expanded `CWS_ALLOWLIST` in `scripts/build_extension_cws.py` from 16 to **17 files** with `privacy.html` (disclosing all 6 loopback endpoints); hardened `hasSensitiveInput` Shadow DOM traversal, per-tab URL LRU, popup controls, and HIG light/dark/forced-colors styling.
+- Upgraded runtime ML/export safety (`embedding_config_error`, strict `id2label` checks, snapshot `include_research_meta`, same-origin CSP matching `manifest.json`) and aligned portable zip with all 17 extension runtime/legal/privacy files.
+- Completed Apple Liquid Glass frontend overhaul with semantic WCAG AA light/dark tokens, Daylight Quartz `#f2f4f8` canvas, `:inert` focus traps, `clear_api_key`, FDA-style Information Nutrition Facts label, and `scripts/npm-audit-allowlist.json` cleared (`allowed: []`, `vite 8.4.1`).
 
-## [0.5.0] - 2026-12-26 (Commit `44dd311`)
+## [0.5.0-round2] - 2026-12-26 (Commit `44dd311`)
 
 ### Added
-- **Research & Paper Pipeline (Route B 70/30):** pure-stdlib adaptive 3-tier confidence routing (`src/hyh/adaptive_routing.py`), temperature scaling & Pareto calibration (`scripts/paper_calibration.py`), paired statistical tests (`scripts/paper_stats.py`), reading-depth & curation-weighted RRF evaluation with overlap auditing (`scripts/paper_retrieval_eval.py`), annotation & group-split CLI (`scripts/paper_annotation_tools.py`), reproducible experiment runner stamping `SYNTHETIC_SMOKE_ONLY` on synthetic outputs (`scripts/run_paper_experiments.py`), plus `docs/research/ANNOTATION_MANUAL.md` and `docs/research/PAPER_PROTOCOL.md`.
-- **Chrome Extension CWS 0.5.0 Compliance:** explicit MV3 CSP & loopback exclusions, first-run opt-in disclosure banner, collapsible compact `464px` popup with write-only pairing token and WCAG AA muted contrast, closed Shadow DOM rhythm capsule, bounded coalescing `sessionStorage` queues, Mozilla Readability Apache-2.0 license + `NOTICE`, `chrome-extension/PRIVACY.md`, `chrome-extension/STORE_LISTING.md`, and deterministic 16-file packager (`scripts/build_extension_cws.py`).
-- **Engineering Playbook:** `docs/ENGINEERING_PLAYBOOK.md`.
+- Route B paper pipeline (`src/hyh/adaptive_routing.py`, `scripts/paper_calibration.py`, `scripts/paper_stats.py`, `scripts/paper_retrieval_eval.py`, `scripts/paper_annotation_tools.py`, `scripts/run_paper_experiments.py` stamping `SYNTHETIC_SMOKE_ONLY`, `ANNOTATION_MANUAL.md`, `PAPER_PROTOCOL.md`).
+- Chrome Extension CWS `0.5.0` compliance hardening (explicit MV3 CSP & loopback exclusions, first-run opt-in banner, collapsible `464px` popup, closed Shadow DOM capsule, Readability Apache-2.0 license + `NOTICE`, `PRIVACY.md`, `STORE_LISTING.md`) and deterministic 16-file packager (`scripts/build_extension_cws.py`).
+- Engineering playbook (`docs/ENGINEERING_PLAYBOOK.md`).
 
 ### Changed
-- **Search Index & Benchmarks:** added covering partial index `idx_embeddings_state` in `src/hyh/schema.sql`, cutting 10,000-item semantic P95 latency from `45.26 ms` / `29.00 ms` to `5.24 ms` and hybrid P95 from `48.21 ms` to `7.14 ms` in synthetic benchmarks (`docs/BENCHMARKS.md`). Updated `scripts/run_benchmarks.py` and `docs/BENCHMARKS.md` to separate true `Recall@k` from `Hit@k` and disclose 2 URL-segment overlaps in the 12 cross-lingual pairs.
-- **Runtime ML, Privacy & Persistence:** removed redundant Windows pre-connect ACL PowerShell spawns in `search_engine.py` and `taste_curation.py` while keeping batched sidecar protection after WAL init; hardened ONNX/`id2label` handling, portable JSON+NPZ similarity serialization, opt-in research export fields, and added `"bbc.com"` News classification rule. Reconciled `src/hyh/CONTRACT.md`, `src/hyh/import_formats.md`, and `docs/local-security-and-recovery.md`.
-- **Frontend Liquid Glass Polish (UX-07..10):** refined `SpotlightModal`, flattened `DietNarrativeReceipt` and `CognitiveMetabolismStudio` strips, refined `RecordsDrawer` tags, capped constellation node labels with spatial separation, and aligned ZH/EN four-tier mode copy.
+- Added covering partial index `idx_embeddings_state` in `src/hyh/schema.sql`, cutting 10,000-item synthetic semantic P95 latency from `45.26 ms` / `29.00 ms` to `5.24 ms` and hybrid P95 from `48.21 ms` to `7.14 ms` in Round 2; separated true `Recall@k` from `Hit@k` and disclosed 2 URL-segment overlaps in `docs/BENCHMARKS.md`.
+- Removed redundant Windows pre-connect ACL PowerShell spawns in `search_engine.py` and `taste_curation.py`, hardened ONNX/`id2label` and portable JSON+NPZ serialization, added `"bbc.com"` News rule, and reconciled `CONTRACT.md`, `import_formats.md`, and `local-security-and-recovery.md`.
+- Refined `SpotlightModal`, `DietNarrativeReceipt`, `CognitiveMetabolismStudio`, `RecordsDrawer`, constellation label spacing, and ZH/EN four-tier mode copy.
 
 ## [0.4.x] - 2026-12-26 (Commit `7e4d8f7`)
 
@@ -38,4 +76,4 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Earlier History]
 
-- Prior commits including `f4891f2`, `0a964f5` (taste curation closed-loop, portal feed ledger, 64-D bilingual benchmarks, brand icons), and the 2026-11-26 hardening series (`3039fbe`..`592b700`) are documented in `git log` and [`docs/quality-status-2026-11-26.md`](docs/quality-status-2026-11-26.md).
+- Prior commits including `f4891f2`, `0a964f5`, and the 2026-11-26 hardening series (`3039fbe`..`592b700`) are documented in `git log` and [`docs/quality-status-2026-11-26.md`](docs/quality-status-2026-11-26.md).

@@ -36,6 +36,8 @@ _clock = time.monotonic
 _CSV_FORMULA_RE = re.compile(r"^[\s\ufeff]*[=+\-@\t\r\n]")
 FIELDS = ("id", "url", "title", "text", "ts", "source", "lang", "channel",
           "author", "tags", "meta", "created_at")
+_FIELDS_SQL = ", ".join(FIELDS)
+_ROW_FETCH_CHUNK_SIZE = 256
 
 
 def _neutralize_csv_cell(value):
@@ -131,12 +133,32 @@ def _rows(conn, budget, from_ts, to_ts, limit_rows):
         f"SELECT id, ({size_sql}) AS byte_size FROM items WHERE {' AND '.join(where)} "
         "ORDER BY ts ASC, id ASC LIMIT ?", params)
     try:
-        for item_id, byte_size in cursor:
+        while True:
             budget.check_time()
-            if byte_size > MAX_ROW_BYTES:
-                raise HTTPException(413, "Stored record exceeds export row budget")
-            row = conn.execute(f"SELECT {', '.join(FIELDS)} FROM items WHERE id = ?", (item_id,)).fetchone()
-            yield dict(row)
+            batch = cursor.fetchmany(_ROW_FETCH_CHUNK_SIZE)
+            if not batch:
+                break
+            chunk_ids = []
+            for item_id, byte_size in batch:
+                budget.check_time()
+                if byte_size > MAX_ROW_BYTES:
+                    raise HTTPException(413, "Stored record exceeds export row budget")
+                chunk_ids.append(item_id)
+            placeholders = ", ".join("?" for _ in chunk_ids)
+            rows_by_id = {
+                row["id"]: dict(row)
+                for row in conn.execute(
+                    f"SELECT {_FIELDS_SQL} FROM items WHERE id IN ({placeholders})",
+                    chunk_ids,
+                )
+            }
+            for item_id in chunk_ids:
+                budget.check_time()
+                row = rows_by_id.get(item_id)
+                if row is None:
+                    raise HTTPException(503, "Export database unavailable; retry later",
+                                        headers={"Retry-After": "5"})
+                yield row
     finally:
         cursor.close()
 

@@ -214,3 +214,68 @@ def test_sql_scanning_timeout_closes_read_snapshot_and_allows_next_write(client,
     assert response.status_code == 503
     assert all(stream.closed for stream in files)
     collect(http, 61)
+
+
+def test_chunked_export_fetch_preserves_order_across_chunks(client, monkeypatch):
+    from contextlib import contextmanager
+
+    http, files = client
+    total = 265
+    # Reverse timestamps in groups of 3 so (ts ASC, id ASC) differs strongly from PK id order.
+    for i in range(total):
+        collect(http, i, ts=5000 - (i // 3))
+
+    with db.get_conn() as conn:
+        expected_ids = [
+            row["id"]
+            for row in conn.execute("SELECT id FROM items ORDER BY ts ASC, id ASC").fetchall()
+        ]
+    assert len(expected_ids) == total
+
+    queries = []
+    original = export_io.get_conn
+
+    @contextmanager
+    def traced_conn():
+        with original() as conn:
+            conn.set_trace_callback(queries.append)
+            yield conn
+
+    monkeypatch.setattr(export_io, "get_conn", traced_conn)
+    response = http.get("/export/lsj", params={"view": "raw", "fmt": "json", "limit_rows": 500})
+    assert response.status_code == 200
+    items = response.json()["items"]
+    assert [item["id"] for item in items] == expected_ids
+    chunk_selects = [q for q in queries if "WHERE id IN (" in q]
+    assert len(chunk_selects) == 2
+    assert not any("WHERE id = " in q for q in queries)
+    assert all(stream.closed for stream in files)
+
+
+def test_oversized_row_in_chunk_rejected_without_loading_chunk(client, monkeypatch):
+    from contextlib import contextmanager
+
+    http, files = client
+    for i in range(5):
+        collect(http, i, ts=100 + i)
+    with db.get_conn() as conn:
+        conn.execute(
+            "UPDATE items SET text = ? WHERE id = 3",
+            ("x" * (export_io.MAX_ROW_BYTES + 1),),
+        )
+
+    queries = []
+    original = export_io.get_conn
+
+    @contextmanager
+    def traced_conn():
+        with original() as conn:
+            conn.set_trace_callback(queries.append)
+            yield conn
+
+    monkeypatch.setattr(export_io, "get_conn", traced_conn)
+    response = http.get("/export/lsj", params={"view": "raw", "fmt": "json"})
+    assert response.status_code == 413
+    assert not any("WHERE id IN (" in q for q in queries)
+    assert not any("WHERE id = " in q for q in queries)
+    assert all(stream.closed for stream in files)

@@ -1915,6 +1915,17 @@ def run_experiments(args: argparse.Namespace) -> Dict[str, Any]:
 
         gold_by_uid = {str(r["doc_uid"]): r for r in _read_jsonl(gold_path)}
         splits_obj = json.loads(splits_path.read_text(encoding="utf-8"))
+        audit_obj = splits_obj.get("leakage_audit")
+        if isinstance(audit_obj, dict) and not bool(audit_obj.get("all_checks_passed", False)):
+            raise ValueError(f"splits.json failed leakage_audit check: {audit_obj}")
+        cert_obj = splits_obj.get("leakage_certificate")
+        if isinstance(cert_obj, dict) and not bool(cert_obj.get("passed", False)):
+            raise ValueError(f"splits.json failed leakage_certificate check: {cert_obj}")
+        expected_gold_sha = splits_obj.get("gold_sha256")
+        if expected_gold_sha and str(expected_gold_sha).lower() != inputs_sha256[str(gold_path)].lower():
+            raise ValueError(
+                f"gold_sha256 mismatch: splits.json expects {expected_gold_sha}, got {inputs_sha256[str(gold_path)]}"
+            )
         cal_uids = [str(u) for u in splits_obj["splits"]["cal"]]
         test_uids = [str(u) for u in splits_obj["splits"]["test"]]
 

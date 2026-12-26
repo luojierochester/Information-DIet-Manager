@@ -1516,19 +1516,20 @@ def test_similarity_portable_json_npz_persistence_and_legacy_deprecation(monkeyp
     np.savez(obj_npz, idf=np.array([{"evil": 1}], dtype=object), doc_indices=np.array([0], dtype=np.int64))
     assert restored.load_portable_model(tmp_path / "obj_sim") is False
 
-    # Legacy pickle methods remain functional for top-level picklable state and emit DeprecationWarning
-    # (Skip real pickle.dump of local stub class; verify warning directly via monkeypatch)
+    # Legacy pickle load refuses unsafe deserialization by default (keyword-only opt-in)
+    # and emits DeprecationWarning when explicitly allowed.
     pkl_path = tmp_path / "legacy_sim.pkl"
     orig_dump = sim_mod.pickle.dump
     orig_load = sim_mod.pickle.load
+    load_calls = []
     monkeypatch.setattr(sim_mod.pickle, "dump", lambda *_a, **_kw: None)
     monkeypatch.setattr(
         sim_mod.pickle,
         "load",
-        lambda *_a, **_kw: {
+        lambda *_a, **_kw: load_calls.append(True) or {
             "vectorizer": analyzer.vectorizer,
             "tfidf_matrix": analyzer.tfidf_matrix,
-            "documents": analyzer.documents,
+            "documents": ["legacy doc"],
             "stopwords": analyzer.stopwords,
             "_doc_indices": analyzer._doc_indices,
         },
@@ -1536,9 +1537,112 @@ def test_similarity_portable_json_npz_persistence_and_legacy_deprecation(monkeyp
     with pytest.warns(DeprecationWarning, match="deprecated"):
         analyzer.save_model(str(pkl_path))
     pkl_path.write_bytes(b"stub")
-    with pytest.warns(DeprecationWarning, match="deprecated"):
-        assert restored.load_model(str(pkl_path)) is True
+
+    with pytest.raises(ValueError, match="allow_unsafe_pickle=True"):
+        restored.load_model(str(pkl_path))
+    with pytest.raises(ValueError, match="allow_unsafe_pickle=True"):
+        restored.load_model(str(tmp_path / "missing_sim.pkl"))
+    with pytest.raises(TypeError):
+        restored.load_model(str(pkl_path), True)
+    assert load_calls == []
+    assert restored.documents == []
+
+    with pytest.warns(DeprecationWarning, match="unsafe and deprecated"):
+        assert restored.load_model(str(pkl_path), allow_unsafe_pickle=True) is True
+    assert len(load_calls) == 1
+    assert restored.documents == ["legacy doc"]
     assert orig_dump is not None and orig_load is not None
+
+
+def test_classifier_save_model_atomic_json_writes_and_cleanup(monkeypatch, tmp_path):
+    import os
+    import stat
+
+    module = _load_classifier_module(monkeypatch)
+    clf = module.ContentClassifier()
+
+    class FakeArtifact:
+        def save_pretrained(self, out_dir):
+            Path(out_dir).mkdir(parents=True, exist_ok=True)
+
+    clf.model = FakeArtifact()
+    clf.tokenizer = FakeArtifact()
+    clf.label2id = {"Learning": 0, "News": 1}
+    clf.id2label = {0: "Learning", 1: "News"}
+
+    out_dir = tmp_path / "cls_saved"
+    open_calls = []
+    fsync_calls = []
+    replace_calls = []
+    real_open = module.os.open
+    real_fsync = module.os.fsync
+    real_replace = module.os.replace
+
+    def spy_open(path, flags, mode=0o777, *args, **kwargs):
+        open_calls.append((Path(path), flags, mode))
+        return real_open(path, flags, mode, *args, **kwargs)
+
+    def spy_fsync(fd):
+        fsync_calls.append(fd)
+        return real_fsync(fd)
+
+    def spy_replace(src, dst):
+        replace_calls.append((Path(src), Path(dst)))
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(module.os, "open", spy_open)
+    monkeypatch.setattr(module.os, "fsync", spy_fsync)
+    monkeypatch.setattr(module.os, "replace", spy_replace)
+
+    clf.save_model(str(out_dir))
+
+    assert len(open_calls) == 2
+    for tmp_file, flags, mode in open_calls:
+        assert tmp_file.parent == out_dir
+        assert flags & os.O_EXCL
+        assert flags & os.O_CREAT
+        assert flags & os.O_WRONLY
+        assert mode == 0o600
+    assert len(fsync_calls) == 2
+    assert [dst.name for _, dst in replace_calls] == ["label2id.json", "id2label.json"]
+    assert not list(out_dir.glob("*.tmp"))
+    assert json.loads((out_dir / "label2id.json").read_text(encoding="utf-8")) == clf.label2id
+    assert json.loads((out_dir / "id2label.json").read_text(encoding="utf-8")) == {
+        "0": "Learning",
+        "1": "News",
+    }
+    if os.name == "posix":
+        assert stat.S_IMODE((out_dir / "label2id.json").stat().st_mode) == 0o600
+        assert stat.S_IMODE((out_dir / "id2label.json").stat().st_mode) == 0o600
+
+    # Failure during id2label.json serialization must preserve existing files and remove temp files.
+    orig_label2id_bytes = (out_dir / "label2id.json").read_bytes()
+    orig_id2label_bytes = (out_dir / "id2label.json").read_bytes()
+    clf.label2id = {"Social": 0}
+    clf.id2label = {0: float("nan")}
+    clf.save_model(str(out_dir))
+
+    assert (out_dir / "label2id.json").read_bytes() == orig_label2id_bytes
+    assert (out_dir / "id2label.json").read_bytes() == orig_id2label_bytes
+    assert not list(out_dir.glob("*.tmp"))
+
+    # Failure during os.replace of the second file must still clean up its temp file.
+    clf.label2id = {"Tools": 0}
+    clf.id2label = {0: "Tools"}
+    attempts = []
+
+    def fail_second_replace(src, dst):
+        attempts.append(Path(dst).name)
+        if len(attempts) == 2:
+            raise OSError("synthetic replace failure")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(module.os, "replace", fail_second_replace)
+    clf.save_model(str(out_dir))
+
+    assert attempts == ["label2id.json", "id2label.json"]
+    assert (out_dir / "id2label.json").read_bytes() == orig_id2label_bytes
+    assert not list(out_dir.glob("*.tmp"))
 
 
 def test_classifier_reuses_adaptive_routing_sep_token_and_validates_id2label(monkeypatch, tmp_path):
