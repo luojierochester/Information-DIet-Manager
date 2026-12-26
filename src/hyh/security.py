@@ -2,17 +2,18 @@
 from __future__ import annotations
 
 import asyncio
-import base64
+import ctypes
 import ipaddress
 import json
 import logging
 import os
 import re
 import secrets
-import subprocess
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlsplit
 
 from starlette.middleware.cors import CORSMiddleware
@@ -96,40 +97,301 @@ def credential_path(db_path: Path) -> Path:
     return db_path.with_suffix(".credentials.json")
 
 
+_FILE_READ_ATTRIBUTES = 0x00000080
+_READ_CONTROL = 0x00020000
+_WRITE_DAC = 0x00040000
+_WRITE_OWNER = 0x00080000
+_FILE_ALL_ACCESS = 0x001F01FF
+_FILE_SHARE_ALL = 0x00000007
+_OPEN_EXISTING = 3
+_FILE_ATTRIBUTE_DIRECTORY = 0x00000010
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x00000400
+_FILE_FLAG_OPEN_REPARSE_POINT = 0x00200000
+_FILE_FLAG_BACKUP_SEMANTICS = 0x02000000
+_TOKEN_QUERY = 0x0008
+_TOKEN_USER = 1
+_ACL_REVISION = 2
+_OBJECT_INHERIT_ACE = 0x01
+_CONTAINER_INHERIT_ACE = 0x02
+_SE_FILE_OBJECT = 1
+_OWNER_SECURITY_INFORMATION = 0x00000001
+_DACL_SECURITY_INFORMATION = 0x00000004
+_PROTECTED_DACL_SECURITY_INFORMATION = 0x80000000
+_ERROR_SUCCESS = 0
+_ERROR_INSUFFICIENT_BUFFER = 122
+_SYSTEM_SID = "S-1-5-18"
+_INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+
+@dataclass(frozen=True)
+class _Win32AclApi:
+    kernel32: Any
+    advapi32: Any
+    system_sid_bytes: bytes
+
+
+@lru_cache(maxsize=1)
+def _win32_acl_api() -> _Win32AclApi:
+    from ctypes import wintypes
+
+    class _BY_HANDLE_FILE_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("dwFileAttributes", wintypes.DWORD),
+            ("ftCreationTime", wintypes.FILETIME),
+            ("ftLastAccessTime", wintypes.FILETIME),
+            ("ftLastWriteTime", wintypes.FILETIME),
+            ("dwVolumeSerialNumber", wintypes.DWORD),
+            ("nFileSizeHigh", wintypes.DWORD),
+            ("nFileSizeLow", wintypes.DWORD),
+            ("nNumberOfLinks", wintypes.DWORD),
+            ("nFileIndexHigh", wintypes.DWORD),
+            ("nFileIndexLow", wintypes.DWORD),
+        ]
+
+    class _SID_AND_ATTRIBUTES(ctypes.Structure):
+        _fields_ = [
+            ("Sid", ctypes.c_void_p),
+            ("Attributes", wintypes.DWORD),
+        ]
+
+    class _TOKEN_USER(ctypes.Structure):
+        _fields_ = [
+            ("User", _SID_AND_ATTRIBUTES),
+        ]
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetCurrentProcess.argtypes = []
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    kernel32.LocalFree.argtypes = [wintypes.HLOCAL]
+    kernel32.LocalFree.restype = wintypes.HLOCAL
+    kernel32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    kernel32.CreateFileW.restype = wintypes.HANDLE
+    kernel32.GetFileInformationByHandle.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(_BY_HANDLE_FILE_INFORMATION),
+    ]
+    kernel32.GetFileInformationByHandle.restype = wintypes.BOOL
+
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    advapi32.OpenProcessToken.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.HANDLE),
+    ]
+    advapi32.OpenProcessToken.restype = wintypes.BOOL
+    advapi32.GetTokenInformation.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    advapi32.GetTokenInformation.restype = wintypes.BOOL
+    advapi32.IsValidSid.argtypes = [ctypes.c_void_p]
+    advapi32.IsValidSid.restype = wintypes.BOOL
+    advapi32.GetLengthSid.argtypes = [ctypes.c_void_p]
+    advapi32.GetLengthSid.restype = wintypes.DWORD
+    advapi32.ConvertStringSidToSidW.argtypes = [
+        wintypes.LPCWSTR,
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    advapi32.ConvertStringSidToSidW.restype = wintypes.BOOL
+    advapi32.InitializeAcl.argtypes = [ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD]
+    advapi32.InitializeAcl.restype = wintypes.BOOL
+    advapi32.AddAccessAllowedAceEx.argtypes = [
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+    ]
+    advapi32.AddAccessAllowedAceEx.restype = wintypes.BOOL
+    advapi32.SetSecurityInfo.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    ]
+    advapi32.SetSecurityInfo.restype = wintypes.DWORD
+
+    # Stash helper struct types directly on the API object so callers stay aligned.
+    system_sid_ptr = ctypes.c_void_p()
+    if not advapi32.ConvertStringSidToSidW(_SYSTEM_SID, ctypes.byref(system_sid_ptr)):
+        err = ctypes.get_last_error()
+        raise RuntimeError(f"Could not resolve SYSTEM SID (Win32 error {err}).")
+    try:
+        if not system_sid_ptr.value or not advapi32.IsValidSid(system_sid_ptr):
+            raise RuntimeError("Resolved SYSTEM SID is invalid.")
+        sid_len = advapi32.GetLengthSid(system_sid_ptr)
+        system_sid_bytes = ctypes.string_at(system_sid_ptr, sid_len)
+    finally:
+        kernel32.LocalFree(system_sid_ptr)
+
+    _win32_acl_api._file_info_type = _BY_HANDLE_FILE_INFORMATION  # type: ignore[attr-defined]
+    _win32_acl_api._token_user_type = _TOKEN_USER  # type: ignore[attr-defined]
+    return _Win32AclApi(kernel32=kernel32, advapi32=advapi32, system_sid_bytes=system_sid_bytes)
+
+
+def _current_user_sid_bytes(api: _Win32AclApi, kind: str) -> bytes:
+    from ctypes import wintypes
+
+    token = wintypes.HANDLE()
+    if not api.advapi32.OpenProcessToken(api.kernel32.GetCurrentProcess(), _TOKEN_QUERY, ctypes.byref(token)):
+        err = ctypes.get_last_error()
+        raise RuntimeError(
+            f"Could not secure private {kind} permissions; use a private NTFS data directory. (Win32 error {err})"
+        )
+    try:
+        needed = wintypes.DWORD(0)
+        ok = api.advapi32.GetTokenInformation(token, _TOKEN_USER, None, 0, ctypes.byref(needed))
+        err = ctypes.get_last_error()
+        if ok or err != _ERROR_INSUFFICIENT_BUFFER or needed.value == 0:
+            raise RuntimeError(
+                f"Could not secure private {kind} permissions; use a private NTFS data directory. (Win32 error {err})"
+            )
+        token_buf = ctypes.create_string_buffer(needed.value)
+        if not api.advapi32.GetTokenInformation(
+            token, _TOKEN_USER, token_buf, needed.value, ctypes.byref(needed)
+        ):
+            err = ctypes.get_last_error()
+            raise RuntimeError(
+                f"Could not secure private {kind} permissions; use a private NTFS data directory. (Win32 error {err})"
+            )
+        token_user = ctypes.cast(token_buf, ctypes.POINTER(_win32_acl_api._token_user_type)).contents  # type: ignore[attr-defined]
+        sid_ptr = token_user.User.Sid
+        if not sid_ptr or not api.advapi32.IsValidSid(sid_ptr):
+            raise RuntimeError(f"Could not secure private {kind} permissions; invalid user SID.")
+        sid_len = api.advapi32.GetLengthSid(sid_ptr)
+        return ctypes.string_at(sid_ptr, sid_len)
+    finally:
+        api.kernel32.CloseHandle(token)
+
+
+def _build_private_win32_dacl(
+    api: _Win32AclApi,
+    *,
+    is_dir: bool,
+    kind: str,
+) -> tuple[ctypes.Array[ctypes.c_char], ctypes.Array[ctypes.c_char], list[ctypes.Array[ctypes.c_char]]]:
+    owner_sid_bytes = _current_user_sid_bytes(api, kind)
+    owner_buf = ctypes.create_string_buffer(owner_sid_bytes)
+    if owner_sid_bytes == api.system_sid_bytes:
+        sid_bufs = [owner_buf]
+    else:
+        sid_bufs = [ctypes.create_string_buffer(api.system_sid_bytes), owner_buf]
+
+    # Exact ACL size: sizeof(ACL)=8 + per ACE (sizeof(ACE_HEADER)+sizeof(ACCESS_MASK)=8 + len(SID)).
+    acl_size = 8 + sum(8 + len(buf.raw) for buf in sid_bufs)
+    acl_size = (acl_size + 3) & ~3
+    acl_buf = ctypes.create_string_buffer(acl_size)
+    if not api.advapi32.InitializeAcl(acl_buf, acl_size, _ACL_REVISION):
+        err = ctypes.get_last_error()
+        raise RuntimeError(
+            f"Could not secure private {kind} permissions; use a private NTFS data directory. (Win32 error {err})"
+        )
+    ace_flags = (_OBJECT_INHERIT_ACE | _CONTAINER_INHERIT_ACE) if is_dir else 0
+    for sid_buf in sid_bufs:
+        if not api.advapi32.AddAccessAllowedAceEx(
+            acl_buf, _ACL_REVISION, ace_flags, _FILE_ALL_ACCESS, sid_buf
+        ):
+            err = ctypes.get_last_error()
+            raise RuntimeError(
+                f"Could not secure private {kind} permissions; use a private NTFS data directory. (Win32 error {err})"
+            )
+    return owner_buf, acl_buf, sid_bufs
+
+
+def _apply_win32_private_acl(
+    api: _Win32AclApi,
+    path: Path,
+    owner_buf: ctypes.Array[ctypes.c_char],
+    acl_buf: ctypes.Array[ctypes.c_char],
+    *,
+    is_dir: bool,
+    kind: str,
+) -> None:
+    # Open the target entry itself (never following symlinks/junctions) and
+    # mutate its owner + protected DACL directly on the handle to prevent TOCTOU.
+    desired_access = _FILE_READ_ATTRIBUTES | _READ_CONTROL | _WRITE_DAC | _WRITE_OWNER
+    flags = _FILE_FLAG_OPEN_REPARSE_POINT | _FILE_FLAG_BACKUP_SEMANTICS
+    handle = api.kernel32.CreateFileW(
+        str(path),
+        desired_access,
+        _FILE_SHARE_ALL,
+        None,
+        _OPEN_EXISTING,
+        flags,
+        None,
+    )
+    if handle is None or handle == _INVALID_HANDLE_VALUE:
+        err = ctypes.get_last_error()
+        raise RuntimeError(
+            f"Could not secure private {kind} permissions; use a private NTFS data directory. (Win32 error {err})"
+        )
+    try:
+        info = _win32_acl_api._file_info_type()  # type: ignore[attr-defined]
+        if not api.kernel32.GetFileInformationByHandle(handle, ctypes.byref(info)):
+            err = ctypes.get_last_error()
+            raise RuntimeError(
+                f"Could not secure private {kind} permissions; use a private NTFS data directory. (Win32 error {err})"
+            )
+        attrs = info.dwFileAttributes
+        if attrs & _FILE_ATTRIBUTE_REPARSE_POINT:
+            raise RuntimeError(
+                f"Could not secure private {kind} permissions; symlinks and reparse points are not allowed."
+            )
+        actual_is_dir = bool(attrs & _FILE_ATTRIBUTE_DIRECTORY)
+        if is_dir and not actual_is_dir:
+            raise RuntimeError("Could not secure private directory permissions; expected a directory.")
+        if not is_dir and actual_is_dir:
+            raise RuntimeError("Could not secure private file permissions; expected a regular file.")
+        rc = api.advapi32.SetSecurityInfo(
+            handle,
+            _SE_FILE_OBJECT,
+            _OWNER_SECURITY_INFORMATION | _DACL_SECURITY_INFORMATION | _PROTECTED_DACL_SECURITY_INFORMATION,
+            owner_buf,
+            None,
+            acl_buf,
+            None,
+        )
+        if rc != _ERROR_SUCCESS:
+            raise RuntimeError(
+                f"Could not secure private {kind} permissions; use a private NTFS data directory. (Win32 error {rc})"
+            )
+    finally:
+        api.kernel32.CloseHandle(handle)
+
+
 def protect_private_files(paths: list[Path] | tuple[Path, ...]) -> None:
-    existing = [p for p in paths if p.exists()]
-    if not existing:
-        return
     if os.name != "nt":
+        existing = [p for p in paths if p.exists()]
+        if not existing:
+            return
         for p in existing:
             p.chmod(0o600)
         return
-    # Apply the explicit owner+SYSTEM private NTFS DACL to all files in one PowerShell spawn.
-    system32 = Path(os.environ.get("SystemRoot", "C:/Windows")) / "System32"
-    script = """
-$ErrorActionPreference = 'Stop'
-$acl = [System.Security.AccessControl.FileSecurity]::new()
-$owner = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
-$acl.SetOwner($owner)
-$acl.SetAccessRuleProtection($true, $false)
-foreach ($sid in @($owner, [System.Security.Principal.SecurityIdentifier]::new('S-1-5-18'))) {
-    $rule = [System.Security.AccessControl.FileSystemAccessRule]::new($sid, 'FullControl', 'Allow')
-    $acl.AddAccessRule($rule)
-}
-foreach ($target in ($env:IDM_PRIVATE_FILES -split "`n")) {
-    if ($target -and [System.IO.File]::Exists($target)) {
-        [System.IO.File]::SetAccessControl($target, $acl)
-    }
-}
-"""
-    encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
-    payload = "\n".join(str(p) for p in existing)
-    result = subprocess.run([str(system32 / "WindowsPowerShell/v1.0/powershell.exe"), "-NoLogo", "-NoProfile",
-                             "-NonInteractive", "-EncodedCommand", encoded], capture_output=True,
-                            env={**os.environ, "IDM_PRIVATE_FILES": payload},
-                            creationflags=subprocess.CREATE_NO_WINDOW, timeout=15)
-    if result.returncode:
-        raise RuntimeError("Could not secure private file permissions; use a private NTFS data directory.")
+    # Use lexists so dangling symlinks are detected and rejected rather than skipped.
+    existing = [p for p in paths if os.path.lexists(p)]
+    if not existing:
+        return
+    api = _win32_acl_api()
+    # Keep SID/ACL buffers alive for the full batch.
+    owner_buf, acl_buf, _sid_bufs = _build_private_win32_dacl(api, is_dir=False, kind="file")
+    for target in existing:
+        _apply_win32_private_acl(api, target, owner_buf, acl_buf, is_dir=False, kind="file")
 
 
 def protect_credential_file(path: Path) -> None:
@@ -140,38 +402,9 @@ def protect_private_directory(path: Path) -> None:
     if os.name != "nt":
         path.chmod(0o700)
         return
-    system32 = Path(os.environ.get("SystemRoot", "C:/Windows")) / "System32"
-    script = """
-$ErrorActionPreference = 'Stop'
-$acl = [System.Security.AccessControl.DirectorySecurity]::new()
-$owner = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
-$acl.SetOwner($owner)
-$acl.SetAccessRuleProtection($true, $false)
-$inherit = [System.Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
-$propagate = [System.Security.AccessControl.PropagationFlags]::None
-foreach ($sid in @($owner, [System.Security.Principal.SecurityIdentifier]::new('S-1-5-18'))) {
-    $rule = [System.Security.AccessControl.FileSystemAccessRule]::new($sid, 'FullControl', $inherit, $propagate, 'Allow')
-    $acl.AddAccessRule($rule)
-}
-[System.IO.Directory]::SetAccessControl($env:IDM_PRIVATE_DIR, $acl)
-"""
-    encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
-    result = subprocess.run(
-        [
-            str(system32 / "WindowsPowerShell/v1.0/powershell.exe"),
-            "-NoLogo",
-            "-NoProfile",
-            "-NonInteractive",
-            "-EncodedCommand",
-            encoded,
-        ],
-        capture_output=True,
-        env={**os.environ, "IDM_PRIVATE_DIR": str(path)},
-        creationflags=subprocess.CREATE_NO_WINDOW,
-        timeout=15,
-    )
-    if result.returncode:
-        raise RuntimeError("Could not secure private directory permissions; use a private NTFS data directory.")
+    api = _win32_acl_api()
+    owner_buf, acl_buf, _sid_bufs = _build_private_win32_dacl(api, is_dir=True, kind="directory")
+    _apply_win32_private_acl(api, path, owner_buf, acl_buf, is_dir=True, kind="directory")
 
 
 def write_new_credentials(path: Path, *, replace: bool = False) -> None:

@@ -11,7 +11,7 @@ This manual defines the annotation rules for building the frozen bilingual (`ZH`
 
 **Core Design Constraints**
 1. **Mutual exclusivity**: Every item receives **exactly one** canonical category from the 7-class taxonomy (`Entertainment`, `Learning`, `News`, `Other`, `Shopping`, `Social`, `Tools`), matching `DEFAULT_CLASSIFIER_ID2LABEL` in `src/hyh/local_analysis_pipeline.py`.
-2. **Blind annotation**: Annotators work exclusively on blind shards produced by `scripts/paper_annotation_tools.py export-blind`, which strip `channel`, `rule_cat`, `onnx_pred`, `curation`, and `nutrition` fields (and optionally `url` when `--hide-url` is used for text-only ablations) and assign opaque `doc_uid` identifiers.
+2. **Blind annotation**: Annotators work exclusively on blind shards produced by `scripts/paper_annotation_tools.py export-blind`, which strip `STRIPPED_FIELDS` (including `channel`, `rule_cat`, `onnx_pred`, `curation`, `nutrition`, `label`, `label_provenance`, `digestion_override`, and prediction/score fields; see Section 6) plus `item_id`/`source_index`/hash keys (and `url`/`domain_group` when `--hide-url` is used for text-only ablations) and assign opaque `doc_uid` identifiers.
 3. **No topic bias against leisure**: Reading a film essay, watching a documentary, listening to a coffee/tea craft podcast, or browsing a hobby guide is **nourishing `Entertainment`** — never label culturally rich leisure as `Other` or treat it as "waste", and never mislabel `Shopping` hype or rage-bait threads as `Entertainment` merely because they appear on a video platform.
 4. **No utilitarian re-labeling of social drama**: Community fights, burnout rants, or viral rumor threads belong in `Social` even when hosted on technical platforms (`github.com/.../discussions`, `reddit.com/r/cscareerquestions`).
 
@@ -159,20 +159,21 @@ Labels capture **affective tone expressed in the document text**, NOT whether th
 
 ### 5.1 Team Roles (4 Annotators)
 - Annotators: `A`, `B`, `C`, `D` (corresponding to the 4-person research team).
-- Assign items via `scripts/paper_annotation_tools.py export-blind --overlap 350 --annotators a,b,c,d --seed 42`.
+- Assign items via `scripts/paper_annotation_tools.py export-blind --overlap 350 --overlap-ways 2 --annotators a,b,c,d --seed 42`.
 - All items in the overlap subset are annotated independently by **at least 2 annotators** (with optional 3–4-way overlap for the pilot set). Annotators must **not** inspect model outputs, URL rules, or each other's JSONLs prior to adjudication.
 
 ### 5.2 50-Item Pilot Calibration (Mandatory Gate Before Full Batch)
 1. **Sample**: Draw 50 stratified bilingual items covering all 7 tentative buckets (blinded via `export-blind --overlap 50 --annotators a,b,c,d --seed 42`, ensuring zero overlap with final held-out test IDs or flagging them clearly as pilot/calibration-only if kept separate).
 2. **Independent pass**: All 4 annotators independently label `category`, `extraction_status`, and `sentiment`.
-3. **Agreement gate**: Run `scripts/paper_annotation_tools.py iaa`:
-   - **Pass threshold**: **`Cohen's κ ≥ 0.75`** on pairwise `category` (and target `Fleiss' κ ≥ 0.75` across all 4 annotators; report `extraction_status` and `sentiment` κ separately).
+3. **Agreement gate**: Run `scripts/paper_annotation_tools.py iaa` (emits `iaa_summary.json` and annotator-blind `adjudicate.jsonl`):
+   - **Pass threshold**: **`Cohen's κ ≥ 0.75`** on every pairwise `category` pair and **`Fleiss' κ ≥ 0.75`** across overlapping raters (`scripts/check_annotation_readiness.py --min-kappa 0.75` enforces both as hard blockers on `category`; undefined or `< min_kappa` secondary `extraction_status`/`sentiment` Fleiss' κ emit warnings).
    - **If `κ < 0.75`**: Convene a 45-minute error-analysis meeting inspecting the top confusion pairs in the emitted confusion matrix. Clarify ambiguous boundary examples in this manual (bump to `v1.1` with changelog), then run a fresh 50-item pilot round before unlocking full annotation.
 4. **Adjudication**:
    - All disagreements in the main overlap batch (`adjudicate.jsonl`, annotator-blind) are resolved by majority vote + tie-break chair discussion (record final `category`, `extraction_status`, `sentiment`, and short `adjudication_note`).
    - Annotators who labeled a conflicting item cannot unilaterally override without consensus.
-5. **Freeze**:
-   - Run `scripts/paper_annotation_tools.py merge-gold` to produce immutable `gold.jsonl` with SHA-256 dataset hash and summary sidecar.
+5. **Freeze & Go/No-Go gate**:
+   - Run `scripts/paper_annotation_tools.py merge-gold --base ... --adjudicated ... --id-map <id_map.json> --out <gold.jsonl>` to re-attach private split metadata (`url`, `domain_group`, `canonical_url_hash`, `content_hash`, `ts`, `is_title_only`, `active_dwell_ms`, `max_scroll_pct`, `item_id`, `source`) and produce immutable `gold.jsonl` plus its SHA-256 sidecar `gold.jsonl.summary.json`. Always pass `--id-map` (especially after `--hide-url`).
+   - After running `group-split` (see `PAPER_PROTOCOL.md` Section 9.1), run `scripts/check_annotation_readiness.py --gold <gold.jsonl> --splits <splits.json> --iaa-report <iaa_summary.json>` (exits `0` ready, `1` blocked, `2` missing/corrupt/invalid input). The gate checks unique `doc_uid`, canonical labels, bilingual `zh`+`en` coverage, non-empty `text` within `--max-chars 1000`, `min_items=100`, `min_class_count=5` overall and per non-empty split, `min_split_items=10` (when `min_items>=50`, else `min_class_count`), disjoint splits, matching `gold_sha256`, passing leakage certificate, and `min_kappa=0.75`.
    - Commit **only** aggregate statistics and codebook revisions to git — **never** commit raw personal browsing URLs or private `id_map.json`.
 
 ---
@@ -196,7 +197,7 @@ Labels capture **affective tone expressed in the document text**, NOT whether th
   "max_scroll_pct": 85
 }
 ```
-> Forbidden leaked fields stripped automatically by `export-blind`: `channel`, `rule_cat`, `onnx_pred`, `curation`, `nutrition`, `label`, `label_provenance`, `digestion_override`. When `--hide-url` is passed, `url` and `domain_group` are also stripped (`url_hash`/`content_hash` stay exclusively in `id_map.json`).
+> Forbidden leaked fields stripped automatically by `export-blind` (`STRIPPED_FIELDS` in `scripts/paper_annotation_tools.py`): `channel`, `rule_cat`, `onnx_pred`, `curation`, `nutrition`, `label`, `label_provenance`, `digestion_override`, `pred`, `prediction`, `predicted_category`, `model_pred`, `native_label`, `mapped_7_label`, `metadata`, `score`, `confidence`, `probs`, `logits`, `prior` (plus `item_id`, `source_index`, `url_hash`, `canonical_url_hash`, `content_hash`, which are preserved only in private `id_map.json`). When `--hide-url` is passed, `url` and `domain_group` are also stripped from blind shards and re-attached during `merge-gold --id-map`. Note that `merge-gold` writes `canonical_url_hash` (not `url_hash`) into `gold.jsonl` alongside the `gold.jsonl.summary.json` sidecar.
 
 ### Returned by Annotator (`<annotator>.jsonl`)
 ```json
@@ -213,3 +214,4 @@ Labels capture **affective tone expressed in the document text**, NOT whether th
 
 ## 7. Changelog
 - **v1.0**: Initial protocol aligned with `AGENTS.md` Founding Principle, 7 canonical classes (`DEFAULT_CLASSIFIER_ID2LABEL`), `training_export.py` research metadata contract, and blind IAA adjudication CLI.
+- **v1.0 operational sync (2026-12)**: Aligned CLI flags (`--overlap-ways 2`, `merge-gold --id-map`, full `STRIPPED_FIELDS` list, `canonical_url_hash` / `gold.jsonl.summary.json` outputs) and documented the `scripts/check_annotation_readiness.py` Go/No-Go gate (pairwise Cohen's κ and Fleiss' κ both enforced). No taxonomy or labeling-rule changes (`v1.1` remains reserved for post-pilot error analysis).

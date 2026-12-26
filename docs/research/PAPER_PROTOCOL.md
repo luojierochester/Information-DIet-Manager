@@ -2,7 +2,7 @@
 
 > **Status**: Active Research Protocol (**no real human-annotated dataset, trained weights, or empirical paper results are committed yet**). All automated checks and `--smoke-synthetic` outputs in this repository are strictly stamped `SYNTHETIC_SMOKE_ONLY` or regression fixtures.
 > **Founding Principle Alignment**: *"Manage the information you take in every day just like you manage your diet."* (`AGENTS.md`). The paper investigates **local-first nutritional quality measurement, calibrated abstention, and bilingual retrieval** — never productivity policing or topic-bias scoring.
-> **Companion Docs**: [`references.bib`](./references.bib) (verified BibTeX), [`RELATED_WORK_AND_CITATIONS.md`](./RELATED_WORK_AND_CITATIONS.md) (70/30 positioning matrix), [`ANNOTATION_MANUAL.md`](./ANNOTATION_MANUAL.md) (blind annotation rubric v1.0).
+> **Companion Docs**: [`references.bib`](./references.bib) (verified BibTeX), [`RELATED_WORK_AND_CITATIONS.md`](./RELATED_WORK_AND_CITATIONS.md) (70/30 positioning matrix), [`ANNOTATION_MANUAL.md`](./ANNOTATION_MANUAL.md) (blind annotation rubric v1.0), [`ARTIFACT_EVALUATION.md`](./paper_draft/ARTIFACT_EVALUATION.md) (AE & reproducibility guide), and Round 10–12 drafting/staging assets under `docs/research/paper_draft/` ([`TOP_VENUE_WRITING_BLUEPRINT.md`](./paper_draft/TOP_VENUE_WRITING_BLUEPRINT.md), [`fig1_teaser_concept.svg`](./paper_draft/fig1_teaser_concept.svg), [`algorithm1_gated_intake.tex`](./paper_draft/algorithm1_gated_intake.tex), [`missing_refs_verified_candidates.bib`](./paper_draft/missing_refs_verified_candidates.bib)). `main_lncs.tex` and `references.bib` remain untouched pending owner review and frozen real-data runs.
 
 ---
 
@@ -27,7 +27,7 @@ Instead of pitching a broad "all-in-one app demo" (high rejection risk), the pap
   - Auditing **zero-download cross-lingual (`ZH ↔ EN`) hybrid retrieval** with strict metric separation (`Recall@k` vs `Hit@k`, `MRR@k`, `nDCG@k`), fusion ablations (`RRF`, linear, `CombSUM`, `CombMNZ`), temporal-decay priors (strictly pre-query), token-overlap checks, and paired statistical testing.
 - **30% Local-First Open-Source Artifact & Systems Grounding**:
   - Privacy-preserving SQLite WAL + disposable FTS5 sidecar architecture (`<55 MiB` target budget at 10k items / 40k visits, single-digit-ms steady-state retrieval), explicit missing-data semantics, and human-in-the-loop priority-0 taste curation (`POST /curation/item`).
-  - Reproducible evaluation harness (`scripts/paper_annotation_tools.py`, `scripts/paper_calibration.py`, `scripts/paper_retrieval_eval.py`, `scripts/paper_stats.py`, `scripts/run_paper_experiments.py`, `scripts/run_benchmarks.py`, and local-only `scripts/paper_datasets/` loaders) with SHA-256 dataset freezing, leakage certificates, and `booktabs` LaTeX generation.
+  - Reproducible evaluation harness (`scripts/paper_annotation_tools.py`, `scripts/check_annotation_readiness.py`, `scripts/paper_calibration.py`, `scripts/paper_retrieval_eval.py`, `scripts/paper_stats.py`, `scripts/paper_ml_baseline_runner.py`, `scripts/paper_figures.py`, `scripts/run_paper_experiments.py`, `scripts/run_benchmarks.py`, `scripts/verify_paper_draft.py`, and local-only `scripts/paper_datasets/` loaders) with SHA-256 dataset freezing, leakage certificates, and `booktabs` LaTeX generation.
 
 ---
 
@@ -42,14 +42,14 @@ Instead of pitching a broad "all-in-one app demo" (high rejection risk), the pap
 - **RQ2 — Non-Trivial Adaptive Routing vs. Matched-Budget Baselines**:
   *Does confidence-, energy-, and extraction-aware adaptive routing (Tier-0 rule/lexical gate → Tier-1 compact local ONNX classifier → calibrated abstention / optional local LLM) strictly dominate naive cascading and single-tier baselines along the accuracy–latency–abstention Pareto frontier under matched local CPU budgets?*
   - Positioning vs. cloud LLM routers: `chen2024frugalgpt`, `ding2024hybridllm`, `aggarwal2024automix`, `ong2025routellm`, `dekoninck2025unified`, `valkanas2025c3po` (see [`RELATED_WORK_AND_CITATIONS.md`](./RELATED_WORK_AND_CITATIONS.md)).
-  - Primary metrics: End-to-end Macro-F1, risk–coverage curve, P50/P95 per-item CPU latency, abstention/escalation fraction, and Holm-Bonferroni adjusted (`holm1979`) significance using **McNemar's test** (`mcnemar1947`) for binary correctness, **Wilcoxon signed-rank test** (`wilcoxon1945`) for continuous per-item/per-query paired deltas, exact-discrete **paired permutation** (`phipson2010perm`), and paired bootstrap CIs (`dror2018hitchhiker`).
-  - *Implementation note*: `scripts/paper_stats.py` implements paired bootstrap CIs, stratified bootstrap CIs, McNemar's test, Wilcoxon signed-rank test (`wilcoxon_signed_rank`), paired permutation (`(b+1)/(m+1)`), Clopper-Pearson upper bounds, Cohen's `κ` (`cohens_kappa`), Fleiss' `κ` (`fleiss_kappa`), kappa bootstrap CIs, Holm-Bonferroni (`holm_bonferroni`), and Benjamini-Hochberg (`benjamini_hochberg`). Real empirical/human benchmark runs remain pending.
+  - Primary metrics: End-to-end Macro-F1, risk–coverage curve, P50/P95 per-item CPU latency, abstention/escalation fraction, RouteLLM **`apgr`** (Average Performance Gap Recovered) and **`cpt`** (Call-Performance Threshold, default `cpt_targets = [0.5, 0.8]`; `ong2025routellm`), AutoMix **`delta_ibc`** (`Delta_IBC` %, `aggarwal2024automix`), and Holm-Bonferroni adjusted (`holm1979`) plus Benjamini-Hochberg (`q_bh`) significance using **McNemar's test** (`mcnemar1947`) for binary correctness, **Wilcoxon signed-rank test** (`wilcoxon1945`) for continuous per-item/per-query paired deltas, exact-discrete **paired permutation** (`phipson2010perm`), and paired bootstrap CIs (`dror2018hitchhiker`).
+  - *Implementation note*: `scripts/paper_calibration.py` implements `apgr`, `cpt`, and `delta_ibc` (wired into `scripts/run_paper_experiments.py` under `routing_pareto.{apgr_by_policy, cpt_by_policy, delta_ibc_by_policy, efficiency_diagnostics}` with explicit `apgr_none_reasons` / `delta_ibc_none_reasons` and `delta_ibc_by_budget`; `apgr` returns `None` for `<2` distinct `t2_rate` values, `cpt` returns `None` for unreachable targets, and `delta_ibc` returns `None` — never `0.0` — when `method_cost <= weak_cost`, `strong_cost <= weak_cost`, or `strong_perf <= weak_perf`). `scripts/paper_stats.py` implements paired bootstrap CIs, stratified bootstrap CIs, McNemar's test, Wilcoxon signed-rank test (`wilcoxon_signed_rank`), paired permutation (`(b+1)/(m+1)`), Clopper-Pearson upper bounds, Cohen's `κ` (`cohens_kappa`), Fleiss' `κ` (`fleiss_kappa`), kappa bootstrap CIs, Holm-Bonferroni (`holm_bonferroni`), and Benjamini-Hochberg (`benjamini_hochberg`). Real empirical/human benchmark runs remain pending.
 
 - **RQ3 — Cross-Lingual Cold-Start Hybrid Retrieval, Fusion & Temporal Decay**:
-  *In a zero-download local archive, how do lexical BM25 (`fts`, `robertson2009bm25`), hashed chargram vectors (`chargram-v1`), bilingual concept subspace embeddings (`semantic` / `hybrid-concept-v2`), **RRF** (`cormack2009rrf`), linear/convex fusion (`bruch2023fusion`), **CombSUM / CombMNZ** rank-score fusion, and **temporal-decay** priors (strictly pre-query) compare on strict `ZH ↔ EN` cross-lingual vs. monolingual retrieval once URL/text token overlaps are audited and multi-relevant queries distinguish true `Recall@k` from `Hit@k`?*
-  - Primary metrics: `Recall@5`, `Recall@10`, `Hit@5`, `Hit@10`, `MRR@10`, `nDCG@10`, `MAP@10`, cross-lingual vs. monolingual slices, paired bootstrap 95% CIs, Wilcoxon signed-rank tests, and zero-overlap audit reports.
+  *In a zero-download local archive, how do lexical BM25 (`fts`, `robertson2009bm25`), hashed chargram vectors (`chargram-v1`), bilingual concept subspace embeddings (`semantic` / `hybrid-concept-v2`), **RRF** (`cormack2009rrf`), Convex Combination with Theoretical Minimum-Max normalization (**CC/TMM**, `bruch2023fusion`), **CombSUM / CombMNZ** rank-score fusion (Fox & Shaw 1994; staged as `fox1994combination` in `paper_draft/missing_refs_verified_candidates.bib`, not yet merged into `references.bib`), and **temporal-decay** priors (strictly pre-query) compare on strict `ZH ↔ EN` cross-lingual vs. monolingual retrieval once URL/text token overlaps are audited and multi-relevant queries distinguish true `Recall@k` from `Hit@k`?*
+  - Primary metrics: `Recall@5`, `Recall@10`, `Hit@5`, `Hit@10`, `MRR@10`, `nDCG@10`, `MAP@10`, cross-lingual vs. monolingual slices, per-query **`fusion_tax_pct`** and **`hurt_query_rate`** against best single retrievers, paired bootstrap 95% CIs, Wilcoxon signed-rank tests, and zero-overlap audit reports.
   - **Temporal anti-leakage**: Any behavioral reading-depth prior, curation prior, or **temporal-decay** recency weight MUST be computed exclusively from events timestamped strictly *before* the query timestamp — never post-query clicks, dwell, or future curations.
-  - *Implementation note*: `scripts/paper_retrieval_eval.py` implements reading-depth/curation priors, pre-query temporal-decay priors (`compute_temporal_decay_prior`), weighted RRF (`multiplicative`/`additive`), linear/score-based fusion (`compute_linear_fusion`: `CombSUM` and `CombMNZ`), `ablate_rrf_grid`, `true_recall_at_k`, `hit_at_k`, `mrr_at_k`, `ndcg_at_k`, `ap_at_k`/`map_at_k`, and `validate_zero_overlap`. Real empirical/human benchmark runs remain pending.
+  - *Implementation note*: `scripts/paper_retrieval_eval.py` implements reading-depth/curation priors, pre-query temporal-decay priors (`compute_temporal_decay_prior`), weighted RRF (`multiplicative`/`additive`), linear/score-based fusion (`compute_linear_fusion`: `CombSUM` and `CombMNZ`), CC/TMM fusion (`fuse_cc_tmm`), `fusion_tax_pct` (`(best_single - fused) / best_single * 100`; `>0` degraded, `<0` net gain, `None` when `best_single <= 0` or missing), `hurt_query_rate` (per-query `fused(q)` vs. `max_i single_i(q)`, `mean_delta = fused - best_single` with opposite sign from `fusion_tax_pct`, missing/empty-fusion queries counted in `n_skipped` without zero imputation), `ablate_rrf_grid`, `true_recall_at_k`, `hit_at_k`, `mrr_at_k`, `ndcg_at_k`, `ap_at_k`/`map_at_k`, and `validate_zero_overlap`. `scripts/run_paper_experiments.py` evaluates `rrf_ablation.cc_tmm` (and emits a `cc_tmm_fusion` row in `rrf_ablation.{csv,tex}`) only when explicit `theoretical_mins` are supplied (never guesses bounds; negate SQLite FTS5 `bm25()` scores before supplying `m_t = 0.0`), and emits `fusion_tax_pct` and `hurt_query_rate` under `results.json["retrieval"]["details"]["rrf_ablation"]["fusion_diagnostics"]`. Real empirical/human benchmark runs remain pending.
 
 ---
 
@@ -72,7 +72,7 @@ Instead of pitching a broad "all-in-one app demo" (high rejection risk), the pap
 2. **Blind Double Annotation**:
    - Follow [`ANNOTATION_MANUAL.md`](./ANNOTATION_MANUAL.md) v1.0 strictly: strip `channel`, `rule_cat`, `onnx_pred`, `curation`, `nutrition`, `label`, `label_provenance`, and `digestion_override`.
    - 50-item pilot gate targeting **`Cohen's κ ≥ 0.75`** on pairwise `category` before scaling to 1,500–2,000 items (`overlap = 350` double-annotated across 4 annotators).
-   - Freeze `gold.jsonl` with SHA-256 dataset hash and summary sidecar via `scripts/paper_annotation_tools.py merge-gold`.
+   - Freeze `gold.jsonl` with SHA-256 dataset hash and sidecar `gold.jsonl.summary.json` via `scripts/paper_annotation_tools.py merge-gold --id-map <id_map.json>`, then pass the Go/No-Go gate `scripts/check_annotation_readiness.py` (enforces both pairwise Cohen's `κ ≥ 0.75` and Fleiss' `κ ≥ 0.75` on `category`, bilingual `zh`+`en` coverage, non-empty `text <= 1000` chars, `min_items=100`, `min_class_count=5` overall and per non-empty split, `min_split_items=10` when `min_items>=50` else `min_class_count`, disjoint splits, and passing leakage certificate).
 3. **Grouped Zero-Leakage Splits (`group-split`, ratios `0.5 / 0.2 / 0.3` = train/cal/test)**:
    - **Connected-component grouping**: Two items are merged into the same atomic group if ANY of the following hold:
      1. Same normalized registrable domain (`eTLD+1`, matching `domain_group` semantics in `training_export.py`).
@@ -105,7 +105,7 @@ To prevent overfitting to a 1.5k–2k opt-in web corpus, every primary classific
 > **Dual-Label & Truncation Rules**:
 > 1. Every dataset loader emits **both `native_label` and `mapped_7_label`** (setting unmapped classes to `None` rather than inventing categories). Always report **native-taxonomy metrics** separately from mapped-7 transfer tables.
 > 2. Loaders expose `truncate_chars(text, max_chars=1000)` to simulate IDM's `readability.js` text-cap ablation (clearly flagged as *synthetic truncation*, not a substitute for real `js_shell`/`paywall` DOM failures — see Section 9).
-> 3. Loaders emit a deterministic **SHA-256 dataset manifest** and print license/terms reminders before use.
+> 3. Loaders emit a deterministic **SHA-256 dataset manifest** and print license/terms reminders before use. Always invoke loaders as Python modules (`python -m scripts.paper_datasets.<loader>`) because they use package-relative imports.
 
 ---
 
@@ -126,8 +126,8 @@ To prevent overfitting to a 1.5k–2k opt-in web corpus, every primary classific
 
 ### Suggested 4-Person Ownership (Alphabetical / Contribution-Adjusted at Submission)
 - **Author A — Research Core & Statistics** (corresponds to Dept 1): calibration & risk control (`paper_calibration.py`), paired statistics & Holm correction (`paper_stats.py`), retrieval evaluation & overlap auditing (`paper_retrieval_eval.py`), adaptive routing (`adaptive_routing.py`).
-- **Author B — Data Pipeline, Annotation Chair & Reproducibility** (corresponds to Dept 2): blind export/IAA/adjudication/splits CLI (`paper_annotation_tools.py`), experiment runner & LaTeX table generator (`run_paper_experiments.py`), benchmark suite (`run_benchmarks.py`), `ANNOTATION_MANUAL.md` / `PAPER_PROTOCOL.md` / `RELATED_WORK_AND_CITATIONS.md`.
-- **Author C — Runtime ML & Public Benchmarks** (corresponds to Dept 3): ONNX classifier/embedding export & inference baselines, `training_export.py` research metadata, local-only `scripts/paper_datasets/` loaders (`THUCNews`, `TNEWS`, `AG News`, `BBC News`, `20 Newsgroups`, `ChnSentiCorp`, `Tenrec`, `MIND`).
+- **Author B — Data Pipeline, Annotation Chair & Reproducibility** (corresponds to Dept 2): blind export/IAA/adjudication/splits CLI (`paper_annotation_tools.py`), readiness gate (`check_annotation_readiness.py`), experiment runner & LaTeX table generator (`run_paper_experiments.py`), figure generator (`paper_figures.py`), benchmark suite (`run_benchmarks.py`), `ANNOTATION_MANUAL.md` / `PAPER_PROTOCOL.md` / `RELATED_WORK_AND_CITATIONS.md`, and staging assets (`paper_draft/TOP_VENUE_WRITING_BLUEPRINT.md`, `paper_draft/fig1_teaser_concept.svg`, `paper_draft/algorithm1_gated_intake.tex`, `paper_draft/missing_refs_verified_candidates.bib` — 14 staged candidates awaiting review/merge; `main_lncs.tex` and `references.bib` untouched).
+- **Author C — Runtime ML & Public Benchmarks** (corresponds to Dept 3): ONNX classifier/embedding export & inference baselines (`paper_ml_baseline_runner.py`), `training_export.py` research metadata, local-only `scripts/paper_datasets/` loaders (`THUCNews`, `TNEWS`, `AG News`, `BBC News`, `20 Newsgroups`, `ChnSentiCorp`, `Tenrec`, `MIND`).
 - **Author D — Systems Artifact, Extension Collection & Visualization** (corresponds to Depts 4–5): privacy-preserving opt-in collector, latency/memory/footprint profiling at 10k+ scale, artifact packaging, paper figures & writing polish.
 
 ### Milestone Timeline (`2027-02-01` – `2027-05-10` → APWeb-WAIM Round 2 `2027-05-14`)
@@ -147,9 +147,9 @@ To prevent overfitting to a 1.5k–2k opt-in web corpus, every primary classific
 
 ### 9.1 Annotation, IAA, Freezing & Zero-Leakage Splits
 ```powershell
-# 1. Blind export with stratified overlap across 4 annotators (strips leaked labels/rules)
+# 1. Blind export with stratified overlap across 4 annotators (strips leaked labels/rules; add --hide-url for text-only ablation)
 .\.venv\Scripts\python.exe scripts/paper_annotation_tools.py export-blind `
-  --input data/private/exported_items.jsonl --seed 42 --overlap 350 `
+  --input data/private/exported_items.jsonl --seed 42 --overlap 350 --overlap-ways 2 `
   --annotators a,b,c,d --out-dir data/private/blind_shards
 
 # 2. Compute pairwise Cohen's kappa, multi-annotator Fleiss' kappa, confusion matrix & blind adjudicate.jsonl
@@ -158,39 +158,53 @@ To prevent overfitting to a 1.5k–2k opt-in web corpus, every primary classific
            data/private/blind_shards/c.jsonl data/private/blind_shards/d.jsonl `
   --out-dir data/private/iaa_report
 
-# 3. Merge base annotations + adjudicated tie-breaks into immutable SHA-256 gold.jsonl
+# 3. Merge base annotations + adjudicated tie-breaks + private id_map.json into immutable SHA-256 gold.jsonl (+ gold.jsonl.summary.json)
 .\.venv\Scripts\python.exe scripts/paper_annotation_tools.py merge-gold `
   --base data/private/blind_shards/a.jsonl,data/private/blind_shards/b.jsonl,data/private/blind_shards/c.jsonl,data/private/blind_shards/d.jsonl `
   --adjudicated data/private/iaa_report/adjudicate_resolved.jsonl `
+  --id-map data/private/blind_shards/id_map.json `
   --out data/private/gold.jsonl
 
-# 4. Create zero-leakage grouped splits + leakage audit certificate
+# 4. Create zero-leakage grouped splits + leakage audit certificate (repeat for --mode neardup, temporal_group)
 .\.venv\Scripts\python.exe scripts/paper_annotation_tools.py group-split `
   --gold data/private/gold.jsonl --ratios 0.5,0.2,0.3 --mode domain --seed 42 `
-  --out data/private/splits_domain.json
+  --jaccard-threshold 0.70 --out data/private/splits_domain.json
+
+# 5. Pre-experiment Go/No-Go readiness gate (exit 0=ready, 1=blocked, 2=missing/corrupt input)
+.\.venv\Scripts\python.exe scripts/check_annotation_readiness.py `
+  --gold data/private/gold.jsonl `
+  --splits data/private/splits_domain.json `
+  --iaa-report data/private/iaa_report/iaa_summary.json `
+  --min-kappa 0.75 --min-items 100 --min-class-count 5 --max-chars 1000 `
+  --out data/private/readiness_report.json
 ```
 
-### 9.2 Local Public Dataset Loaders (Zero Network Downloads)
+### 9.2 Local Public Dataset Loaders (Zero Network Downloads; Invoke with `-m`)
 ```powershell
-# Example: parse a locally downloaded dataset and print SHA-256 manifest + proxy/license notices
-.\.venv\Scripts\python.exe scripts/paper_datasets/load_ag_news.py --input-path data/public/ag_news --max-chars 1000 --out out/public_ag_news.jsonl
-.\.venv\Scripts\python.exe scripts/paper_datasets/load_mind_proxy.py --input-path data/public/mind --out out/public_mind_proxy.jsonl
-.\.venv\Scripts\python.exe scripts/paper_datasets/load_tenrec_proxy.py --input-path data/public/tenrec --out out/public_tenrec_proxy.jsonl
+# Always run with `-m` (package-relative imports fail if executed directly as scripts/*.py).
+# Optional flags: --no-truncate, --limit <N>, --manifest-out <path.json>.
+.\.venv\Scripts\python.exe -m scripts.paper_datasets.load_ag_news --input-path data/public/ag_news --max-chars 1000 --out out/public_ag_news.jsonl
+.\.venv\Scripts\python.exe -m scripts.paper_datasets.load_mind_proxy --input-path data/public/mind --out out/public_mind_proxy.jsonl
+.\.venv\Scripts\python.exe -m scripts.paper_datasets.load_tenrec_proxy --input-path data/public/tenrec --out out/public_tenrec_proxy.jsonl
 ```
 
-### 9.3 Experiment Runner & LaTeX Tables
+### 9.3 Experiment Runner, Figures & LaTeX Tables
 ```powershell
-# End-to-end synthetic smoke test (strictly stamped SYNTHETIC_SMOKE_ONLY in EVERY output!)
+# End-to-end synthetic smoke test (strictly stamped SYNTHETIC_SMOKE_ONLY in EVERY output; figures enabled by default unless --no-figures)
 .\.venv\Scripts\python.exe scripts/run_paper_experiments.py --smoke-synthetic --seed 42 --out-dir out/smoke_paper
 
-# Real experiment run (once frozen gold.jsonl, splits, model predictions & qrels exist)
+# Real experiment run (once frozen gold.jsonl, splits, model predictions & qrels exist; pass --emit-figures for SVG/TikZ)
 .\.venv\Scripts\python.exe scripts/run_paper_experiments.py `
   --gold data/private/gold.jsonl `
   --splits data/private/splits_domain.json `
   --predictions-dir data/private/predictions `
   --qrels data/private/qrels.json `
-  --seed 42 --out-dir out/paper_run_domain
+  --seed 42 --n-resamples 2000 --emit-figures --out-dir out/paper_run_domain
+
+# Regenerate figures standalone from an existing results.json
+.\.venv\Scripts\python.exe scripts/paper_figures.py --results out/paper_run_domain/results.json --out-dir out/paper_run_domain/figures
 ```
+Optional `run_paper_experiments.py` flags: `--baseline-model <stem>`, `--baseline-engine <engine>`, `--no-figures`. See `scripts/paper_ml_baseline_runner.py --help` for the optional prediction-generation harness (`--gold`, `--splits`, `--out-dir`, `--input-mode`, `--max-chars`, `--alpha`, `--onnx-model-dir`, loopback-only `--ollama-url`/`--ollama-model`, `--smoke-synthetic`).
 
 ### 9.4 Regression Benchmark Suite & Automated Pipeline Tests
 ```powershell
@@ -198,5 +212,13 @@ To prevent overfitting to a 1.5k–2k opt-in web corpus, every primary classific
 .\.venv\Scripts\python.exe scripts/run_benchmarks.py --scale 10000 --iterations 50 --json
 
 # Automated unit & fixture tests (strictly isolated synthetic temp dirs)
-.\.venv\Scripts\python.exe -m pytest scripts/tests/test_paper_datasets.py scripts/tests/test_paper_pipeline.py scripts/tests/test_paper_research_core.py scripts/tests/test_benchmarks.py -q
+.\.venv\Scripts\python.exe -m pytest `
+  scripts/tests/test_paper_datasets.py `
+  scripts/tests/test_check_annotation_readiness.py `
+  scripts/tests/test_paper_pipeline.py `
+  scripts/tests/test_paper_research_core.py `
+  scripts/tests/test_paper_draft.py `
+  scripts/tests/test_paper_e2e_dryrun.py `
+  scripts/tests/test_paper_ml_baseline_runner.py `
+  scripts/tests/test_benchmarks.py -q
 ```

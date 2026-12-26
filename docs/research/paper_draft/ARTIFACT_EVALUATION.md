@@ -11,7 +11,7 @@
 | Component | Target Specification | Notes |
 | :--- | :--- | :--- |
 | **OS** | Windows 10/11 (AMD64) primary; Linux/macOS compatible for pure-stdlib harness | Core evaluation scripts require zero third-party packages. |
-| **Python** | CPython 3.12 (`.\.venv\Scripts\python.exe`) | Locked runtime/test sets live under `requirements/locks/`. |
+| **Python** | CPython 3.12 (`.\.venv\Scripts\python.exe`) | Locked runtime/test sets live under `requirements/locks/`. Core pure-stdlib evaluation harness requires zero third-party packages; optional ML baseline flags in `scripts/paper_ml_baseline_runner.py` (`--onnx-model-dir` requires `onnxruntime`; `--ollama-url` is loopback-only). |
 | **Browser (optional, collection only)** | Chromium / Chrome | Not needed to reproduce evaluation harness or static draft checks. |
 | **LaTeX (optional, PDF build)** | TeX Live 2025 (`pdflatex`, `bibtex`, `llncs.cls`, `splncs04.bst`, `booktabs`, `pgfplots`) | Needed only to compile `main_lncs.tex` into PDF. |
 | **Network** | **Zero network required** for evaluation, dataset loading, and draft verification | Public datasets must be downloaded manually by the evaluator into a local directory. |
@@ -40,21 +40,27 @@ All commands run from the repository root using an isolated virtual environment 
 
 ### 3.1 Kick-the-Tires Smoke Verification (No External Data Needed)
 ```powershell
-# 1. Automated unit & fixture test suites (research core, dataset loaders, pipeline, benchmarks, draft verifier)
+# 1. Automated unit & fixture test suites (research core, dataset loaders, readiness gate, pipeline, ML runner, e2e dry-run, benchmarks, draft verifier)
 .\.venv\Scripts\python.exe -m pytest `
   scripts/tests/test_paper_research_core.py `
   scripts/tests/test_paper_datasets.py `
+  scripts/tests/test_check_annotation_readiness.py `
   scripts/tests/test_paper_pipeline.py `
+  scripts/tests/test_paper_ml_baseline_runner.py `
+  scripts/tests/test_paper_e2e_dryrun.py `
   scripts/tests/test_benchmarks.py `
   scripts/tests/test_paper_draft.py -q
 
-# 2. Pure-stdlib static verification of the LaTeX manuscript (double-blind, cite/ref, env/brace, smoke-leak checks)
+# 2. Pure-stdlib static verification of the LaTeX manuscript (double-blind, cite/ref, env/brace, smoke-leak checks; add --fail-on-tbd at final submission)
 .\.venv\Scripts\python.exe scripts/verify_paper_draft.py
 
-# 3. End-to-end synthetic smoke run (outputs strictly stamped SYNTHETIC_SMOKE_ONLY!)
+# 3. End-to-end synthetic smoke run (outputs strictly stamped SYNTHETIC_SMOKE_ONLY!; emits figures unless --no-figures)
 .\.venv\Scripts\python.exe scripts/run_paper_experiments.py --smoke-synthetic --seed 42 --out-dir out/smoke_paper
 
-# 4. Synthetic 10k-scale systems latency microbenchmark (separate from real ML inference!)
+# 4. Standalone figure regeneration from any emitted results.json
+.\.venv\Scripts\python.exe scripts/paper_figures.py --results out/smoke_paper/results.json --out-dir out/smoke_paper/figures
+
+# 5. Synthetic 10k-scale systems latency microbenchmark (separate from real ML inference!)
 .\.venv\Scripts\python.exe scripts/run_benchmarks.py --scale 10000 --iterations 50 --json
 ```
 
@@ -73,7 +79,8 @@ All commands run from the repository root using an isolated virtual environment 
            data/private/blind_shards/c.jsonl data/private/blind_shards/d.jsonl `
   --out-dir data/private/iaa_report
 
-# Step C: Merge base annotations + resolved adjudications into immutable SHA-256 gold.jsonl
+# Step C: Merge base annotations + resolved adjudications + id_map.json into immutable SHA-256 gold.jsonl (+ gold.jsonl.summary.json)
+# Always pass --id-map (omitting it after --hide-url drops url, domain_group, and canonical_url_hash!).
 .\.venv\Scripts\python.exe scripts/paper_annotation_tools.py merge-gold `
   --base data/private/blind_shards/a.jsonl data/private/blind_shards/b.jsonl `
          data/private/blind_shards/c.jsonl data/private/blind_shards/d.jsonl `
@@ -85,8 +92,16 @@ All commands run from the repository root using an isolated virtual environment 
 .\.venv\Scripts\python.exe scripts/paper_annotation_tools.py group-split `
   --gold data/private/gold.jsonl --ratios 0.5,0.2,0.3 --mode domain --seed 42 `
   --jaccard-threshold 0.70 --out data/private/splits_domain.json
+
+# Step E: Run Go/No-Go readiness gate (exit 0=ready, 1=blocked, 2=missing/corrupt/invalid input)
+.\.venv\Scripts\python.exe scripts/check_annotation_readiness.py `
+  --gold data/private/gold.jsonl `
+  --splits data/private/splits_domain.json `
+  --iaa-report data/private/iaa_report/iaa_summary.json `
+  --min-kappa 0.75 --min-items 100 --min-class-count 5 --max-chars 1000 `
+  --out data/private/readiness_report.json
 ```
-Verify `splits_domain.json["leakage_audit"]` reports `0` cross-split overlaps across `doc_uid`, `canonical_url_hash`, `content_hash`, `neardup_component_id`, and (for `domain` mode) `domain_group`. **Never commit `data/private/` or `id_map.json`!**
+Optional `check_annotation_readiness.py` flag: `--min-split-items` (default `10` when `--min-items >= 50`, else `--min-class-count`). The gate enforces bilingual `zh`+`en` coverage, non-empty `text <= --max-chars`, unique `doc_uid`, matching `gold_sha256`, passing leakage certificate, pairwise Cohen's κ and Fleiss' κ on `category`, and per-class counts overall and per non-empty split. Verify `splits_domain.json["leakage_audit"]` reports `0` cross-split overlaps across `doc_uid`, `canonical_url_hash`, `content_hash`, `neardup_component_id`, and (for `domain` mode) `domain_group`. **Never commit `data/private/` or `id_map.json`!**
 
 ### 3.3 Full Frozen Evaluation Run (`FROZEN_EVAL`)
 ```powershell
@@ -100,8 +115,17 @@ Verify `splits_domain.json["leakage_audit"]` reports `0` cross-split overlaps ac
 ```
 Expected outputs under `out/paper_run_domain/`:
 - `provenance.json` and `results.json`
-- `tables/`: `classification.{csv,tex}`, `extraction_slices.{csv,tex}`, `calibrators.{csv,tex}`, `stratified_calibration.{csv,tex}`, `risk_control.{csv,tex}`, `routing_policies.{csv,tex}`, `routing_pareto.{csv,tex}`, `retrieval.{csv,tex}`, `rrf_ablation.{csv,tex}`
+- `tables/`: `classification.{csv,tex}`, `extraction_slices.{csv,tex}` (stored under `results["classification"]["extraction_slices"]`, not `results["tables"]`), `calibrators.{csv,tex}`, `stratified_calibration.{csv,tex}`, `risk_control.{csv,tex}`, `routing_policies.{csv,tex}`, `routing_pareto.{csv,tex}`, `retrieval.{csv,tex}`, `rrf_ablation.{csv,tex}` (adds a `cc_tmm_fusion` row when `rrf_ablation.cc_tmm` supplies explicit `theoretical_mins` — negate SQLite FTS5 `bm25()` scores before supplying `m_t = 0.0`)
 - `figures/`: `reliability_diagram.{svg,tex}`, `risk_coverage.{svg,tex}`, `routing_pareto.{svg,tex}`, `retrieval_ablation.{svg,tex}`
+- Key Round 10–12 diagnostics in `results.json`:
+  - `routing_pareto.{apgr_by_policy, cpt_by_policy, delta_ibc_by_policy, efficiency_diagnostics}` (`apgr_none_reasons`, `delta_ibc_none_reasons`, `delta_ibc_by_budget`, `cpt_targets: [0.5, 0.8]`, `by_metric`, `honesty_note`).
+  - `retrieval.details.rrf_ablation.{cc_tmm, fusion_diagnostics}` (`fusion_diagnostics.methods.{rrf_base, rrf_full, linear_fusion, cc_tmm}.<metric>.{fusion_tax_pct, hurt_query_rate}`; missing/empty-fusion queries are counted in `n_skipped` without zero imputation).
+
+Staged manuscript companion assets under `docs/research/paper_draft/` (not yet integrated into `main_lncs.tex` or `references.bib`, which remain untouched with `\TBD{...}` placeholders):
+- `fig1_teaser_concept.svg` — conceptual 3-panel architecture diagram (no empirical curves plotted).
+- `algorithm1_gated_intake.tex` — standalone `Cal-Gate` Algorithm 1 snippet using unified collision-free notation.
+- `missing_refs_verified_candidates.bib` — 14 verified staging BibTeX candidates (`9 verified_complete`, `5 verified_preprint`, including `fox1994combination` for `CombSUM`/`CombMNZ` separate from `bruch2023fusion` CC/TMM).
+- `TOP_VENUE_WRITING_BLUEPRINT.md` — owner-review editorial and structural blueprint.
 
 ---
 
@@ -154,12 +178,12 @@ All loaders in `scripts/paper_datasets/` are pure-stdlib, local-path-only parser
 | `load_tenrec_proxy.py` | `Tenrec` (`yuan2022tenrec`) | Academic non-commercial research use only; review official Tencent dataset terms. | **ENGAGEMENT PROXY ONLY**: recommender-feed signals (`click`, `like`, `share`, `follow`, etc.) — **NOT** browser active tab dwell time, **NOT** browser scroll depth, **NOT** comprehension! |
 | `load_mind_proxy.py` | `MIND` (`wu2020mind`) | Microsoft Research license — academic non-commercial research use only (`https://msnews.github.io/`). | **CLICK-ONLY PROXY — NO DWELL TIME**: impressions + binary clicks only; **zero** dwell time, **zero** scroll percentage, **zero** reading depth! |
 
-Example invocation:
+Example invocation (always use `-m` — package-relative imports fail if invoked directly as `scripts/paper_datasets/load_*.py`):
 ```powershell
-.\.venv\Scripts\python.exe scripts/paper_datasets/load_ag_news.py `
+.\.venv\Scripts\python.exe -m scripts.paper_datasets.load_ag_news `
   --input-path data/public/ag_news --max-chars 1000 --out out/public_ag_news.jsonl
 ```
-Note: `truncate_chars(text, max_chars=1000)` flags records with `truncated: true` to mark *synthetic truncation* separately from real DOM `js_shell`/`paywall`/`boilerplate` failures.
+Optional flags across all 8 loaders: `--no-truncate`, `--limit <N>`, `--manifest-out <path.json>`. Note: `truncate_chars(text, max_chars=1000)` flags records with `truncated: true` to mark *synthetic truncation* separately from real DOM `js_shell`/`paywall`/`boilerplate` failures.
 
 ---
 

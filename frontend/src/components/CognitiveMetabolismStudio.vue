@@ -23,7 +23,7 @@
                   :r="ring.r"
                   fill="none"
                   class="ring-progress"
-                  :stroke="ring.solidColor"
+                  :class="`ring-tone-${ring.id}`"
                   :stroke-width="ring.width"
                   stroke-linecap="round"
                   :stroke-dasharray="ring.circumference"
@@ -51,7 +51,7 @@
             :title="ring.detailTitle"
           >
             <div class="readout-title-line">
-              <span class="readout-pip" :style="{ backgroundColor: ring.solidColor }"></span>
+              <span class="readout-pip" :class="`ring-tone-${ring.id}`"></span>
               <span class="readout-name">{{ ring.label }}</span>
               <span
                 v-if="ring.deltaText"
@@ -65,7 +65,8 @@
             <div class="ring-micro-bar" aria-hidden="true">
               <div
                 class="ring-micro-fill"
-                :style="{ width: `${ring.score ?? 0}%`, backgroundColor: ring.solidColor }"
+                :class="`ring-tone-${ring.id}`"
+                :style="{ width: `${ring.score ?? 0}%` }"
               ></div>
             </div>
             <span v-if="ring.score === null" class="readout-desc">{{ ring.emptyHint }}</span>
@@ -99,10 +100,14 @@
             v-for="slot in normalizedHours"
             :key="slot.hour"
             role="listitem"
+            tabindex="0"
             class="eq-col"
             :class="{ 'is-hovered': hoveredHour?.hour === slot.hour }"
+            :aria-label="slot.tooltip"
             :title="slot.tooltip"
             @mouseenter="hoveredHour = slot"
+            @focus="hoveredHour = slot"
+            @blur="hoveredHour = null"
           >
             <div class="eq-track">
               <div
@@ -131,7 +136,7 @@
 
     <!-- Calm Borderless Tonal Mode Strip + Inline Hint -->
     <div class="prescription-bar">
-      <div class="mode-pills" role="radiogroup" :aria-label="t.dietModeLabel" data-testid="diet-mode-dock">
+      <div class="mode-pills" role="radiogroup" :aria-label="t.dietModeLabel" data-testid="diet-mode-dock" @keydown="onDietModeKeydown">
         <button
           v-for="mode in dietModes"
           :key="mode.id"
@@ -140,6 +145,7 @@
           class="mode-pill"
           :class="{ active: activeDietMode === mode.id }"
           :aria-checked="activeDietMode === mode.id"
+          :tabindex="isTabStopMode(mode.id) ? 0 : -1"
           :title="`${lang === 'zh' ? mode.zh : mode.en} · ${lang === 'zh' ? mode.descZh : mode.descEn}`"
           :data-testid="`diet-mode-${mode.id}`"
           @click="$emit('select-diet-mode', mode.id)"
@@ -183,8 +189,8 @@
             </div>
             <div class="gem-side-meta">
               <span v-if="gem.domain" class="gem-host">{{ gem.domain }}</span>
-              <span class="gem-match" :class="{ 'is-starred-gem': Boolean(gem.starred) }">
-                {{ gem.starred ? '★ ' : '' }}{{ t.starResonance }} {{ gem.similarity_pct }}%
+              <span v-if="hasSimilarity(gem) || gem.starred" class="gem-match" :class="{ 'is-starred-gem': Boolean(gem.starred) }">
+                {{ gem.starred ? '★ ' : '' }}{{ hasSimilarity(gem) ? `${t.starResonance} ${gem.similarity_pct}%` : t.starResonance }}
               </span>
               <button type="button" class="gem-trace-action" @click="$emit('inspect-item', gem.id)">
                 {{ t.locateInTrace }}
@@ -193,8 +199,8 @@
           </template>
           <template v-else>
             <div class="gem-meta-top">
-              <span class="gem-match" :class="{ 'is-starred-gem': Boolean(gem.starred) }">
-                {{ gem.starred ? '★ ' : '' }}{{ t.starResonance }} {{ gem.similarity_pct }}%
+              <span v-if="hasSimilarity(gem) || gem.starred" class="gem-match" :class="{ 'is-starred-gem': Boolean(gem.starred) }">
+                {{ gem.starred ? '★ ' : '' }}{{ hasSimilarity(gem) ? `${t.starResonance} ${gem.similarity_pct}%` : t.starResonance }}
               </span>
               <span v-if="gem.domain" class="gem-host">{{ gem.domain }}</span>
             </div>
@@ -221,7 +227,7 @@
 </template>
 
 <script setup>
-import { ref, computed } from 'vue'
+import { ref, computed, nextTick } from 'vue'
 import { DIET_MODES } from '../i18n/messages.js'
 import { safeHttpUrl, formatDwellDuration } from '../dashboard-data.js'
 
@@ -232,13 +238,38 @@ const props = defineProps({
   t: { type: Object, required: true },
 })
 
-defineEmits(['select-diet-mode', 'inspect-item'])
+const emit = defineEmits(['select-diet-mode', 'inspect-item'])
 
 const hoveredHour = ref(null)
 
 const dietModes = DIET_MODES
 const safeUrl = url => safeHttpUrl(url)
 const formatDwell = ms => formatDwellDuration(ms)
+const hasSimilarity = gem => typeof gem?.similarity_pct === 'number' && Number.isFinite(gem.similarity_pct)
+
+function isTabStopMode(modeId) {
+  const hasMatch = dietModes.some(m => m.id === props.activeDietMode)
+  return hasMatch ? props.activeDietMode === modeId : modeId === dietModes[0]?.id
+}
+
+function onDietModeKeydown(event) {
+  const keys = ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End']
+  if (!keys.includes(event.key)) return
+  event.preventDefault()
+  const groupEl = event.currentTarget
+  const currentIdx = Math.max(0, dietModes.findIndex(m => m.id === props.activeDietMode))
+  let nextIdx = currentIdx
+  if (event.key === 'Home') nextIdx = 0
+  else if (event.key === 'End') nextIdx = dietModes.length - 1
+  else if (event.key === 'ArrowRight' || event.key === 'ArrowDown') nextIdx = (currentIdx + 1) % dietModes.length
+  else nextIdx = (currentIdx - 1 + dietModes.length) % dietModes.length
+  const nextMode = dietModes[nextIdx]
+  if (!nextMode) return
+  emit('select-diet-mode', nextMode.id)
+  nextTick(() => {
+    groupEl?.querySelector?.(`[data-testid="diet-mode-${nextMode.id}"]`)?.focus()
+  })
+}
 
 const activeModeObj = computed(() => dietModes.find(m => m.id === props.activeDietMode) || dietModes[0])
 const currentModeDesc = computed(() => (props.lang === 'zh' ? activeModeObj.value.descZh : activeModeObj.value.descEn))
@@ -401,11 +432,19 @@ const serendipity = computed(() => props.metabolism?.serendipity || [])
 
 <style scoped>
 .metabolism-observatory {
+  --ring-deep: #5b9bd5;
+  --ring-calm: #3fa882;
+  --ring-entropy: #8e86c9;
   display: flex;
   flex-direction: column;
   gap: 24px;
   padding-top: 22px;
   border-top: 1px solid var(--hairline);
+}
+:global(.spatial-shell.light-mode) .metabolism-observatory {
+  --ring-deep: #2f78be;
+  --ring-calm: #1f8762;
+  --ring-entropy: #6a5eb8;
 }
 
 .observatory-split {
@@ -443,6 +482,15 @@ const serendipity = computed(() => props.metabolism?.serendipity || [])
 .ring-progress {
   transition: stroke-dashoffset 0.8s var(--spring-out);
 }
+.ring-progress.ring-tone-deep { stroke: var(--ring-deep); }
+.ring-progress.ring-tone-calm { stroke: var(--ring-calm); }
+.ring-progress.ring-tone-entropy { stroke: var(--ring-entropy); }
+.readout-pip.ring-tone-deep,
+.ring-micro-fill.ring-tone-deep { background-color: var(--ring-deep); }
+.readout-pip.ring-tone-calm,
+.ring-micro-fill.ring-tone-calm { background-color: var(--ring-calm); }
+.readout-pip.ring-tone-entropy,
+.ring-micro-fill.ring-tone-entropy { background-color: var(--ring-entropy); }
 
 .dial-center-readout {
   position: absolute;
@@ -582,7 +630,7 @@ const serendipity = computed(() => props.metabolism?.serendipity || [])
 }
 .rhythm-inline-readout.is-awaiting {
   color: var(--text-tertiary);
-  opacity: 0.75;
+  opacity: 1;
 }
 
 .equalizer-bars {
@@ -609,6 +657,11 @@ const serendipity = computed(() => props.metabolism?.serendipity || [])
   align-items: center;
   gap: 8px;
   cursor: pointer;
+}
+.eq-col:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+  border-radius: 4px;
 }
 .eq-track {
   flex: 1;
@@ -639,10 +692,16 @@ const serendipity = computed(() => props.metabolism?.serendipity || [])
   background: rgba(148, 163, 184, 0.14);
 }
 :global(.spatial-shell.light-mode) .eq-fill.is-idle {
-  background: rgba(15, 23, 42, 0.07);
+  background: rgba(15, 23, 42, 0.08);
 }
 .eq-fill.is-missing {
-  background: rgba(148, 163, 184, 0.06);
+  background: transparent;
+  border: 1px dashed rgba(148, 163, 184, 0.34);
+  box-sizing: border-box;
+}
+:global(.spatial-shell.light-mode) .eq-fill.is-missing {
+  background: transparent;
+  border: 1px dashed rgba(15, 23, 42, 0.34);
 }
 .eq-col.is-hovered .eq-fill {
   background: rgba(203, 213, 225, 0.55);
@@ -653,7 +712,7 @@ const serendipity = computed(() => props.metabolism?.serendipity || [])
 .eq-jade-core {
   width: 100%;
   border-radius: 3px;
-  background: #3fa882;
+  background: var(--ring-calm);
 }
 .eq-hour-label,
 .eq-hour-spacer {
@@ -693,7 +752,7 @@ const serendipity = computed(() => props.metabolism?.serendipity || [])
   border-radius: 999px;
   border: none;
   background: transparent;
-  color: var(--text-tertiary);
+  color: var(--text-secondary);
   font: inherit;
   font-size: 0.79rem;
   font-weight: 500;
@@ -866,6 +925,11 @@ const serendipity = computed(() => props.metabolism?.serendipity || [])
     forced-color-adjust: none;
     background: Highlight !important;
   }
+  .eq-fill.is-missing {
+    forced-color-adjust: none;
+    background: Canvas !important;
+    border: 1px dashed GrayText !important;
+  }
 }
 
 @media (max-width: 1080px) {
@@ -893,6 +957,15 @@ const serendipity = computed(() => props.metabolism?.serendipity || [])
     flex-direction: column;
     align-items: flex-start;
     gap: 20px;
+  }
+  .rings-readouts {
+    width: 100%;
+  }
+  .rhythm-inline-readout {
+    white-space: normal;
+  }
+  .equalizer-bars {
+    gap: 2px;
   }
   .prescription-bar {
     flex-direction: column;

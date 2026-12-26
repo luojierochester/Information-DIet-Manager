@@ -24,7 +24,13 @@
             <span class="pref-brand-title">{{ t.prefTitle }}</span>
           </div>
 
-          <nav class="pref-nav" role="tablist" aria-orientation="vertical" @keydown="onTablistKeydown">
+          <nav
+            class="pref-nav"
+            role="tablist"
+            :aria-label="t.prefTitle"
+            :aria-orientation="isCompactViewport ? 'horizontal' : 'vertical'"
+            @keydown="onTablistKeydown"
+          >
             <button
               id="pref-tab-btn-connection"
               type="button"
@@ -37,7 +43,7 @@
               data-testid="pref-tab-connection"
               @click="$emit('update:activeTab', 'connection')"
             >
-              <svg viewBox="0 0 24 24" width="16" height="16" stroke="currentColor" stroke-width="1.7" fill="none">
+              <svg viewBox="0 0 24 24" width="16" height="16" stroke="currentColor" stroke-width="1.7" fill="none" aria-hidden="true">
                 <rect x="4" y="11" width="16" height="10" rx="2"></rect>
                 <path d="M8 11V7a4 4 0 0 1 8 0v4"></path>
               </svg>
@@ -56,7 +62,7 @@
               data-testid="pref-tab-appearance"
               @click="$emit('update:activeTab', 'appearance')"
             >
-              <svg viewBox="0 0 24 24" width="16" height="16" stroke="currentColor" stroke-width="1.7" fill="none">
+              <svg viewBox="0 0 24 24" width="16" height="16" stroke="currentColor" stroke-width="1.7" fill="none" aria-hidden="true">
                 <circle cx="12" cy="12" r="4"></circle>
                 <path d="M12 3v2M12 19v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M3 12h2M19 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"></path>
               </svg>
@@ -75,7 +81,7 @@
               data-testid="pref-tab-engine"
               @click="$emit('update:activeTab', 'engine')"
             >
-              <svg viewBox="0 0 24 24" width="16" height="16" stroke="currentColor" stroke-width="1.7" fill="none">
+              <svg viewBox="0 0 24 24" width="16" height="16" stroke="currentColor" stroke-width="1.7" fill="none" aria-hidden="true">
                 <rect x="6" y="6" width="12" height="12" rx="2"></rect>
                 <path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3"></path>
               </svg>
@@ -94,7 +100,7 @@
               data-testid="pref-tab-vault"
               @click="$emit('update:activeTab', 'vault')"
             >
-              <svg viewBox="0 0 24 24" width="16" height="16" stroke="currentColor" stroke-width="1.7" fill="none">
+              <svg viewBox="0 0 24 24" width="16" height="16" stroke="currentColor" stroke-width="1.7" fill="none" aria-hidden="true">
                 <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
               </svg>
               <span>{{ t.prefTabs.vault }}</span>
@@ -117,7 +123,7 @@
           <header class="pref-header">
             <h3>{{ currentHeading }}</h3>
             <button type="button" class="glass-pill-btn icon-close-btn" @click="$emit('close')" :aria-label="t.close" data-testid="pref-close">
-              <svg viewBox="0 0 24 24" width="14" height="14" stroke="currentColor" stroke-width="2" fill="none">
+              <svg viewBox="0 0 24 24" width="14" height="14" stroke="currentColor" stroke-width="2" fill="none" aria-hidden="true">
                 <path d="M18 6L6 18M6 6l12 12"></path>
               </svg>
             </button>
@@ -264,8 +270,8 @@
                 </div>
 
                 <div class="field-block">
-                  <label for="ui-color">{{ t.color }}</label>
-                  <div class="swatch-bar">
+                  <span id="ui-color-label" class="field-label">{{ t.color }}</span>
+                  <div class="swatch-bar" role="group" aria-labelledby="ui-color-label">
                     <button
                       v-for="preset in accentPresets"
                       :key="preset.id"
@@ -273,12 +279,14 @@
                       class="swatch-dot"
                       :class="{ selected: settings.themeColor.toLowerCase() === preset.hex.toLowerCase() }"
                       :style="{ backgroundColor: preset.hex }"
+                      :aria-label="settings.lang === 'zh' ? preset.zh : preset.en"
+                      :aria-pressed="settings.themeColor.toLowerCase() === preset.hex.toLowerCase()"
                       :title="settings.lang === 'zh' ? preset.zh : preset.en"
                       @click="settings.themeColor = preset.hex"
                     ></button>
                     <label class="custom-plus-swatch" :class="{ selected: !isPresetColor }" :title="t.customColorTitle">
-                      <span class="custom-plus-glyph" :style="!isPresetColor ? { color: settings.themeColor } : undefined" aria-hidden="true">+</span>
-                      <input id="ui-color" class="sr-color-input" type="color" v-model="settings.themeColor" />
+                      <span class="custom-plus-glyph" aria-hidden="true">+</span>
+                      <input id="ui-color" class="sr-color-input" type="color" v-model="settings.themeColor" :aria-label="t.customColorTitle" />
                     </label>
                   </div>
                 </div>
@@ -422,7 +430,7 @@
                       <span>{{ run.totalCount }}p / {{ run.repeatPercent !== null ? `${run.repeatPercent}%` : '—' }}</span>
                     </li>
                   </ul>
-                  <p v-if="summaryError" class="callout-banner" role="status">{{ summaryError }}</p>
+                  <p v-if="summaryError" class="callout-banner is-error" role="alert">{{ summaryError }}</p>
                 </div>
 
                 <!-- Optional Sidecar AI Nutritionist -->
@@ -763,7 +771,13 @@
               </template>
             </section>
 
-            <p v-if="maintenanceMessage" class="callout-banner" role="status" data-testid="data-result">
+            <p
+              v-if="maintenanceMessage"
+              class="callout-banner"
+              :class="{ 'is-error': maintenanceIsError }"
+              :role="maintenanceIsError ? 'alert' : 'status'"
+              data-testid="data-result"
+            >
               {{ maintenanceMessage }}
             </p>
             </div>
@@ -776,7 +790,7 @@
 </template>
 
 <script setup>
-import { ref, computed, watch, nextTick } from 'vue'
+import { ref, computed, watch, nextTick, onMounted, onUnmounted } from 'vue'
 import { formatDwellDuration } from '../dashboard-data.js'
 import { DEFAULT_FONT } from '../i18n/messages.js'
 
@@ -877,11 +891,44 @@ const scrollAreaRef = ref(null)
 const restoreInputRef = ref(null)
 const scrollFadeTop = ref(false)
 const scrollFadeBottom = ref(false)
+const isCompactViewport = ref(false)
+let compactMediaQuery = null
+function onCompactMediaChange(event) {
+  isCompactViewport.value = Boolean(event.matches)
+}
+onMounted(() => {
+  if (typeof window !== 'undefined' && window.matchMedia) {
+    compactMediaQuery = window.matchMedia('(max-width: 600px)')
+    isCompactViewport.value = Boolean(compactMediaQuery.matches)
+    compactMediaQuery.addEventListener?.('change', onCompactMediaChange)
+  }
+})
+onUnmounted(() => {
+  compactMediaQuery?.removeEventListener?.('change', onCompactMediaChange)
+})
 const PREF_TABS = ['connection', 'appearance', 'engine', 'vault']
 const LLM_MODES = ['disabled', 'ollama', 'openai_compatible']
 const accentPresets = REFINED_SWATCHES
 const defaultFont = DEFAULT_FONT
 const formatDwell = ms => formatDwellDuration(ms)
+
+const maintenanceIsError = computed(() => {
+  const msg = String(props.maintenanceMessage || '').trim()
+  if (!msg) return false
+  const t = props.t || {}
+  const exactErrors = [
+    t.largeBackup,
+    t.largeImport,
+    t.failedOperation,
+    t.errorHttp400,
+    t.errorHttp409,
+    t.errorHttp502,
+    t.errorHttp503,
+    t.errorOffline,
+  ].filter(Boolean)
+  if (exactErrors.includes(msg)) return true
+  return /HTTP\s+[45]\d{2}|failed|not confirmed|exceeds|unreachable|timed out|操作结果未确认|请求失败|无法连接/i.test(msg)
+})
 
 const inferenceConfigWarnings = computed(() => {
   const data = props.inferenceData
@@ -908,7 +955,7 @@ function onModalKeydown(event) {
   if (event.key !== 'Tab' || !modalRef.value) return
   const selector = 'button:not(:disabled):not([tabindex="-1"]), a[href]:not([tabindex="-1"]), input:not(:disabled):not([tabindex="-1"]), select:not(:disabled):not([tabindex="-1"]), textarea:not(:disabled):not([tabindex="-1"]), [tabindex="0"]'
   const focusable = [...modalRef.value.querySelectorAll(selector)].filter(el => (
-    !el.classList.contains('sr-color-input') && el.getClientRects().length > 0
+    el.getClientRects().length > 0
   ))
   const first = focusable[0]
   const last = focusable.at(-1)
@@ -1338,7 +1385,8 @@ watch(
   flex-direction: column;
   gap: 6px;
 }
-.field-block label {
+.field-block label,
+.field-block .field-label {
   font-size: 0.78rem;
   font-weight: 560;
   color: var(--text-secondary);
@@ -1388,6 +1436,11 @@ watch(
   background: color-mix(in srgb, var(--ink-rose) 10%, var(--glass-bg-subtle));
   border-left-color: var(--ink-rose);
   color: var(--ink-rose);
+}
+.light-mode .callout-banner.is-error {
+  background: color-mix(in srgb, #be3f3f 10%, var(--glass-bg-subtle));
+  border-left-color: #9c2b2b;
+  color: #9c2b2b;
 }
 .label-inline-row {
   display: flex;
@@ -1491,6 +1544,13 @@ watch(
 }
 .custom-plus-swatch.selected {
   box-shadow: 0 0 0 2px var(--glass-bg-elevated), 0 0 0 3.5px var(--text-primary);
+}
+.custom-plus-swatch:focus-within {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+.custom-plus-swatch.selected .custom-plus-glyph {
+  color: var(--accent-ink);
 }
 .custom-plus-glyph {
   font-size: 0.95rem;
@@ -1655,6 +1715,47 @@ watch(
   transform: scale(0.975) translateY(8px);
 }
 
+@media (forced-colors: active) {
+  .swatch-dot {
+    forced-color-adjust: none;
+    border: 1.5px solid ButtonBorder;
+  }
+  .swatch-dot.selected {
+    outline: 2.5px solid Highlight;
+    outline-offset: 2px;
+    box-shadow: none;
+  }
+  .custom-plus-swatch {
+    border: 1.5px solid ButtonBorder;
+    background: Canvas;
+    color: CanvasText;
+  }
+  .custom-plus-swatch.selected {
+    outline: 2.5px solid Highlight;
+    outline-offset: 2px;
+    box-shadow: none;
+  }
+  .custom-plus-swatch:focus-within {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+  }
+  .callout-banner,
+  .telemetry-card,
+  .compact-row,
+  .service-pill,
+  .micro-pill {
+    border: 1px solid ButtonBorder;
+    background: Canvas;
+    color: CanvasText;
+  }
+  .callout-banner.is-error {
+    border-left-width: 3px;
+  }
+  .clear-key-link {
+    color: LinkText;
+  }
+}
+
 @media (max-width: 840px) {
   .preferences-modal {
     width: min(740px, 95vw);
@@ -1679,6 +1780,19 @@ watch(
   .pref-nav {
     flex-direction: row;
     overflow-x: auto;
+  }
+  .pref-tab-btn {
+    width: auto;
+    flex-shrink: 0;
+    white-space: nowrap;
+  }
+  .compact-row,
+  .group-header,
+  .label-inline-row {
+    flex-wrap: wrap;
+  }
+  .llm-mode-tabs {
+    grid-template-columns: minmax(0, 1fr);
   }
   .grid-2,
   .grid-3 {

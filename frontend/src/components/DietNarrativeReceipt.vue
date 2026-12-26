@@ -82,11 +82,11 @@
           data-testid="copy-diet-brief"
           @click="copyMarkdownBrief"
         >
-          <svg v-if="!justCopied" viewBox="0 0 24 24" width="13" height="13" stroke="currentColor" stroke-width="1.8" fill="none">
+          <svg v-if="!justCopied" viewBox="0 0 24 24" width="13" height="13" stroke="currentColor" stroke-width="1.8" fill="none" aria-hidden="true">
             <rect x="9" y="9" width="11" height="11" rx="2"></rect>
             <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
           </svg>
-          <svg v-else viewBox="0 0 24 24" width="13" height="13" stroke="currentColor" stroke-width="2.1" fill="none">
+          <svg v-else viewBox="0 0 24 24" width="13" height="13" stroke="currentColor" stroke-width="2.1" fill="none" aria-hidden="true">
             <polyline points="20 6 9 17 4 12"></polyline>
           </svg>
           <span>{{ justCopied ? (lang === 'zh' ? '已复制' : 'Copied') : (lang === 'zh' ? '复制周报' : 'Copy') }}</span>
@@ -99,7 +99,7 @@
           data-testid="export-diet-card"
           @click="exportShareCardPng"
         >
-          <svg viewBox="0 0 24 24" width="13" height="13" stroke="currentColor" stroke-width="1.8" fill="none">
+          <svg viewBox="0 0 24 24" width="13" height="13" stroke="currentColor" stroke-width="1.8" fill="none" aria-hidden="true">
             <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
             <polyline points="7 10 12 15 17 10"></polyline>
             <line x1="12" y1="15" x2="12" y2="3"></line>
@@ -120,7 +120,7 @@
       >
         <div class="stub-kicker">
           <span>{{ lang === 'zh' ? '深读沉淀' : 'Deep reads' }}</span>
-          <span class="stub-arrow">↗</span>
+          <span class="stub-arrow" aria-hidden="true">↗</span>
         </div>
         <div class="stub-primary-row">
           <strong class="stub-metric">
@@ -166,7 +166,7 @@
       >
         <div class="stub-kicker">
           <span>{{ lang === 'zh' ? '占比最高' : 'Top topic' }}</span>
-          <span class="stub-arrow">↗</span>
+          <span class="stub-arrow" aria-hidden="true">↗</span>
         </div>
         <div class="stub-primary-row">
           <strong class="stub-metric">
@@ -204,7 +204,7 @@
       >
         <div class="stub-kicker">
           <span>{{ lang === 'zh' ? '跨界共鸣' : 'Bridges' }}</span>
-          <span v-if="crossBridgeCount > 0" class="stub-arrow">↗</span>
+          <span v-if="crossBridgeCount > 0" class="stub-arrow" aria-hidden="true">↗</span>
         </div>
         <div class="stub-primary-row">
           <strong class="stub-metric" :class="{ 'is-muted-zero': crossBridgeCount <= 0 }">{{ crossBridgeCount }}</strong>
@@ -323,12 +323,12 @@ const onboardingCopy = computed(() => {
   }
   if (n === 0) {
     return props.lang === 'zh'
-      ? '挂上 Chrome 随身信息饮食表扩展并开启后，正常阅读文章或观看视频（搜索页与纯流首页会自动免录），满 5 篇即可点亮完整饮食图谱。'
-      : 'Enable the Chrome extension and read articles or watch videos naturally (search & feed lobbies are skipped). Collect 5 pages to unlock full charts.'
+      ? `挂上 Chrome 随身信息饮食表扩展并开启后，正常阅读文章或观看视频（搜索页与纯流首页会自动免录），满 ${minimumRequired.value} 篇即可点亮完整饮食图谱。`
+      : `Enable the Chrome extension and read articles or watch videos naturally (search & feed lobbies are skipped). Collect ${minimumRequired.value} pages to unlock full charts.`
   }
   return props.lang === 'zh'
-    ? `已净菜收录 ${n} 篇内容，再正常浏览 ${rem} 篇图文或视频即可达到 5 篇统计门槛，点亮完整信息饮食回执与星图。`
-    : `${n} clean pages archived — browse ${rem} more articles or videos to reach the 5-page threshold for full charts.`
+    ? `已净菜收录 ${n} 篇内容，再正常浏览 ${rem} 篇图文或视频即可达到 ${minimumRequired.value} 篇统计门槛，点亮完整信息饮食回执与星图。`
+    : `${n} clean pages archived — browse ${rem} more articles or videos to reach the ${minimumRequired.value}-page threshold for full charts.`
 })
 
 const processedCount = computed(() => (
@@ -702,6 +702,29 @@ async function copyMarkdownBrief() {
   } catch { /* Safe no-op */ }
 }
 
+const LIGHT_SHARE_COLORS = {
+  '#10b981': '#0e7a56',
+  '#38bdf8': '#1d5fa7',
+  '#f59e0b': '#8a5308',
+  '#a78bfa': '#6645b0',
+  '#818cf8': '#4b46b5',
+}
+function resolveShareTopicColor(rawColor, light) {
+  const key = String(rawColor || '').toLowerCase()
+  if (light) return LIGHT_SHARE_COLORS[key] || '#4b46b5'
+  return rawColor || '#818cf8'
+}
+
+function fitCanvasText(ctx, text, maxWidth) {
+  const str = String(text ?? '')
+  if (!str || ctx.measureText(str).width <= maxWidth) return str
+  const chars = Array.from(str)
+  while (chars.length > 0 && ctx.measureText(`${chars.join('')}…`).width > maxWidth) {
+    chars.pop()
+  }
+  return chars.length ? `${chars.join('')}…` : '…'
+}
+
 // Local-only 2x Retina Studio Share Card PNG generator (zero private article URLs, zero external calls)
 function exportShareCardPng() {
   try {
@@ -744,13 +767,13 @@ function exportShareCardPng() {
     ctx.stroke()
 
     const fontStack = "-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif"
-    ctx.fillStyle = props.themeColor
+    ctx.fillStyle = light ? '#1e5f8c' : props.themeColor
     ctx.font = `600 12px ${fontStack}`
-    ctx.fillText('INFORMATION DIET MANAGER · LOCAL-FIRST BRIEF', 34, 42, w - 68)
+    ctx.fillText(fitCanvasText(ctx, 'INFORMATION DIET MANAGER · LOCAL-FIRST BRIEF', w - 68), 34, 42)
 
     ctx.fillStyle = light ? '#0f172a' : '#f8fafc'
     ctx.font = `700 24px ${fontStack}`
-    ctx.fillText(archetype.value.badge, 34, 80, w - 68)
+    ctx.fillText(fitCanvasText(ctx, archetype.value.badge, w - 68), 34, 80)
 
     ctx.fillStyle = light ? '#475569' : '#94a3b8'
     ctx.font = `400 13.5px ${fontStack}`
@@ -785,7 +808,7 @@ function exportShareCardPng() {
         while (remainingChars.length > 0 && remainingChars[0].trim() === '') remainingChars.shift()
       }
     }
-    headlineLines.forEach((ln, idx) => ctx.fillText(ln, 34, 112 + idx * 22, maxHeadlineW))
+    headlineLines.forEach((ln, idx) => ctx.fillText(fitCanvasText(ctx, ln, maxHeadlineW), 34, 112 + idx * 22))
 
     // Perforated divider
     ctx.save()
@@ -803,7 +826,7 @@ function exportShareCardPng() {
         k: props.lang === 'zh' ? '纳入归档' : 'Archived',
         v: `${scopedCount.value}`,
         s: digestionStats.value.totalDwellText || (props.lang === 'zh' ? `近 ${props.windowDays} 天` : `${props.windowDays}d`),
-        c: '#10b981',
+        c: light ? '#0e7a56' : '#10b981',
       },
       {
         k: props.lang === 'zh' ? '深读沉淀' : 'Deep Reads',
@@ -815,7 +838,7 @@ function exportShareCardPng() {
             : digestionStats.value.deepCount > 0
               ? (props.lang === 'zh' ? '高完读吸收' : 'High completion')
               : (props.lang === 'zh' ? '无待续读记录' : 'No items to resume'),
-        c: '#38bdf8',
+        c: light ? '#1d5fa7' : '#38bdf8',
       },
       {
         k: props.lang === 'zh' ? '占比最高主题' : 'Top Share',
@@ -825,13 +848,15 @@ function exportShareCardPng() {
             : (props.lang === 'zh' ? `${topTopicTie.value.count} 项并列` : `${topTopicTie.value.count} tied`))
           : (topTopic.value ? topTopic.value.label : '—'),
         s: topTopicTie.value ? `${topTopicTie.value.pct}%` : (topTopic.value ? `${topTopic.value.countPct}%` : ''),
-        c: topTopicTie.value ? '#38bdf8' : (topTopic.value?.color || '#818cf8'),
+        c: topTopicTie.value
+          ? (light ? '#4b46b5' : '#38bdf8')
+          : resolveShareTopicColor(topTopic.value?.color, light),
       },
       {
         k: props.lang === 'zh' ? '跨界共鸣桥' : 'Bridges',
         v: `${props.crossBridgeCount}`,
         s: peakHourTag.value || '256D Vector',
-        c: '#a78bfa',
+        c: light ? '#6645b0' : '#a78bfa',
       },
     ]
 
@@ -839,28 +864,31 @@ function exportShareCardPng() {
     const maxColW = colW - 14
     cols.forEach((col, i) => {
       const x = 34 + i * colW
-      ctx.fillStyle = light ? '#64748b' : '#94a3b8'
+      ctx.fillStyle = light ? '#475569' : '#94a3b8'
       ctx.font = `500 12px ${fontStack}`
-      ctx.fillText(col.k, x, 198, maxColW)
+      ctx.fillText(fitCanvasText(ctx, col.k, maxColW), x, 198)
 
       ctx.fillStyle = col.c
       ctx.font = `700 28px ${fontStack}`
-      ctx.fillText(col.v, x, 236, maxColW)
+      ctx.fillText(fitCanvasText(ctx, col.v, maxColW), x, 236)
 
       ctx.fillStyle = light ? '#334155' : '#cbd5e1'
       ctx.font = `500 12px ${fontStack}`
-      ctx.fillText(col.s, x, 260, maxColW)
+      ctx.fillText(fitCanvasText(ctx, col.s, maxColW), x, 260)
     })
 
-    ctx.fillStyle = light ? '#94a3b8' : '#64748b'
+    ctx.fillStyle = light ? '#525c6b' : '#94a3b8'
     ctx.font = `500 11px ${fontStack}`
     ctx.fillText(
-      props.lang === 'zh'
-        ? '100% 本地统计生成 · 不含私人网址与正文 · 实验性指标仅供个人阅读回顾'
-        : 'Generated 100% locally · Zero URLs exposed · Experimental personal metrics',
+      fitCanvasText(
+        ctx,
+        props.lang === 'zh'
+          ? '100% 本地统计生成 · 不含私人网址与正文 · 实验性指标仅供个人阅读回顾'
+          : 'Generated 100% locally · Zero URLs exposed · Experimental personal metrics',
+        w - 68
+      ),
       34,
-      312,
-      w - 68
+      312
     )
 
     const link = document.createElement('a')
@@ -931,7 +959,7 @@ function exportShareCardPng() {
   color: #6bc4a0;
 }
 :global(.spatial-shell.light-mode) .archetype-badge.tone-emerald {
-  color: #2f7d60;
+  color: #177352;
 }
 .archetype-badge.tone-cyan {
   color: var(--text-secondary);
@@ -1001,8 +1029,9 @@ function exportShareCardPng() {
 .receipt-tool-btn.done {
   color: #6bc4a0;
 }
-:global(.spatial-shell.light-mode) .receipt-tool-btn.done {
-  color: #2f7d60;
+:global(.spatial-shell.light-mode) .receipt-tool-btn.done,
+:global(.spatial-shell.light-mode) .receipt-tool-btn.done:hover {
+  color: #177352;
 }
 
 .receipt-stubs-grid {
@@ -1050,7 +1079,8 @@ function exportShareCardPng() {
   background: rgba(15, 23, 42, 0.025);
 }
 .receipt-stub:disabled {
-  opacity: 0.78;
+  color: var(--text-secondary);
+  opacity: 1;
   cursor: default;
 }
 
@@ -1084,6 +1114,7 @@ function exportShareCardPng() {
 .stub-primary-row {
   display: flex;
   align-items: baseline;
+  flex-wrap: wrap;
   gap: 6px;
   font-variant-numeric: tabular-nums;
 }
@@ -1104,7 +1135,7 @@ function exportShareCardPng() {
 }
 .stub-unit.is-muted-zero {
   color: var(--text-tertiary);
-  opacity: 0.75;
+  opacity: 1;
 }
 .stub-inline-meta {
   margin-left: auto;
@@ -1208,6 +1239,7 @@ function exportShareCardPng() {
 .onboarding-actions {
   display: inline-flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
   flex-shrink: 0;
 }
@@ -1225,6 +1257,15 @@ function exportShareCardPng() {
     background: Canvas;
     color: CanvasText;
     border-color: ButtonBorder;
+  }
+  .seed-cap {
+    background: Canvas;
+    border: 1px solid ButtonBorder;
+  }
+  .seed-cap.filled {
+    forced-color-adjust: none;
+    background: Highlight;
+    border-color: Highlight;
   }
 }
 

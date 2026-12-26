@@ -21,6 +21,7 @@ const props = defineProps({
 
 const canvasRef = ref(null)
 let rafId = null
+let resizeRafId = null
 let reducedMotionQuery = null
 let reducedMotion = false
 let width = 0
@@ -189,8 +190,20 @@ function tick(ts) {
   else rafId = null
 }
 
+function scheduleResize() {
+  if (resizeRafId !== null || typeof window === 'undefined') return
+  resizeRafId = requestAnimationFrame(() => {
+    resizeRafId = null
+    resizeCanvas()
+    if (!shouldAnimate() && typeof document !== 'undefined' && document.visibilityState !== 'hidden') {
+      renderFrame(typeof performance !== 'undefined' ? performance.now() : 0)
+    }
+  })
+}
+
 function syncPlayback() {
   stopLoop()
+  if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
   renderFrame(typeof performance !== 'undefined' ? performance.now() : 0)
   if (shouldAnimate()) rafId = requestAnimationFrame(tick)
 }
@@ -206,7 +219,7 @@ onMounted(() => {
     reducedMotion = Boolean(reducedMotionQuery.matches)
     reducedMotionQuery.addEventListener?.('change', onMotionPrefChange)
   }
-  window.addEventListener('resize', resizeCanvas, { passive: true })
+  window.addEventListener('resize', scheduleResize, { passive: true })
   window.addEventListener('pointermove', onPointerMove, { passive: true })
   document.addEventListener('visibilitychange', onVisibilityChange)
   syncPlayback()
@@ -219,7 +232,11 @@ watch(
 
 onUnmounted(() => {
   stopLoop()
-  window.removeEventListener('resize', resizeCanvas)
+  if (resizeRafId !== null) {
+    cancelAnimationFrame(resizeRafId)
+    resizeRafId = null
+  }
+  window.removeEventListener('resize', scheduleResize)
   window.removeEventListener('pointermove', onPointerMove)
   document.removeEventListener('visibilitychange', onVisibilityChange)
   reducedMotionQuery?.removeEventListener?.('change', onMotionPrefChange)
