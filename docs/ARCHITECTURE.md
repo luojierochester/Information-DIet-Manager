@@ -17,13 +17,17 @@ Information Diet Manager 采用严格的**本机回环优先（Loopback-First）
 │ FastAPI 本机核心服务 (src/hyh/app.py · 127.0.0.1)                 │
 │ - LocalAccessMiddleware (回环 IP / Host / Origin / 请求体限流)    │
 │ - PKCE S256 配对协调器 & 桌面 45s 一次性免密启动票据兑换器         │
+│ - 三层自适应置信路由原语 (src/hyh/adaptive_routing.py)            │
 │ - 认知代谢三环 / 24h 节律光谱 / 256d PCA 星图 / 历史共鸣唤醒       │
 ├──────────────────────────┬───────────────────────────────────────┤
-│ SQLite WAL 主库与派生旁路 │ 推理与营养精析层                       │
-│ - idm.sqlite3 (主关系库) │ - Tier 1: ONNX Runtime INT8 本地推理   │
-│ - <db>.fts5 (全文+向量)  │ - Tier 2: 256d 双语概念嵌入 (开箱默认)  │
-│ - <db>.nutrition.sqlite3 │ - 可选旁路: AI 信息营养师 (本机 Ollama │
-│ - <db>.credentials.json  │   或用户显式授权的兼容接口 BYOK)        │
+│ SQLite WAL 主库与派生旁路 │ 推理与营养精析运行层                   │
+│ - idm.sqlite3 (主关系库) │ - 可选本地量化推理: ONNX Runtime INT8  │
+│ - <db>.fts5 (全文+向量)  │ - 默认零依赖引擎: 256d 双语概念嵌入     │
+│ - <db>.curation.sqlite3  │ - 可选异步增强: AI 信息营养师 (本机     │
+│ - <db>.nutrition.sqlite3 │   Ollama 或显式授权的兼容接口 BYOK)     │
+│ - <db>.diet_mode.json    │                                       │
+│ - <db>.llm_config.json   │                                       │
+│ - <db>.credentials.json  │                                       │
 └──────────────────────────┴───────────────────┬───────────────────┘
                                                │ 同源托管 / Bearer admin_token
                                                ▼
@@ -44,12 +48,16 @@ Information Diet Manager 采用严格的**本机回环优先（Loopback-First）
 ### 2.2 主库纯净性与派生旁路（Sidecar）架构
 - **主库 `idm.sqlite3` 严格保持历史兼容与便携性**：仅存储原始归档记录（`items`）、单调快照修订号（`items_revision`）、256 维嵌入（`embeddings`）、真实停留遥测（`page_visits`）及基础分析历史。`/items` 采用 HMAC 签名快照游标，并发新采集不干扰翻页，删改或恢复时自动递增修订号并以 `409 items_snapshot_expired` 触发干净重读。
 - **派生检索旁路 `<db>.fts5`（`search_engine.py`）**：存储碰撞隔离词法索引与向量镜像，融合 BM25 与 256 维余弦相似度执行 Reciprocal Rank Fusion（`RRF, k=60`），单条删除执行 `O(1)` 同步驱逐。
+- **派生策展旁路 `<db>.curation.sqlite3`**：独立保存用户对分类、星标与标签的人工纠偏覆盖，绑定主库 `database_id`，随单删、清空与替换恢复同步清理或轮换，绝不污染主库便携备份契约。
+- **派生食谱状态旁路 `<db>.diet_mode.json`**：持久化当前所选随身信息食谱档位（绑定主库 `database_id`），写前应用私有 ACL，并在清空或替换恢复后自动重置。
 - **派生营养精析旁路 `<db>.nutrition.sqlite3`（`llm_nutrition.py`）**：独立存储可选 AI 信息营养师生成的结构化「信息营养成分表」（按 `item_id` 与 `content_hash` 绑定缓存），随记录单删、清空与替换恢复同步清理，绝不污染主库便携备份契约；接口密钥单独存放于 NTFS 私有 DACL 保护的 `<db>.llm_config.json`，且读取接口永不回传明文密钥。
 
-### 2.3 三级语义与信息营养分析体系
-1. **Tier 1（本地量化神经推理）**：检测到 `<数据目录>/models/` 下的 `.onnx` 模型且已安装 `onnxruntime` 时，调用 C++ `CPUExecutionProvider` 与零 PyTorch `LightweightTokenizer` 执行毫秒级嵌入与分类。
-2. **Tier 2（零外部依赖开箱引擎）**：默认启用 256 维中英双语概念嵌入器（`hybrid-concept-v2`）与本地实验统计管线（`local_analysis_pipeline.py`），无需下载模型即可支撑全部四张 Bento 图表、256D 星图聚焦与跨语言检索。
-3. **可选异步增强层（AI 信息营养师 `llm_nutrition.py`）**：默认关闭；支持一键探测并连接**本机离线 Ollama**（`127.0.0.1:11434`，零云端外发），或经用户显式勾选外发知情开关后连接自定义 HTTPS OpenAI 兼容接口（并阻断非回环明文 HTTP 与内网私网 SSRF 地址），对深读/待续读文章输出食材成色、情绪盐分、一句话精粹与消化建议。
+### 2.3 本地推理与信息营养运行层
+> **与研究路由分类对齐说明**：以下运行层按部署依赖与调用时机命名，避免与 `src/hyh/adaptive_routing.py` 中纯标准库自适应分类路由的 **Tier 0 / Tier 1 / Tier 2** 概念冲突（后者指 Tier 0 确定性规则门禁 → Tier 1 紧凑本地分类器 → 校准拒答或可选 Tier 2 兜底升级）。
+
+1. **可选本地量化推理（ONNX Runtime INT8）**：检测到 `<数据目录>/models/` 下的 `.onnx` 模型且已安装 `onnxruntime` 时，调用 C++ `CPUExecutionProvider` 与零 PyTorch `LightweightTokenizer` 执行毫秒级嵌入与分类（对应研究路由分类中的 Tier 1 本地紧凑模型层）。
+2. **默认零外部依赖引擎（256d 双语概念嵌入）**：默认启用 256 维中英双语概念嵌入器（`hybrid-concept-v2`）与本地实验统计管线（`local_analysis_pipeline.py`），无需下载模型即可支撑全部四张 Bento 图表、256D 星图聚焦与跨语言检索（配合规则门禁对齐 Tier 0/基础离线路径）。
+3. **可选异步增强层（AI 信息营养师 `llm_nutrition.py`）**：默认关闭；支持一键探测并连接**本机离线 Ollama**（`127.0.0.1:11434`，零云端外发），或经用户显式勾选外发知情开关后连接自定义 HTTPS OpenAI 兼容接口（并阻断非回环明文 HTTP 与内网私网 SSRF 地址），对深读/待续读文章输出食材成色、情绪盐分、一句话精粹与消化建议（与 Tier 2 可选重推理升级语义对齐）。
 
 ### 2.4 零门槛自举与便携分发体系
 - **双击自举启动（`Start-IDM-Desktop.bat` + `scripts/windows_bootstrap.ps1`）**：自动按优先级探测便携内置 Python（`runtime/python`）、项目虚拟环境（`.venv`）或系统 Python 3.12，首次运行自动完成哈希锁依赖安装、前端产物校验与本机健康自检。

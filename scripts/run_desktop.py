@@ -69,29 +69,57 @@ def _enable_windows_high_dpi() -> None:
         pass
 
 
-def _find_free_port(preferred: int = 8000) -> int:
+def _bind_loopback_socket(preferred: int = 8000) -> tuple[socket.socket, int]:
+    """Bind a loopback listening socket atomically to eliminate port-probe TOCTOU."""
     if preferred > 0:
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
             if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
                 s.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-            try:
-                s.bind(("127.0.0.1", preferred))
-                return preferred
-            except OSError:
-                pass
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", preferred))
+            s.listen(128)
+            return s, preferred
+        except OSError:
+            s.close()
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
         if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
             s.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
         s.bind(("127.0.0.1", 0))
-        return int(s.getsockname()[1])
+        s.listen(128)
+        return s, int(s.getsockname()[1])
+    except BaseException:
+        s.close()
+        raise
+
+
+def _find_free_port(preferred: int = 8000) -> int:
+    sock, port = _bind_loopback_socket(preferred)
+    sock.close()
+    return port
+
+
+def _merge_frontend_origins(existing: str, port: int) -> str:
+    unified = f"http://127.0.0.1:{port},http://localhost:{port}"
+    origins: list[str] = []
+    seen: set[str] = set()
+    for raw in f"{existing},{unified}".split(","):
+        origin = raw.strip()
+        if origin and origin not in seen:
+            seen.add(origin)
+            origins.append(origin)
+    return ",".join(origins)
 
 
 def _ensure_frontend_dist() -> Path:
     env_dist = os.environ.get("IDM_FRONTEND_DIST", "").strip()
     if env_dist:
         custom_dir = Path(env_dist)
-        if (custom_dir / "index.html").is_file():
-            return custom_dir
+        if not (custom_dir / "index.html").is_file():
+            raise RuntimeError(
+                f"IDM_FRONTEND_DIST is set to {custom_dir}, but index.html is missing."
+            )
+        return custom_dir
     dist_dir = PROJECT_ROOT / "frontend" / "dist"
     if (dist_dir / "index.html").is_file():
         return dist_dir
@@ -147,9 +175,13 @@ def open_desktop_console(port: int) -> None:
 
 def open_data_directory() -> None:
     from src.hyh import db
+    from src.hyh.security import protect_private_directory
 
     folder = db.DB_PATH.parent
-    folder.mkdir(parents=True, exist_ok=True)
+    created = not folder.exists()
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if created:
+        protect_private_directory(folder)
     if os.name == "nt":
         os.startfile(str(folder))  # type: ignore[attr-defined]
     else:
@@ -208,7 +240,7 @@ def create_windows_desktop_shortcut() -> bool:
     return res.returncode == 0
 
 
-def _start_embedded_server(port: int):
+def _start_embedded_server(port: int, *, listen_socket: socket.socket | None = None):
     import uvicorn
     import uvicorn.config
 
@@ -220,7 +252,7 @@ def _start_embedded_server(port: int):
         "http://127.0.0.1:4173,http://localhost:4173"
     )
     existing = os.environ.get("IDM_FRONTEND_ORIGINS", default_origins)
-    os.environ["IDM_FRONTEND_ORIGINS"] = f"{existing},http://127.0.0.1:{port},http://localhost:{port}"
+    os.environ["IDM_FRONTEND_ORIGINS"] = _merge_frontend_origins(existing, port)
 
     log_config = copy.deepcopy(uvicorn.config.LOGGING_CONFIG)
     for formatter in log_config.get("formatters", {}).values():
@@ -239,13 +271,23 @@ def _start_embedded_server(port: int):
         timeout_keep_alive=1,
     )
     server = uvicorn.Server(config)
-    thread = threading.Thread(target=server.run, name="idm-uvicorn-desktop", daemon=True)
+    sockets = [listen_socket] if listen_socket is not None else None
+    thread = threading.Thread(
+        target=lambda: server.run(sockets=sockets),
+        name="idm-uvicorn-desktop",
+        daemon=True,
+    )
     thread.start()
 
     deadline = time.monotonic() + 15.0
     health_url = f"http://127.0.0.1:{port}/health"
     while time.monotonic() < deadline:
         if not thread.is_alive():
+            if listen_socket is not None:
+                try:
+                    listen_socket.close()
+                except OSError:
+                    pass
             raise RuntimeError("Embedded IDM backend exited during startup (check if another instance holds the DB lock).")
         try:
             with _LOOPBACK_OPENER.open(health_url, timeout=1.0) as resp:
@@ -254,6 +296,12 @@ def _start_embedded_server(port: int):
         except Exception:
             time.sleep(0.1)
     server.should_exit = True
+    thread.join(timeout=2.0)
+    if listen_socket is not None:
+        try:
+            listen_socket.close()
+        except OSError:
+            pass
     raise RuntimeError("Timed out waiting for embedded IDM server startup.")
 
 
@@ -281,8 +329,8 @@ def _run_headless_self_check(port: int) -> int:
         from src.hyh import db
 
         db.DB_PATH = Path(os.environ["IDM_DB_PATH"])
-        actual_port = _find_free_port(port)
-        server, thread = _start_embedded_server(actual_port)
+        listen_sock, actual_port = _bind_loopback_socket(port)
+        server, thread = _start_embedded_server(actual_port, listen_socket=listen_sock)
         origin = f"http://127.0.0.1:{actual_port}"
         try:
             from src.hyh.pairing import GLOBAL_PAIRING
@@ -396,6 +444,7 @@ def _run_windows_tray_loop(port: int, server) -> None:
     shell32 = ctypes.windll.shell32
     kernel32 = ctypes.windll.kernel32
 
+    WM_NULL = 0x0000
     WM_DESTROY = 0x0002
     WM_TIMER = 0x0113
     WM_USER = 0x0400
@@ -456,6 +505,7 @@ def _run_windows_tray_loop(port: int, server) -> None:
         ]
 
     class NOTIFYICONDATAW(ctypes.Structure):
+        # Official Win32 V1 layout (szTip[64], matching NOTIFYICONDATAW_V1_SIZE).
         _fields_ = [
             ("cbSize", wintypes.DWORD),
             ("hWnd", wintypes.HWND),
@@ -463,7 +513,7 @@ def _run_windows_tray_loop(port: int, server) -> None:
             ("uFlags", wintypes.UINT),
             ("uCallbackMessage", wintypes.UINT),
             ("hIcon", wintypes.HICON),
-            ("szTip", wintypes.WCHAR * 128),
+            ("szTip", wintypes.WCHAR * 64),
         ]
 
     # Explicit 64-bit safe Win32 prototypes so handles/pointers are never truncated to 32-bit c_int.
@@ -510,6 +560,8 @@ def _run_windows_tray_loop(port: int, server) -> None:
     user32.DestroyMenu.restype = wintypes.BOOL
     user32.DestroyWindow.argtypes = [wintypes.HWND]
     user32.DestroyWindow.restype = wintypes.BOOL
+    user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    user32.PostMessageW.restype = wintypes.BOOL
     user32.PostQuitMessage.argtypes = [ctypes.c_int]
     user32.PostQuitMessage.restype = None
     user32.LoadImageW.argtypes = [
@@ -569,7 +621,8 @@ def _run_windows_tray_loop(port: int, server) -> None:
                     "Information Diet Manager · 扩展一键配对授权",
                     MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_TOPMOST,
                 )
-                GLOBAL_PAIRING.resolve(candidate["request_id"], approve=(ans == IDYES))
+                if ans != 0:
+                    GLOBAL_PAIRING.resolve(candidate["request_id"], approve=(ans == IDYES))
             finally:
                 with prompt_lock:
                     prompt_busy = False
@@ -585,7 +638,11 @@ def _run_windows_tray_loop(port: int, server) -> None:
         from src.hyh import db
         from src.hyh.cognitive_metabolism import get_active_diet_mode, set_active_diet_mode
 
-        active_mode = get_active_diet_mode(db.DB_PATH).get("mode", "balanced")
+        try:
+            active_mode = get_active_diet_mode(db.DB_PATH).get("mode", "balanced")
+        except Exception as exc:
+            print(f"[IDM tray] Failed to read active diet mode: {exc}", file=sys.stderr)
+            active_mode = "balanced"
         menu = user32.CreatePopupMenu()
         if not menu:
             return
@@ -612,19 +669,23 @@ def _run_windows_tray_loop(port: int, server) -> None:
             hwnd,
             None,
         )
+        user32.PostMessageW(hwnd, WM_NULL, 0, 0)
         user32.DestroyMenu(menu)
-        if cmd == CMD_OPEN_UI:
-            open_desktop_console(port)
-        elif cmd in DIET_CMD_MAP:
-            set_active_diet_mode(db.DB_PATH, DIET_CMD_MAP[cmd])
-        elif cmd == CMD_OPEN_EXT:
-            open_extension_directory()
-        elif cmd == CMD_OPEN_DATA:
-            open_data_directory()
-        elif cmd == CMD_SHORTCUT:
-            create_windows_desktop_shortcut()
-        elif cmd == CMD_QUIT:
-            user32.DestroyWindow(hwnd)
+        try:
+            if cmd == CMD_OPEN_UI:
+                open_desktop_console(port)
+            elif cmd in DIET_CMD_MAP:
+                set_active_diet_mode(db.DB_PATH, DIET_CMD_MAP[cmd])
+            elif cmd == CMD_OPEN_EXT:
+                open_extension_directory()
+            elif cmd == CMD_OPEN_DATA:
+                open_data_directory()
+            elif cmd == CMD_SHORTCUT:
+                create_windows_desktop_shortcut()
+            elif cmd == CMD_QUIT:
+                user32.DestroyWindow(hwnd)
+        except Exception as exc:
+            print(f"[IDM tray] Menu action {cmd} failed: {exc}", file=sys.stderr)
 
     window_destroyed = False
 
@@ -633,7 +694,10 @@ def _run_windows_tray_loop(port: int, server) -> None:
         nonlocal window_destroyed
         if msg == WM_TRAYICON:
             if lparam == WM_LBUTTONDBLCLK:
-                open_desktop_console(port)
+                try:
+                    open_desktop_console(port)
+                except Exception as exc:
+                    print(f"[IDM tray] Failed to open console: {exc}", file=sys.stderr)
                 return 0
             if lparam == WM_RBUTTONUP:
                 show_tray_menu(hwnd)
@@ -689,7 +753,7 @@ def _run_windows_tray_loop(port: int, server) -> None:
     nid.uCallbackMessage = WM_TRAYICON
     nid.hIcon = hicon
     tray_tag = " · 演示沙盒" if demo_mode_enabled() else ""
-    nid.szTip = f"Information Diet Manager{tray_tag} (127.0.0.1:{port})"
+    nid.szTip = f"Information Diet Manager{tray_tag} (127.0.0.1:{port})"[:63]
     if not shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid)):
         if loaded_custom_icon:
             user32.DestroyIcon(loaded_custom_icon)
@@ -747,8 +811,8 @@ def main() -> int:
     _enable_windows_high_dpi()
     _ensure_frontend_dist()
     preferred_port = 8010 if (args.demo and args.port == 8000) else args.port
-    port = _find_free_port(preferred_port)
-    server, thread = _start_embedded_server(port)
+    listen_sock, port = _bind_loopback_socket(preferred_port)
+    server, thread = _start_embedded_server(port, listen_socket=listen_sock)
     try:
         if not args.no_open:
             open_desktop_console(port)

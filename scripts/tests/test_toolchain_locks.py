@@ -43,21 +43,63 @@ class ToolchainLockTests(unittest.TestCase):
         self.assertEqual(env["CUSTOM_COMPILE_COMMAND"], "python scripts/lock_python_dependencies.py --scope toolchain --upgrade")
 
     def test_each_all_scope_command_gets_a_reproducible_header_scope(self):
-        with (patch.object(generator, "validate_generator"),
-              patch.object(generator.subprocess, "run") as run,
-              patch.object(sys, "argv", ["lock_python_dependencies.py", "--scope", "all", "--upgrade"])):
-            self.assertEqual(generator.main(), 0)
-        self.assertEqual(run.call_count, 3)
-        expected = [
-            ("application", "python scripts/lock_python_dependencies.py --upgrade"),
-            ("application", "python scripts/lock_python_dependencies.py --upgrade"),
-            ("toolchain", "python scripts/lock_python_dependencies.py --scope toolchain --upgrade"),
-        ]
-        for invocation, (scope, header) in zip(run.call_args_list, expected):
-            command = invocation.args[0]
-            self.assertEqual(generator._generation_scope(command), scope)
-            self.assertEqual(invocation.kwargs["env"]["CUSTOM_COMPILE_COMMAND"], header)
-            self.assertTrue(invocation.kwargs["check"])
+        with tempfile.TemporaryDirectory(prefix="idm-stage-") as directory:
+            root = Path(directory)
+            locks = root / "requirements" / "locks"
+            locks.mkdir(parents=True)
+            for name in ("runtime-windows-py312.txt", "test-windows-py312.txt", "toolchain-windows-py312.txt"):
+                (locks / name).write_text("old\n", encoding="utf-8")
+
+            def fake_run(command, **kwargs):
+                out_arg = next(arg for arg in command if arg.startswith("--output-file="))
+                Path(out_arg.split("=", 1)[1]).write_text("staged\n", encoding="utf-8")
+
+            with (patch.object(generator, "ROOT", root),
+                  patch.object(generator, "validate_generator"),
+                  patch.object(generator.subprocess, "run", side_effect=fake_run) as run,
+                  patch.object(sys, "argv", ["lock_python_dependencies.py", "--scope", "all", "--upgrade"])):
+                self.assertEqual(generator.main(), 0)
+            self.assertEqual(run.call_count, 3)
+            expected = [
+                ("application", "python scripts/lock_python_dependencies.py --upgrade"),
+                ("application", "python scripts/lock_python_dependencies.py --upgrade"),
+                ("toolchain", "python scripts/lock_python_dependencies.py --scope toolchain --upgrade"),
+            ]
+            for invocation, (scope, header) in zip(run.call_args_list, expected):
+                command = invocation.args[0]
+                self.assertEqual(generator._generation_scope(command), scope)
+                self.assertEqual(invocation.kwargs["env"]["CUSTOM_COMPILE_COMMAND"], header)
+                self.assertTrue(invocation.kwargs["check"])
+            for name in ("runtime-windows-py312.txt", "test-windows-py312.txt", "toolchain-windows-py312.txt"):
+                self.assertEqual((locks / name).read_text(encoding="utf-8"), "staged\n")
+
+    def test_failed_all_scope_compile_leaves_existing_locks_untouched(self):
+        with tempfile.TemporaryDirectory(prefix="idm-stage-fail-") as directory:
+            root = Path(directory)
+            locks = root / "requirements" / "locks"
+            locks.mkdir(parents=True)
+            for name in ("runtime-windows-py312.txt", "test-windows-py312.txt", "toolchain-windows-py312.txt"):
+                (locks / name).write_text("original\n", encoding="utf-8")
+
+            calls = 0
+
+            def fake_run(command, **kwargs):
+                nonlocal calls
+                calls += 1
+                if calls == 3:
+                    raise RuntimeError("synthetic third compile failure")
+                out_arg = next(arg for arg in command if arg.startswith("--output-file="))
+                Path(out_arg.split("=", 1)[1]).write_text("new-content\n", encoding="utf-8")
+
+            with (patch.object(generator, "ROOT", root),
+                  patch.object(generator, "validate_generator"),
+                  patch.object(generator.subprocess, "run", side_effect=fake_run),
+                  patch.object(sys, "argv", ["lock_python_dependencies.py", "--scope", "all"]),
+                  self.assertRaises(SystemExit) as ctx):
+                generator.main()
+            self.assertEqual(ctx.exception.code, 1)
+            for name in ("runtime-windows-py312.txt", "test-windows-py312.txt", "toolchain-windows-py312.txt"):
+                self.assertEqual((locks / name).read_text(encoding="utf-8"), "original\n")
 
     def test_generator_refuses_missing_extra_and_version_drift_in_transitives(self):
         tools = {"pip-tools": "7.6.1", "pip-audit": "2.10.1", "setuptools": "84.2.1"}

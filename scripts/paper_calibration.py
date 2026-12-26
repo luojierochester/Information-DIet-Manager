@@ -285,7 +285,9 @@ def fit_temperature_scaling(
             if f_cand <= f_cur + 1e-4 * g_cur * delta:
                 beta, f_cur, g_cur, h_cur = cand, f_cand, g_cand, h_cand
                 accepted = True
-                if abs(delta) <= grad_tol:
+                at_lo_now = beta <= b_min + 1e-12 and g_cur >= 0.0
+                at_hi_now = beta >= b_max - 1e-12 and g_cur <= 0.0
+                if abs(g_cur) <= grad_tol or at_lo_now or at_hi_now:
                     converged = True
                 break
             step *= 0.5
@@ -330,9 +332,20 @@ def _safe_sigmoid(x: float) -> float:
 def _safe_row_renorm(row: Sequence[float]) -> Tuple[List[float], bool]:
     """Renormalize non-negative row onto simplex; flag all-zero rows and return uniform."""
     k = len(row)
-    clipped = [0.0 if v < 0.0 else float(v) for v in row]
+    if k == 0:
+        raise ValueError("Cannot renormalize empty probability row")
+    clipped: List[float] = []
+    for idx, v in enumerate(row):
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            raise ValueError(f"row[{idx}] must be a finite real number (not bool), got {type(v).__name__}")
+        fv = float(v)
+        if not math.isfinite(fv):
+            raise ValueError(f"row[{idx}] must be finite, got {v!r}")
+        clipped.append(0.0 if fv < 0.0 else fv)
     total = math.fsum(clipped)
-    if total <= 0.0 or not math.isfinite(total):
+    if not math.isfinite(total):
+        raise ValueError(f"Row sum is not finite: {total!r}")
+    if total <= 0.0:
         return [1.0 / k] * k, True
     return [v / total for v in clipped], False
 
@@ -466,7 +479,7 @@ def _lbfgs_minimize(
         s_norm = _vec_norm(s_k)
         y_norm = _vec_norm(y_k)
         if s_norm <= 1e-14:
-            converged = True
+            converged = (max(abs(v) for v in g) <= gtol) if g else True
             break
         if sy > 1e-12 * s_norm * y_norm:
             if len(s_hist) == m:
@@ -584,13 +597,24 @@ def fit_vector_scaling(
     iters = 0
     min_scale = 1e-4
 
+    def _vs_grad_ok(p_vec: Sequence[float], g_vec: Sequence[float]) -> bool:
+        for j in range(n_classes):
+            if p_vec[j] <= min_scale + 1e-12 and g_vec[j] >= 0.0:
+                continue
+            if abs(g_vec[j]) > grad_tol:
+                return False
+        for j in range(n_classes, dim):
+            if abs(g_vec[j]) > grad_tol:
+                return False
+        return True
+
     f_cur, g_cur, h_cur = _vector_scaling_obj_grad_hess(
         params, logits, labels, n_classes, reg, need_hess=True
     )
     assert h_cur is not None
     for it in range(1, max_it + 1):
         iters = it
-        if max(abs(v) for v in g_cur) <= grad_tol:
+        if _vs_grad_ok(params, g_cur):
             converged = True
             break
 
@@ -635,8 +659,10 @@ def fit_vector_scaling(
                 assert h_cand is not None
                 h_cur = h_cand
                 accepted = True
-                if max(abs(d_j) for d_j in delta) <= grad_tol:
+                if _vs_grad_ok(params, g_cur):
                     converged = True
+                elif max(abs(d_j) for d_j in delta) <= 1e-14:
+                    accepted = False
                 break
             step *= 0.5
 
@@ -957,8 +983,10 @@ def _fit_binary_platt(
                 a, b = a_cand, b_cand
                 f_cur, ga, gb, haa, hab, hbb = fc, gac, gbc, haac, habc, hbbc
                 accepted = True
-                if max(abs(step * direction[0]), abs(step * direction[1])) <= tol:
+                if max(abs(ga), abs(gb)) <= tol:
                     converged = True
+                elif max(abs(step * direction[0]), abs(step * direction[1])) <= 1e-14:
+                    accepted = False
                 break
             step *= 0.5
         if converged or not accepted:
@@ -1089,14 +1117,31 @@ def _looks_like_prob_matrix(matrix: Sequence[Sequence[float]]) -> bool:
 def fit_isotonic_ovr(
     val_scores_or_probs: Any,
     val_labels: Any,
+    *,
+    input_kind: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Fit one-vs-rest O(n log n) PAV isotonic regression per class with safe renorm.
 
-    Accepts probability matrices (rows summing to 1) or arbitrary finite score/logit
-    matrices. Flags any validation rows where all K isotonic estimates equal zero
-    (``n_zero_rows`` / ``zero_row_indices``), substituting uniform ``1 / K`` safely.
+    Accepts probability matrices (rows summing to 1), raw logits (pass
+    ``input_kind="logits"`` to compute ``val_nll_before`` via softmax), or
+    arbitrary finite score matrices (``val_nll_before`` is ``None`` so arbitrary
+    scores are never passed to softmax NLL). Flags any validation rows where all
+    K isotonic estimates equal zero (``n_zero_rows`` / ``zero_row_indices``),
+    substituting uniform ``1 / K`` safely.
     """
-    matrix = _to_matrix(val_scores_or_probs, "val_scores_or_probs")
+    if input_kind not in (None, "probs", "logits", "scores"):
+        raise ValueError(
+            f"input_kind must be None, 'probs', 'logits', or 'scores'; got {input_kind!r}"
+        )
+    if input_kind == "probs":
+        matrix = _to_prob_matrix(val_scores_or_probs, "val_scores_or_probs")
+        resolved_kind = "probs"
+    else:
+        matrix = _to_matrix(val_scores_or_probs, "val_scores_or_probs")
+        if input_kind is not None:
+            resolved_kind = input_kind
+        else:
+            resolved_kind = "probs" if _looks_like_prob_matrix(matrix) else "scores"
     n_classes = len(matrix[0])
     if n_classes < 2:
         raise ValueError("val_scores_or_probs must have at least 2 classes for isotonic OvR")
@@ -1106,8 +1151,13 @@ def fit_isotonic_ovr(
             f"val_scores_or_probs length ({len(matrix)}) != val_labels length ({len(labels)})"
         )
 
-    is_probs = _looks_like_prob_matrix(matrix)
-    nll_before = nll(matrix, labels, from_logits=not is_probs)
+    nll_before: Optional[float]
+    if resolved_kind == "probs":
+        nll_before = nll(matrix, labels, from_logits=False)
+    elif resolved_kind == "logits":
+        nll_before = nll(matrix, labels, from_logits=True)
+    else:
+        nll_before = None
 
     models: List[Dict[str, List[float]]] = []
     for c in range(n_classes):
@@ -1127,7 +1177,7 @@ def fit_isotonic_ovr(
     return {
         "calibrator_type": "isotonic_ovr",
         "models": models,
-        "input_kind": "probs" if is_probs else "scores",
+        "input_kind": resolved_kind,
         "n_classes": n_classes,
         "n_zero_rows": len(zero_row_indices),
         "zero_row_indices": zero_row_indices,
@@ -1155,6 +1205,16 @@ def _apply_scaling_binning_row(
         b_idx = len(bin_values) - 1
     target_top = min(1.0 - prob_eps, max(prob_eps, float(bin_values[b_idx])))
     rest_sum = math.fsum(probs[c] for c in range(k) if c != top_idx)
+    runner_up_idx = max((c for c in range(k) if c != top_idx), key=lambda c: (probs[c], -c))
+    if rest_sum <= 1e-15:
+        min_top = 1.0 / k
+    else:
+        runner_up_p = probs[runner_up_idx]
+        min_top = runner_up_p / (rest_sum + runner_up_p)
+    # Prevent argmax flips when the empirical bin accuracy falls below the rescaled runner-up.
+    if target_top < min_top or (runner_up_idx < top_idx and target_top <= min_top):
+        bump = 1e-12 if runner_up_idx < top_idx else 0.0
+        target_top = min(1.0 - prob_eps, min_top + bump)
     rem_mass = 1.0 - target_top
     out = [0.0] * k
     out[top_idx] = target_top
@@ -1305,12 +1365,26 @@ def apply_calibrator(calibrator: Any, logits_or_probs: Any) -> List[List[float]]
     if ctype == "platt_ovr":
         logits = _to_matrix(logits_or_probs, "logits")
         params = calibrator["params"]
+        if not _is_seq(params) or len(params) == 0:
+            raise ValueError("platt_ovr params must be a non-empty sequence of (a, b) pairs")
         k = len(params)
+        if expected_k is not None and k != expected_k:
+            raise ValueError(f"platt_ovr dimension mismatch: params has {k}, expected {expected_k}")
         if len(logits[0]) != k:
             raise ValueError(f"platt_ovr dimension mismatch: expected {k}, got {len(logits[0])}")
+        validated_params: List[Tuple[float, float]] = []
+        for c in range(k):
+            pair = params[c]
+            if not _is_seq(pair) or len(pair) != 2:
+                raise ValueError(f"platt_ovr params[{c}] must be a finite (a, b) pair")
+            a_c, b_c = _to_float_list(pair, f"platt_ovr.params[{c}]")
+            validated_params.append((a_c, b_c))
         out: List[List[float]] = []
         for row in logits:
-            raw_p = [_safe_sigmoid(float(params[c][0]) * row[c] + float(params[c][1])) for c in range(k)]
+            raw_p = [
+                _safe_sigmoid(validated_params[c][0] * row[c] + validated_params[c][1])
+                for c in range(k)
+            ]
             norm_p, _ = _safe_row_renorm(raw_p)
             out.append(norm_p)
         return out
@@ -1333,8 +1407,17 @@ def apply_calibrator(calibrator: Any, logits_or_probs: Any) -> List[List[float]]
         if expected_k is not None and len(logits[0]) != expected_k:
             raise ValueError(f"scaling_binning dimension mismatch: expected {expected_k}, got {len(logits[0])}")
         temp = _require_pos_float(calibrator["temperature"], "temperature")
-        edges = calibrator["bin_edges"]
-        vals = calibrator["bin_values"]
+        raw_edges = calibrator["bin_edges"]
+        if not _is_seq(raw_edges):
+            raise ValueError("scaling_binning bin_edges must be a sequence")
+        edges = _to_float_list(raw_edges, "bin_edges") if len(raw_edges) > 0 else []
+        vals = _to_float_list(calibrator["bin_values"], "bin_values")
+        if len(edges) != len(vals) - 1:
+            raise ValueError(
+                f"scaling_binning bin_edges length ({len(edges)}) must equal len(bin_values) - 1 ({len(vals) - 1})"
+            )
+        if any(edges[i] > edges[i + 1] for i in range(len(edges) - 1)):
+            raise ValueError("scaling_binning bin_edges must be sorted non-decreasing")
         return [_apply_scaling_binning_row(row, temp, edges, vals) for row in logits]
 
     raise ValueError(f"Unknown calibrator_type: {ctype!r}")
@@ -1458,27 +1541,24 @@ def ece(probs: Any, labels: Any, n_bins: int = 15) -> float:
 
 
 def adaptive_ece(probs: Any, labels: Any, n_bins: int = 15) -> float:
-    """Compute top-1 equal-mass (quantile) Adaptive ECE.
+    """Compute top-1 equal-mass (quantile) Adaptive ECE with tie-merged bins.
 
-    Bins only the top-1 predicted class confidence. For all-class equal-mass
-    Adaptive Calibration Error (ACE, Nixon et al. 2019), use
+    Bins only the top-1 predicted class confidence, merging adjacent bins that
+    share a tied boundary value for strict input-order invariance. For all-class
+    equal-mass Adaptive Calibration Error (ACE, Nixon et al. 2019), use
     ``classwise_ece(probs, labels, n_bins=n_bins, adaptive=True)``.
     """
     m = _require_int(n_bins, "n_bins", min_value=1)
     confs, correct = _confidences_and_correct(probs, labels)
     n = len(confs)
-    k_bins = min(m, n)
-    order = sorted(range(n), key=lambda i: (confs[i], i))
-    base, rem = divmod(n, k_bins)
+    bins = _assign_equal_mass_bins(confs, m)
     err = 0.0
-    start = 0
-    for b in range(k_bins):
-        size = base + (1 if b < rem else 0)
-        chunk = order[start : start + size]
-        start += size
-        acc_b = math.fsum(1.0 for i in chunk if correct[i]) / size
-        conf_b = math.fsum(confs[i] for i in chunk) / size
-        err += (size / n) * abs(acc_b - conf_b)
+    for chunk in bins:
+        if not chunk:
+            continue
+        acc_b = math.fsum(1.0 for i in chunk if correct[i]) / len(chunk)
+        conf_b = math.fsum(confs[i] for i in chunk) / len(chunk)
+        err += (len(chunk) / n) * abs(acc_b - conf_b)
     return err
 
 
@@ -1502,13 +1582,22 @@ def _assign_equal_mass_bins(values: Sequence[float], n_bins: int) -> List[List[i
     k_bins = min(n_bins, n)
     order = sorted(range(n), key=lambda i: (values[i], i))
     base, rem = divmod(n, k_bins)
-    bins: List[List[int]] = []
+    raw_bins: List[List[int]] = []
     start = 0
     for b in range(k_bins):
         size = base + (1 if b < rem else 0)
-        bins.append(order[start : start + size])
+        raw_bins.append(order[start : start + size])
         start += size
-    return bins
+    # Merge adjacent chunks sharing a tied boundary value for strict tie invariance.
+    merged: List[List[int]] = []
+    for chunk in raw_bins:
+        if not chunk:
+            continue
+        if merged and values[chunk[0]] <= values[merged[-1][-1]]:
+            merged[-1].extend(chunk)
+        else:
+            merged.append(list(chunk))
+    return merged
 
 
 def classwise_ece(
@@ -1813,6 +1902,7 @@ def fit_ltt_conditional_risk_threshold(
     errors: Any,
     alpha: float,
     delta: float = 0.05,
+    threshold_grid: Optional[Sequence[float]] = None,
 ) -> Dict[str, Any]:
     """Fit conditional selective-risk threshold via Learn-Then-Test fixed-sequence testing.
 
@@ -1823,6 +1913,14 @@ def fit_ltt_conditional_risk_threshold(
     (since no threshold with ``n_acc < n_min`` can reject even at ``k = 0``), and
     stops at the first failure to preserve family-wise error control ``<= delta``
     without Bonferroni loss.
+
+    Order-statistic caveat: when ``threshold_grid`` is ``None``, candidate thresholds
+    are taken from the calibration sample's own observed order statistics. Because
+    selecting candidate thresholds from calibration data introduces data-dependent
+    grid selection, that default mode is approximate rather than strictly
+    distribution-free LTT. Supply a data-independent, fixed ``threshold_grid``
+    (chosen prior to inspecting calibration errors) for rigorous finite-sample
+    FWER ``<= delta`` fixed-sequence testing.
     """
     score_vals = _to_float_list(scores, "scores")
     err_vals = _to_binary_error_list(errors, "errors")
@@ -1838,6 +1936,10 @@ def fit_ltt_conditional_risk_threshold(
     delta_f = float(delta)
     if not math.isfinite(delta_f) or delta_f <= 0.0 or delta_f >= 1.0:
         raise ValueError(f"delta must be strictly in (0.0, 1.0), got {delta!r}")
+
+    fixed_grid_desc: Optional[List[float]] = None
+    if threshold_grid is not None:
+        fixed_grid_desc = sorted(set(_to_float_list(threshold_grid, "threshold_grid")), reverse=True)
 
     n = len(score_vals)
     if alpha_f == 0.0:
@@ -1857,6 +1959,8 @@ def fit_ltt_conditional_risk_threshold(
             entry[1] += e
 
     unique_desc = sorted(grouped.keys(), reverse=True)
+    candidate_taus = fixed_grid_desc if fixed_grid_desc is not None else unique_desc
+    data_idx = 0
     cum_n = 0
     cum_k = 0
     best_tau = math.inf
@@ -1866,10 +1970,12 @@ def fit_ltt_conditional_risk_threshold(
     n_tested = 0
     stopped_tau: Optional[float] = None
 
-    for tau in unique_desc:
-        cnt, k_sum = grouped[tau]
-        cum_n += cnt
-        cum_k += k_sum
+    for tau in candidate_taus:
+        while data_idx < len(unique_desc) and unique_desc[data_idx] >= tau:
+            cnt, k_sum = grouped[unique_desc[data_idx]]
+            cum_n += cnt
+            cum_k += k_sum
+            data_idx += 1
         if cum_n < n_min:
             continue
         n_tested += 1
@@ -1886,6 +1992,7 @@ def fit_ltt_conditional_risk_threshold(
     feasible = best_n > 0
     return {
         "method": "ltt_fst_conditional_risk",
+        "grid_source": "fixed" if fixed_grid_desc is not None else "calibration_order_statistics",
         "threshold": best_tau,
         "feasible": feasible,
         "target_alpha": alpha_f,
@@ -2658,7 +2765,8 @@ def sweep_routing_budgets(
 
     by_budget: Dict[float, Dict[str, Dict[str, Any]]] = {}
     curves_by_policy: Dict[str, List[Dict[str, Any]]] = {}
-    all_points: List[Dict[str, Any]] = []
+    excluded_non_deployable = frozenset({"oracle", "calibrated_confidence"})
+    deployable_points: List[Dict[str, Any]] = []
     max_lat = 0.0
 
     for b in budget_list:
@@ -2681,7 +2789,8 @@ def sweep_routing_budgets(
             pt = dict(summary)
             pt["target_budget"] = b
             curves_by_policy.setdefault(pol, []).append(pt)
-            all_points.append(pt)
+            if pol not in excluded_non_deployable:
+                deployable_points.append(pt)
             if pt["mean_latency_ms"] > max_lat:
                 max_lat = pt["mean_latency_ms"]
 
@@ -2697,10 +2806,10 @@ def sweep_routing_budgets(
         )
 
     global_frontier = extract_pareto_frontier(
-        all_points, latency_key="mean_latency_ms", quality_key=quality_key
+        deployable_points, latency_key="mean_latency_ms", quality_key=quality_key
     )
     global_hv = pareto_hypervolume_2d(
-        all_points, effective_ref, latency_key="mean_latency_ms", quality_key=quality_key
+        deployable_points, effective_ref, latency_key="mean_latency_ms", quality_key=quality_key
     )
 
     return {
@@ -2711,8 +2820,11 @@ def sweep_routing_budgets(
         "curves_by_policy": curves_by_policy,
         "pareto_frontiers_by_policy": frontiers_by_policy,
         "hypervolume_by_policy": hypervolume_by_policy,
+        "excluded_from_global_frontier": sorted(excluded_non_deployable),
         "global_pareto_frontier": global_frontier,
         "global_hypervolume": global_hv,
+        "global_deployable_frontier": global_frontier,
+        "global_deployable_hypervolume": global_hv,
     }
 
 

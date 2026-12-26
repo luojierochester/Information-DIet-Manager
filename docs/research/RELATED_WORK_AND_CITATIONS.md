@@ -1,11 +1,11 @@
-# Related Work & Citation Positioning Matrix (Route B, 70/30)
+# Related Work & Citation Positioning Matrix (Calibrated Evidence Gating)
 
 > **Status**: Literature positioning companion to [`PAPER_PROTOCOL.md`](./PAPER_PROTOCOL.md) and [`references.bib`](./references.bib). **No real human-annotated dataset, trained weights, or empirical paper numbers are committed yet.**
 > **Founding Principle**: *"Manage the information you take in every day just like you manage your diet."* Every comparison anchors on **nutritional quality measurement, extraction-noise-aware calibration, and local bilingual re-finding** — never productivity policing or utilitarian topic bias.
 
 ---
 
-## 1. Route B (70/30) Positioning Matrix
+## 1. Calibrated Evidence Gating Positioning Matrix
 
 This matrix separates **what Information Diet Manager (IDM) adapts directly from prior work** versus **what IDM contributes specifically for noisy, local-first, bilingual (`ZH ↔ EN`) web-intake streams**.
 

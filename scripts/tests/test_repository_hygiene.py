@@ -102,6 +102,8 @@ class RepositoryHygieneTests(unittest.TestCase):
             ".env", "frontend/.env.production", "frontend/.env.local",
             "frontend/.env.production.example", "foo.env.dataexample", "staging.env",
             "idm.credentials.json", "idm.credentials.json.new", "credentials.json",
+            "idm.credentials.json.deadbeef1234.new", "credentials.json.a1b2c3.new",
+            "data/idm.sqlite3.diet_mode.json", "diet_mode.json",
         ])
 
     def test_caches_environments_and_generated_outputs_are_rejected(self):

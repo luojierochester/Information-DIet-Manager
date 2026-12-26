@@ -58,8 +58,9 @@ def _parse_delimited_file(
 ) -> List[DatasetRecord]:
     split = infer_split_from_name(path.name)
     out: List[DatasetRecord] = []
+    quoting = csv.QUOTE_NONE if delimiter == "\t" else csv.QUOTE_MINIMAL
     with path.open("r", encoding="utf-8-sig", newline="") as handle:
-        reader = csv.reader(handle, delimiter=delimiter)
+        reader = csv.reader(handle, delimiter=delimiter, quoting=quoting)
         for idx, row in enumerate(reader):
             if remaining is not None and len(out) >= remaining:
                 break

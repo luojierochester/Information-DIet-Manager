@@ -61,9 +61,10 @@ def load_bbc_news(
             if limit is not None and len(records) >= limit:
                 break
             native_label = path.parent.name.strip().lower()
-            raw = read_text_with_fallback(path)
+            raw = read_text_with_fallback(path, encodings=("utf-8-sig", "utf-8", "latin-1"))
             lines = [line.strip() for line in raw.splitlines() if line.strip()]
             title = lines[0] if lines else ""
+            # Retain the headline line in ``text`` (matching ag_news/mind_proxy) so text-only consumers keep it.
             body = "\n".join(lines)
             rel_id = path.relative_to(resolved).as_posix()
             records.append(

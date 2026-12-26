@@ -103,7 +103,7 @@
 ## 8. 模型保存与结果落盘
 
 - **`save_artifacts`：统一保存训练成果。**  
-  保存内容包括模型权重、tokenizer、metadata、训练配置、模型卡片和兼容旧系统的 `metadata.pkl`。
+  保存内容包括模型权重、tokenizer、`metadata.json`、`train_config.json`、`model_card.md` 及训练可视化文件（若存在训练历史）。新版 `sentiment_train.py` 已不再输出 `metadata.pkl`（遗留 `pickle.load` 加载路径在 `sentiment.py` 中默认关闭，位于 `allow_unsafe_pickle=False` 保护之后）。
 
 - **`_save_training_visualizations`：保存训练可视化结果。**  
   输出 `metrics.csv`、`metrics.json`、损失曲线图和准确率曲线图。
@@ -207,8 +207,8 @@
 - **亮点三：结果可追溯性较好。**  
   文件保存配置、评估结果、训练历史、可视化图表和模型卡片，便于复现实验和汇报结果。
 
-- **亮点四：保留向后兼容能力。**  
-  通过输出 `metadata.pkl` 兼容旧版 `sentiment.py` 加载器，降低系统升级成本。
+- **亮点四：改用安全 JSON/配置产物落盘。**  
+  当前训练流水线仅输出 `metadata.json`、`train_config.json`、`model_card.md` 等安全格式，不再生成 `metadata.pkl`；遗留 `sentiment.py` 的 `pickle.load` 反序列化路径默认关闭（需显式 `allow_unsafe_pickle=True` 才放行），降低本地加载安全风险。
 
 - **创新点表述建议：**  
   若从严格学术意义看，文件**未体现新的模型结构创新**；其创新更多体现在**训练流程标准化、环境容错设计和工程落地能力**。

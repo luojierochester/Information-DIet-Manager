@@ -4,7 +4,7 @@
 > Every architectural decision, metric, experiment, and store listing must preserve information nutrition & digestion rhythm, strict privacy, and statistical honesty (never turning the app into a utilitarian productivity blocker or fabricating unmeasured values).
 
 This playbook defines how Information Diet Manager is **architected, built, maintained, tested, run, and released** across its two primary milestones:
-1. **Milestone 1 (Primary)**: Reproducible **Route B CCF Paper** pipeline (`70%` 3-tier confidence-calibrated edge classification + `30%` reading-depth & curation weighted RRF personal re-finding).
+1. **Milestone 1 (Primary)**: Reproducible **Route B CCF Paper** pipeline under the unified **calibrated evidence gating** thesis (jointly governing noisy intake via 3-tier confidence-calibrated edge classification and leakage-safe personal re-finding via reading-depth & curation weighted RRF).
 2. **Milestone 2 (Secondary)**: **Chrome Web Store (CWS) MV3** publication alongside the turnkey Windows portable desktop app.
 
 ---
@@ -17,7 +17,7 @@ This playbook defines how Information Diet Manager is **architected, built, main
 | **Research & Routing Core** | `src/hyh/adaptive_routing.py`, `scripts/paper_{calibration,stats,retrieval_eval,annotation_tools}.py` | Pure Python stdlib (+ optional NumPy): Temperature Scaling, ECE/MCE/Brier/NLL/AURC, 3-tier adaptive router & Pareto frontiers, paired bootstrap / McNemar / permutation tests, Cohen's & Fleiss' κ, true `Recall@K` / `NDCG@10` / `MRR@10` / `MAP` | `pytest src/hyh/tests/test_adaptive_routing.py scripts/tests/test_paper_research_core.py scripts/tests/test_paper_pipeline.py` |
 | **Legacy / ML Training** | `src/lsj/` | PyTorch/ONNX training pipelines, rule classifier, sentiment lexicon/evaluator, portable similarity persistence, markdown report builder | `pytest src/lsj/tests` |
 | **Chrome MV3 Extension** | `chrome-extension/` | Opt-in page extraction (`readability.js`), `smartFilter`, dual-ledger portal feed rhythm, active dwell/scroll telemetry, Shadow DOM capsule, PKCE S256 pairing, CWS compliance assets | `node --test chrome-extension/tests/*.test.cjs` + `npm --prefix chrome-extension run test:e2e` |
-| **Frontend Workbench** | `frontend/` | Vue 3.5 + Vite 8 + ECharts 6 Spatial Liquid Glass studio, `Ctrl+K` Spotlight curtain, digestion drawer, narrative receipt, segmented preferences modal | `npm --prefix frontend test`, `npm --prefix frontend run build`, `npm --prefix frontend run test:e2e` |
+| **Frontend Workbench** | `frontend/` | Vue 3.5 + Vite 8 + ECharts 6 Spatial Liquid Glass studio, `Ctrl+K` centered Spotlight command palette, digestion drawer, narrative receipt, segmented preferences modal | `npm --prefix frontend test`, `npm --prefix frontend run build`, `npm --prefix frontend run test:e2e` |
 | **Ops, Packaging & Research CLIs** | `scripts/` | Windows bootstrapper & tray host, portable `.zip` builder, CWS `.zip` builder, ONNX exporter, dependency lock/audit gates, annotation & paper experiment runners | `pytest scripts/tests`, `check_repository_hygiene.py`, `run_desktop.py --headless-check` |
 | **Documentation & Protocol** | `docs/` | Architecture, contracts, security/recovery, benchmark disclosures, research annotation manual, paper protocol | Manual & link/claim review |
 

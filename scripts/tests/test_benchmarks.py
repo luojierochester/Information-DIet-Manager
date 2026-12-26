@@ -32,3 +32,11 @@ def test_golden_bilingual_retrieval_and_classification_benchmarks_exceed_baselin
     for op in ("cursor_page_50", "fts5_bm25", "semantic_256d", "hybrid_rrf"):
         lat = scale["latencies_ms"][op]
         assert 0.0 < lat["p50"] <= lat["p95"] <= lat["p99"] < 250.0
+
+
+def test_small_scale_reports_clamped_environment_and_aligns_bucket_embeddings():
+    report = run_all_benchmarks(scale_items=10, query_iterations=1)
+    assert report["scale"]["items"] == 20
+    assert report["scale"]["query_iterations"] == 5
+    assert report["environment"]["scale_items"] == 20
+    assert report["environment"]["query_iterations"] == 5

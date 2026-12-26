@@ -67,7 +67,7 @@ Localization (`default_locale`, `__MSG_extName__`, `__MSG_extDescription__`), `i
    },
    "action": {
      "default_icon": { ... },
-     "default_title": "随身信息饮食表 (IDM)",
+     "default_title": "__MSG_extName__",
      "default_popup": "popup.html"
 -  },
 -  "content_scripts": [
@@ -256,7 +256,7 @@ Every existing security gate that assumes Stage A must be updated in the same co
 
 ### 5.2 `scripts/generate_dependency_inventory.py` & `scripts/tests/test_dependency_inventory.py`
 
-Currently lines 293–297 of `generate_dependency_inventory.py` hard-require static `manifest.content_scripts`:
+Currently lines 321–324 of `generate_dependency_inventory.py` hard-require static `manifest.content_scripts`:
 
 ```python
 scripts = extension.get("content_scripts")

@@ -1,5 +1,7 @@
 # -*- coding: utf-8 -*-  # 防止中文乱码
 
+from pathlib import Path
+
 import pandas as pd
 
 label_map = {
@@ -20,7 +22,7 @@ def convert_labels(input_csv_path, output_csv_path):
     最终保存为新的 CSV 文件。
     """
     # 读取输入 CSV 文件
-    df = pd.read_csv(input_csv_path, encoding="utf-8")
+    df = pd.read_csv(input_csv_path, encoding="utf-8-sig")
 
     # 检查必要列是否存在
     required_columns = {"text", "label"}
@@ -30,14 +32,16 @@ def convert_labels(input_csv_path, output_csv_path):
     # 只保留 text 和 label 两列
     processed_df = df[["text", "label"]].copy()
 
-    # 对 label 列进行映射，不在映射表中的值会变为 NaN
-    processed_df["label"] = processed_df["label"].map(label_map)
+    # 对 label 列先去首尾空白再映射，不在映射表中的值会变为 NaN
+    processed_df["label"] = processed_df["label"].astype("string").str.strip().map(label_map)
 
     # 过滤掉映射失败（即原始 label 不在映射表中）的行
     processed_df = processed_df.dropna(subset=["label"])
 
-    # 保存为新的 CSV 文件，使用 UTF-8 编码，不保存行索引
-    processed_df.to_csv(output_csv_path, index=False, encoding="utf-8")
+    # 确保输出目录存在，使用 utf-8-sig 保存以便表格软件正确识别中文
+    output_path = Path(output_csv_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    processed_df.to_csv(output_path, index=False, encoding="utf-8-sig")
 
     print(f"处理完成，共保留 {len(processed_df)} 行数据，输出文件已保存至: {output_csv_path}")
 

@@ -315,3 +315,49 @@ def test_missing_or_corrupt_inputs_exit_2_with_valid_json(tmp_path: Path):
     assert code2 == 2
     assert report2["ready"] is False
     assert "Corrupt JSON" in report2["blockers"][0]
+
+
+def test_r18_2_readiness_nan_missing_sha_jaccard_empty_train_sentiment_kappa_and_bom(tmp_path: Path):
+    gold, splits, iaa = _make_ready_bundle(tmp_path)
+
+    # NaN rejected with exit 2.
+    nan_iaa = tmp_path / "nan_iaa.json"
+    nan_iaa.write_text('{"overlap_docs": 10, "fleiss": {"category": {"fleiss_kappa": NaN}}}', encoding="utf-8")
+    code_nan, rep_nan = _run_gate(gold, splits, nan_iaa)
+    assert code_nan == 2
+    assert "Non-finite JSON constant" in rep_nan["blockers"][0]
+
+    # Omitted gold_sha256, invalid jaccard_threshold, and empty train split blocked.
+    splits_obj = json.loads(splits.read_text(encoding="utf-8"))
+    splits_obj.pop("gold_sha256")
+    splits_obj["jaccard_threshold"] = 1.5
+    splits_obj["splits"]["train"] = []
+    _write_json(splits, splits_obj)
+    code_sp, rep_sp = _run_gate(gold, splits, iaa)
+    assert code_sp == 1
+    joined_sp = " | ".join(rep_sp["blockers"])
+    assert "missing 'gold_sha256'" in joined_sp
+    assert "jaccard_threshold" in joined_sp
+    assert "split 'train' is empty" in joined_sp
+
+    # Restore valid splits, test case-insensitive sentiment + UTF-8 BOM + out-of-range kappa.
+    ok_dir = tmp_path / "ok_bundle"
+    ok_dir.mkdir()
+    gold, splits, iaa = _make_ready_bundle(ok_dir)
+    rows = [json.loads(ln) for ln in gold.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    rows[0]["sentiment"] = "positive"
+    gold.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows), encoding="utf-8-sig")
+    splits_obj2 = json.loads(splits.read_text(encoding="utf-8"))
+    splits_obj2["gold_sha256"] = _sha256(gold)
+    splits.write_text(json.dumps(splits_obj2), encoding="utf-8-sig")
+    iaa_obj2 = json.loads(iaa.read_text(encoding="utf-8"))
+    iaa_obj2["pairwise"]["category"]["a__vs__b"]["cohens_kappa"] = 1.25
+    iaa_obj2["fleiss"]["category"]["fleiss_kappa"] = -1.1
+    iaa.write_text(json.dumps(iaa_obj2), encoding="utf-8-sig")
+
+    code_k, rep_k = _run_gate(gold, splits, iaa)
+    assert code_k == 1
+    joined_k = " | ".join(rep_k["blockers"])
+    assert "invalid sentiment" not in joined_k.lower()
+    assert "outside [-1.0, 1.0]" in joined_k
+    assert rep_k["stats"]["sentiment_counts"]["Positive"] == 1

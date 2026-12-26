@@ -156,8 +156,17 @@ def main() -> int:
     parser.add_argument("--installed-json", type=Path, help="Optional pip list --format=json from the target isolated environment")
     args = parser.parse_args()
     try:
-        installed = (json.loads(args.installed_json.read_text(encoding="utf-8-sig")) if args.installed_json else
-                     [{"name": dist.metadata["Name"], "version": dist.version} for dist in importlib.metadata.distributions()])
+        installed = (
+            json.loads(args.installed_json.read_text(encoding="utf-8-sig"))
+            if args.installed_json
+            else [
+                {
+                    "name": dist.metadata.get("Name") if dist.metadata is not None else None,
+                    "version": dist.version,
+                }
+                for dist in importlib.metadata.distributions()
+            ]
+        )
         if not isinstance(installed, list):
             raise DependencyVerificationError("Installed-package JSON must be an array")
         result = verify(

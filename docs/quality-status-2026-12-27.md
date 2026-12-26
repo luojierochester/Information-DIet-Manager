@@ -1,6 +1,6 @@
 # 2026-12-27 质量状态与迭代记录
 
-> 本文取代历史快照 [2026-11-26 质量状态](quality-status-2026-11-26.md)，记录截至 **`316d044`**（Round 1–16 全部已推送里程碑）及 **Round 17**（本轮提交）的当前仓库状态。各项检查按**证据边界**严格分开陈述，不将合成回归、静态校验或本地构建与真实语料模型效果或远端 CI 状态混为一谈。
+> 本文取代历史快照 [2026-11-26 质量状态](quality-status-2026-11-26.md)，记录截至 **`3dfcdda`**（Round 1–17 全部已推送里程碑）及 **Round 18**（本轮提交）的当前仓库状态。各项检查按**证据边界**严格分开陈述，不将合成回归、静态校验或本地构建与真实语料模型效果或远端 CI 状态混为一谈。
 
 ## 当前依赖审计状态
 
@@ -11,7 +11,7 @@
   - *镜像说明*：本机默认 npm 镜像 `registry.npmmirror.com` 对 `/-/npm/v1/security/advisories/bulk` 返回 `404 [NOT_IMPLEMENTED]`，审计需显式指向官方 `https://registry.npmjs.org`。
 - **Python 依赖锁定**：`requirements/locks/` 继续维持 Windows CPython 3.12 AMD64 全量 SHA-256 哈希锁（`installer.txt`、`runtime-windows-py312.txt`、`test-windows-py312.txt`、`toolchain-windows-py312.txt`），与 `pip-audit` 和 `scripts/verify_python_dependencies.py` 配合执行。
 
-## 已推送的关键里程碑（5 个 Round）
+## 已推送的关键里程碑（18 个 Round）
 
 | 提交 | 变更规模 | 内容摘要 |
 | --- | :---: | --- |
@@ -30,15 +30,17 @@
 | `480958f` | `17` 文件 | **Round 14 快照隔离/`/import` 上限/代谢科学正确性清零 + `b23111c` 基准与全量依赖审计 + VS Code 合入清单**：`export_lsj_training` 复用单连接 `BEGIN` 快照、`/import` `10,000` 条与 `10 MiB` 早停限流、`curation_sig`/`onnx_sig` 竞态防缓存投毒、`diet_mode.json` 绑定 `database_id` 与写前 ACL、`perspective_entropy` 频道归一化与严格窗口过滤、`adaptive_routing` 边界加固；刷新 `BENCHMARKS.md`（冷 FTS5 `506.06 ms`），双 npm 锁与 4 份 Python 哈希锁全部 `0` 漏洞；新增 `PHASE1_MERGE_CHECKLIST.md` |
 | `9e8d621` | `16` 文件 | **Round 15 印刷级 `fig1_teaser_print.svg` + `training_export`/隐私过滤 + `src/lsj` 去 `metadata.pkl`/确定性/严格标签 + CI/治理文档核验**：新增 `12.2 cm` 纸宽 `6.34–7.49 pt` 可读版 `fig1_teaser_print.svg`；扩展 `_AUTH_QUERY_KEY_RE`/`_PRIVATE_QUERY_PARAM_RE`/OAuth fragment/matrix param/4 遍解码与 7 类 `attention_metrics` 分类；`sentiment_train.py` 停写 `metadata.pkl`、剔除 `NaN`/`None` 与冲突重复行，`classifier_train.py` 局部随机种子确定性与原子 `0o600` JSON 写，`classifier.py` 严格 `_parse_id2label_json`；同步 `RELATED_WORK_AND_CITATIONS.md` 并核实 `quality.yml` 等全部治理文件无过期项 |
 | `316d044` | `16` 文件 | **Round 16 全仓收尾审计清零（扩展 `background`/`content` + ML 基线运行器 + 数据集公共库 + LNCS 表 1–5 预览）**：修复 `settingsEpoch` 竞态复活、nudge URL/暂停守卫、SPA 切换前冲刷停留遥测与灵动岛无障碍；修复 Ollama `3xx` 重定向/DNS 钉死、MNB `centered_log_joint` 消除能量反转、证书与 `gold_sha256` fail-closed、ONNX `default_id2label=None`、symlink 逃逸与截断对齐；修复 `url: None`、`zero_division=0` 与 `allow_remote_api is True`；新增零 `\resizebox` 的 `tables_booktabs_preview.tex`（TeX Live 2025 双遍 `0` 错误 `0` 溢出） |
-| *(Round 17)* | *本轮* | **ML 基线→实验运行器文件名接缝闭环 + 论文草稿索引文档同步**：`run_paper_experiments.py` 新增 `<tier>.jsonl` / `<tier>_*.jsonl` 无歧义自动解析、多候选 fail-closed 报错、`--tier1-file` / `--tier2-file` 显式参数、`preferred_model` 温度锁定、`routing_source_files` 溯源与上游 `harness_provenance.json` `SYNTHETIC_SMOKE_ONLY` 传播（`+384` 行回归测试）；同步 `paper_draft/README.md` 与 `CIKM_2027_PORTING_GUIDE.md` 统一命题与 6 项待审阅资产索引（未改动 `main_lncs.tex` / `references.bib`） |
+| `3dfcdda` | `7` 文件 | **ML 基线→实验运行器文件名接缝闭环 + 论文草稿索引文档同步**：`run_paper_experiments.py` 新增 `<tier>.jsonl` / `<tier>_*.jsonl` 无歧义自动解析、多候选 fail-closed 报错、`--tier1-file` / `--tier2-file` 显式参数、`preferred_model` 温度锁定、`routing_source_files` 溯源与上游 `harness_provenance.json` `SYNTHETIC_SMOKE_ONLY` 传播（`+384` 行回归测试）；同步 `paper_draft/README.md` 与 `CIKM_2027_PORTING_GUIDE.md` 统一命题与 6 项待审阅资产索引（未改动 `main_lncs.tex` / `references.bib`） |
+| *(Round 18)* | *本轮* | **剩余盲区全量收尾清零（打包/CWS 安全门禁/桌面启动、论文核心与 8 数据集加载器、中英文文案、`static_ui`/LSJ 工具层、18 份文档一致性同步）**：钉死 `python-3.12.10-embed-amd64.zip` 官方 SHA-256、临时下载/HTTPS 跳转校验、轮换临时凭证拦截、确定性原子便携包与 CWS 打包（修复重复 CSP 指令/重复 JSON 键/PNG CRC 与交错检查）、桌面回环绑定 TOCTOU 与 `NOTIFYICONDATAW` V1；`export-blind` 改严格白名单、`merge-gold` 保留一致次级标注、scaling-binning 防 argmax 翻转、`cohens_kappa` 数值序、TikZ 误差棒、`check_annotation_readiness` 严格校验、8 加载器编码/`QUOTE_NONE`/0-indexed 防护；修复英文截断 `llmOllamaOffline`、`static_ui`、NumPy 2.x `np.bool`、`markdown_builder` `None` 崩溃、`sentiment_data_collector` 12 忽略参数、`fetch_data` WAL 只读快照与 18 份文档漂移 |
 
-## 已验证证据边界（截至 Round 16–17 本地复核）
+## 已验证证据边界（截至 Round 18 本地复核）
 
 | 检查维度 | 结果 / 口径 |
 | --- | --- |
-| **Python 单元测试与脚本测试** | `316d044` 全量：`python -m pytest src/hyh/tests src/lsj/tests scripts/tests -q`：**`2,265 passed, 195 subtests passed, 0 failed`**（**`4m36s`**；仅 `1` 条 `test_r5_2_hardening.py` 故意触发的 NumPy `overflow` 警告）。Round 17 定向论文测试：`test_paper_ml_baseline_runner.py` / `test_paper_e2e_dryrun.py` / `test_paper_pipeline.py` **`40 passed in 32.97s`**。仅基于合成数据与临时库，不代表真实语料准确率 |
-| **前端单元 / 构建 / E2E / 多语言** | `b23111c` / `480958f` 基线（后续未改前端）：单测 **`47/47`**、构建 **`399ms / 0 warnings`**、实机 Chromium E2E **`36/36`**、ZH/EN 叶子键对称性 **`352/352`** |
-| **Chrome 扩展单测 / E2E / 打包** | `316d044` 基线（后续未改扩展）：单元测试 **`67/67`**、实机 Chromium E2E **`17/17`**、确定性打包 **`19 files, 115,392 bytes, 7a16d61c5dd6ebf5bb4c592dd398ffaab5201886fb72f5b63464ca813b5c4063`** |
+| **Python 单元测试与脚本测试** | `python -m pytest src/hyh/tests src/lsj/tests scripts/tests -q`：**`2,324 passed, 1 skipped, 200 subtests passed, 0 failed`**（**`4m56s`**；`1` 条 `test_r5_2_hardening.py` 故意触发的 NumPy `overflow` 警告；`1` 条 symlink 用例因 Windows 非提权跳过）。仅基于合成数据与临时库，不代表真实语料准确率 |
+| **前端单元 / 构建 / E2E / 多语言** | 本轮单测 **`47/47`**、构建 **`414ms / 0 warnings`**、实机 Chromium E2E **`36/36`**（`2m3s`）、ZH/EN 叶子键对称性 **`352/352`** |
+| **Chrome 扩展单测 / E2E / 打包** | `316d044` 扩展运行文件基线：单测 **`67/67`**、实机 Chromium E2E **`17/17`**；本轮加固版打包器双次确定性打包 **`19 files, 115,533 bytes, e52b919a27691c8daa8371cf5f18a3e410ac44459033d232881d6e0315187671`**（运行文件与 `316d044` 内容一致，仅 CRLF 行尾差异） |
+| **便携布局、桌面自检与论文烟雾** | `build_portable_windows.py --layout-only` **`ok`**（`c69d3cafac07742de4172c4069f9f38147d39a93856ab96bb8108d434d03a4cf`）；`run_desktop.py --headless-check` **`passed`**；`run_paper_experiments.py --smoke-synthetic --seed 42 --n-resamples 50` **`0.77s`、`27` 产物 + `provenance.json`**（`SMOKE_RC=0`） |
 | **10k 基准与全量依赖审计** | `b23111c`：冷 FTS5 **`506.06 ms`**、`21,625.4 items/s`、`cursor_page_50` P95 **`0.162 ms`**、`fts5_bm25` **`3.479 ms`**、`semantic_256d` **`5.501 ms`**、`hybrid_rrf` **`7.724 ms`**；官方源 `npm audit` 双锁 **`0` 漏洞**；4 份 Python 哈希锁 `pip-audit --strict --require-hashes` 全部 **`0` 漏洞、`0` 跳过**。详见 [`docs/BENCHMARKS.md`](BENCHMARKS.md) |
 | **CWS 图形资产、README 展示图与多视口溢出** | 重采 `5 × 1280×800` 24-bit RGB 无透明通道商店截图与 `5 × 1280×800` README 展示图（`test_cws_screenshots.py` **`4/4`**）；`1440×900`、`1280×720`、`390×844` 明暗 6 个视口 **`0` 横向溢出**，`forced-colors` 与 `prefers-reduced-transparency` 已人工逐张复核 |
 | **LNCS 论文初稿、BibTeX 与独立预览件** | `main_lncs.tex` 与 `references.bib` 保持未改动，TeX Live 2025 基线 `15` 页 Springer LNCS PDF（`0` errors、`0` BibTeX warnings、`0` Overfull hboxes），`46/46` 引用核验，`scripts/verify_paper_draft.py` 返回 `ok: true`；独立 `algorithm1_gated_intake.tex` 与 `tables_booktabs_preview.tex` 均为 `0` errors / `0` Overfull（正文采用显式 `\TBD{}` 占位，零伪造实验数字） |

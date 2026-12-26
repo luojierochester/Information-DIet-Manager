@@ -965,7 +965,7 @@ def run_scale_benchmark(scale_items: int = 10_000, query_iterations: int = 50) -
 
                 bucket_vecs = [
                     compute_concept_embedding(f"{tpl[2].format(i=b)} {tpl[3].format(i=b)}")
-                    for b in range(min(64, n_items))
+                    for b in range(64)
                     for tpl in (_SCALE_TEMPLATES[b % len(_SCALE_TEMPLATES)],)
                 ]
 
@@ -1123,8 +1123,10 @@ def run_scale_benchmark(scale_items: int = 10_000, query_iterations: int = 50) -
                 for p in (
                     db_file,
                     Path(f"{db_file}-wal"),
+                    Path(f"{db_file}-shm"),
                     sidecar_path,
                     Path(f"{sidecar_path}-wal"),
+                    Path(f"{sidecar_path}-shm"),
                 )
                 if p.exists()
             )
@@ -1185,8 +1187,8 @@ def run_all_benchmarks(*, scale_items: int = 10_000, query_iterations: int = 50)
             "platform": platform.platform(),
             "cpu": platform.processor() or platform.machine(),
             "cpu_count": os.cpu_count(),
-            "scale_items": int(scale_items),
-            "query_iterations": int(query_iterations),
+            "scale_items": scale_res["items"],
+            "query_iterations": scale_res["query_iterations"],
             "wal_mode": bool(scale_res.get("wal_mode")),
             "git_sha": git_meta["git_sha"],
             "git_dirty": git_meta["git_dirty"],

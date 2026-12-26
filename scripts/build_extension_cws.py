@@ -14,10 +14,12 @@ import argparse
 from dataclasses import dataclass
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import struct
 import sys
+import tempfile
 from typing import Dict, List, Sequence
 import zipfile
 import zlib
@@ -114,8 +116,13 @@ REMOTE_EVAL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("remote_import_scripts", re.compile(r"""\bimportScripts\s*\(\s*['"]https?://""")),
     (
         "hardcoded_remote_fetch",
-        re.compile(r"""\bfetch\s*\(\s*['"]https?://(?!(?:127\.0\.0\.1|localhost|\[::1\])[:/])"""),
+        re.compile(r"""\bfetch\s*\(\s*['"`]https?://(?!(?:127\.0\.0\.1|localhost|\[::1\])[:/])"""),
     ),
+    ("xml_http_request", re.compile(r"\bXMLHttpRequest\b")),
+    ("websocket", re.compile(r"\bWebSocket\b")),
+    ("event_source", re.compile(r"\bEventSource\b")),
+    ("send_beacon", re.compile(r"\bsendBeacon\s*\(")),
+    ("insert_adjacent_html", re.compile(r"\binsertAdjacentHTML\s*\(")),
 )
 VENDOR_EVAL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("eval_call", re.compile(r"\beval\s*\(")),
@@ -149,6 +156,15 @@ def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+_PNG_ALLOWED_BIT_DEPTHS: Dict[int, frozenset[int]] = {
+    0: frozenset({1, 2, 4, 8, 16}),
+    2: frozenset({8, 16}),
+    3: frozenset({1, 2, 4, 8}),
+    4: frozenset({8, 16}),
+    6: frozenset({8, 16}),
+}
+
+
 def _parse_csp(csp_value: str) -> Dict[str, List[str]]:
     directives: Dict[str, List[str]] = {}
     for raw_part in csp_value.split(";"):
@@ -156,56 +172,135 @@ def _parse_csp(csp_value: str) -> Dict[str, List[str]]:
         if not part:
             continue
         tokens = part.split()
-        directives[tokens[0].lower()] = tokens[1:]
+        name = tokens[0].lower()
+        if name in directives:
+            raise ValueError(f"duplicate CSP directive {name!r}")
+        directives[name] = tokens[1:]
     return directives
 
 
 def _validate_png_bytes(rel_path: str, data: bytes, expected_size: int | None, errors: List[str]) -> None:
-    if len(data) < 24 or data[:8] != PNG_SIGNATURE:
+    if len(data) < 33 or data[:8] != PNG_SIGNATURE:
         errors.append(f"{rel_path}: invalid PNG signature")
         return
-    ihdr_len = struct.unpack(">I", data[8:12])[0]
-    chunk_type = data[12:16]
-    if chunk_type != b"IHDR" or ihdr_len < 13:
-        errors.append(f"{rel_path}: missing or malformed PNG IHDR chunk")
-        return
-    width, height = struct.unpack(">II", data[16:24])
-    if width <= 0 or height <= 0:
-        errors.append(f"{rel_path}: invalid PNG dimensions {width}x{height}")
-    elif expected_size is not None and (width != expected_size or height != expected_size):
-        errors.append(f"{rel_path}: PNG dimensions {width}x{height} != declared {expected_size}x{expected_size}")
+    pos = 8
+    chunk_index = 0
+    saw_ihdr = False
+    saw_idat = False
+    saw_iend = False
+    width = height = 0
+    while pos < len(data):
+        if pos + 12 > len(data):
+            errors.append(f"{rel_path}: truncated PNG chunk")
+            return
+        length, chunk_type = struct.unpack(">I4s", data[pos:pos + 8])
+        chunk_start = pos + 8
+        chunk_end = chunk_start + length
+        if chunk_end + 4 > len(data):
+            errors.append(f"{rel_path}: truncated PNG chunk payload ({chunk_type!r})")
+            return
+        chunk = data[chunk_start:chunk_end]
+        crc_actual = struct.unpack(">I", data[chunk_end:chunk_end + 4])[0]
+        crc_expected = zlib.crc32(chunk_type + chunk) & 0xFFFFFFFF
+        if crc_actual != crc_expected:
+            errors.append(f"{rel_path}: PNG CRC mismatch in chunk {chunk_type!r}")
+            return
+        if chunk_index == 0:
+            if chunk_type != b"IHDR" or length != 13:
+                errors.append(f"{rel_path}: missing or malformed PNG IHDR chunk")
+                return
+            width, height, bit_depth, color_type, comp, flt, interlace = struct.unpack(">IIBBBBB", chunk)
+            if width <= 0 or height <= 0:
+                errors.append(f"{rel_path}: invalid PNG dimensions {width}x{height}")
+            elif expected_size is not None and (width != expected_size or height != expected_size):
+                errors.append(f"{rel_path}: PNG dimensions {width}x{height} != declared {expected_size}x{expected_size}")
+            allowed_depths = _PNG_ALLOWED_BIT_DEPTHS.get(color_type)
+            if allowed_depths is None or bit_depth not in allowed_depths:
+                errors.append(f"{rel_path}: invalid PNG color_type={color_type}/bit_depth={bit_depth}")
+            if comp != 0 or flt != 0 or interlace not in (0, 1):
+                errors.append(f"{rel_path}: invalid PNG compression/filter/interlace {(comp, flt, interlace)}")
+            saw_ihdr = True
+        elif chunk_type == b"IHDR":
+            errors.append(f"{rel_path}: duplicate PNG IHDR chunk")
+            return
+        elif chunk_type == b"IDAT":
+            saw_idat = True
+        elif chunk_type == b"IEND":
+            if length != 0:
+                errors.append(f"{rel_path}: invalid non-empty PNG IEND chunk")
+                return
+            saw_iend = True
+            pos = chunk_end + 4
+            break
+        chunk_index += 1
+        pos = chunk_end + 4
+    if not saw_ihdr:
+        errors.append(f"{rel_path}: missing PNG IHDR chunk")
+    if not saw_idat:
+        errors.append(f"{rel_path}: missing PNG IDAT chunk")
+    if not saw_iend:
+        errors.append(f"{rel_path}: missing PNG IEND chunk")
+    elif pos != len(data):
+        errors.append(f"{rel_path}: trailing bytes after PNG IEND chunk")
 
 
 def _measure_png_transparent_margin(data: bytes) -> tuple[int, int, int, int] | None:
-    """Return (left, right, top, bottom) transparent margins for 8-bit alpha PNGs."""
+    """Return (left, right, top, bottom) transparent margins for 8-bit non-interlaced alpha PNGs."""
     if len(data) < 33 or data[:8] != PNG_SIGNATURE:
         return None
     pos = 8
     width = height = bit_depth = color_type = 0
+    comp = flt = interlace = -1
+    saw_ihdr = False
+    saw_iend = False
     idat_chunks: List[bytes] = []
-    while pos + 8 <= len(data):
+    while pos + 12 <= len(data):
         length, chunk_type = struct.unpack(">I4s", data[pos:pos + 8])
         chunk_start = pos + 8
         chunk_end = chunk_start + length
         if chunk_end + 4 > len(data):
             return None
         chunk = data[chunk_start:chunk_end]
+        crc_actual = struct.unpack(">I", data[chunk_end:chunk_end + 4])[0]
+        if crc_actual != (zlib.crc32(chunk_type + chunk) & 0xFFFFFFFF):
+            return None
         pos = chunk_end + 4
-        if chunk_type == b"IHDR" and length >= 13:
-            width, height, bit_depth, color_type = struct.unpack(">IIBB", chunk[:10])
+        if chunk_type == b"IHDR":
+            if saw_ihdr or length != 13:
+                return None
+            width, height, bit_depth, color_type, comp, flt, interlace = struct.unpack(">IIBBBBB", chunk)
+            saw_ihdr = True
         elif chunk_type == b"IDAT":
+            if not saw_ihdr:
+                return None
             idat_chunks.append(chunk)
         elif chunk_type == b"IEND":
+            if length != 0:
+                return None
+            saw_iend = True
             break
-    if width <= 0 or height <= 0 or bit_depth != 8 or color_type not in (4, 6) or not idat_chunks:
-        return None
-    try:
-        raw = zlib.decompress(b"".join(idat_chunks))
-    except zlib.error:
+    if (
+        not saw_ihdr
+        or not saw_iend
+        or width <= 0
+        or height <= 0
+        or bit_depth != 8
+        or color_type not in (4, 6)
+        or (comp, flt, interlace) != (0, 0, 0)
+        or not idat_chunks
+    ):
         return None
     bpp = 4 if color_type == 6 else 2
     stride = width * bpp
-    if len(raw) < height * (stride + 1):
+    expected_len = height * (stride + 1)
+    try:
+        decomp = zlib.decompressobj()
+        raw = decomp.decompress(b"".join(idat_chunks), expected_len + 1)
+        if len(raw) <= expected_len:
+            raw += decomp.flush()
+    except zlib.error:
+        return None
+    if len(raw) != expected_len or decomp.unconsumed_tail:
         return None
 
     def paeth(a: int, b: int, c: int) -> int:
@@ -238,6 +333,8 @@ def _measure_png_transparent_margin(data: bytes) -> tuple[int, int, int, int] | 
                 left = row[x - bpp] if x >= bpp else 0
                 up_left = prev[x - bpp] if x >= bpp else 0
                 row[x] = (row[x] + paeth(left, prev[x], up_left)) & 0xFF
+        elif filt != 0:
+            return None
         rows.append(row)
 
     alpha_offset = bpp - 1
@@ -397,14 +494,8 @@ def _validate_manifest_and_csp(
     payloads: Dict[str, bytes],
     errors: List[str],
 ) -> str:
-    try:
-        manifest = json.loads(payloads["manifest.json"].decode("utf-8"))
-    except Exception as exc:
-        errors.append(f"manifest.json: invalid JSON ({exc})")
-        return "0.0.0"
-
-    if not isinstance(manifest, dict):
-        errors.append("manifest.json: root must be an object")
+    manifest = _load_strict_json_object(payloads["manifest.json"], "manifest.json", errors)
+    if manifest is None:
         return "0.0.0"
 
     _validate_locales(manifest, payloads, errors)
@@ -419,14 +510,11 @@ def _validate_manifest_and_csp(
 
     pkg_path = source_dir / "package.json"
     if pkg_path.is_file():
-        try:
-            pkg = json.loads(pkg_path.read_text(encoding="utf-8"))
-            if pkg.get("version") != version:
-                errors.append(
-                    f"version mismatch: manifest.json={version!r} vs package.json={pkg.get('version')!r}"
-                )
-        except Exception as exc:
-            errors.append(f"package.json: invalid JSON ({exc})")
+        pkg = _load_strict_json_object(pkg_path.read_bytes(), "package.json", errors)
+        if pkg is not None and pkg.get("version") != version:
+            errors.append(
+                f"version mismatch: manifest.json={version!r} vs package.json={pkg.get('version')!r}"
+            )
 
     if manifest.get("incognito") != "not_allowed":
         errors.append(f"manifest.json: incognito must be 'not_allowed', got {manifest.get('incognito')!r}")
@@ -434,43 +522,65 @@ def _validate_manifest_and_csp(
     if not manifest.get("minimum_chrome_version"):
         errors.append("manifest.json: minimum_chrome_version must be set")
 
-    permissions = manifest.get("permissions", [])
-    if not isinstance(permissions, list) or not all(isinstance(p, str) for p in permissions):
-        errors.append("manifest.json: permissions must be a list of strings")
-    else:
-        for perm in permissions:
-            if perm in DANGEROUS_PERMISSIONS:
-                errors.append(f"manifest.json: dangerous permission forbidden: {perm}")
-            elif perm not in ALLOWED_PERMISSIONS:
-                errors.append(f"manifest.json: unexpected permission not in allowlist: {perm}")
+    if "sandbox" in manifest:
+        errors.append("manifest.json: unexpected sandbox field is forbidden")
+    if "externally_connectable" in manifest:
+        errors.append("manifest.json: unexpected externally_connectable field is forbidden")
+
+    for perm_field in ("permissions", "optional_permissions"):
+        if perm_field not in manifest:
+            continue
+        permissions = manifest.get(perm_field, [])
+        if not isinstance(permissions, list) or not all(isinstance(p, str) for p in permissions):
+            errors.append(f"manifest.json: {perm_field} must be a list of strings")
+        else:
+            for perm in permissions:
+                if perm in DANGEROUS_PERMISSIONS:
+                    errors.append(f"manifest.json: dangerous {perm_field} forbidden: {perm}")
+                elif perm not in ALLOWED_PERMISSIONS:
+                    errors.append(f"manifest.json: unexpected {perm_field} not in allowlist: {perm}")
 
     csp_obj = manifest.get("content_security_policy")
     if not isinstance(csp_obj, dict) or not isinstance(csp_obj.get("extension_pages"), str):
         errors.append("manifest.json: explicit content_security_policy.extension_pages is required")
     else:
-        directives = _parse_csp(csp_obj["extension_pages"])
-        if directives.get("script-src") != ["'self'"]:
-            errors.append(f"CSP: script-src must be exactly [\"'self'\"], got {directives.get('script-src')!r}")
-        if directives.get("object-src") != ["'none'"]:
-            errors.append(f"CSP: object-src must be [\"'none'\"], got {directives.get('object-src')!r}")
-        if directives.get("base-uri") != ["'none'"]:
-            errors.append(f"CSP: base-uri must be [\"'none'\"], got {directives.get('base-uri')!r}")
-        if directives.get("form-action") != ["'none'"]:
-            errors.append(f"CSP: form-action must be [\"'none'\"], got {directives.get('form-action')!r}")
-        connect_tokens = directives.get("connect-src")
-        if not connect_tokens:
-            errors.append("CSP: connect-src directive must be present and loopback-only")
-        else:
-            for token in connect_tokens:
-                if not LOOPBACK_CONNECT_TOKEN.match(token):
-                    errors.append(f"CSP: non-loopback or invalid connect-src token: {token!r}")
+        try:
+            directives = _parse_csp(csp_obj["extension_pages"])
+        except ValueError as exc:
+            errors.append(f"CSP: {exc}")
+            directives = None
+        if directives is not None:
+            if directives.get("script-src") != ["'self'"]:
+                errors.append(f"CSP: script-src must be exactly [\"'self'\"], got {directives.get('script-src')!r}")
+            if directives.get("object-src") != ["'none'"]:
+                errors.append(f"CSP: object-src must be [\"'none'\"], got {directives.get('object-src')!r}")
+            if directives.get("base-uri") != ["'none'"]:
+                errors.append(f"CSP: base-uri must be [\"'none'\"], got {directives.get('base-uri')!r}")
+            if directives.get("form-action") != ["'none'"]:
+                errors.append(f"CSP: form-action must be [\"'none'\"], got {directives.get('form-action')!r}")
+            connect_tokens = directives.get("connect-src")
+            if not connect_tokens:
+                errors.append("CSP: connect-src directive must be present and loopback-only")
+            else:
+                for token in connect_tokens:
+                    if not LOOPBACK_CONNECT_TOKEN.match(token):
+                        errors.append(f"CSP: non-loopback or invalid connect-src token: {token!r}")
 
     content_scripts = manifest.get("content_scripts")
     if not isinstance(content_scripts, list) or not content_scripts:
         errors.append("manifest.json: content_scripts must be a non-empty list")
     else:
         for idx, entry in enumerate(content_scripts):
-            excludes = set(entry.get("exclude_matches") or [])
+            if not isinstance(entry, dict):
+                errors.append(f"manifest.json: content_scripts[{idx}] must be an object")
+                continue
+            raw_excludes = entry.get("exclude_matches")
+            if not isinstance(raw_excludes, list) or not all(isinstance(x, str) for x in raw_excludes):
+                errors.append(
+                    f"manifest.json: content_scripts[{idx}].exclude_matches must be a list of strings"
+                )
+                continue
+            excludes = set(raw_excludes)
             missing = sorted(REQUIRED_LOOPBACK_EXCLUDES - excludes)
             if missing:
                 errors.append(
@@ -486,10 +596,12 @@ def _validate_manifest_and_csp(
             errors.append(f"manifest.json: {label} must declare PNG icons")
             continue
         for size_key, rel in icon_map.items():
-            try:
-                expected_size = int(size_key)
-            except (TypeError, ValueError):
+            if not isinstance(size_key, str) or not size_key.isdigit():
                 errors.append(f"manifest.json: {label} has non-numeric icon size {size_key!r}")
+                continue
+            expected_size = int(size_key)
+            if not isinstance(rel, str):
+                errors.append(f"manifest.json: {label}[{size_key}] path must be a string, got {rel!r}")
                 continue
             if rel not in payloads:
                 errors.append(f"manifest.json: {label}[{size_key}]={rel!r} is not in CWS allowlist")
@@ -499,16 +611,26 @@ def _validate_manifest_and_csp(
     return version
 
 
+def _decode_utf8_strict(rel_path: str, data: bytes, errors: List[str]) -> str | None:
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        errors.append(f"{rel_path}: invalid UTF-8 ({exc})")
+        return None
+
+
 def _validate_readability_and_licenses(
     payloads: Dict[str, bytes],
     *,
     normalize_readability_lf: bool,
     errors: List[str],
 ) -> None:
-    try:
-        prov = json.loads(payloads["readability.provenance.json"].decode("utf-8"))
-    except Exception as exc:
-        errors.append(f"readability.provenance.json: invalid JSON ({exc})")
+    prov = _load_strict_json_object(
+        payloads["readability.provenance.json"],
+        "readability.provenance.json",
+        errors,
+    )
+    if prov is None:
         return
 
     raw_bytes = payloads["readability.js"]
@@ -538,26 +660,32 @@ def _validate_readability_and_licenses(
                 f"readability.js: hash/size {digest} ({size}B) does not match provenance LF or CRLF entry"
             )
 
-    notice_text = payloads["NOTICE"].decode("utf-8", errors="replace")
-    if "Readability" not in notice_text or "Apache" not in notice_text:
+    notice_text = _decode_utf8_strict("NOTICE", payloads["NOTICE"], errors)
+    if notice_text is not None and ("Readability" not in notice_text or "Apache" not in notice_text):
         errors.append("NOTICE: must attribute Mozilla Readability and Apache License")
 
-    license_text = payloads["THIRD_PARTY_LICENSES/Readability-Apache-2.0.txt"].decode("utf-8", errors="replace")
-    if "Apache License" not in license_text or "Version 2.0, January 2004" not in license_text:
-        errors.append("THIRD_PARTY_LICENSES/Readability-Apache-2.0.txt: missing official Apache 2.0 header")
+    license_rel = "THIRD_PARTY_LICENSES/Readability-Apache-2.0.txt"
+    license_text = _decode_utf8_strict(license_rel, payloads[license_rel], errors)
+    if license_text is not None and (
+        "Apache License" not in license_text or "Version 2.0, January 2004" not in license_text
+    ):
+        errors.append(f"{license_rel}: missing official Apache 2.0 header")
 
-    privacy_text = payloads["PRIVACY.md"].decode("utf-8", errors="replace")
-    if "Limited Use" not in privacy_text or "loopback" not in privacy_text.casefold():
+    privacy_text = _decode_utf8_strict("PRIVACY.md", payloads["PRIVACY.md"], errors)
+    if privacy_text is not None and (
+        "Limited Use" not in privacy_text or "loopback" not in privacy_text.casefold()
+    ):
         errors.append("PRIVACY.md: must include CWS Limited Use and loopback-only disclosures")
 
-    privacy_html = payloads["privacy.html"].decode("utf-8", errors="replace")
-    if "<script" in privacy_html.casefold():
-        errors.append("privacy.html: inline or external <script> tags are forbidden")
-    if "Limited Use" not in privacy_html or "loopback" not in privacy_html.casefold():
-        errors.append("privacy.html: must include CWS Limited Use and loopback-only disclosures")
-    for ep in ("/collect", "/collect/visit", "/collect/feed", "/diet/pulse", "/pair/request", "/pair/claim"):
-        if ep not in privacy_html:
-            errors.append(f"privacy.html: missing endpoint disclosure {ep}")
+    privacy_html = _decode_utf8_strict("privacy.html", payloads["privacy.html"], errors)
+    if privacy_html is not None:
+        if "<script" in privacy_html.casefold():
+            errors.append("privacy.html: inline or external <script> tags are forbidden")
+        if "Limited Use" not in privacy_html or "loopback" not in privacy_html.casefold():
+            errors.append("privacy.html: must include CWS Limited Use and loopback-only disclosures")
+        for ep in ("/collect", "/collect/visit", "/collect/feed", "/diet/pulse", "/pair/request", "/pair/claim"):
+            if ep not in privacy_html:
+                errors.append(f"privacy.html: missing endpoint disclosure {ep}")
 
 
 def _scan_secrets_and_eval(payloads: Dict[str, bytes], errors: List[str]) -> None:
@@ -565,7 +693,9 @@ def _scan_secrets_and_eval(payloads: Dict[str, bytes], errors: List[str]) -> Non
     for rel, data in payloads.items():
         if rel.endswith(".png") or rel in text_skip:
             continue
-        content = data.decode("utf-8", errors="replace")
+        content = _decode_utf8_strict(rel, data, errors)
+        if content is None:
+            continue
         for label, pattern in SECRET_PATTERNS:
             if pattern.search(content):
                 errors.append(f"{rel}: potential secret detected ({label})")
@@ -579,6 +709,10 @@ def _scan_secrets_and_eval(payloads: Dict[str, bytes], errors: List[str]) -> Non
                     errors.append(f"{rel}: forbidden remote/eval pattern ({label})")
 
 
+def _is_reparse_link(path: Path) -> bool:
+    return path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction())
+
+
 def _collect_payloads(
     source_dir: Path,
     *,
@@ -589,11 +723,18 @@ def _collect_payloads(
     payloads: Dict[str, bytes] = {}
     for rel in CWS_ALLOWLIST:
         target = source_dir / rel
-        if not target.exists():
-            errors.append(f"missing allowlisted file: {rel}")
+        current = source_dir
+        blocked_link = False
+        for part in Path(rel).parts:
+            current = current / part
+            if _is_reparse_link(current):
+                errors.append(f"symlink or junction not permitted in CWS package: {rel}")
+                blocked_link = True
+                break
+        if blocked_link:
             continue
-        if target.is_symlink():
-            errors.append(f"symlink not permitted in CWS package: {rel}")
+        if not os.path.lexists(target) or not target.exists():
+            errors.append(f"missing allowlisted file: {rel}")
             continue
         resolved_target = target.resolve()
         try:
@@ -653,31 +794,61 @@ def build_cws_package(
     zip_name = f"information-diet-manager-{version}.zip"
     zip_path = resolved_output / zip_name
     sha_path = resolved_output / f"{zip_name}.sha256"
+    tmp_zip: Path | None = None
+    tmp_sha: Path | None = None
 
-    with zipfile.ZipFile(zip_path, mode="w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
-        for rel in sorted(CWS_ALLOWLIST):
-            info = zipfile.ZipInfo(filename=rel, date_time=FIXED_ZIP_TIME)
-            info.compress_type = zipfile.ZIP_DEFLATED
-            info.create_system = 3
-            info.external_attr = FIXED_FILE_MODE << 16
-            zf.writestr(info, payloads[rel])
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            prefix=f".{zip_name}.",
+            suffix=".tmp",
+            dir=resolved_output,
+            delete=False,
+        ) as raw_zip:
+            tmp_zip = Path(raw_zip.name)
 
-    # Post-write integrity verification
-    with zipfile.ZipFile(zip_path, mode="r") as zf:
-        bad_member = zf.testzip()
-        if bad_member is not None:
-            zip_path.unlink(missing_ok=True)
-            raise BuildGateError([f"zip CRC check failed on member: {bad_member}"])
-        names = zf.namelist()
-        if set(names) != set(CWS_ALLOWLIST) or names != sorted(CWS_ALLOWLIST):
-            zip_path.unlink(missing_ok=True)
-            raise BuildGateError([
-                f"zip entries do not strictly match sorted CWS allowlist: {names!r}"
-            ])
+        with zipfile.ZipFile(tmp_zip, mode="w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+            for rel in sorted(CWS_ALLOWLIST):
+                info = zipfile.ZipInfo(filename=rel, date_time=FIXED_ZIP_TIME)
+                info.compress_type = zipfile.ZIP_DEFLATED
+                info.create_system = 3
+                info.external_attr = FIXED_FILE_MODE << 16
+                zf.writestr(info, payloads[rel])
 
-    archive_bytes = zip_path.read_bytes()
-    digest = _sha256_bytes(archive_bytes)
-    sha_path.write_text(f"{digest}  {zip_name}\n", encoding="utf-8", newline="\n")
+        # Post-write integrity verification on temp archive before atomic replace
+        with zipfile.ZipFile(tmp_zip, mode="r") as zf:
+            bad_member = zf.testzip()
+            if bad_member is not None:
+                raise BuildGateError([f"zip CRC check failed on member: {bad_member}"])
+            names = zf.namelist()
+            if set(names) != set(CWS_ALLOWLIST) or names != sorted(CWS_ALLOWLIST):
+                raise BuildGateError([
+                    f"zip entries do not strictly match sorted CWS allowlist: {names!r}"
+                ])
+
+        archive_bytes = tmp_zip.read_bytes()
+        digest = _sha256_bytes(archive_bytes)
+        os.replace(tmp_zip, zip_path)
+        tmp_zip = None
+
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline="\n",
+            prefix=f".{zip_name}.sha256.",
+            suffix=".tmp",
+            dir=resolved_output,
+            delete=False,
+        ) as raw_sha:
+            tmp_sha = Path(raw_sha.name)
+            raw_sha.write(f"{digest}  {zip_name}\n")
+        os.replace(tmp_sha, sha_path)
+        tmp_sha = None
+    finally:
+        if tmp_zip is not None:
+            tmp_zip.unlink(missing_ok=True)
+        if tmp_sha is not None:
+            tmp_sha.unlink(missing_ok=True)
 
     return BuildResult(
         zip_path=zip_path,

@@ -29,7 +29,7 @@ if str(ROOT) not in sys.path:
 from scripts.paper_annotation_tools import (  # noqa: E402
     CATEGORIES,
     EXTRACTION_STATUS_SET,
-    SENTIMENT_SET,
+    SENTIMENT_LOOKUP,
     canonicalize_url,
     compute_content_hash,
     extract_registrable_domain,
@@ -58,12 +58,16 @@ def _is_finite_real(val: Any) -> bool:
     return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
 
 
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant not allowed: {token!r}")
+
+
 def _read_jsonl_strict(path: Path, label: str) -> List[Dict[str, Any]]:
     if not path.is_file():
         raise _InputError(f"Missing {label} file: {path}")
     records: List[Dict[str, Any]] = []
     try:
-        text = path.read_text(encoding="utf-8")
+        text = path.read_text(encoding="utf-8-sig")
     except (OSError, UnicodeDecodeError) as exc:
         raise _InputError(f"Cannot read {label} file {path}: {exc}") from exc
     for line_no, raw in enumerate(text.splitlines(), start=1):
@@ -71,8 +75,8 @@ def _read_jsonl_strict(path: Path, label: str) -> List[Dict[str, Any]]:
         if not stripped:
             continue
         try:
-            obj = json.loads(stripped)
-        except json.JSONDecodeError as exc:
+            obj = json.loads(stripped, parse_constant=_reject_json_constant)
+        except (json.JSONDecodeError, ValueError) as exc:
             raise _InputError(f"Corrupt JSON in {label} at {path}:{line_no}: {exc}") from exc
         if not isinstance(obj, dict):
             raise _InputError(f"Expected JSON object in {label} at {path}:{line_no}")
@@ -84,12 +88,12 @@ def _read_json_object_strict(path: Path, label: str) -> Dict[str, Any]:
     if not path.is_file():
         raise _InputError(f"Missing {label} file: {path}")
     try:
-        raw = path.read_text(encoding="utf-8")
+        raw = path.read_text(encoding="utf-8-sig")
     except (OSError, UnicodeDecodeError) as exc:
         raise _InputError(f"Cannot read {label} file {path}: {exc}") from exc
     try:
-        obj = json.loads(raw)
-    except json.JSONDecodeError as exc:
+        obj = json.loads(raw, parse_constant=_reject_json_constant)
+    except (json.JSONDecodeError, ValueError) as exc:
         raise _InputError(f"Corrupt JSON in {label} at {path}: {exc}") from exc
     if not isinstance(obj, dict):
         raise _InputError(f"Expected top-level JSON object in {label} at {path}")
@@ -195,8 +199,8 @@ def _check_gold(
         sent_raw = rec.get("sentiment")
         if sent_raw is None or (isinstance(sent_raw, str) and not sent_raw.strip()):
             sentiment_counts["unspecified"] += 1
-        elif isinstance(sent_raw, str) and sent_raw.strip() in SENTIMENT_SET:
-            sentiment_counts[sent_raw.strip()] += 1
+        elif isinstance(sent_raw, str) and (canon_sent := SENTIMENT_LOOKUP.get(sent_raw.strip().lower())) is not None:
+            sentiment_counts[canon_sent] += 1
         else:
             if len(invalid_sentiment_samples) < 5:
                 invalid_sentiment_samples.append(f"{uid}:{sent_raw!r}")
@@ -328,6 +332,8 @@ def _check_splits(
             blockers.append(f"splits.json is missing required split {req_split!r}.")
         elif len(parsed_splits[req_split]) == 0:
             blockers.append(f"splits.json split {req_split!r} is empty.")
+    if "train" in parsed_splits and len(parsed_splits["train"]) == 0:
+        blockers.append("splits.json split 'train' is empty.")
 
     # Minimum per-split count checks for required evaluation splits (and dev if explicitly present).
     for sp_name, uids in sorted(parsed_splits.items()):
@@ -364,13 +370,16 @@ def _check_splits(
             f"(e.g. {', '.join(unassigned_uids[:5])})."
         )
 
-    # Optional gold_sha256 provenance verification.
+    # gold_sha256 provenance verification (fail-closed when omitted or mismatched).
     declared_sha = splits_obj.get("gold_sha256")
-    if declared_sha is not None:
-        if not isinstance(declared_sha, str) or declared_sha.strip().lower() != gold_sha256.lower():
-            blockers.append(
-                "splits.json gold_sha256 does not match the actual SHA-256 digest of gold.jsonl (stale splits)."
-            )
+    if declared_sha is None:
+        blockers.append(
+            "splits.json is missing 'gold_sha256' provenance digest matching gold.jsonl."
+        )
+    elif not isinstance(declared_sha, str) or declared_sha.strip().lower() != gold_sha256.lower():
+        blockers.append(
+            "splits.json gold_sha256 does not match the actual SHA-256 digest of gold.jsonl (stale splits)."
+        )
 
     # Leakage certificate check: paper_annotation_tools emits `leakage_audit` (all_checks_passed),
     # while external callers may supply `leakage_certificate` (passed).
@@ -437,8 +446,13 @@ def _check_splits(
                     )
 
         j_thr = splits_obj.get("jaccard_threshold", 0.70)
+        j_thr_valid = _is_finite_real(j_thr) and 0.0 < float(j_thr) <= 1.0
+        if not j_thr_valid:
+            blockers.append(
+                f"splits.json jaccard_threshold must be a finite number in (0.0, 1.0], got {j_thr!r}."
+            )
         max_j = cert.get("max_cross_split_char5gram_jaccard")
-        if max_j is not None and _is_finite_real(max_j) and _is_finite_real(j_thr):
+        if max_j is not None and _is_finite_real(max_j) and j_thr_valid:
             if float(max_j) >= float(j_thr):
                 blockers.append(
                     f"splits.json {cert_key}.max_cross_split_char5gram_jaccard={float(max_j):.4f} "
@@ -526,12 +540,17 @@ def _check_iaa(
             else:
                 kf = float(k_val)
                 pairwise_out[pair_name] = kf
-                observed_kappas.append(kf)
-                if kf < min_kappa:
+                if kf < -1.0 or kf > 1.0:
                     blockers.append(
-                        f"iaa pairwise category Cohen's kappa for {pair_name!r} is {kf:.4f}, "
-                        f"below --min-kappa={min_kappa:.4f}."
+                        f"iaa pairwise category Cohen's kappa for {pair_name!r} is outside [-1.0, 1.0] ({kf:.4f})."
                     )
+                else:
+                    observed_kappas.append(kf)
+                    if kf < min_kappa:
+                        blockers.append(
+                            f"iaa pairwise category Cohen's kappa for {pair_name!r} is {kf:.4f}, "
+                            f"below --min-kappa={min_kappa:.4f}."
+                        )
 
     fleiss_out: Optional[float] = None
     if isinstance(fleiss_cat, dict):
@@ -545,16 +564,21 @@ def _check_iaa(
                 )
             else:
                 fleiss_out = float(k_val)
-                observed_kappas.append(fleiss_out)
-                if fleiss_out < min_kappa:
+                if fleiss_out < -1.0 or fleiss_out > 1.0:
                     blockers.append(
-                        f"iaa category Fleiss' kappa is {fleiss_out:.4f}, below --min-kappa={min_kappa:.4f}."
+                        f"iaa category Fleiss' kappa is outside [-1.0, 1.0] ({fleiss_out:.4f})."
                     )
+                else:
+                    observed_kappas.append(fleiss_out)
+                    if fleiss_out < min_kappa:
+                        blockers.append(
+                            f"iaa category Fleiss' kappa is {fleiss_out:.4f}, below --min-kappa={min_kappa:.4f}."
+                        )
 
     if not saw_any_category_entry:
         blockers.append("iaa report contains no category Cohen's kappa or Fleiss' kappa measurements.")
 
-    # Secondary axes: emit warnings if undefined or below min_kappa when items exist.
+    # Secondary axes: block out-of-range kappa; warn if undefined or below min_kappa when items exist.
     for axis in ("extraction_status", "sentiment"):
         fl_ax = (iaa_obj.get("fleiss") or {}).get(axis) if isinstance(iaa_obj.get("fleiss"), dict) else None
         if isinstance(fl_ax, dict):
@@ -564,6 +588,10 @@ def _check_iaa(
                 if k_ax is None or not _is_finite_real(k_ax):
                     warnings.append(
                         f"iaa secondary axis {axis!r} Fleiss' kappa is undefined ({k_ax!r}) over n={n_ax} items."
+                    )
+                elif float(k_ax) < -1.0 or float(k_ax) > 1.0:
+                    blockers.append(
+                        f"iaa secondary axis {axis!r} Fleiss' kappa is outside [-1.0, 1.0] ({float(k_ax):.4f})."
                     )
                 elif float(k_ax) < min_kappa:
                     warnings.append(

@@ -45,7 +45,10 @@ def test_cross_day_and_category_pairs_belong_to_the_later_original_record():
     assert result["categories"]["tools"]["time_series"][1]["repeat_ratio"] == 0
 
 
-@pytest.mark.parametrize("bad", [None, float("nan"), float("inf"), float("-inf"), -0.1, 1.1, "0.9", True])
+@pytest.mark.parametrize(
+    "bad",
+    [None, float("nan"), float("inf"), float("-inf"), -0.1, 1.1, "0.9", b"0.9", bytearray(b"0.9"), True, np.bool_(True)],
+)
 def test_invalid_similarity_is_excluded_without_changing_other_counts(bad):
     result = build_visualization_metrics(frame([0, bad, 0, 0.85]))
     day = result["global"]["time_series"][0]
@@ -132,3 +135,35 @@ def test_empty_input_has_empty_statistics_and_zero_coverage():
     assert result["global"]["time_series"] == []
     assert result["category_counts"] == {} and result["processed_count"] == 0
     assert not any(result["coverage"].values())
+
+
+def test_similarity_falls_back_to_previous_only_when_missing_or_nan():
+    data = pd.DataFrame({
+        "ts": [1790208000000 + i for i in range(6)],
+        "category": ["tools"] * 6,
+        "sentiment": ["Positive"] * 6,
+        "polarity": [1.0] * 6,
+        "similarity": pd.Series([0.0, None, float("nan"), 0.0, 1.5, 0.9], dtype=object),
+        "similarity_to_previous": [0.9, 0.85, 0.25, 0.95, 0.4, 0.1],
+    })
+    result = build_visualization_metrics(data)
+    day = result["global"]["time_series"][0]
+    # Row 0 excluded as first row; rows 1 (None->0.85), 2 (NaN->0.25), 3 (0.0 kept),
+    # 4 (1.5 invalid, NOT falling back to 0.4), 5 (0.9 kept).
+    assert day["comparison_count"] == 4
+    assert day["repeat_ratio"] == 0.5
+    assert day["avg_similarity"] == 0.5
+
+
+def test_finite_metric_rejects_bytearray_and_numpy_bool_even_without_numpy_attr(monkeypatch):
+    import sys
+    import types
+    from src.hyh.visualization_metrics import finite_metric
+
+    assert finite_metric(bytearray(b"0.5"), 0, 1) is None
+    assert finite_metric(np.bool_(True), 0, 1) is None
+    assert finite_metric(np.bool_(False), 0, 1) is None
+    # Guard against a stubbed numpy module lacking bool_
+    monkeypatch.setitem(sys.modules, "numpy", types.ModuleType("numpy"))
+    assert finite_metric(np.bool_(True), 0, 1) is None
+    assert finite_metric(0.5, 0, 1) == 0.5

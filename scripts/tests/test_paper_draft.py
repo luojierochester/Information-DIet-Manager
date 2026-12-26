@@ -192,3 +192,51 @@ Score: \TBD{pending}
     strict_report = vpd.verify_paper_draft(tex_path, bib_path, fail_on_tbd=True)
     assert strict_report["ok"] is False
     assert strict_report["stats"]["tbd_count"] == 1
+
+
+def test_verbatim_state_machine_handles_percent_in_verb_stray_end_and_post_end(tmp_path: Path) -> None:
+    tex = r"""
+\documentclass{article}
+\begin{document}
+Safe \verb|a%b| then \cite{missing_after_verb_pct}.
+Literal \verb|\end{verbatim}| is fine.
+\begin{verbatim}
+ignored \cite{inside_verbatim}
+\end{verbatim} \cite{missing_after_end} % \cite{commented_after_end}
+\end{verbatim}
+\end{document}
+"""
+    tex_path, bib_path = _write_pair(tmp_path, tex)
+    report = vpd.verify_paper_draft(tex_path, bib_path)
+    assert report["ok"] is False
+    missing = [e["detail"] for e in report["errors"]["missing_citations"]]
+    assert any("missing_after_verb_pct" in m for m in missing)
+    assert any("missing_after_end" in m for m in missing)
+    assert not any("inside_verbatim" in m for m in missing)
+    assert not any("commented_after_end" in m for m in missing)
+    assert any("unexpected_end_env" == e["kind"] for e in report["errors"]["env_errors"])
+
+
+def test_drive_letter_regex_avoids_false_positives_and_catches_real_paths(tmp_path: Path) -> None:
+    clean_tex = r"""
+\documentclass{article}
+\begin{document}
+Method:\\ see URL https://example.org/id:/item and word end:\text{ok}.
+\end{document}
+"""
+    tex_path, bib_path = _write_pair(tmp_path, clean_tex)
+    clean_report = vpd.verify_paper_draft(tex_path, bib_path)
+    assert clean_report["errors"]["forbidden_leaks"] == []
+
+    leak_tex = r"""
+\documentclass{article}
+\begin{document}
+Local path d:\private\data and (D:/alt/path).
+\end{document}
+"""
+    tex_path.write_text(leak_tex, encoding="utf-8")
+    leak_report = vpd.verify_paper_draft(tex_path, bib_path)
+    leaks = [item["detail"] for item in leak_report["errors"]["forbidden_leaks"]]
+    assert len(leaks) == 2
+    assert any("d:\\" in msg for msg in leaks)
+    assert any("D:/" in msg for msg in leaks)

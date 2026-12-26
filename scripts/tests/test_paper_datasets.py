@@ -24,6 +24,7 @@ from scripts.paper_datasets.common import (  # noqa: E402
     build_dataset_manifest,
     build_record,
     collect_source_files,
+    infer_split_from_name,
     read_text_with_fallback,
     write_json,
     write_jsonl,
@@ -467,6 +468,228 @@ class PaperDatasetLoadersTests(unittest.TestCase):
                         citation_key="k",
                         label_mapping={"a": float("nan")},  # type: ignore[dict-item]
                     )
+
+    def test_infer_split_from_name_uses_word_boundaries(self) -> None:
+        for false_name in (
+            "contest_winner.txt",
+            "festival.json",
+            "news.tsv",
+            "devices.jsonl",
+            "retrain.csv",
+            "interval.csv",
+        ):
+            self.assertIsNone(infer_split_from_name(false_name), false_name)
+        self.assertEqual(infer_split_from_name("train.tsv"), "train")
+        self.assertEqual(infer_split_from_name("MINDsmall_dev"), "dev")
+        self.assertEqual(infer_split_from_name("bbc_train.csv"), "train")
+        self.assertEqual(infer_split_from_name("val.json"), "dev")
+        self.assertEqual(infer_split_from_name("validation_set.csv"), "dev")
+        self.assertEqual(infer_split_from_name("20news-bydate-test/sci.space/1"), "test")
+
+    def test_20newsgroups_r18_fixes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "20news-bydate-train"
+            (root / "sci.space").mkdir(parents=True)
+            (root / "notes").mkdir(parents=True)
+            (root / "README").write_text("stray top readme", encoding="utf-8")
+            (root / "notes" / "README").write_text("stray subdir readme", encoding="utf-8")
+            # UTF-8 non-ASCII must not suffer latin-1 mojibake.
+            (root / "sci.space" / "1").write_text(
+                "From: a@example.com\nSubject: Café\n\nRésumé — naïve",
+                encoding="utf-8",
+            )
+            # Invalid UTF-8 byte falls back cleanly to latin-1.
+            (root / "sci.space" / "2").write_bytes(
+                b"From: b@example.com\nSubject: Caf\xe9\n\nBody \xe9"
+            )
+            # Header-only post lacking blank-line separator.
+            (root / "sci.space" / "3").write_text(
+                "From: c@example.com\nSubject: Only Headers\nNewsgroups: sci.space\nLines: 0",
+                encoding="utf-8",
+            )
+            # Header prefix without blank-line separator.
+            (root / "sci.space" / "4").write_text(
+                "From: d@example.com\nSubject: No Blank\nActual body here",
+                encoding="utf-8",
+            )
+
+            records, _ = load_20newsgroups(root)
+            self.assertEqual(len(records), 4)
+            by_id = {r.record_id.rsplit("/", 1)[-1]: r for r in records}
+            self.assertEqual(by_id["1"].title, "Café")
+            self.assertEqual(by_id["1"].text, "Résumé — naïve")
+            self.assertEqual(by_id["2"].title, "Café")
+            self.assertEqual(by_id["2"].text, "Body é")
+            self.assertEqual(by_id["3"].title, "Only Headers")
+            self.assertEqual(by_id["3"].text, "")
+            self.assertEqual(by_id["4"].title, "No Blank")
+            self.assertEqual(by_id["4"].text, "Actual body here")
+
+            # JSONL mode keeps non-header prose like "Note: important detail\nMore context".
+            jsonl_path = Path(tmp) / "test.jsonl"
+            rows = [
+                {"id": "j1", "newsgroup": "sci.space", "text": "Note: important detail\nMore context"},
+                {
+                    "id": "j2",
+                    "newsgroup": "sci.space",
+                    "title": "Explicit",
+                    "text": "Note: important detail\nMore context",
+                },
+                {
+                    "id": "j3",
+                    "newsgroup": "sci.space",
+                    "text": "From: e@example.com\nSubject: Real Header\n\nReal body",
+                },
+            ]
+            jsonl_path.write_text("\n".join(json.dumps(r) for r in rows), encoding="utf-8")
+            j_records, _ = load_20newsgroups(jsonl_path, strip_headers=True)
+            self.assertEqual(j_records[0].text, "Note: important detail More context")
+            self.assertEqual(j_records[1].title, "Explicit")
+            self.assertEqual(j_records[1].text, "Note: important detail More context")
+            self.assertEqual(j_records[2].title, "Real Header")
+            self.assertEqual(j_records[2].text, "Real body")
+
+            # CLI --no-strip-headers preserves raw RFC-822 headers.
+            out_jsonl = Path(tmp) / "raw.jsonl"
+            old_err, old_out = sys.stderr, sys.stdout
+            try:
+                sys.stderr, sys.stdout = io.StringIO(), io.StringIO()
+                rc = main_20ng(
+                    ["--input-path", str(jsonl_path), "--no-strip-headers", "--out", str(out_jsonl)]
+                )
+            finally:
+                sys.stderr, sys.stdout = old_err, old_out
+            self.assertEqual(rc, 0)
+            raw_rows = [json.loads(line) for line in out_jsonl.read_text(encoding="utf-8").splitlines()]
+            self.assertIn("From: e@example.com", raw_rows[2]["text"])
+            self.assertFalse(raw_rows[2]["metadata"]["headers_stripped"])
+
+    def test_mind_proxy_r18_fixes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "mind"
+            (root / "train").mkdir(parents=True)
+            (root / "dev").mkdir(parents=True)
+            # Unescaped quotes must not break TSV parsing, and sibling news.tsv scopes lookup.
+            (root / "train" / "news.tsv").write_text(
+                'N100\tnews\tgeneral\tTrain "Quote Title\tTrain abstract.\thttps://example.org/t1\t[]\t[]\n'
+                'N999\tsports\tsoccer\tTrain Only "Item\tShould not leak to dev.\thttps://example.org/t2\t[]\t[]\n',
+                encoding="utf-8",
+            )
+            (root / "dev" / "news.tsv").write_text(
+                'N100\tfinance\tmarkets\tDev "Quote Title\tDev abstract.\thttps://example.org/d1\t[]\t[]\n',
+                encoding="utf-8",
+            )
+            # News-only multi-split directory emits both splits with distinct split labels and IDs.
+            news_only_recs, _ = load_mind_proxy(root)
+            self.assertEqual(len(news_only_recs), 3)
+            self.assertEqual(sorted(r.split for r in news_only_recs), ["dev", "train", "train"])
+            self.assertEqual(len({r.record_id for r in news_only_recs}), 3)
+            self.assertTrue(any('"Quote Title' in r.title for r in news_only_recs))
+
+            (root / "dev" / "behaviors.tsv").write_text(
+                '1\tU1\t11/15/2019 8:00:00 AM\t\tN100-1 N999-0\n',
+                encoding="utf-8",
+            )
+            beh_recs, _ = load_mind_proxy(root)
+            self.assertEqual(len(beh_recs), 2)
+            self.assertEqual(beh_recs[0].title, 'Dev "Quote Title')
+            self.assertEqual(beh_recs[0].native_label, "finance")
+            # N999 is absent from dev/news.tsv and must not leak from train/news.tsv.
+            self.assertEqual(beh_recs[1].title, "")
+            self.assertEqual(beh_recs[1].native_label, "click_0")
+
+    def test_tenrec_proxy_r18_fixes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "tenrec"
+            root.mkdir()
+            (root / "a_train.tsv").write_text(
+                "user_id\titem_id\tclick\tlike\tread_percentage\ttitle\n"
+                'u1\ti10\t1\tnull\t0.5\tUnescaped "Title\n'
+                "u1\ti11\t1.0\tNA\t\tNullable int\n",
+                encoding="utf-8",
+            )
+            (root / "b_dev.tsv").write_text(
+                "user_id\titem_id\tclick\tlike\tread_percentage\ttitle\n"
+                "u2\ti10\t0\t\tna\tSecond file same item\n",
+                encoding="utf-8",
+            )
+            records, _ = load_tenrec_proxy(root)
+            self.assertEqual(len(records), 3)
+            self.assertEqual(records[0].title, 'Unescaped "Title')
+            self.assertIsNone(records[0].metadata["like"])
+            self.assertEqual(records[0].metadata["read_percentage"], 0.5)
+            self.assertEqual(records[1].metadata["click"], 1)
+            self.assertIsNone(records[1].metadata["like"])
+            self.assertIsNone(records[2].metadata["read_percentage"])
+            # Global monotonic index prevents record_id collision across files.
+            self.assertEqual(
+                [r.record_id for r in records],
+                ["tenrec_proxy:i10:0", "tenrec_proxy:i11:1", "tenrec_proxy:i10:2"],
+            )
+
+            for bad_row in (
+                "user_id,item_id,click,read_percentage\nu1,i1,1,nan\n",
+                "user_id,item_id,click,read_percentage\nu1,i1,1,inf\n",
+                "user_id,item_id,click,read_percentage\nu1,i1,1,-inf\n",
+                "user_id,item_id,click,read_percentage\nu1,i1,1.5,0.2\n",
+            ):
+                bad_csv = Path(tmp) / "bad.csv"
+                bad_csv.write_text(bad_row, encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    load_tenrec_proxy(bad_csv)
+
+    def test_ag_news_rejects_zero_indexed_and_unknown_labels(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            for bad_code in ("0", "5", "Politics"):
+                csv_path = Path(tmp) / "bad_ag.csv"
+                csv_path.write_text(f'{bad_code},"Title","Description"\n', encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    load_ag_news(csv_path)
+
+            csv_ok = Path(tmp) / "ok_ag.csv"
+            csv_ok.write_text('world,"Summit","Details"\nsci/tech,"Chip","Details"\n', encoding="utf-8")
+            recs, _ = load_ag_news(csv_ok)
+            self.assertEqual([r.native_label for r in recs], ["World", "Sci/Tech"])
+            self.assertEqual([r.mapped_7_label for r in recs], ["News", None])
+
+    def test_bbc_news_pound_sign_utf8_and_latin1_no_gb18030_mojibake(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "bbc"
+            (root / "business").mkdir(parents=True)
+            (root / "business" / "utf8.txt").write_text(
+                "Budget £50m\nShares rose £1.2m.",
+                encoding="utf-8",
+            )
+            # b"\xa3m" silently decodes as U+E5B3 under gb18030; latin-1 preserves "£m".
+            (root / "business" / "latin1.txt").write_bytes(
+                b"Budget \xa3m\nShares rose \xa3m."
+            )
+            records, _ = load_bbc_news(root)
+            self.assertEqual(len(records), 2)
+            self.assertEqual(records[0].title, "Budget £m")
+            self.assertIn("£m", records[0].text)
+            self.assertEqual(records[1].title, "Budget £50m")
+            self.assertIn("£1.2m", records[1].text)
+
+    def test_chnsenticorp_and_thucnews_tsv_quote_none(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            chn_tsv = Path(tmp) / "train.tsv"
+            chn_tsv.write_text(
+                'label\ttext_a\n1\t房间写着"特惠\n0\t没有说明"价格\n',
+                encoding="utf-8",
+            )
+            chn_recs, _ = load_chnsenticorp(chn_tsv)
+            self.assertEqual(len(chn_recs), 2)
+            self.assertEqual(chn_recs[0].text, '房间写着"特惠')
+
+            thu_tsv = Path(tmp) / "val.tsv"
+            thu_tsv.write_text(
+                'label\ttext\n财经\t央行称"稳健\n科技\t芯片写着"新制程\n',
+                encoding="utf-8",
+            )
+            thu_recs, _ = load_thucnews(thu_tsv)
+            self.assertEqual(len(thu_recs), 2)
+            self.assertEqual(thu_recs[0].text, '央行称"稳健')
 
 
 if __name__ == "__main__":

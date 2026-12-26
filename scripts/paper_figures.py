@@ -533,13 +533,13 @@ def _render_reliability_diagram(results: Mapping[str, Any], out_dir: Path, smoke
         ]
     )
     raw_hist = " ".join(
-        f"({(float(b['bin_lo']) + float(b['bin_hi'])) / 2.0:.4f},{int(b.get('count') or 0)})"
+        f"({(float(b.get('bin_lo') or 0.0) + float(b.get('bin_hi') or 0.0)) / 2.0:.4f},{int(b.get('count') or 0)})"
         for b in raw_bins
     )
     tex_lines.append(rf"\addplot[ybar, bar width=3.2pt, bar shift=-1.7pt, fill=oiVermilion!60, draw=none] coordinates {{{raw_hist}}};")
     if isinstance(cal_bins, Sequence):
         cal_hist = " ".join(
-            f"({(float(b['bin_lo']) + float(b['bin_hi'])) / 2.0:.4f},{int(b.get('count') or 0)})"
+            f"({(float(b.get('bin_lo') or 0.0) + float(b.get('bin_hi') or 0.0)) / 2.0:.4f},{int(b.get('count') or 0)})"
             for b in cal_bins
         )
         tex_lines.append(rf"\addplot[ybar, bar width=3.2pt, bar shift=1.7pt, fill=oiBlue!70, draw=none] coordinates {{{cal_hist}}};")
@@ -676,25 +676,32 @@ def _render_risk_coverage(results: Mapping[str, Any], out_dir: Path, smoke: bool
 
     # CRC (plotted at realized conditional risk; labeled by marginal target alpha_m)
     # and LTT (conditional) target markers (merge overlapping labels cleanly).
-    crc_groups: Dict[Tuple[float, float], List[float]] = {}
+    crc_groups: Dict[Tuple[float, float], List[Optional[float]]] = {}
     for mk in crc_markers:
         if isinstance(mk, Mapping) and _is_finite_num(mk.get("coverage")) and _is_finite_num(mk.get("risk")):
-            cov, rsk, alpha = float(mk["coverage"]), float(mk["risk"]), float(mk.get("alpha") or 0.0)
+            cov, rsk = float(mk["coverage"]), float(mk["risk"])
+            raw_alpha = mk.get("alpha")
+            alpha_val: Optional[float] = float(raw_alpha) if _is_finite_num(raw_alpha) else None
             if cov > 0.0:
                 key = (round(cov, 4), round(rsk, 4))
-                crc_groups.setdefault(key, []).append(alpha)
+                crc_groups.setdefault(key, []).append(alpha_val)
 
-    ltt_groups: Dict[Tuple[float, float], List[float]] = {}
+    ltt_groups: Dict[Tuple[float, float], List[Optional[float]]] = {}
     for mk in ltt_markers:
         if isinstance(mk, Mapping) and _is_finite_num(mk.get("coverage")) and _is_finite_num(mk.get("risk")):
-            cov, rsk, alpha = float(mk["coverage"]), float(mk["risk"]), float(mk.get("alpha") or 0.0)
+            cov, rsk = float(mk["coverage"]), float(mk["risk"])
+            raw_alpha = mk.get("alpha")
+            alpha_val = float(raw_alpha) if _is_finite_num(raw_alpha) else None
             if cov > 0.0:
                 key = (round(cov, 4), round(rsk, 4))
-                ltt_groups.setdefault(key, []).append(alpha)
+                ltt_groups.setdefault(key, []).append(alpha_val)
 
     crc_pts: List[Tuple[float, float, str]] = []
     for (cov, rsk), alphas_g in crc_groups.items():
-        lbl_a = ",".join(f"{a:.2f}" for a in sorted(alphas_g))
+        lbl_a = ",".join(
+            f"{a:.2f}" if a is not None else "--"
+            for a in sorted(alphas_g, key=lambda v: (v is None, v if v is not None else 0.0))
+        )
         cx_pt, cy_pt = _x(cov), _y(rsk)
         lines.append(_svg_marker("diamond", cx_pt, cy_pt, 5.0, OI_BLACK, filled=False))
         crc_lbl_plain = f"CRC α_m={lbl_a}"
@@ -716,7 +723,10 @@ def _render_risk_coverage(results: Mapping[str, Any], out_dir: Path, smoke: bool
 
     ltt_pts: List[Tuple[float, float, str]] = []
     for (cov, rsk), alphas_g in ltt_groups.items():
-        lbl_a = ",".join(f"{a:.2f}" for a in sorted(alphas_g))
+        lbl_a = ",".join(
+            f"{a:.2f}" if a is not None else "--"
+            for a in sorted(alphas_g, key=lambda v: (v is None, v if v is not None else 0.0))
+        )
         lx_pt, ly_pt = _x(cov), _y(rsk)
         lines.append(_svg_marker("star", lx_pt, ly_pt, 5.4, OI_AMBER, filled=True))
         ltt_lbl_plain = f"LTT α={lbl_a}"
@@ -990,11 +1000,11 @@ def _render_routing_pareto(results: Mapping[str, Any], out_dir: Path, smoke: boo
 
     # Single-tier anchor markers (rule_only, tier1_only, tier2_only).
     anchors = [
-        ("rule_only", "T0", 6.0, -7.0),
-        ("tier1_only", "T1", 6.0, 12.0),
-        ("tier2_only", "T2", -18.0, -8.0),
+        ("rule_only", "T0", 6.0, -7.0, "west"),
+        ("tier1_only", "T1", 6.0, 12.0, "west"),
+        ("tier2_only", "T2", -18.0, -8.0, "east"),
     ]
-    for pol, tag, dx, dy in anchors:
+    for pol, tag, dx, dy, t_anchor in anchors:
         pts_raw = curves.get(pol)
         if not isinstance(pts_raw, Sequence) or not pts_raw:
             continue
@@ -1007,7 +1017,7 @@ def _render_routing_pareto(results: Mapping[str, Any], out_dir: Path, smoke: boo
                 f'font-size="10" font-weight="700" fill="{OI_BLACK}">{_svg_escape(tag)}</text>'
             )
             tex_plots.append(
-                rf"\node[anchor=west, font=\scriptsize\bfseries] at (axis cs:{float(p0['mean_latency_ms']):.3f},{float(p0['macro_f1']):.4f}) {{{tag}}};"
+                rf"\node[anchor={t_anchor}, font=\scriptsize\bfseries] at (axis cs:{float(p0['mean_latency_ms']):.3f},{float(p0['macro_f1']):.4f}) {{{tag}}};"
             )
 
     # Legend box.
@@ -1185,7 +1195,7 @@ def _render_retrieval_ablation(results: Mapping[str, Any], out_dir: Path, smoke:
                 pts_strs.append(f"({ei},{v:.4f}) += (0,0) -= (0,0)")
         if pts_strs:
             tex_plots.append(
-                rf"\addplot[fill={tcolor}!85, draw=none, error bars/.cd, y dir=both, y explicit] "
+                rf"\addplot[fill={tcolor}!85, draw=none, error bars/y dir=both, error bars/y explicit, error bars/error bar style={{draw=black, thin}}] "
                 rf"coordinates {{{' '.join(pts_strs)}}};"
             )
             tex_plots.append(rf"\addlegendentry{{{_latex_escape(mlabel)}}}")
@@ -1247,7 +1257,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_parser().parse_args(argv)
     results_path = Path(args.results)
-    results = json.loads(results_path.read_text(encoding="utf-8"))
+    results = json.loads(results_path.read_text(encoding="utf-8-sig"))
     if not isinstance(results, dict):
         raise ValueError(f"{results_path}: expected top-level JSON object")
     paths = generate_figures(results, Path(args.out_dir))

@@ -15,7 +15,7 @@
 
 ### Staged Owner-Review Assets (Pending Integration)
 
-These six assets are staged alongside the untouched legacy [`main_lncs.tex`](main_lncs.tex) skeleton and [`../references.bib`](../references.bib) (`46` entries) pending owner-approved integration:
+These six staged entries (seven files) sit alongside the untouched legacy [`main_lncs.tex`](main_lncs.tex) skeleton and [`../references.bib`](../references.bib) (`46` entries) pending owner-approved integration:
 
 | Asset | Purpose & Status |
 | :--- | :--- |

@@ -22,13 +22,20 @@ import ssl
 import stat
 import subprocess
 import sys
+import tempfile
 from typing import Iterable, List, Optional
+from urllib.parse import urlparse
 import urllib.request
 import zipfile
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 DEFAULT_EMBED_PYTHON_URL = "https://www.python.org/ftp/python/3.12.10/python-3.12.10-embed-amd64.zip"
+# Official SHA-256 checksum for python-3.12.10-embed-amd64.zip from python.org.
+DEFAULT_EMBED_PYTHON_SHA256 = "4acbed6dd1c744b0376e3b1cf57ce906f9dc9e95e68824584c8099a63025a3c3"
+FIXED_ZIP_TIME = (2026, 1, 1, 0, 0, 0)
+FIXED_FILE_MODE = 0o100644
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
 EXTENSION_RUNTIME_FILES = (
     "manifest.json",
@@ -72,10 +79,13 @@ FORBIDDEN_DIR_NAMES = {
     "models",
     "training_data",
 }
+SITE_PACKAGES_EXEMPT_DIR_NAMES = frozenset({"tests", "output", "models", "build"})
 
 FORBIDDEN_FILE_PATTERNS = (
     re.compile(r"\.(?:db|sqlite|sqlite3|fts5)(?:-(?:wal|shm|journal)|\.lock)?$", re.IGNORECASE),
-    re.compile(r"credentials\.json(?:\.new)?$", re.IGNORECASE),
+    re.compile(r"^idm\.lock$", re.IGNORECASE),
+    re.compile(r"(?:^|\.)credentials\.json(?:\.(?:[0-9a-f]+\.)?new)?$", re.IGNORECASE),
+    re.compile(r"(?:^|\.)diet_mode\.json$", re.IGNORECASE),
     re.compile(r"(?:^|\.)llm_config\.json(?:\.(?:[0-9a-f]+\.)?tmp)?$", re.IGNORECASE),
     re.compile(r"(?:^|\.)env(?:\..+)?$", re.IGNORECASE),
     re.compile(r"\.(?:pyc|pyo|safetensors|onnx|pt|pth|bin)$", re.IGNORECASE),
@@ -125,7 +135,7 @@ def _copy_filtered_tree(src: Path, dst: Path) -> None:
         raise FileNotFoundError(f"Expected source directory missing: {src}")
     dst.mkdir(parents=True, exist_ok=True)
     for entry in sorted(src.iterdir(), key=lambda p: p.name):
-        if entry.name in FORBIDDEN_DIR_NAMES or entry.name.startswith("."):
+        if entry.name in FORBIDDEN_DIR_NAMES or (entry.name.startswith(".") and entry.name != ".env.example"):
             continue
         if entry.is_symlink() or (hasattr(entry, "is_junction") and entry.is_junction()):
             raise RuntimeError(f"Refusing symlink or junction in portable bundle source: {entry}")
@@ -133,7 +143,7 @@ def _copy_filtered_tree(src: Path, dst: Path) -> None:
         if entry.is_dir():
             _copy_filtered_tree(entry, target)
         elif entry.is_file():
-            if any(pat.search(entry.name) for pat in FORBIDDEN_FILE_PATTERNS):
+            if entry.name != ".env.example" and any(pat.search(entry.name) for pat in FORBIDDEN_FILE_PATTERNS):
                 continue
             shutil.copy2(entry, target)
 
@@ -162,8 +172,19 @@ def audit_portable_staging_tree(staging_dir: Path) -> List[str]:
     for path in sorted(staging_dir.rglob("*")):
         rel = path.relative_to(staging_dir).as_posix()
         parts = rel.split("/")
-        if any(part in FORBIDDEN_DIR_NAMES for part in parts[:-1]):
-            violations.append(f"forbidden directory in bundle: {rel}")
+        in_site_packages = (
+            len(parts) > 4
+            and tuple(p.lower() for p in parts[:4]) == ("runtime", "python", "lib", "site-packages")
+        )
+        blocked_dir = False
+        for idx, part in enumerate(parts[:-1]):
+            if part in FORBIDDEN_DIR_NAMES:
+                if in_site_packages and idx >= 4 and part in SITE_PACKAGES_EXEMPT_DIR_NAMES:
+                    continue
+                violations.append(f"forbidden directory in bundle: {rel}")
+                blocked_dir = True
+                break
+        if blocked_dir:
             continue
         if path.is_file() and any(pat.search(path.name) for pat in FORBIDDEN_FILE_PATTERNS):
             if path.name != ".env.example":
@@ -210,6 +231,18 @@ def assemble_portable_layout(
             subprocess.check_call([npm_exe, "--prefix", str(frontend_dir), "ci"])
         subprocess.check_call([npm_exe, "--prefix", str(frontend_dir), "run", "build"])
 
+    if staging_dir.is_symlink() or (hasattr(staging_dir, "is_junction") and staging_dir.is_junction()):
+        raise RuntimeError(f"Refusing to remove symlink or junction staging directory: {staging_dir}")
+    resolved_source = source_root.resolve()
+    resolved_dist = dist_dir.resolve()
+    resolved_staging = staging_dir.resolve()
+    if resolved_staging == resolved_staging.parent:
+        raise RuntimeError(f"Refusing to use filesystem root as staging directory: {resolved_staging}")
+    if resolved_source.is_relative_to(resolved_staging):
+        raise RuntimeError(f"Refusing to remove staging directory containing source_root: {resolved_staging}")
+    if resolved_dist.is_relative_to(resolved_staging):
+        raise RuntimeError(f"Refusing to remove staging directory containing dist_override: {resolved_staging}")
+
     if staging_dir.exists():
         shutil.rmtree(staging_dir)
     staging_dir.mkdir(parents=True, exist_ok=True)
@@ -234,8 +267,9 @@ def assemble_portable_layout(
     scripts_dst.mkdir(parents=True, exist_ok=True)
     for script_name in RUNTIME_SCRIPTS:
         script_src = source_root / "scripts" / script_name
-        if script_src.is_file():
-            shutil.copy2(script_src, scripts_dst / script_name)
+        if not script_src.is_file():
+            raise FileNotFoundError(f"Missing required runtime script: {script_src}")
+        shutil.copy2(script_src, scripts_dst / script_name)
 
     # 4. Backend & algorithm packages (tests & local artifacts stripped)
     for pkg in ("backend_api", "analysis_engine", "hyh", "lsj"):
@@ -277,23 +311,63 @@ def provision_embedded_python(
     embed_dir.mkdir(parents=True, exist_ok=True)
 
     cache_zip = embed_zip
+    normalized_sha: Optional[str] = None
+    if expected_sha256 is not None:
+        normalized_sha = expected_sha256.strip().lower()
+        if not _SHA256_HEX_RE.fullmatch(normalized_sha):
+            raise ValueError(f"Invalid expected SHA-256 digest: {expected_sha256!r}")
+
     if cache_zip is None:
-        parsed_url = urllib.request.urlparse(embed_url)
+        parsed_url = urlparse(embed_url)
         if parsed_url.scheme != "https":
             raise ValueError("Embedded Python download URL must use HTTPS.")
+        archive_name = Path(parsed_url.path).name
+        if not parsed_url.path or parsed_url.path.endswith("/") or not archive_name.lower().endswith(".zip"):
+            raise ValueError(f"Embedded Python download URL must point to a .zip archive: {embed_url!r}")
+        if normalized_sha is None:
+            if embed_url == DEFAULT_EMBED_PYTHON_URL:
+                normalized_sha = DEFAULT_EMBED_PYTHON_SHA256
+            else:
+                raise ValueError(
+                    "expected_sha256 is required when downloading embedded Python from a non-default URL."
+                )
         cache_dir = staging_dir.parent / ".cache"
         cache_dir.mkdir(parents=True, exist_ok=True)
-        cache_zip = cache_dir / Path(parsed_url.path).name
+        cache_zip = cache_dir / archive_name
         if not cache_zip.is_file():
             ctx = ssl.create_default_context()
             req = urllib.request.Request(embed_url, headers={"User-Agent": "IDM-Portable-Builder/1.0"})
-            with urllib.request.urlopen(req, context=ctx, timeout=60) as resp, cache_zip.open("wb") as out:
-                shutil.copyfileobj(resp, out)
+            tmp_zip: Optional[Path] = None
+            try:
+                with urllib.request.urlopen(req, context=ctx, timeout=60) as resp:
+                    if urlparse(resp.geturl()).scheme != "https":
+                        raise RuntimeError(
+                            f"Refusing non-HTTPS redirect for embedded Python archive: {resp.geturl()!r}"
+                        )
+                    with tempfile.NamedTemporaryFile(
+                        mode="wb",
+                        prefix=f".{cache_zip.name}.",
+                        suffix=".tmp",
+                        dir=cache_dir,
+                        delete=False,
+                    ) as out:
+                        tmp_zip = Path(out.name)
+                        shutil.copyfileobj(resp, out)
+                actual = sha256_file(tmp_zip)
+                if actual.lower() != normalized_sha:
+                    raise RuntimeError(
+                        f"Embedded Python SHA-256 mismatch: expected {normalized_sha}, got {actual}"
+                    )
+                os.replace(tmp_zip, cache_zip)
+                tmp_zip = None
+            finally:
+                if tmp_zip is not None:
+                    tmp_zip.unlink(missing_ok=True)
 
-    if expected_sha256:
+    if normalized_sha is not None:
         actual = sha256_file(cache_zip)
-        if actual.lower() != expected_sha256.strip().lower():
-            raise RuntimeError(f"Embedded Python SHA-256 mismatch: expected {expected_sha256}, got {actual}")
+        if actual.lower() != normalized_sha:
+            raise RuntimeError(f"Embedded Python SHA-256 mismatch: expected {normalized_sha}, got {actual}")
 
     embed_root = embed_dir.resolve()
     with zipfile.ZipFile(cache_zip, "r") as zf:
@@ -323,6 +397,14 @@ def provision_embedded_python(
             "--only-binary=:all:",
             "--require-hashes",
             "--no-deps",
+            "--python-version",
+            "3.12",
+            "--platform",
+            "win_amd64",
+            "--implementation",
+            "cp",
+            "--abi",
+            "cp312",
             "--target",
             str(site_packages),
             "-r",
@@ -352,15 +434,56 @@ def create_portable_zip(staging_dir: Path, zip_path: Path) -> str:
         raise RuntimeError("Refusing to archive dirty staging tree:\n- " + "\n- ".join(violations))
     zip_path.parent.mkdir(parents=True, exist_ok=True)
     root_folder = "InformationDietManager"
-    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
-        for file_path in sorted(staging_dir.rglob("*")):
-            if file_path.is_file():
-                arcname = f"{root_folder}/{file_path.relative_to(staging_dir).as_posix()}"
-                zf.write(file_path, arcname)
-    digest = sha256_file(zip_path)
     checksum_file = Path(str(zip_path) + ".sha256")
-    checksum_file.write_text(f"{digest}  {zip_path.name}\n", encoding="utf-8")
-    return digest
+    tmp_zip: Optional[Path] = None
+    tmp_sha: Optional[Path] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            prefix=f".{zip_path.name}.",
+            suffix=".tmp",
+            dir=zip_path.parent,
+            delete=False,
+        ) as raw_zip:
+            tmp_zip = Path(raw_zip.name)
+        with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+            files = sorted(
+                (p for p in staging_dir.rglob("*") if p.is_file()),
+                key=lambda p: p.relative_to(staging_dir).as_posix(),
+            )
+            for file_path in files:
+                arcname = f"{root_folder}/{file_path.relative_to(staging_dir).as_posix()}"
+                info = zipfile.ZipInfo(filename=arcname, date_time=FIXED_ZIP_TIME)
+                info.compress_type = zipfile.ZIP_DEFLATED
+                info.create_system = 3
+                info.external_attr = FIXED_FILE_MODE << 16
+                zf.writestr(info, file_path.read_bytes())
+        with zipfile.ZipFile(tmp_zip, "r") as zf:
+            bad_member = zf.testzip()
+            if bad_member is not None:
+                raise RuntimeError(f"Portable zip CRC check failed on member: {bad_member}")
+        digest = sha256_file(tmp_zip)
+        os.replace(tmp_zip, zip_path)
+        tmp_zip = None
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline="\n",
+            prefix=f".{checksum_file.name}.",
+            suffix=".tmp",
+            dir=checksum_file.parent,
+            delete=False,
+        ) as raw_sha:
+            tmp_sha = Path(raw_sha.name)
+            raw_sha.write(f"{digest}  {zip_path.name}\n")
+        os.replace(tmp_sha, checksum_file)
+        tmp_sha = None
+        return digest
+    finally:
+        if tmp_zip is not None:
+            tmp_zip.unlink(missing_ok=True)
+        if tmp_sha is not None:
+            tmp_sha.unlink(missing_ok=True)
 
 
 def main(argv: Optional[Iterable[str]] = None) -> int:

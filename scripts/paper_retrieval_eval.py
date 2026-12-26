@@ -17,6 +17,7 @@ import re
 from typing import Any, Dict, List, Optional, Set, Tuple
 import unicodedata
 from urllib.parse import unquote_plus
+import warnings
 
 VALID_DIGESTION_OVERRIDES = frozenset({"deep", "dismissed"})
 VALID_RRF_MODES = ("multiplicative", "additive")
@@ -321,9 +322,13 @@ def compute_linear_fusion(
             )
         else:
             l2_norm = math.sqrt(math.fsum(s * s for s in vals))
-            norm_maps.append(
-                {d: (s / l2_norm if l2_norm > 0.0 else 0.0) for d, s in cleaned.items()}
-            )
+            nmap = {d: (s / l2_norm if l2_norm > 0.0 else 0.0) for d, s in cleaned.items()}
+            if comb_mode == "mnz" and any(v < 0.0 for v in nmap.values()):
+                raise ValueError(
+                    f"comb_mode='mnz' with norm='l2' requires non-negative normalized scores; "
+                    f"score_maps[{i}] produced a negative normalized score"
+                )
+            norm_maps.append(nmap)
 
     fused: List[Tuple[Any, float]] = []
     for doc_id in all_docs:
@@ -914,6 +919,10 @@ def ndcg_at_k(
         g = _require_real(raw_grade, f"graded_relevance[{doc_id!r}]")
         if g < 0.0:
             raise ValueError(f"graded_relevance[{doc_id!r}] must be >= 0, got {g}")
+        if g >= 1024.0:
+            raise ValueError(
+                f"graded_relevance[{doc_id!r}]={g} overflows float64 exponential gain 2^g (must be < 1024.0)"
+            )
         grades[doc_id] = g
 
     ideal_grades = sorted(grades.values(), reverse=True)[:k]
@@ -987,6 +996,17 @@ def evaluate_retrieval_run(
         if qid not in runs:
             raise ValueError(f"Query {qid!r} missing from runs")
 
+    missing_graded_qids: List[Any] = []
+    if graded_relevances is not None:
+        missing_graded_qids = sorted((qid for qid in relevances if qid not in graded_relevances), key=str)
+        if missing_graded_qids:
+            warnings.warn(
+                f"{len(missing_graded_qids)} query(ies) missing from graded_relevances; "
+                f"falling back to binary relevance for NDCG: {missing_graded_qids[:5]!r}",
+                UserWarning,
+                stacklevel=2,
+            )
+
     metrics_by_k: Dict[int, Dict[str, Any]] = {}
     for k in cutoff_list:
         recalls: List[float] = []
@@ -1026,11 +1046,14 @@ def evaluate_retrieval_run(
             "n_queries_ndcg": len(ndcgs),
         }
 
-    return {
+    out: Dict[str, Any] = {
         "n_queries": len(relevances),
         "ks": cutoff_list,
         "by_k": metrics_by_k,
     }
+    if graded_relevances is not None and missing_graded_qids:
+        out["graded_fallback_queries"] = missing_graded_qids
+    return out
 
 
 def _decode_url_iteratively(raw_url: str, max_passes: int = 3) -> str:

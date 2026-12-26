@@ -40,6 +40,9 @@ AG_NEWS_MAP_7: Dict[str, Optional[str]] = {
     "Business": "News",
     "Sci/Tech": None,
 }
+_AG_NEWS_RECOGNIZED_LABELS: Dict[str, str] = {
+    label.lower(): label for label in AG_NEWS_MAP_7
+}
 
 
 def load_ag_news(
@@ -73,7 +76,20 @@ def load_ag_news(
                 first = row[0].strip()
                 if idx == 0 and first.lower() in {"class index", "class_index", "label"}:
                     continue
-                native_label = AG_NEWS_CODE_TO_LABEL.get(first, first)
+                if first == "0":
+                    raise ValueError(
+                        f"Detected 0-indexed AG News class label '0' at {path.name}:{idx + 1}; "
+                        "expected 1-indexed codes 1-4 (1=World, 2=Sports, 3=Business, 4=Sci/Tech) or label names."
+                    )
+                if first in AG_NEWS_CODE_TO_LABEL:
+                    native_label = AG_NEWS_CODE_TO_LABEL[first]
+                elif first.lower() in _AG_NEWS_RECOGNIZED_LABELS:
+                    native_label = _AG_NEWS_RECOGNIZED_LABELS[first.lower()]
+                else:
+                    raise ValueError(
+                        f"Unrecognized AG News class label {first!r} at {path.name}:{idx + 1}; "
+                        f"expected one of {sorted(AG_NEWS_CODE_TO_LABEL)} or {sorted(AG_NEWS_MAP_7)}."
+                    )
                 title = row[1].strip()
                 desc = row[2].strip()
                 combined_text = f"{title}\n{desc}".strip() if desc else title

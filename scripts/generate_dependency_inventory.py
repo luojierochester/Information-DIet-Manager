@@ -79,6 +79,11 @@ def _read_inputs(root: Path) -> dict[str, bytes]:
     root = root.resolve()
     result = {}
     for name in INPUT_PATHS:
+        current = root
+        for part in PurePosixPath(name).parts:
+            current = current / part
+            is_link = current.is_symlink() or (hasattr(current, "is_junction") and current.is_junction())
+            _require(not is_link, f"Symlink or junction input is forbidden: {name}")
         path = (root / name).resolve()
         _require(path.is_relative_to(root), f"Input escapes repository: {name}")
         result[name] = path.read_bytes()
@@ -353,6 +358,7 @@ def write_inventory(inventory: dict[str, Any], output: Path, *, root: Path) -> N
     protected.update((root / "scripts" / name).resolve() for name in
                      ("generate_dependency_inventory.py", "verify_python_dependencies.py"))
     _require(output not in protected, "Output must not overwrite an inventory input or generator")
+    output.parent.mkdir(parents=True, exist_ok=True)
     data = (json.dumps(inventory, ensure_ascii=False, allow_nan=False, sort_keys=True, indent=2) + "\n").encode("utf-8")
     temporary = None
     try:

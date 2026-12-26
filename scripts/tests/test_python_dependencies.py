@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -141,6 +142,29 @@ class DependencyLockTests(unittest.TestCase):
     def test_generator_rejects_unvalidated_platform_before_resolving(self):
         with patch.object(generator.sys, "platform", "linux"), self.assertRaisesRegex(RuntimeError, "Windows"):
             generator.validate_generator()
+
+    def test_cli_handles_none_distribution_metadata_without_type_error(self):
+        with tempfile.TemporaryDirectory(prefix="idm-lock-meta-") as directory:
+            root = Path(directory)
+            (root / "app.txt").write_text(locked(self.application), encoding="utf-8")
+            (root / "installer.txt").write_text(locked(self.installer), encoding="utf-8")
+            (root / "audit.json").write_text(json.dumps(self.args["application_audit"]), encoding="utf-8")
+            (root / "installer-audit.json").write_text(json.dumps(self.args["installer_audit"]), encoding="utf-8")
+            argv = [
+                "verify_python_dependencies.py",
+                "--lock", str(root / "app.txt"),
+                "--installer-lock", str(root / "installer.txt"),
+                "--audit-json", str(root / "audit.json"),
+                "--installer-audit-json", str(root / "installer-audit.json"),
+            ]
+            bad_dist = SimpleNamespace(metadata=None, version="1.0.0")
+            with (
+                patch.object(sys, "argv", argv),
+                patch.object(checker.importlib.metadata, "distributions", return_value=[bad_dist]),
+                self.assertRaises(SystemExit) as ctx,
+            ):
+                checker.main()
+            self.assertEqual(ctx.exception.code, 1)
 
 
 if __name__ == "__main__":

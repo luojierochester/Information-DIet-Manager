@@ -13,6 +13,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import secrets
 import struct
 import sys
@@ -21,6 +22,7 @@ from typing import Dict, List, Optional, Tuple
 import zlib
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+_HEX_COLOR_RE = re.compile(r"^#?([0-9a-fA-F]{6})$")
 
 
 def _png_chunk(chunk_type: bytes, data: bytes) -> bytes:
@@ -30,13 +32,11 @@ def _png_chunk(chunk_type: bytes, data: bytes) -> bytes:
 
 def parse_hex_color(value: str) -> Tuple[int, int, int]:
     """Parse ``#rrggbb`` or ``rrggbb`` into an ``(r, g, b)`` integer tuple."""
-    raw = value.strip().lstrip("#")
-    if len(raw) != 6:
+    match = _HEX_COLOR_RE.fullmatch(value.strip())
+    if not match:
         raise ValueError(f"Expected 6-digit hex color (e.g. #060b14), got {value!r}")
-    try:
-        return int(raw[0:2], 16), int(raw[2:4], 16), int(raw[4:6], 16)
-    except ValueError as exc:
-        raise ValueError(f"Invalid hex color {value!r}") from exc
+    raw = match.group(1)
+    return int(raw[0:2], 16), int(raw[2:4], 16), int(raw[4:6], 16)
 
 
 def _paeth_predictor(a: int, b: int, c: int) -> int:
@@ -102,7 +102,10 @@ def parse_png(data: bytes, *, require_filter_zero: bool = False) -> Dict[str, ob
     ihdr: Optional[Tuple[int, int, int, int, int, int, int]] = None
     idat_parts: List[bytes] = []
     chunk_types: List[str] = []
+    saw_idat = False
+    after_idat = False
     saw_iend = False
+    trns_payload: Optional[bytes] = None
 
     while pos < len(data):
         if pos + 12 > len(data):
@@ -119,23 +122,42 @@ def parse_png(data: bytes, *, require_filter_zero: bool = False) -> Dict[str, ob
             raise ValueError(f"CRC mismatch on chunk {ctype!r}: {crc_actual:#x} != {crc_expected:#x}")
 
         chunk_name = ctype.decode("ascii", errors="replace")
+        if not chunk_types and ctype != b"IHDR":
+            raise ValueError(f"First PNG chunk must be IHDR, got {chunk_name!r}")
         chunk_types.append(chunk_name)
         if ctype == b"IHDR":
+            if ihdr is not None:
+                raise ValueError("Duplicate IHDR chunk")
             if length != 13:
                 raise ValueError(f"Invalid IHDR length: {length}")
             ihdr = struct.unpack(">IIBBBBB", payload)
+        elif ctype == b"tRNS":
+            if trns_payload is not None:
+                raise ValueError("Duplicate tRNS chunk")
+            if saw_idat:
+                raise ValueError("tRNS chunk must appear before IDAT")
+            trns_payload = payload
         elif ctype == b"IDAT":
+            if after_idat:
+                raise ValueError("Non-contiguous IDAT chunks")
+            saw_idat = True
             idat_parts.append(payload)
         elif ctype == b"IEND":
+            if length != 0:
+                raise ValueError(f"Invalid IEND length: {length}")
             saw_iend = True
             pos = chunk_end
             break
+        elif saw_idat:
+            after_idat = True
         pos = chunk_end
 
     if ihdr is None:
         raise ValueError("Missing IHDR chunk")
     if not saw_iend:
         raise ValueError("Missing IEND chunk")
+    if pos != len(data):
+        raise ValueError("Trailing bytes after IEND chunk")
     if not idat_parts:
         raise ValueError("Missing IDAT chunk")
 
@@ -149,13 +171,27 @@ def parse_png(data: bytes, *, require_filter_zero: bool = False) -> Dict[str, ob
     if (comp, flt, interlace) != (0, 0, 0):
         raise ValueError(f"Unsupported PNG compression/filter/interlace tuple: {(comp, flt, interlace)}")
 
-    bpp = 3 if color_type == 2 else 4
-    decompressed = zlib.decompress(b"".join(idat_parts))
+    trns_rgb: Optional[Tuple[int, int, int]] = None
+    if trns_payload is not None:
+        if color_type == 6:
+            raise ValueError("tRNS chunk is invalid for RGBA (color_type=6) PNG")
+        if len(trns_payload) != 6:
+            raise ValueError(f"Invalid RGB tRNS length: {len(trns_payload)} != 6")
+        trns_rgb = struct.unpack(">HHH", trns_payload)
 
+    bpp = 3 if color_type == 2 else 4
     stride = width * bpp
-    filter_types_seen = set()
-    if len(decompressed) == height * (stride + 1):
-        filter_types_seen = {decompressed[y * (stride + 1)] for y in range(height)}
+    expected_len = height * (stride + 1)
+    decomp = zlib.decompressobj()
+    decompressed = decomp.decompress(b"".join(idat_parts), expected_len + 1)
+    if len(decompressed) <= expected_len:
+        decompressed += decomp.flush()
+    if len(decompressed) != expected_len or decomp.unconsumed_tail:
+        raise ValueError(
+            f"Unexpected decompressed PNG payload length: {len(decompressed)} != {expected_len}"
+        )
+
+    filter_types_seen = {decompressed[y * (stride + 1)] for y in range(height)}
     if require_filter_zero and filter_types_seen != {0}:
         raise ValueError(f"Expected filter type 0 on all scanlines, saw {sorted(filter_types_seen)}")
 
@@ -168,7 +204,8 @@ def parse_png(data: bytes, *, require_filter_zero: bool = False) -> Dict[str, ob
         "bpp": bpp,
         "chunk_types": chunk_types,
         "filter_types": sorted(filter_types_seen),
-        "has_trns": "tRNS" in chunk_types,
+        "has_trns": trns_payload is not None,
+        "trns_rgb": trns_rgb,
         "pixels": bytes(pixels),
     }
 
@@ -205,7 +242,19 @@ def flatten_to_rgb_png(data: bytes, bg_rgb: Tuple[int, int, int] = (6, 11, 20)) 
     assert isinstance(pixels, (bytes, bytearray))
 
     if color_type == 2:
-        rgb_bytes = bytes(pixels)
+        trns_rgb = info.get("trns_rgb")
+        if trns_rgb is not None:
+            tr, tg, tb = trns_rgb
+            br, bg, bb = bg_rgb
+            out = bytearray(pixels)
+            for off in range(0, len(out), 3):
+                if out[off] == tr and out[off + 1] == tg and out[off + 2] == tb:
+                    out[off] = br
+                    out[off + 1] = bg
+                    out[off + 2] = bb
+            rgb_bytes = bytes(out)
+        else:
+            rgb_bytes = bytes(pixels)
     else:
         br, bg, bb = bg_rgb
         pixel_count = width * height
@@ -278,6 +327,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--expect-size", default=None, help="Optional expected WxH dimensions (e.g. 1280x800)")
     args = parser.parse_args(argv)
 
+    modes_selected = sum((bool(args.verify_only), args.out is not None, bool(args.in_place)))
+    if modes_selected != 1:
+        parser.error("Specify exactly one of --verify-only, --out PATH, or --in-place.")
+
     src_bytes = args.input.read_bytes()
     expect_size = _parse_expect_size(args.expect_size) if args.expect_size else None
 
@@ -311,7 +364,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     if expect_size and (out_info["width"], out_info["height"]) != expect_size:
         raise ValueError(f"Expected size {expect_size}, got {(out_info['width'], out_info['height'])}")
 
-    target = args.input if args.in_place else (args.out or args.input)
+    target = args.input if args.in_place else args.out
+    assert target is not None
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = target.with_name(f"{target.name}.{secrets.token_hex(6)}.tmp")
     try:

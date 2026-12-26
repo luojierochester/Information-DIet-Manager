@@ -884,3 +884,209 @@ def test_route_b_metrics_degenerate_slices_and_combmnz_compat(tmp_path: Path):
     )
     with pytest.raises(ValueError, match="gold_sha256 mismatch"):
         rpe.main(["--gold", str(gold_path), "--splits", str(splits_path), "--out-dir", str(tmp_path / "bad_sha")])
+
+
+# --- R18-2 Regression Tests ---
+
+
+def test_r18_2_export_blind_strict_allowlist_and_canonical_port(tmp_path: Path):
+    src = tmp_path / "raw_leaks.jsonl"
+    pat.write_jsonl(
+        src,
+        [
+            {
+                "title": "Sample Title",
+                "text": "Sample Body",
+                "lang": "en",
+                "ts": 1_795_000_000_000,
+                "url": "https://example.org/p/1",
+                "domain_group": "example.org",
+                "record_id": 99,
+                "starred": True,
+                "rule_id": "r1",
+                "rule_key": "k1",
+                "category_id": 2,
+                "label_id": 3,
+                "class_index": 4,
+                "calibrated_conf": 0.91,
+                "raw_logits": [1.0, 2.0],
+                "onnx_conf": 0.88,
+                "active_dwell_ms": 12000,
+                "max_scroll_pct": 95,
+                "clicked": True,
+                "mystery_field": "drop_me",
+            }
+        ],
+    )
+    out_hidden = tmp_path / "blind_hidden"
+    assert pat.main(["export-blind", "--input", str(src), "--overlap", "0", "--annotators", "a", "--hide-url", "--out-dir", str(out_hidden)]) == 0
+    row_hidden = pat.read_jsonl(out_hidden / "a.jsonl")[0]
+    assert set(row_hidden.keys()) == {"doc_uid", "title", "text", "lang", "ts", "category", "extraction_status", "sentiment", "notes"}
+
+    out_urls = tmp_path / "blind_urls"
+    assert pat.main(["export-blind", "--input", str(src), "--overlap", "0", "--annotators", "a", "--out-dir", str(out_urls)]) == 0
+    row_urls = pat.read_jsonl(out_urls / "a.jsonl")[0]
+    assert set(row_urls.keys()) == {"doc_uid", "title", "text", "lang", "ts", "url", "domain_group", "category", "extraction_status", "sentiment", "notes"}
+
+    # Invalid URL port must not raise ValueError.
+    assert pat.canonicalize_url("http://example.com:badport/path") == "http://example.com:badport/path"
+
+
+def test_r18_2_iaa_modal_raters_and_merge_gold_validations(tmp_path: Path):
+    # 3 items rated by 2 annotators, 1 item rated by 3 annotators -> Fleiss picks modal k=2 (n=3).
+    a_rows = [
+        {"doc_uid": "d1", "category": "Learning", "extraction_status": "ok", "sentiment": "Neutral"},
+        {"doc_uid": "d2", "category": "News", "extraction_status": "ok", "sentiment": "Positive"},
+        {"doc_uid": "d3", "category": "Tools", "extraction_status": "truncated", "sentiment": "Neutral"},
+        {"doc_uid": "d4", "category": "Other", "extraction_status": "ok", "sentiment": "Neutral"},
+    ]
+    b_rows = [
+        {"doc_uid": "d1", "category": "Learning", "extraction_status": "ok", "sentiment": "Neutral"},
+        {"doc_uid": "d2", "category": "News", "extraction_status": "ok", "sentiment": "Positive"},
+        {"doc_uid": "d3", "category": "Tools", "extraction_status": "truncated", "sentiment": "Neutral"},
+        {"doc_uid": "d4", "category": "Other", "extraction_status": "ok", "sentiment": "Neutral"},
+    ]
+    c_rows = [
+        {"doc_uid": "d4", "category": "Shopping", "extraction_status": "ok", "sentiment": "Neutral"},
+    ]
+    pa, pb, pc = tmp_path / "a.jsonl", tmp_path / "b.jsonl", tmp_path / "c.jsonl"
+    pat.write_jsonl(pa, a_rows)
+    pat.write_jsonl(pb, b_rows)
+    pat.write_jsonl(pc, c_rows)
+
+    iaa_dir = tmp_path / "iaa_modal"
+    assert pat.main(["iaa", "--inputs", str(pa), str(pb), str(pc), "--out-dir", str(iaa_dir)]) == 0
+    iaa_sum = json.loads((iaa_dir / "iaa_summary.json").read_text(encoding="utf-8"))
+    assert iaa_sum["fleiss"]["category"]["n_raters"] == 2
+    assert iaa_sum["fleiss"]["category"]["n_items"] == 3
+    assert iaa_sum["fleiss"]["category"]["n_items_excluded_other_rater_count"] == 1
+
+    # Blank extraction_status/sentiment in adjudicated row falls back to unanimous base values.
+    adj_ok = tmp_path / "adj_ok.jsonl"
+    pat.write_jsonl(adj_ok, [{"doc_uid": "d4", "category": "Other", "extraction_status": "", "sentiment": ""}])
+    gold_ok = tmp_path / "gold_ok.jsonl"
+    assert pat.main(["merge-gold", "--base", str(pa), str(pb), str(pc), "--adjudicated", str(adj_ok), "--out", str(gold_ok)]) == 0
+    g_by_uid = {r["doc_uid"]: r for r in pat.read_jsonl(gold_ok)}
+    assert g_by_uid["d4"]["extraction_status"] == "ok"
+    assert g_by_uid["d4"]["sentiment"] == "Neutral"
+
+    # Blank sentiment in adjudicated row raises when base disagrees.
+    c_conflict = tmp_path / "c_conflict.jsonl"
+    pat.write_jsonl(c_conflict, [{"doc_uid": "d4", "category": "Shopping", "extraction_status": "ok", "sentiment": "Negative"}])
+    with pytest.raises(ValueError, match="Unresolved sentiment disagreement"):
+        pat.main(["merge-gold", "--base", str(pa), str(pb), str(c_conflict), "--adjudicated", str(adj_ok), "--out", str(tmp_path / "gold_bad.jsonl")])
+
+    # Duplicate doc_uid in a single base file rejected.
+    dup_base = tmp_path / "dup.jsonl"
+    pat.write_jsonl(dup_base, [a_rows[0], a_rows[0]])
+    with pytest.raises(ValueError, match="duplicate doc_uid"):
+        pat.main(["merge-gold", "--base", str(dup_base), "--out", str(tmp_path / "g_dup.jsonl")])
+
+    # Duplicate and unknown doc_uid in adjudicated file rejected.
+    adj_dup = tmp_path / "adj_dup.jsonl"
+    pat.write_jsonl(adj_dup, [{"doc_uid": "d4", "category": "Other"}, {"doc_uid": "d4", "category": "Other"}])
+    with pytest.raises(ValueError, match="duplicate doc_uid"):
+        pat.main(["merge-gold", "--base", str(pa), "--adjudicated", str(adj_dup), "--out", str(tmp_path / "g_adup.jsonl")])
+
+    adj_unk = tmp_path / "adj_unk.jsonl"
+    pat.write_jsonl(adj_unk, [{"doc_uid": "d_unknown", "category": "Other"}])
+    with pytest.raises(ValueError, match="unknown doc_uid"):
+        pat.main(["merge-gold", "--base", str(pa), "--adjudicated", str(adj_unk), "--out", str(tmp_path / "g_unk.jsonl")])
+
+
+def test_r18_2_temporal_split_iso_validation_jaccard_and_bom_io(tmp_path: Path):
+    items = [
+        {"doc_uid": f"d{i}", "category": "Learning", "lang": "en", "text": f"unique text number {i} alpha beta {i * 7}", "url": f"https://dom{i}.example/p/{i}", "ts": f"2026-01-0{i + 1}T00:00:00Z"}
+        for i in range(6)
+    ]
+    res = pat.build_group_splits(items, ratios=(0.34, 0.33, 0.33), mode="temporal_group", seed=42)
+    audit = res["leakage_audit"]
+    assert audit["max_train_ts"] is not None
+    assert audit["min_test_ts"] is not None
+    assert audit["temporal_overlap_train_test"] is False
+
+    # Missing or unparseable ts rejected.
+    bad_missing = [dict(x) for x in items]
+    bad_missing[0]["ts"] = None
+    with pytest.raises(ValueError, match="valid timestamp"):
+        pat.build_group_splits(bad_missing, mode="temporal_group")
+
+    bad_str = [dict(x) for x in items]
+    bad_str[0]["ts"] = "not-a-timestamp"
+    with pytest.raises(ValueError, match="could not parse timestamp"):
+        pat.build_group_splits(bad_str, mode="temporal_group")
+
+    # jaccard_threshold validation.
+    for bad_j in (0.0, -0.2, 1.5, float("nan")):
+        with pytest.raises(ValueError, match="jaccard-threshold"):
+            pat.build_group_splits(items, jaccard_threshold=bad_j)
+
+    # UTF-8 BOM reading and allow_nan=False writing.
+    bom_path = tmp_path / "bom.jsonl"
+    bom_path.write_text('{"doc_uid":"d1","title":"ok"}\n', encoding="utf-8-sig")
+    assert pat.read_jsonl(bom_path) == [{"doc_uid": "d1", "title": "ok"}]
+    with pytest.raises(ValueError):
+        pat.write_json(tmp_path / "nan.json", {"x": float("nan")})
+    with pytest.raises(ValueError):
+        pat.write_jsonl(tmp_path / "nan.jsonl", [{"x": float("inf")}])
+
+
+def test_r18_2_paper_figures_tikz_whiskers_bin_get_alpha_none_t2_and_bom(tmp_path: Path):
+    payload = {
+        "data_regime": "FROZEN_EVAL",
+        "smoke_only": False,
+        "reliability_bins": {
+            "model": "m1",
+            "overall": {
+                "raw": [{"count": 10, "mean_conf": 0.7, "mean_acc": 0.6}],  # omits bin_lo/bin_hi
+                "calibrated": [{"count": 10, "mean_conf": 0.6, "mean_acc": 0.6}],
+            },
+        },
+        "risk_coverage_curves": {
+            "model": "m1",
+            "curves": {"calibrated_msp": {"coverages": [0.5, 1.0], "risks": [0.1, 0.2], "aurc": 0.15}},
+            "crc_markers": [{"alpha": None, "coverage": 0.5, "risk": 0.1}],
+            "ltt_markers": [{"alpha": None, "coverage": 0.5, "risk": 0.1}],
+        },
+        "routing_pareto": {
+            "curves_by_policy": {
+                "rule_only": [{"mean_latency_ms": 0.1, "macro_f1": 0.4}],
+                "tier1_only": [{"mean_latency_ms": 5.0, "macro_f1": 0.7}],
+                "tier2_only": [{"mean_latency_ms": 100.0, "macro_f1": 0.9}],
+            }
+        },
+        "retrieval": {
+            "summary": [
+                {
+                    "engine": "bm25",
+                    "n_queries": 10,
+                    "recall_at_5": 0.5,
+                    "recall_at_5_ci_low": 0.4,
+                    "recall_at_5_ci_high": 0.6,
+                    "mrr_at_10": 0.4,
+                    "mrr_at_10_ci_low": 0.3,
+                    "mrr_at_10_ci_high": 0.5,
+                    "ndcg_at_10": 0.45,
+                    "ndcg_at_10_ci_low": 0.35,
+                    "ndcg_at_10_ci_high": 0.55,
+                }
+            ]
+        },
+    }
+    res_path = tmp_path / "results_bom.json"
+    res_path.write_text(json.dumps(payload), encoding="utf-8-sig")
+    out_figs = tmp_path / "figs_r18"
+    assert pf.main(["--results", str(res_path), "--out-dir", str(out_figs)]) == 0
+
+    ret_tex = (out_figs / "retrieval_ablation.tex").read_text(encoding="utf-8")
+    assert "error bar style={draw=black, thin}" in ret_tex
+
+    rc_svg = (out_figs / "risk_coverage.svg").read_text(encoding="utf-8")
+    assert "CRC &#945;_m=--" in rc_svg
+    assert "LTT &#945;=--" in rc_svg
+    assert "&#945;_m=0.00" not in rc_svg
+    assert "&#945;=0.00" not in rc_svg
+
+    rp_tex = (out_figs / "routing_pareto.tex").read_text(encoding="utf-8")
+    assert r"\node[anchor=east, font=\scriptsize\bfseries]" in rp_tex
+    assert "{T2}" in rp_tex

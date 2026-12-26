@@ -11,6 +11,7 @@ import argparse
 from datetime import date, datetime, timezone
 import json
 from pathlib import Path
+import sys
 from typing import Any, Iterable
 
 
@@ -22,6 +23,7 @@ def _advisories(value: Any) -> Iterable[dict[str, Any]]:
     if isinstance(value, dict):
         if isinstance(value.get("url"), str) or isinstance(value.get("source"), int):
             yield value
+            return
         for nested in value.values():
             yield from _advisories(nested)
     elif isinstance(value, list):
@@ -135,7 +137,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         accepted = check(_load(args.input), _load(args.policy))
     except AuditPolicyError as exc:
-        parser.error(str(exc))
+        print(f"npm audit policy failed: {exc}", file=sys.stderr)
+        return 1
     if accepted:
         print("Accepted by explicit npm audit policy:")
         for finding in accepted:

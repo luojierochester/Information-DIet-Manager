@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 from datetime import date, datetime, timezone
+import json
+from pathlib import Path
+import tempfile
 import unittest
 from unittest.mock import patch
 
-from scripts.check_npm_audit import AuditPolicyError, check
+from scripts.check_npm_audit import AuditPolicyError, _advisories, check, main
 
 
 ADVISORY = "https://github.com/advisories/GHSA-example"
@@ -135,3 +138,21 @@ class NpmAuditPolicyTests(unittest.TestCase):
             with self.assertRaisesRegex(AuditPolicyError, "expired on 2026-11-25"):
                 check(report(ADVISORY), policy(allowed(ADVISORY, "2026-11-25")))
             mock_datetime.now.assert_called_once_with(timezone.utc)
+
+    def test_advisories_does_not_recurse_into_yielded_advisory_dict(self) -> None:
+        nested = {
+            "source": 1,
+            "url": ADVISORY,
+            "severity": "high",
+            "inner": {"source": 2, "url": "https://github.com/advisories/GHSA-nested"},
+        }
+        self.assertEqual(list(_advisories([nested])), [nested])
+
+    def test_cli_exits_one_on_policy_breach(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            audit_path = Path(tmp) / "audit.json"
+            policy_path = Path(tmp) / "policy.json"
+            audit_path.write_text(json.dumps(report(ADVISORY)), encoding="utf-8")
+            policy_path.write_text(json.dumps(policy()), encoding="utf-8")
+            code = main(["--input", str(audit_path), "--policy", str(policy_path)])
+            self.assertEqual(code, 1)

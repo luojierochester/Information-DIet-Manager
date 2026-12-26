@@ -6,7 +6,7 @@
 
 1. **Top-level repository `LICENSE`**: This repository does not currently contain a top-level `LICENSE` file for first-party code. The extension bundle ships Mozilla Readability's Apache-2.0 license (`THIRD_PARTY_LICENSES/Readability-Apache-2.0.txt`) and `NOTICE` only. The repository owner must choose and add a top-level `LICENSE` before publishing.
 2. **Public HTTPS Privacy Policy URL**: Host `chrome-extension/PRIVACY.md` (or `chrome-extension/privacy.html`) at a publicly reachable `https://` URL and enter it in the Chrome Web Store Developer Dashboard.
-3. **Store promotional assets**: Generate the dashboard graphic assets listed in the Asset Checklist below (do not use personal browsing data in screenshots — use synthetic demo content only). Note that `store-assets/store-icon-128.png` (`16px` transparent margin) is uploaded separately on the Dashboard, while `icons/icon-128.png` ships inside the extension zip.
+3. **Store promotional assets**: All `8` dashboard graphic assets listed in the Asset Checklist below (`store-icon-128.png`, `5 × screenshot-*-1280x800.png`, `promo-small-440x280.png`, `promo-marquee-1400x560.png`) are already generated in `chrome-extension/store-assets/` using synthetic demo content; only Dashboard upload remains pending. Note that `store-assets/store-icon-128.png` (`16px` transparent margin) is uploaded separately on the Dashboard, while `icons/icon-128.png` ships inside the extension zip.
 4. **Stage A vs Stage B permission scope**: `v0.5.0` ships **Stage A** (static `host_permissions` `http://*/*`, `https://*/*` + static MV3 `content_scripts`) for seamless automated E2E verification, which triggers extended CWS review. See the **Stage B (`v0.6.0`) `optional_host_permissions` roadmap** below.
 
 ---

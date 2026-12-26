@@ -20,7 +20,7 @@ Information Diet Manager 是一款**本地优先（Local-First）、默认零云
    - 实时计算**认知代谢三环**、**逐小时可悬停读数的 24 小时阅读节律光谱**、**256 维 PCA 语义共鸣星图（支持分类聚焦与跨界桥过滤）**、**信息饮食简报回执**与**旧文共鸣唤醒**。
    - 支持**可选异步 AI 信息营养师旁路精析**：默认关闭（100% 纯本地确定性运行）；用户可按需开启本机离线 Ollama 模型或自备兼容接口（BYOK），为深读与待续读文章生成结构化「信息营养成分表」（食材成色、情绪盐分、一句话精粹与提纯标签）。
 3. **空间液态玻璃工作台与零门槛 Windows 桌面宿主**
-   - 模块化组件架构：认知代谢主舞台、信息饮食简报回执（支持一键续读半截长文与高清分享签导出）、精修四维 Bento 图表、顶部 `100vw` 通栏搜索幕布（`Ctrl+K` 实时混合检索）、`480px/840px` 双模阅读消化抽屉与四栏偏好设置中心，支持深空黑曜与晨光浅色双主题。
+   - 模块化组件架构：认知代谢主舞台、信息饮食简报回执（支持一键续读半截长文与高清分享签导出）、精修四维 Bento 图表、居中 Spotlight 命令面板（`Ctrl+K` 实时混合检索）、`480px/840px` 双模阅读消化抽屉与四栏偏好设置中心，支持深空黑曜与晨光浅色双主题。
    - Windows 64 位原生托盘宿主支持高分屏（Per-Monitor V2 DPI）、首次运行自动环境自举、桌面窗口一次性免密解锁、托盘右键快切四档食谱与一键打开扩展目录，并提供独立免安装便携包构建器与 Chrome Web Store 合规打包工具（`scripts/build_extension_cws.py`，附 `NOTICE`、Readability Apache-2.0 全文、`PRIVACY.md` 与 `STORE_LISTING.md`；**尚未提交上架商店**）。
 4. **Route B 学术评测与零泄漏实验工具链（研究基础设施）**
    - 提供标准库盲标工具（`scripts/paper_annotation_tools.py`：双盲导出、一致性统计、冻结 SHA-256 `gold.jsonl`、零泄漏分组切分）、实验运行器（`scripts/run_paper_experiments.py`：合成烟雾验证强制标记 `SYNTHETIC_SMOKE_ONLY`，输出 `provenance.json` 与 CSV/LaTeX `booktabs` 表），以及标注手册与实验协议（`docs/research/ANNOTATION_MANUAL.md`、`docs/research/PAPER_PROTOCOL.md`）。
@@ -30,7 +30,7 @@ Information Diet Manager 是一款**本地优先（Local-First）、默认零云
 - 页面主表按规范化 URL 去重，访问次数与停留时长由 `page_visits` 独立记录；未发生实测停留或某天无记录时严格留白，绝不插值伪造 `0%`。
 - 文本分类、情绪光谱、相邻同质度、语义视野熵与 AI 营养成分精析均明确标记为**实验性统计（Experimental）**，仅供个人阅读消化回顾与自我觉察，不构成临床、医疗或心理学诊断。
 - 当前仓库不包含已完成真实语料训练或端到端精度验证的 ML/ONNX 模型权重；内部基准（`scripts/run_benchmarks.py`）与 Route B 实验工具链（`--smoke-synthetic`）均仅基于合成回归数据验证流程，不代表真实世界准确率。
-- Chrome 扩展已完成打包门禁与隐私/上架文档准备，但尚未提交 Chrome Web Store 发布（仓库根目录许可协议 `LICENSE` 选定、公开 HTTPS 隐私政策托管地址、商店宣传图与 `optional_host_permissions` 按需授权迁移仍待后续完成）。
+- Chrome 扩展已完成打包门禁、隐私/上架文档及全部 `8` 份商店图形资产准备（已生成于 `chrome-extension/store-assets/`），但尚未提交 Chrome Web Store 发布（仓库根目录许可协议 `LICENSE` 选定、公开 HTTPS 隐私政策托管地址、开发者后台上传及 `optional_host_permissions` 按需授权迁移仍待后续完成）。
 - 本地 SQLite 数据库、派生旁路库与导出的明文 JSON 备份依赖操作系统当前用户目录 NTFS 私有 DACL 保护，暂未内置静态透明加密，亦不防御同机同用户权限恶意进程。
 
 ## 组件目录速览

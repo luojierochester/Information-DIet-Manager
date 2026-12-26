@@ -58,7 +58,7 @@ def _read_news_tsv(news_path: Path) -> Dict[str, Dict[str, str]]:
     """Parse standard MIND ``news.tsv`` into ``news_id -> metadata``."""
     news_map: Dict[str, Dict[str, str]] = {}
     with news_path.open("r", encoding="utf-8-sig", newline="") as handle:
-        reader = csv.reader(handle, delimiter="\t")
+        reader = csv.reader(handle, delimiter="\t", quoting=csv.QUOTE_NONE)
         for row in reader:
             if len(row) < 5:
                 continue
@@ -87,7 +87,7 @@ def _parse_behaviors_file(
     )
     records: List[DatasetRecord] = []
     with behaviors_path.open("r", encoding="utf-8-sig", newline="") as handle:
-        reader = csv.reader(handle, delimiter="\t")
+        reader = csv.reader(handle, delimiter="\t", quoting=csv.QUOTE_NONE)
         for row_idx, row in enumerate(reader):
             if remaining is not None and len(records) >= remaining:
                 break
@@ -177,10 +177,15 @@ def _news_only_records(
         title = meta["title"]
         abstract = meta["abstract"]
         combined_text = f"{title}\n{abstract}".strip() if abstract else title
+        rec_id = (
+            f"{DATASET_NAME}:news:{split}:{news_id}"
+            if split
+            else f"{DATASET_NAME}:news:{news_id}"
+        )
         out.append(
             build_record(
                 dataset=DATASET_NAME,
-                record_id=f"{DATASET_NAME}:news:{news_id}",
+                record_id=rec_id,
                 lang="en",
                 title=title,
                 text=combined_text,
@@ -233,22 +238,38 @@ def load_mind_proxy(
         if not news_files and not behavior_files:
             raise ValueError(f"No news.tsv or behaviors.tsv found under {resolved}")
 
-        news_map: Dict[str, Dict[str, str]] = {}
-        for nf in news_files:
-            news_map.update(_read_news_tsv(nf))
+        news_maps: Dict[Path, Dict[str, Dict[str, str]]] = {
+            nf: _read_news_tsv(nf) for nf in news_files
+        }
 
         if behavior_files:
+            fallback_news_map: Optional[Dict[str, Dict[str, str]]] = None
             for bf in behavior_files:
                 rem = None if limit is None else max(0, limit - len(records))
                 if rem == 0:
                     break
+                sibling_news = bf.parent / "news.tsv"
+                if sibling_news in news_maps:
+                    scoped_news_map = news_maps[sibling_news]
+                else:
+                    if fallback_news_map is None:
+                        fallback_news_map = {}
+                        for nf in news_files:
+                            fallback_news_map.update(news_maps[nf])
+                    scoped_news_map = fallback_news_map
                 records.extend(
-                    _parse_behaviors_file(bf, news_map, max_chars=max_chars, remaining=rem)
+                    _parse_behaviors_file(
+                        bf, scoped_news_map, max_chars=max_chars, remaining=rem
+                    )
                 )
         else:
-            records = _news_only_records(
-                news_files[0], news_map, max_chars=max_chars, limit=limit
-            )
+            for nf in news_files:
+                rem = None if limit is None else max(0, limit - len(records))
+                if rem == 0:
+                    break
+                records.extend(
+                    _news_only_records(nf, news_maps[nf], max_chars=max_chars, limit=rem)
+                )
     else:
         raise ValueError(f"Unsupported MIND input path: {resolved}")
 

@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import csv
 import json
+import math
 from pathlib import Path
+import re
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from .common import (
@@ -34,24 +36,41 @@ PROXY_WARNING = (
 
 _OPTIONAL_INT_SIGNALS = ("click", "like", "share", "follow", "watching_times")
 _OPTIONAL_FLOAT_SIGNALS = ("read_percentage",)
+_MISSING_TOKENS = frozenset({"", "none", "null", "na"})
+_INT_STRING_RE = re.compile(r"^[+-]?\d+(?:\.0+)?$")
 
 
 def _parse_optional_int(raw: Any) -> Optional[int]:
     if raw is None:
         return None
+    if isinstance(raw, bool):
+        raise ValueError(f"Expected integer or missing value, got bool {raw!r}")
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, float):
+        if not math.isfinite(raw) or not raw.is_integer():
+            raise ValueError(f"Expected integer value, got {raw!r}")
+        return int(raw)
     s = str(raw).strip()
-    if s == "" or s.lower() == "none":
+    if s.lower() in _MISSING_TOKENS:
         return None
-    return int(float(s))
+    if not _INT_STRING_RE.match(s):
+        raise ValueError(f"Expected integer value, got {raw!r}")
+    return int(s.split(".", 1)[0])
 
 
 def _parse_optional_float(raw: Any) -> Optional[float]:
     if raw is None:
         return None
+    if isinstance(raw, bool):
+        raise ValueError(f"Expected float or missing value, got bool {raw!r}")
     s = str(raw).strip()
-    if s == "" or s.lower() == "none":
+    if s.lower() in _MISSING_TOKENS:
         return None
-    return float(s)
+    val = float(s)
+    if not math.isfinite(val):
+        raise ValueError(f"Non-finite float value is not allowed: {raw!r}")
+    return val
 
 
 def _row_to_record(
@@ -150,12 +169,13 @@ def load_tenrec_proxy(
         files = [resolved]
 
     records: List[DatasetRecord] = []
+    global_idx = 0
     for path in files:
         split = infer_split_from_name(path.name)
         suffix = path.suffix.lower()
         if suffix in {".jsonl", ".json"}:
             with path.open("r", encoding="utf-8-sig") as handle:
-                for idx, line in enumerate(handle):
+                for line in handle:
                     if limit is not None and len(records) >= limit:
                         break
                     stripped = line.strip()
@@ -163,20 +183,23 @@ def load_tenrec_proxy(
                         continue
                     obj = json.loads(stripped)
                     records.append(
-                        _row_to_record(obj, idx=idx, split=split, max_chars=max_chars)
+                        _row_to_record(obj, idx=global_idx, split=split, max_chars=max_chars)
                     )
+                    global_idx += 1
         elif suffix in {".csv", ".tsv"}:
             delim = "\t" if suffix == ".tsv" else ","
+            quoting = csv.QUOTE_NONE if suffix == ".tsv" else csv.QUOTE_MINIMAL
             with path.open("r", encoding="utf-8-sig", newline="") as handle:
-                reader = csv.DictReader(handle, delimiter=delim)
+                reader = csv.DictReader(handle, delimiter=delim, quoting=quoting)
                 if reader.fieldnames is None:
                     raise ValueError(f"Tenrec table missing header row: {path}")
-                for idx, row in enumerate(reader):
+                for row in reader:
                     if limit is not None and len(records) >= limit:
                         break
                     records.append(
-                        _row_to_record(row, idx=idx, split=split, max_chars=max_chars)
+                        _row_to_record(row, idx=global_idx, split=split, max_chars=max_chars)
                     )
+                    global_idx += 1
         else:
             raise ValueError(f"Unsupported Tenrec input format: {path}")
         if limit is not None and len(records) >= limit:

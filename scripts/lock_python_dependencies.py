@@ -13,6 +13,7 @@ from pathlib import Path
 import subprocess
 import sys
 import sysconfig
+import tempfile
 
 if __package__:
     from .verify_python_dependencies import compare, package_set, parse_lock
@@ -59,7 +60,12 @@ def generator_environment(root: Path, *, upgrade: bool, scope: str = "applicatio
     return env
 
 
-def compile_commands(*, upgrade: bool, scope: str = "application") -> list[list[str]]:
+def _compile_plan(
+    *,
+    upgrade: bool,
+    scope: str = "application",
+    output_overrides: dict[str, Path] | None = None,
+) -> list[tuple[list[str], str]]:
     common = [
         "--generate-hashes", "--allow-unsafe", "--strip-extras", "--resolver=backtracking",
         "--no-config", "--newline=lf", "--index-url=https://pypi.org/simple",
@@ -67,22 +73,33 @@ def compile_commands(*, upgrade: bool, scope: str = "application") -> list[list[
     ]
     if upgrade:
         common.append("--upgrade")
-    commands = []
+    overrides = output_overrides or {}
+    plan: list[tuple[list[str], str]] = []
+    runtime_constraint = str(overrides.get("runtime", "requirements/locks/runtime-windows-py312.txt"))
     for application_scope in (() if scope == "toolchain" else ("runtime", "test")):
+        target_rel = f"requirements/locks/{application_scope}-windows-py312.txt"
+        output_arg = str(overrides.get(application_scope, target_rel))
         command = [sys.executable, "-m", "piptools", "compile", f"requirements-{application_scope}.txt",
-                   f"--output-file=requirements/locks/{application_scope}-windows-py312.txt", *common]
+                   f"--output-file={output_arg}", *common]
         if application_scope == "test":
-            command.append("--constraint=requirements/locks/runtime-windows-py312.txt")
-        commands.append(command)
+            command.append(f"--constraint={runtime_constraint}")
+        plan.append((command, target_rel))
     if scope in {"toolchain", "all"}:
         # pip is required by pip-tools but is pinned/hashed/audited separately
         # in installer.txt. Override the unsafe set so setuptools is INCLUDED;
         # no other transitive package is excluded from the toolchain lock.
         tool_options = [option for option in common if option != "--allow-unsafe"]
-        commands.append([sys.executable, "-m", "piptools", "compile", "requirements/locks/toolchain.in",
-                         "--output-file=requirements/locks/toolchain-windows-py312.txt", *tool_options,
-                         "--no-allow-unsafe", "--unsafe-package=pip", "--constraint=requirements/locks/installer.txt"])
-    return commands
+        target_rel = "requirements/locks/toolchain-windows-py312.txt"
+        output_arg = str(overrides.get("toolchain", target_rel))
+        plan.append(([sys.executable, "-m", "piptools", "compile", "requirements/locks/toolchain.in",
+                      f"--output-file={output_arg}", *tool_options,
+                      "--no-allow-unsafe", "--unsafe-package=pip",
+                      "--constraint=requirements/locks/installer.txt"], target_rel))
+    return plan
+
+
+def compile_commands(*, upgrade: bool, scope: str = "application") -> list[list[str]]:
+    return [command for command, _target_rel in _compile_plan(upgrade=upgrade, scope=scope)]
 
 
 def _generation_scope(command: list[str]) -> str:
@@ -97,17 +114,33 @@ def main() -> int:
     args = parser.parse_args()
     try:
         validate_generator()
-        for command in compile_commands(upgrade=args.upgrade, scope=args.scope):
-            subprocess.run(
-                command,
-                cwd=ROOT,
-                env=generator_environment(
-                    ROOT,
-                    upgrade=args.upgrade,
-                    scope=_generation_scope(command),
-                ),
-                check=True,
-            )
+        locks_dir = ROOT / "requirements" / "locks"
+        with tempfile.TemporaryDirectory(prefix=".idm-lock-stage-", dir=locks_dir) as tmp:
+            stage_dir = Path(tmp)
+            overrides = {
+                name: stage_dir / f"{name}-windows-py312.txt"
+                for name in ("runtime", "test", "toolchain")
+            }
+            staged_pairs: list[tuple[Path, Path]] = []
+            plan = _compile_plan(upgrade=args.upgrade, scope=args.scope, output_overrides=overrides)
+            for command, target_rel in plan:
+                subprocess.run(
+                    command,
+                    cwd=ROOT,
+                    env=generator_environment(
+                        ROOT,
+                        upgrade=args.upgrade,
+                        scope=_generation_scope(command),
+                    ),
+                    check=True,
+                )
+                scope_name = Path(target_rel).name.removesuffix("-windows-py312.txt")
+                staged_path = overrides[scope_name]
+                if not staged_path.is_file():
+                    raise RuntimeError(f"Expected staged lock output missing: {staged_path}")
+                staged_pairs.append((staged_path, ROOT / target_rel))
+            for staged_path, target_path in staged_pairs:
+                os.replace(staged_path, target_path)
     except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as exc:
         parser.exit(1, f"Dependency lock generation failed: {exc}\n")
     return 0

@@ -64,7 +64,7 @@ Evaluated with `channel="unknown"` (preventing ingestion channel metadata from l
 | `Other` | `0.6000` | `1.0000` | `0.7500` | 6 |
 | **Overall (`Macro`)** | — | — | **`0.8789`** | **48** |
 
-*Observed misses (`6 / 48`)*: `pdf-ocr` (`Tools→Learning`), `hard-indie-essay` (`Learning→Other`), `hard-substack-macro` (`News→Other`), `hard-forum-mech` (`Shopping→Other`), `hard-cli-dotfile` (`Tools→Other`), `hard-gh-rant` (`Social→Learning`). *(Added `"bbc.com"` alongside `"bbc"` in `default_classify_rules.json` to fix the real BBC news URL miss without overfitting the 6 boundary cases.)*
+*Observed misses (`6 / 48`)*: `pdf-ocr` (`Tools→Learning`), `hard-indie-essay` (`Learning→Other`), `hard-substack-macro` (`News→Other`), `hard-forum-mech` (`Shopping→Other`), `hard-cli-dotfile` (`Tools→Other`), `hard-gh-rant` (`Social→Learning`). *(Added `"bbc.com"` alongside `"bbc"` in `src/lsj/src/algorithms/rules/default_classify_rules.json` to fix the real BBC news URL miss without overfitting the 6 boundary cases.)*
 
 ### Bilingual Sentiment Polarity (`Accuracy = 93.75%`, `Macro-F1 = 0.9351`)
 

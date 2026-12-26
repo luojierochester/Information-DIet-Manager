@@ -50,12 +50,14 @@ import math
 import os
 import random
 import re
+import shutil
 import sys
 import tempfile
 import time
+from collections import deque
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Deque, Dict, List, Optional, Tuple
 
 import httpx
 import numpy as np
@@ -270,13 +272,65 @@ class ModelConfig:
     qps_limit: float = 5.0
 
 
+def _validated_created_at(value: Any) -> float:
+    if value is None or value == "":
+        return time.time()
+    if isinstance(value, bool):
+        raise ValueError("created_at must not be boolean")
+    ts = float(value)
+    if not math.isfinite(ts):
+        raise ValueError("created_at must be finite")
+    return ts
+
+
+def _sanitize_csv_cell(value: Any) -> Any:
+    if not isinstance(value, str) or not value:
+        return value
+    if value[0] in ("=", "+", "-", "@", "\t", "\r") or value.lstrip()[:1] in ("=", "+", "-", "@"):
+        return "'" + value
+    return value
+
+
+def _validate_ratio_list(name: str, ratios: List[float], expected_len: int) -> List[float]:
+    if len(ratios) != expected_len or expected_len == 0:
+        raise ValueError(f"{name} 长度必须与对应类别数量一致且非空")
+    validated: List[float] = []
+    for item in ratios:
+        if isinstance(item, bool):
+            raise ValueError(f"{name} 不能包含布尔值")
+        val = float(item)
+        if not math.isfinite(val) or val < 0:
+            raise ValueError(f"{name} 必须为非负有限数值")
+        validated.append(val)
+    total = sum(validated)
+    if not math.isfinite(total) or total <= 0:
+        raise ValueError(f"{name} 总和必须为正有限数值")
+    return validated
+
+
+def _same_output_path(left: str, right: str) -> bool:
+    try:
+        return Path(left).resolve() == Path(right).resolve()
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def _validated_ratio_unit(name: str, value: Any) -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"{name} 不能是布尔值")
+    num = float(value)
+    if not math.isfinite(num):
+        raise ValueError(f"{name} 必须是有限数值")
+    return max(0.0, min(1.0, num))
+
+
 @dataclass
 class ModelStats:
     total_calls: int = 0
     success_calls: int = 0
     failed_calls: int = 0
     total_latency: float = 0.0
-    latencies: List[float] = field(default_factory=list)
+    latencies: Deque[float] = field(default_factory=lambda: deque(maxlen=1000))
 
     def success_rate(self) -> float:
         return 0.0 if self.total_calls == 0 else self.success_calls / self.total_calls
@@ -349,10 +403,21 @@ class AtomicFileIO:
     def atomic_write_text(path: str, content: str, encoding: str = "utf-8"):
         path_obj = Path(path)
         path_obj.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile("w", delete=False, encoding=encoding, dir=str(path_obj.parent)) as tf:
-            tf.write(content)
-            temp_path = tf.name
-        os.replace(temp_path, path)
+        temp_path: Optional[str] = None
+        try:
+            with tempfile.NamedTemporaryFile("w", delete=False, encoding=encoding, dir=str(path_obj.parent)) as tf:
+                temp_path = tf.name
+                tf.write(content)
+                tf.flush()
+                os.fsync(tf.fileno())
+            os.replace(temp_path, path)
+            temp_path = None
+        finally:
+            if temp_path is not None:
+                try:
+                    os.unlink(temp_path)
+                except OSError:
+                    pass
 
 
 class ProgressTracker:
@@ -451,7 +516,7 @@ class DataStore:
                         label=label,
                         confidence=confidence,
                         model=str(row.get("model", "")),
-                        created_at=float(row.get("created_at", time.time())),
+                        created_at=_validated_created_at(row.get("created_at")),
                     )
             except InvalidConfidenceError:
                 raise InvalidConfidenceError(
@@ -470,6 +535,8 @@ class DataStore:
 
     def rewrite_all(self, records: List[Record]):
         try:
+            if os.path.exists(self.output_path):
+                shutil.copy2(self.output_path, f"{self.output_path}.bak")
             if self.output_format == "csv":
                 self._write_csv(records)
             elif self.output_format == "jsonl":
@@ -498,7 +565,7 @@ class DataStore:
                     for r in records:
                         row = r.to_dict()
                         row.update(id=r.entry_id, text=r.input, title=r.input)
-                        writer.writerow({field: row.get(field, "") for field in fields})
+                        writer.writerow({field: _sanitize_csv_cell(row.get(field, "")) for field in fields})
             elif self.output_format == "jsonl":
                 Path(self.output_path).parent.mkdir(parents=True, exist_ok=True)
                 needs_separator = self._append_needs_separator()
@@ -562,16 +629,27 @@ class DataStore:
     def _write_csv(self, records: List[Record]):
         parent = Path(self.output_path).parent
         parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile("w", delete=False, encoding="utf-8", newline="", dir=str(parent)) as tf:
-            writer = csv.DictWriter(
-                tf,
-                fieldnames=["entry_id", "input", "label", "confidence", "model", "created_at"],
-            )
-            writer.writeheader()
-            for row in records:
-                writer.writerow(row.to_dict())
-            temp_path = tf.name
-        os.replace(temp_path, self.output_path)
+        temp_path: Optional[str] = None
+        try:
+            with tempfile.NamedTemporaryFile("w", delete=False, encoding="utf-8", newline="", dir=str(parent)) as tf:
+                temp_path = tf.name
+                writer = csv.DictWriter(
+                    tf,
+                    fieldnames=["entry_id", "input", "label", "confidence", "model", "created_at"],
+                )
+                writer.writeheader()
+                for row in records:
+                    writer.writerow({k: _sanitize_csv_cell(v) for k, v in row.to_dict().items()})
+                tf.flush()
+                os.fsync(tf.fileno())
+            os.replace(temp_path, self.output_path)
+            temp_path = None
+        finally:
+            if temp_path is not None:
+                try:
+                    os.unlink(temp_path)
+                except OSError:
+                    pass
 
     def _write_jsonl(self, records: List[Record]):
         content = "\n".join(json.dumps(r.to_dict(), ensure_ascii=False) for r in records)
@@ -661,10 +739,9 @@ class OpenAIClient(BaseModelClient):
         await self._rate_limit_wait()
         base = self.cfg.base_url or "https://api.openai.com/v1"
         url = f"{base.rstrip('/')}/chat/completions"
-        headers = {
-            "Authorization": f"Bearer {self.cfg.api_key}",
-            "Content-Type": "application/json",
-        }
+        headers = {"Content-Type": "application/json"}
+        if self.cfg.api_key and str(self.cfg.api_key).strip():
+            headers["Authorization"] = f"Bearer {self.cfg.api_key}"
         payload = {
             "model": self.cfg.name,
             "messages": [
@@ -680,7 +757,7 @@ class OpenAIClient(BaseModelClient):
         }
         http = self._get_http()
         r = await http.post(url, headers=headers, json=payload)
-        if r.status_code in {400, 404, 422}:
+        if r.status_code in {400, 422}:
             payload.pop("response_format", None)
             r = await http.post(url, headers=headers, json=payload)
         r.raise_for_status()
@@ -689,7 +766,14 @@ class OpenAIClient(BaseModelClient):
 
     @staticmethod
     def _extract_message_text(data: Dict[str, Any]) -> str:
-        message = data["choices"][0].get("message", {})
+        if not isinstance(data, dict):
+            raise ValueError("Invalid OpenAI response: expected object.")
+        choices = data.get("choices")
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+            raise ValueError("Invalid OpenAI response: missing choices[0].")
+        message = choices[0].get("message")
+        if not isinstance(message, dict):
+            raise ValueError("Invalid OpenAI response: missing message object.")
         content = message.get("content")
         if isinstance(content, str):
             return content
@@ -697,8 +781,10 @@ class OpenAIClient(BaseModelClient):
             parts = []
             for item in content:
                 if isinstance(item, dict):
-                    parts.append(str(item.get("text", "")))
-                else:
+                    text_part = item.get("text")
+                    if isinstance(text_part, str):
+                        parts.append(text_part)
+                elif item is not None:
                     parts.append(str(item))
             joined = "".join(parts).strip()
             if joined:
@@ -712,7 +798,8 @@ class OpenAIClient(BaseModelClient):
 class AnthropicClient(BaseModelClient):
     async def generate(self, prompt: str, temperature: float, max_tokens: int) -> str:
         await self._rate_limit_wait()
-        url = "https://api.anthropic.com/v1/messages"
+        base = self.cfg.base_url or "https://api.anthropic.com/v1"
+        url = f"{base.rstrip('/')}/messages"
         headers = {
             "x-api-key": self.cfg.api_key or "",
             "anthropic-version": "2023-06-01",
@@ -728,8 +815,11 @@ class AnthropicClient(BaseModelClient):
         r = await http.post(url, headers=headers, json=payload)
         r.raise_for_status()
         data = r.json()
-        if isinstance(data.get("content"), list):
-            return "".join(str(p.get("text", "")) for p in data["content"] if isinstance(p, dict))
+        content = data.get("content") if isinstance(data, dict) else None
+        if isinstance(content, list):
+            texts = [p["text"] for p in content if isinstance(p, dict) and isinstance(p.get("text"), str)]
+            if texts:
+                return "".join(texts)
         return json.dumps(data, ensure_ascii=False)
 
 
@@ -738,13 +828,24 @@ class LocalOpenAICompatibleClient(OpenAIClient):
 
 
 class ModelPool:
-    def __init__(self, model_configs: List[ModelConfig], logger: logging.Logger):
+    def __init__(self, model_configs: List[ModelConfig], logger: logging.Logger, retry: Optional[RetryConfig] = None):
         model_configs = list(model_configs)
         for cfg in model_configs:
             if isinstance(cfg.concurrency, bool) or not isinstance(cfg.concurrency, int) or cfg.concurrency <= 0:
                 raise ValueError("Model concurrency must be a positive integer.")
         self.logger = logger
-        self.cfgs: Dict[str, ModelConfig] = {c.name: c for c in model_configs}
+        self.retry = retry if retry is not None else RetryConfig()
+        self._keys_by_cfg_id: Dict[int, str] = {}
+        self.cfgs: Dict[str, ModelConfig] = {}
+        for idx, cfg in enumerate(model_configs):
+            key = cfg.name
+            if key in self.cfgs:
+                suffix = idx
+                while f"{cfg.name}#{suffix}" in self.cfgs:
+                    suffix += 1
+                key = f"{cfg.name}#{suffix}"
+            self._keys_by_cfg_id[id(cfg)] = key
+            self.cfgs[key] = cfg
         self.clients: Dict[str, BaseModelClient] = {}
         self.semaphores: Dict[str, asyncio.Semaphore] = {}
         self.breakers: Dict[str, CircuitBreaker] = {}
@@ -752,7 +853,7 @@ class ModelPool:
         self._init_clients()
 
     def _init_clients(self):
-        for cfg in self.cfgs.values():
+        for key, cfg in self.cfgs.items():
             provider = cfg.provider.lower()
             if provider == "openai":
                 client = OpenAIClient(cfg)
@@ -762,13 +863,13 @@ class ModelPool:
                 client = LocalOpenAICompatibleClient(cfg)
             else:
                 raise ValueError(f"Unsupported provider: {cfg.provider}")
-            self.clients[cfg.name] = client
-            self.semaphores[cfg.name] = asyncio.Semaphore(cfg.concurrency)
-            self.breakers[cfg.name] = CircuitBreaker()
-            self.stats[cfg.name] = ModelStats()
+            self.clients[key] = client
+            self.semaphores[key] = asyncio.Semaphore(cfg.concurrency)
+            self.breakers[key] = CircuitBreaker()
+            self.stats[key] = ModelStats()
 
     def _available_models(self) -> List[ModelConfig]:
-        return [cfg for name, cfg in self.cfgs.items() if not self.breakers[name].is_open()]
+        return [cfg for key, cfg in self.cfgs.items() if not self.breakers[key].is_open()]
 
     def _pick_model(self) -> Optional[ModelConfig]:
         available = self._available_models()
@@ -777,37 +878,57 @@ class ModelPool:
         weights = [max(0.0, c.weight) for c in available]
         return random.choice(available) if sum(weights) == 0 else random.choices(available, weights=weights, k=1)[0]
 
+    def _effective_request_timeout(self, cfg: ModelConfig) -> Optional[float]:
+        retry_cfg = getattr(self, "retry", None)
+        candidates = []
+        for raw in (getattr(cfg, "timeout", None), getattr(retry_cfg, "request_timeout", None) if retry_cfg else None):
+            if raw is None or isinstance(raw, bool):
+                continue
+            val = float(raw)
+            if math.isfinite(val) and val > 0:
+                candidates.append(val)
+        return min(candidates) if candidates else None
+
     async def generate(self, prompt: str, temperature: float, max_tokens: int) -> Tuple[str, str]:
         last_err = None
+        retry_cfg = getattr(self, "retry", None) or RetryConfig()
+        raw_base = getattr(retry_cfg, "backoff_base", 0.5)
+        raw_max = getattr(retry_cfg, "backoff_max", 8.0)
+        backoff_base = float(raw_base) if not isinstance(raw_base, bool) and math.isfinite(float(raw_base)) and float(raw_base) >= 0 else 0.5
+        backoff_max = float(raw_max) if not isinstance(raw_max, bool) and math.isfinite(float(raw_max)) and float(raw_max) >= backoff_base else max(backoff_base, 8.0)
         max_attempts = max(3, len(self.cfgs) * 2)
+        keys_map = getattr(self, "_keys_by_cfg_id", {})
         for _ in range(max_attempts):
             cfg = self._pick_model()
             if cfg is None:
                 await asyncio.sleep(0.5)
                 continue
 
+            key = keys_map.get(id(cfg), cfg.name)
             name = cfg.name
-            client = self.clients[name]
-            sem = self.semaphores[name]
-            st = self.stats[name]
+            client = self.clients[key]
+            sem = self.semaphores[key]
+            st = self.stats[key]
+            req_timeout = self._effective_request_timeout(cfg)
 
             for retry in range(cfg.max_retries):
                 try:
                     async with sem:
                         st.total_calls += 1
                         t0 = time.time()
-                        resp = await client.generate(prompt, temperature, max_tokens)
+                        coro = client.generate(prompt, temperature, max_tokens)
+                        resp = await (asyncio.wait_for(coro, timeout=req_timeout) if req_timeout is not None else coro)
                         latency = time.time() - t0
                     st.success_calls += 1
                     st.total_latency += latency
                     st.latencies.append(latency)
-                    self.breakers[name].on_success()
+                    self.breakers[key].on_success()
                     return resp, name
-                except (httpx.TimeoutException, httpx.NetworkError, httpx.HTTPStatusError) as e:
+                except (asyncio.TimeoutError, httpx.TimeoutException, httpx.NetworkError, httpx.HTTPStatusError) as e:
                     last_err = e
                     st.failed_calls += 1
-                    self.breakers[name].on_failure()
-                    backoff = 0.5 * (2 ** retry) + random.uniform(0, 0.3)
+                    self.breakers[key].on_failure()
+                    backoff = min(backoff_max, backoff_base * (2 ** retry) + random.uniform(0, 0.3))
                     log_event(
                         self.logger,
                         "warning",
@@ -821,7 +942,7 @@ class ModelPool:
                 except Exception as e:
                     last_err = e
                     st.failed_calls += 1
-                    self.breakers[name].on_failure()
+                    self.breakers[key].on_failure()
                     await asyncio.sleep(0.2)
         raise RuntimeError("All models failed.") from last_err
 
@@ -856,7 +977,7 @@ class ClassifierDataCollector:
         random.seed(runtime_cfg.random_seed)
         np.random.seed(runtime_cfg.random_seed)
 
-        self.pool = ModelPool(model_configs, self.logger)
+        self.pool = ModelPool(model_configs, self.logger, runtime_cfg.retry)
         self.store = DataStore(runtime_cfg.output, self.logger, runtime_cfg.output_format)
         progress_path = runtime_cfg.progress_path or f"{runtime_cfg.output}.progress.json"
         self.progress = ProgressTracker(progress_path, self.logger)
@@ -880,7 +1001,7 @@ class ClassifierDataCollector:
         self.brand_presence = runtime_cfg.brand_presence
         self.title_length_types = runtime_cfg.title_length_types
         self.enable_contrast_pairs = bool(runtime_cfg.enable_contrast_pairs)
-        self.contrast_pair_ratio = max(0.0, min(1.0, float(runtime_cfg.contrast_pair_ratio)))
+        self.contrast_pair_ratio = _validated_ratio_unit("contrast_pair_ratio", runtime_cfg.contrast_pair_ratio)
         self._queued_specs: List[Dict[str, str]] = []
 
         self.disallowed_patterns = [
@@ -900,6 +1021,7 @@ class ClassifierDataCollector:
         self._state_lock = asyncio.Lock()
         self._writer_lock = asyncio.Lock()
         self._pending_flush: List[Record] = []
+        self._pending_flush_specs: List[Dict[str, str]] = []
         self._pending_flush_ids: set = set()
         self._last_progress_log = 0
         self._stop_requested = False
@@ -968,9 +1090,8 @@ class ClassifierDataCollector:
 
     @staticmethod
     def _build_targets(keys: List[str], ratios: List[float], total: int) -> Dict[str, int]:
-        ratios_arr = np.array(ratios, dtype=float)
-        if ratios_arr.sum() <= 0:
-            ratios_arr = np.ones(len(keys), dtype=float)
+        validated = _validate_ratio_list("ratios", ratios, len(keys))
+        ratios_arr = np.array(validated, dtype=float)
         ratios_arr = ratios_arr / ratios_arr.sum()
         raw = ratios_arr * total
         floor = np.floor(raw).astype(int)
@@ -999,7 +1120,8 @@ class ClassifierDataCollector:
             "Other": ["News", "Tools", "Shopping"],
         }
         candidates = [x for x in contrast_map.get(label, self.categories) if x != label]
-        return random.choice(candidates or [x for x in self.categories if x != label])
+        fallback = [x for x in self.categories if x != label]
+        return random.choice(candidates or fallback or [label])
 
     def _build_base_spec(self) -> Dict[str, str]:
         return {
@@ -1017,7 +1139,7 @@ class ClassifierDataCollector:
             return self._queued_specs.pop(0)
 
         spec = self._build_base_spec()
-        if self.enable_contrast_pairs and random.random() < self.contrast_pair_ratio and self._remaining_target() > 1:
+        if self.enable_contrast_pairs and len(self.categories) > 1 and random.random() < self.contrast_pair_ratio and self._remaining_target() > 1:
             contrast_group_id = hashlib.sha1(
                 f"{time.time()}-{random.random()}-{spec['domain']}-{spec['page_type']}".encode("utf-8")
             ).hexdigest()[:16]
@@ -1091,9 +1213,9 @@ class ClassifierDataCollector:
                 if spec.get("contrast_label") else ""
             ),
             "few_shot": [
-                {"input": label_examples[spec["label"]][0], "label": spec["label"], "confidence": 0.98},
-                {"input": label_examples[spec["label"]][-1], "label": spec["label"], "confidence": 0.97},
-                {"input": random.choice(lang_examples.get(spec["language_mix"], [label_examples[spec["label"]][0]])), "label": spec["label"], "confidence": 0.95},
+                {"input": (examples := label_examples.get(spec["label"], [f"{spec['label']} 示例标题", f"{spec['label']} Example Title"]))[0], "label": spec["label"], "confidence": 0.98},
+                {"input": examples[-1], "label": spec["label"], "confidence": 0.97},
+                {"input": random.choice(lang_examples.get(spec["language_mix"], [examples[0]])), "label": spec["label"], "confidence": 0.95},
             ],
         }
         return json.dumps(prompt, ensure_ascii=False)
@@ -1134,10 +1256,6 @@ class ClassifierDataCollector:
         if re.search(r"(请生成|输出json|分类结果|训练样本)", text, flags=re.IGNORECASE):
             return False
 
-        ascii_ratio = sum(1 for ch in text if ord(ch) < 128) / max(1, len(text))
-        if ascii_ratio > 0.95 and label not in {"Tools", "Entertainment", "News", "Shopping"}:
-            return False
-
         hard_conflicts = {
             "Shopping": ["教程", "课程", "lesson"],
             "Learning": ["立即购买", "加入购物车", "秒杀"],
@@ -1168,9 +1286,9 @@ class ClassifierDataCollector:
             return True
 
         async with self._embed_lock:
-            if entry_id in self.id_set:
+            if self._quick_duplicate(entry_id, text):
                 return False
-            emb = self.embed_model.encode([text], normalize_embeddings=True)[0]
+            emb = await asyncio.to_thread(lambda: self.embed_model.encode([text], normalize_embeddings=True)[0])
             emb = np.asarray(emb, dtype=np.float32)
             if self.embeddings is not None and len(self.embeddings) > 0:
                 sims = self.embeddings @ emb
@@ -1213,14 +1331,14 @@ class ClassifierDataCollector:
 
         if self.embed_model is not None and records:
             try:
-                embs = self.embed_model.encode([r.input for r in records], normalize_embeddings=True, batch_size=128)
+                embs = await asyncio.to_thread(lambda: self.embed_model.encode([r.input for r in records], normalize_embeddings=True, batch_size=128))
                 self.embeddings = np.asarray(embs, dtype=np.float32)
                 self.embedding_texts = [r.input for r in records]
             except Exception as e:
                 log_event(self.logger, "warning", "history_embedding_failed", error_type=type(e).__name__)
 
         restored = self.progress.load()
-        if restored and restored.output_path == self.cfg.output and restored.target_count == self.target_count:
+        if restored and _same_output_path(restored.output_path, self.cfg.output) and restored.target_count == self.target_count:
             self.state.generated_count = restored.generated_count
             self.state.duplicate_count = restored.duplicate_count
             self.state.filtered_count = restored.filtered_count
@@ -1398,17 +1516,8 @@ class ClassifierDataCollector:
                 return
 
             self._pending_flush.append(record)
+            self._pending_flush_specs.append(spec)
             self._pending_flush_ids.add(record.entry_id)
-            self.state.generated_count += 1
-            self.state.label_counts[record.label] = self.state.label_counts.get(record.label, 0) + 1
-            self.state.domain_counts[spec["domain"]] = self.state.domain_counts.get(spec["domain"], 0) + 1
-            self.state.page_type_counts[spec["page_type"]] = self.state.page_type_counts.get(spec["page_type"], 0) + 1
-            self.state.language_style_counts[spec["language_style"]] = self.state.language_style_counts.get(spec["language_style"], 0) + 1
-            self.state.brand_presence_counts[spec["brand_presence"]] = self.state.brand_presence_counts.get(spec["brand_presence"], 0) + 1
-            self.state.title_length_counts[spec["title_length"]] = self.state.title_length_counts.get(spec["title_length"], 0) + 1
-            self.state.language_mix_counts[spec["language_mix"]] = self.state.language_mix_counts.get(spec["language_mix"], 0) + 1
-            if spec.get("contrast_group_id"):
-                self.state.contrast_pair_count += 1
 
             if len(self._pending_flush) >= self.flush_every or self._remaining_target() == 0:
                 self._flush_pending_sync()
@@ -1424,6 +1533,7 @@ class ClassifierDataCollector:
         if not self._pending_flush:
             return
         records = list(self._pending_flush)
+        specs = list(self._pending_flush_specs)
         try:
             self.store.append_records(records)
         except Exception as exc:
@@ -1431,7 +1541,19 @@ class ClassifierDataCollector:
             error = self._record_persistence_failure("output", exc)
             raise error
         self.state.accepted_new_count += len(records)
+        self.state.generated_count += len(records)
+        for record, spec in zip(records, specs):
+            self.state.label_counts[record.label] = self.state.label_counts.get(record.label, 0) + 1
+            self.state.domain_counts[spec["domain"]] = self.state.domain_counts.get(spec["domain"], 0) + 1
+            self.state.page_type_counts[spec["page_type"]] = self.state.page_type_counts.get(spec["page_type"], 0) + 1
+            self.state.language_style_counts[spec["language_style"]] = self.state.language_style_counts.get(spec["language_style"], 0) + 1
+            self.state.brand_presence_counts[spec["brand_presence"]] = self.state.brand_presence_counts.get(spec["brand_presence"], 0) + 1
+            self.state.title_length_counts[spec["title_length"]] = self.state.title_length_counts.get(spec["title_length"], 0) + 1
+            self.state.language_mix_counts[spec["language_mix"]] = self.state.language_mix_counts.get(spec["language_mix"], 0) + 1
+            if spec.get("contrast_group_id"):
+                self.state.contrast_pair_count += 1
         self._pending_flush.clear()
+        self._pending_flush_specs.clear()
         self._pending_flush_ids.clear()
         log_event(self.logger, "info", "records_flushed", count=len(records), output=self.cfg.output)
 
@@ -1638,8 +1760,7 @@ def parse_model_configs(args) -> List[ModelConfig]:
         try:
             config_list = json.loads(raw)
         except json.JSONDecodeError as e:
-            preview = raw[:100] if len(raw) > 0 else "<空>"
-            raise ValueError(f"JSON 解析失败: {e}\n内容预览: {preview}...")
+            raise ValueError(f"JSON 解析失败: 第 {e.lineno} 行第 {e.colno} 列") from None
 
         if not isinstance(config_list, list):
             raise ValueError(f"配置必须是数组，得到: {type(config_list).__name__}")
@@ -1757,11 +1878,11 @@ async def async_main():
         raise ValueError("target_count 必须大于 0")
 
     categories = [normalize_label(x) for x in args.categories.split(",") if x.strip()]
-    distribution = [float(x.strip()) for x in args.distribution.split(",") if x.strip()]
-    if len(categories) != len(distribution):
-        raise ValueError("categories 与 distribution 长度必须一致")
-    if sum(distribution) <= 0:
-        raise ValueError("distribution 总和必须大于 0")
+    distribution = _validate_ratio_list(
+        "distribution",
+        [float(x.strip()) for x in args.distribution.split(",") if x.strip()],
+        len(categories),
+    )
     if abs(sum(distribution) - 1.0) > 1e-3:
         total = sum(distribution)
         distribution = [x / total for x in distribution]
@@ -1778,12 +1899,9 @@ async def async_main():
         ratios = _parse_csv_list(value, float)
         if ratios is None:
             return None
-        if len(ratios) != expected_len:
-            raise ValueError(f"{name} 长度必须与对应类别数量一致")
-        total = sum(ratios)
-        if total <= 0:
-            raise ValueError(f"{name} 总和必须大于 0")
-        return [x / total for x in ratios]
+        validated = _validate_ratio_list(name, ratios, expected_len)
+        total = sum(validated)
+        return [x / total for x in validated]
 
     model_configs = parse_model_configs(args)
     retry_cfg = RetryConfig(
@@ -1830,13 +1948,16 @@ async def async_main():
         retry=retry_cfg,
     )
 
-    if abs(runtime_cfg.include_chinese_ratio + runtime_cfg.include_english_ratio + runtime_cfg.include_mixed_ratio - 1.0) > 1e-3:
-        total = runtime_cfg.include_chinese_ratio + runtime_cfg.include_english_ratio + runtime_cfg.include_mixed_ratio
-        if total <= 0:
-            raise ValueError("语言比例总和必须大于 0")
-        runtime_cfg.include_chinese_ratio /= total
-        runtime_cfg.include_english_ratio /= total
-        runtime_cfg.include_mixed_ratio /= total
+    lang_ratios = _validate_ratio_list(
+        "language_mix_ratio",
+        [runtime_cfg.include_chinese_ratio, runtime_cfg.include_english_ratio, runtime_cfg.include_mixed_ratio],
+        3,
+    )
+    if abs(sum(lang_ratios) - 1.0) > 1e-3:
+        total = sum(lang_ratios)
+        runtime_cfg.include_chinese_ratio = lang_ratios[0] / total
+        runtime_cfg.include_english_ratio = lang_ratios[1] / total
+        runtime_cfg.include_mixed_ratio = lang_ratios[2] / total
 
     collector = ClassifierDataCollector(runtime_cfg=runtime_cfg, model_configs=model_configs)
     await collector.collect()

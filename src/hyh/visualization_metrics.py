@@ -27,9 +27,22 @@ def _is_bool_like(value: Any) -> bool:
     if isinstance(value, bool):
         return True
     np_mod = sys.modules.get("numpy")
-    if np_mod is not None and isinstance(value, np_mod.bool_):
+    np_bool = getattr(np_mod, "bool_", None) if np_mod is not None else None
+    if isinstance(np_bool, type) and isinstance(value, np_bool):
         return True
-    return False
+    cls = type(value)
+    return cls.__module__ == "numpy" and cls.__name__ in {"bool", "bool_"}
+
+
+def _is_missing_metric(value: Any) -> bool:
+    if value is None:
+        return True
+    if _is_bool_like(value) or isinstance(value, (str, bytes, bytearray)):
+        return False
+    try:
+        return math.isnan(float(value))
+    except (TypeError, ValueError, OverflowError):
+        return False
 
 
 def _shift_to_local_utc(utc_dt: datetime, tz_offset_minutes: int) -> datetime:
@@ -46,7 +59,7 @@ def _shift_to_local_utc(utc_dt: datetime, tz_offset_minutes: int) -> datetime:
 
 def finite_metric(value: Any, lower: float, upper: float) -> float | None:
     """Accept finite numeric measurements in range, without clipping bad input."""
-    if _is_bool_like(value) or isinstance(value, (str, bytes)) or value is None:
+    if _is_bool_like(value) or isinstance(value, (str, bytes, bytearray)) or value is None:
         return None
     try:
         number = float(value)
@@ -129,7 +142,10 @@ def build_visualization_metrics(
     aliases = CATEGORY_ALIASES if category_aliases is None else category_aliases
     rows = []
     for index, source in enumerate(df.to_dict("records")):
-        similarity = finite_metric(source.get("similarity", source.get("similarity_to_previous")), 0, 1)
+        raw_similarity = source.get("similarity")
+        if _is_missing_metric(raw_similarity):
+            raw_similarity = source.get("similarity_to_previous")
+        similarity = finite_metric(raw_similarity, 0, 1)
         if index == 0 or ("similarity_valid" in source and source["similarity_valid"] is not True):
             similarity = None
         sentiment = _label(source.get("sentiment"), SENTIMENTS)

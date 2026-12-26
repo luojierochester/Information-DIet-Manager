@@ -1246,3 +1246,189 @@ def test_pgr_apgr_cpt_and_delta_ibc() -> None:
     assert delta_ibc(0.7, float("inf"), 0.6, 1.0, 0.8, 11.0) is None
     with pytest.raises(ValueError):
         delta_ibc(True, 6.0, 0.6, 1.0, 0.8, 11.0)  # type: ignore[arg-type]
+
+
+# --- R18-2 Regression Tests ---
+
+
+def test_r18_2_scaling_binning_no_argmax_flip_and_edge_validation() -> None:
+    from scripts.paper_calibration import _apply_scaling_binning_row
+
+    # Top logit is class 1 (higher than runner-up class 0); bin value 0.15 would flip without clamp.
+    row_logits = [0.55, 0.60, -0.20]
+    out = _apply_scaling_binning_row(row_logits, 1.0, [], [0.15])
+    assert math.isclose(sum(out), 1.0, abs_tol=1e-12)
+    pred = max(range(len(out)), key=lambda c: (out[c], -c))
+    assert pred == 1
+    assert out[1] >= out[0]
+
+    # Binary case with runner-up index 0 < top index 1 must stay at index 1.
+    out_bin = _apply_scaling_binning_row([0.1, 0.5], 1.0, [], [0.2])
+    assert max(range(2), key=lambda c: (out_bin[c], -c)) == 1
+    assert out_bin[1] > out_bin[0]
+
+    # Invalid bin_edges length or unsorted edges rejected.
+    with pytest.raises(ValueError, match="bin_edges length"):
+        apply_calibrator(
+            {
+                "calibrator_type": "scaling_binning",
+                "temperature": 1.0,
+                "bin_edges": [0.3, 0.7],
+                "bin_values": [0.4, 0.8],
+                "n_classes": 2,
+            },
+            [[0.1, 0.9]],
+        )
+    with pytest.raises(ValueError, match="sorted non-decreasing"):
+        apply_calibrator(
+            {
+                "calibrator_type": "scaling_binning",
+                "temperature": 1.0,
+                "bin_edges": [0.7, 0.3],
+                "bin_values": [0.3, 0.5, 0.8],
+                "n_classes": 2,
+            },
+            [[0.1, 0.9]],
+        )
+
+
+def test_r18_2_adaptive_ece_and_equal_mass_bins_tie_invariant() -> None:
+    # Ties spanning equal-mass bin boundaries must merge so ordering never changes result.
+    probs_a = [
+        [0.8, 0.2], [0.8, 0.2], [0.8, 0.2],
+        [0.2, 0.8], [0.2, 0.8], [0.2, 0.8],
+    ]
+    labels_a = [0, 1, 0, 1, 1, 0]
+    perm = [3, 0, 4, 1, 5, 2]
+    probs_b = [probs_a[i] for i in perm]
+    labels_b = [labels_a[i] for i in perm]
+
+    assert math.isclose(adaptive_ece(probs_a, labels_a, n_bins=3), adaptive_ece(probs_b, labels_b, n_bins=3), abs_tol=1e-15)
+    assert math.isclose(classwise_ece(probs_a, labels_a, n_bins=3, adaptive=True), classwise_ece(probs_b, labels_b, n_bins=3, adaptive=True), abs_tol=1e-15)
+    # Single tied top-1 confidence (0.8) merges into 1 bin: mean_conf=0.8, mean_acc=4/6 -> |4/6 - 0.8|
+    assert math.isclose(adaptive_ece(probs_a, labels_a, n_bins=3), abs((4.0 / 6.0) - 0.8), abs_tol=1e-12)
+
+
+def test_r18_2_ltt_fixed_grid_and_deployable_pareto() -> None:
+    ltt_scores = [1.0 - 0.01 * i for i in range(40)]
+    ltt_errors = [0] * 30 + [1] * 10
+    fixed_grid = [0.95, 0.85, 0.75, 0.65, 0.55]
+    ltt_fixed = fit_ltt_conditional_risk_threshold(
+        ltt_scores, ltt_errors, alpha=0.15, delta=0.05, threshold_grid=fixed_grid
+    )
+    assert ltt_fixed["grid_source"] == "fixed"
+    assert ltt_fixed["feasible"] is True
+    assert ltt_fixed["threshold"] in fixed_grid
+    assert ltt_fixed["ucb_risk"] <= 0.15
+    assert "order statistics" in (fit_ltt_conditional_risk_threshold.__doc__ or "").lower()
+
+    # Default mode reports order-statistics source.
+    ltt_default = fit_ltt_conditional_risk_threshold(ltt_scores, ltt_errors, alpha=0.15, delta=0.05)
+    assert ltt_default["grid_source"] == "calibration_order_statistics"
+
+    # sweep_routing_budgets excludes oracle & calibrated_confidence from global deployable frontier.
+    logits, labels = _synthetic_multiclass_data(n=40, k=7, seed=17)
+    t2_preds = list(labels)
+    sweep = sweep_routing_budgets(
+        labels, logits, t2_preds, budgets=(0.0, 0.2, 0.5, 1.0), random_seeds=5
+    )
+    assert sweep["excluded_from_global_frontier"] == ["calibrated_confidence", "oracle"]
+    for pt in sweep["global_pareto_frontier"]:
+        assert pt["policy"] not in {"oracle", "calibrated_confidence"}
+    assert sweep["global_deployable_frontier"] == sweep["global_pareto_frontier"]
+    assert math.isclose(sweep["global_deployable_hypervolume"], sweep["global_hypervolume"], abs_tol=1e-15)
+    assert "oracle" in sweep["hypervolume_by_policy"]
+    assert sweep["hypervolume_by_policy"]["oracle"] >= sweep["global_hypervolume"] - 1e-12
+
+
+def test_r18_2_platt_renorm_and_isotonic_input_kind() -> None:
+    from scripts.paper_calibration import _safe_row_renorm
+
+    with pytest.raises(ValueError, match="finite"):
+        _safe_row_renorm([float("nan"), 0.5])
+    with pytest.raises(ValueError, match="finite"):
+        _safe_row_renorm([float("inf"), 0.5])
+    assert _safe_row_renorm([0.0, 0.0]) == ([0.5, 0.5], True)
+
+    with pytest.raises(ValueError):
+        apply_calibrator(
+            {"calibrator_type": "platt_ovr", "params": [(True, 0.0), (1.0, 0.0)], "n_classes": 2},
+            [[0.1, 0.9]],
+        )
+    with pytest.raises(ValueError):
+        apply_calibrator(
+            {"calibrator_type": "platt_ovr", "params": [(float("nan"), 0.0), (1.0, 0.0)], "n_classes": 2},
+            [[0.1, 0.9]],
+        )
+
+    # Arbitrary [0, 1] scores that do not sum to 1 must NOT be passed to softmax NLL.
+    unit_scores = [[0.9, 0.8], [0.2, 0.7], [0.8, 0.1], [0.3, 0.9]]
+    iso_s = fit_isotonic_ovr(unit_scores, [0, 1, 0, 1])
+    assert iso_s["input_kind"] == "scores"
+    assert iso_s["val_nll_before"] is None
+
+    iso_l = fit_isotonic_ovr(unit_scores, [0, 1, 0, 1], input_kind="logits")
+    assert iso_l["input_kind"] == "logits"
+    assert iso_l["val_nll_before"] is not None
+
+    with pytest.raises(ValueError, match="input_kind"):
+        fit_isotonic_ovr(unit_scores, [0, 1, 0, 1], input_kind="invalid")
+    with pytest.raises(ValueError):
+        fit_isotonic_ovr(unit_scores, [0, 1, 0, 1], input_kind="probs")
+
+
+def test_r18_2_kappa_numeric_ordering_and_permutation_tol_m() -> None:
+    # Homogeneous numeric categories 1, 2, 10 MUST sort numerically (1 < 2 < 10), not lexicographically!
+    res = cohens_kappa([1, 2, 10, 1, 2, 10], [1, 10, 2, 2, 1, 10], weights="quadratic")
+    assert res["categories"] == [1, 2, 10]
+
+    # Explicit ordinal ordering for string categories propagates into kappa_bootstrap_ci.
+    k_ord = cohens_kappa(["low", "mid", "high", "low"], ["mid", "mid", "high", "low"], weights="linear", categories=["low", "mid", "high"])
+    assert k_ord["categories"] == ["low", "mid", "high"]
+    kci = kappa_bootstrap_ci(
+        ["low", "mid", "high", "low", "mid", "high"],
+        ["mid", "mid", "high", "low", "high", "low"],
+        weights="linear",
+        categories=["low", "mid", "high"],
+        n_resamples=100,
+        seed=3,
+    )
+    assert math.isclose(kci["kappa"], cohens_kappa(["low", "mid", "high", "low", "mid", "high"], ["mid", "mid", "high", "low", "high", "low"], weights="linear", categories=["low", "mid", "high"])["kappa"], abs_tol=1e-12)
+
+    # paired_permutation_test: n = 20 with m = 4 non-zero diffs must use exact enumeration (2^4 = 16).
+    a = [1.0] * 16 + [10.0, 12.0, 11.0, 13.0]
+    b = [1.0] * 16 + [1.0, 2.0, 3.0, 4.0]
+    perm_m = paired_permutation_test(a, b)
+    assert perm_m["exact"] is True
+    assert perm_m["n_permutations"] == 16
+    assert math.isclose(perm_m["p_value"], 2.0 / 16.0, abs_tol=1e-12)
+
+    # Tiny non-zero diffs must NOT be swamped by a fixed 1e-12 tolerance.
+    tiny_a = [1e-13, 2e-13, 3e-13, 4e-13, 5e-13, 6e-13]
+    tiny_b = [0.0] * 6
+    perm_tiny = paired_permutation_test(tiny_a, tiny_b)
+    assert perm_tiny["exact"] is True
+    assert math.isclose(perm_tiny["p_value"], 2.0 / 64.0, abs_tol=1e-12)
+
+
+def test_r18_2_retrieval_l2_mnz_ndcg_overflow_and_partial_graded() -> None:
+    # Negative L2-normalized score rejected for CombMNZ.
+    with pytest.raises(ValueError, match="negative normalized score"):
+        compute_linear_fusion([{"d1": 1.0, "d2": -0.5}], [1.0], norm="l2", comb_mode="mnz")
+    # Non-negative L2 scores remain allowed for CombMNZ.
+    ok_l2 = compute_linear_fusion([{"d1": 3.0, "d2": 4.0}], [1.0], norm="l2", comb_mode="mnz")
+    assert ok_l2[0][0] == "d2"
+
+    # Overflowing graded relevance >= 1024 raises ValueError instead of OverflowError.
+    with pytest.raises(ValueError, match="overflows"):
+        ndcg_at_k(["d1"], {"d1": 2000.0}, 1)
+
+    # Partial graded_relevances emits UserWarning and records fallback queries.
+    with pytest.warns(UserWarning, match="missing from graded_relevances"):
+        ev = evaluate_retrieval_run(
+            {"q1": ["d1", "d2"], "q2": ["d2", "d1"]},
+            {"q1": {"d1"}, "q2": {"d2"}},
+            ks=(2,),
+            graded_relevances={"q1": {"d1": 3.0}},
+        )
+    assert ev["graded_fallback_queries"] == ["q2"]

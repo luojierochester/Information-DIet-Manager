@@ -38,6 +38,9 @@ DEFAULT_MAX_TITLE_CHARS = 300
 _HASH_CHUNK_BYTES = 1024 * 1024
 _WHITESPACE_RE = re.compile(r"\s+")
 _LONE_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
+_SPLIT_TOKEN_RE = re.compile(
+    r"(?:^|[^a-z0-9])(train|dev|val|valid|validation|test)(?:$|[^a-z0-9])"
+)
 
 
 def _sanitize_and_collapse_whitespace(value: str) -> str:
@@ -318,11 +321,11 @@ def write_json(data: Mapping[str, Any], out_path: Path) -> None:
 
 def infer_split_from_name(name: str) -> Optional[str]:
     """Infer standard split label from filename stem/parent without guessing."""
-    lowered = name.lower()
-    for token in ("train", "dev", "val", "valid", "validation", "test"):
-        if token in lowered:
-            return "dev" if token in ("val", "valid", "validation") else token
-    return None
+    match = _SPLIT_TOKEN_RE.search(name.lower())
+    if not match:
+        return None
+    token = match.group(1)
+    return "dev" if token in ("val", "valid", "validation") else token
 
 
 def read_text_with_fallback(path: Path, encodings: Sequence[str] = ("utf-8-sig", "utf-8", "gb18030", "latin-1")) -> str:

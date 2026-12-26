@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import shutil
 import sqlite3
@@ -9,7 +10,8 @@ import tempfile
 import time
 import urllib.parse as urlparse
 from datetime import datetime, timedelta, timezone
-from typing import Literal, Optional
+from pathlib import Path
+from typing import Any, Literal, Optional
 
 import pandas as pd
 
@@ -18,9 +20,22 @@ from .logger import setup_logger
 logger = setup_logger(__name__, log_file="fetch_data.log", console=False)
 
 
+def _sanitize_csv_cell(value: Any) -> Any:
+    """Prefix spreadsheet formula triggers so exported CSV cells remain plain text."""
+    if not isinstance(value, str) or not value:
+        return value
+    if value[0] in ("=", "+", "-", "@", "\t", "\r") or value.lstrip()[:1] in ("=", "+", "-", "@"):
+        return "'" + value
+    return value
+
+
 def get_chrome_history_path() -> Optional[str]:
     if sys.platform == "win32":
-        path = os.path.expanduser(r"~\AppData\Local\Google\Chrome\User Data\Default\History")
+        local_app_data = (os.environ.get("LOCALAPPDATA") or "").strip()
+        if local_app_data:
+            path = os.path.join(local_app_data, "Google", "Chrome", "User Data", "Default", "History")
+        else:
+            path = os.path.expanduser(r"~\AppData\Local\Google\Chrome\User Data\Default\History")
     elif sys.platform == "darwin":
         path = os.path.expanduser(r"~/Library/Application Support/Google/Chrome/Default/History")
     elif sys.platform == "linux":
@@ -70,6 +85,13 @@ def safe_extract_history(history_path: Optional[str] = None) -> Optional[pd.Data
             temp_path = os.path.join(temp_dir, "chrome_temp_history.db")
             try:
                 shutil.copy2(original_path, temp_path)
+                for suffix in ("-wal", "-shm"):
+                    sidecar = f"{original_path}{suffix}"
+                    if os.path.exists(sidecar):
+                        try:
+                            shutil.copy2(sidecar, f"{temp_path}{suffix}")
+                        except FileNotFoundError:
+                            continue
             except PermissionError:
                 logger.error("Cannot copy History database while browser holds an exclusive lock")
                 return None
@@ -79,7 +101,8 @@ def safe_extract_history(history_path: Optional[str] = None) -> Optional[pd.Data
 
             conn: Optional[sqlite3.Connection] = None
             try:
-                conn = sqlite3.connect(temp_path)
+                ro_uri = f"{Path(temp_path).resolve().as_uri()}?mode=ro"
+                conn = sqlite3.connect(ro_uri, uri=True)
                 query = """
                     SELECT urls.url,
                            urls.title,
@@ -114,6 +137,7 @@ def get_local_timezone() -> timezone:
 
 def convert_to_local_time(df: pd.DataFrame, col_name: str = "visit_time") -> pd.DataFrame:
     local_timezone = get_local_timezone()
+    df[col_name] = pd.to_datetime(df[col_name], errors="coerce")
     if df[col_name].dt.tz is None:
         df[col_name] = df[col_name].dt.tz_localize("UTC")
     else:
@@ -126,15 +150,45 @@ def process_history(df: Optional[pd.DataFrame]) -> Optional[pd.DataFrame]:
     if df is None or df.empty:
         return None
 
-    def parse_webkit_time(microseconds: int | float) -> datetime:
-        return datetime(1601, 1, 1) + timedelta(microseconds=microseconds)
+    def parse_webkit_time(microseconds: Any) -> Any:
+        if microseconds is None or isinstance(microseconds, bool):
+            return pd.NaT
+        try:
+            us = float(microseconds)
+        except (TypeError, ValueError, OverflowError):
+            return pd.NaT
+        if not math.isfinite(us):
+            return pd.NaT
+        try:
+            return datetime(1601, 1, 1) + timedelta(microseconds=us)
+        except (OverflowError, ValueError):
+            return pd.NaT
+
+    def safe_netloc(url: Any) -> str:
+        if not isinstance(url, str):
+            return ""
+        try:
+            return urlparse.urlparse(url).netloc
+        except ValueError:
+            return ""
+
+    def safe_ts_ms(value: Any) -> Optional[int]:
+        if value is None or pd.isna(value):
+            return None
+        try:
+            ts = value.timestamp()
+        except (OSError, ValueError, OverflowError, AttributeError):
+            return None
+        if not math.isfinite(ts):
+            return None
+        return int(ts * 1000)
 
     df = df.copy()
     df["visit_time"] = df["last_visit_time"].apply(parse_webkit_time)
     df = convert_to_local_time(df, "visit_time")
-    df["domain"] = df["url"].apply(lambda url: urlparse.urlparse(url).netloc)
+    df["domain"] = df["url"].apply(safe_netloc)
     df["hour"] = df["visit_time"].dt.hour
-    df["ts"] = df["visit_time"].apply(lambda x: int(x.timestamp() * 1000))
+    df["ts"] = df["visit_time"].apply(safe_ts_ms)
     return df
 
 
@@ -157,59 +211,86 @@ def filter_by_date_range(df: Optional[pd.DataFrame], start_date=None, end_date=N
         return df
 
     tz = df["visit_time"].dt.tz
-    current_time = datetime.now(tz)
+    current_time = pd.Timestamp.now(tz=tz) if tz is not None else pd.Timestamp.now()
     min_time = df["visit_time"].min()
     max_time = df["visit_time"].max()
 
+    def align_bound(bound: Any, label: str) -> pd.Timestamp:
+        ts = pd.to_datetime(bound, errors="coerce")
+        if pd.isna(ts):
+            raise ValueError(f"Invalid {label}")
+        if tz is not None:
+            if ts.tzinfo is None:
+                ts = ts.tz_localize(tz)
+            else:
+                ts = ts.tz_convert(tz)
+        elif ts.tzinfo is not None:
+            ts = ts.tz_convert("UTC").tz_localize(None)
+        return ts
+
     if days is not None:
-        if not isinstance(days, (int, float)) or days <= 0:
-            return df
+        if isinstance(days, bool) or not isinstance(days, (int, float)) or not math.isfinite(days) or days <= 0:
+            raise ValueError("days must be a positive finite number")
+        try:
+            delta = timedelta(days=float(days))
+        except (OverflowError, ValueError) as exc:
+            raise ValueError("days is out of range") from exc
         end_date = current_time
-        start_date = current_time - timedelta(days=days)
+        start_date = current_time - delta
     else:
         if start_date is not None:
-            start_date = pd.to_datetime(start_date, errors="coerce")
+            start_date = align_bound(start_date, "start_date")
         if end_date is not None:
-            end_date = pd.to_datetime(end_date, errors="coerce")
-        if start_date is not None and pd.isna(start_date):
-            return df
-        if end_date is not None and pd.isna(end_date):
-            return df
-        if start_date is not None and start_date.tzinfo is None:
-            start_date = start_date.tz_localize(tz)
-        if end_date is not None and end_date.tzinfo is None:
-            end_date = end_date.tz_localize(tz)
+            end_date = align_bound(end_date, "end_date")
+            if (
+                end_date.hour == 0
+                and end_date.minute == 0
+                and end_date.second == 0
+                and end_date.microsecond == 0
+                and getattr(end_date, "nanosecond", 0) == 0
+            ):
+                end_date = end_date + timedelta(days=1) - timedelta(microseconds=1)
 
-    if start_date and end_date and start_date > end_date:
-        return df
-    if start_date and start_date > max_time:
+    if start_date is not None and end_date is not None and start_date > end_date:
         return df.iloc[0:0]
-    if end_date and end_date < min_time:
+    if start_date is not None and start_date > max_time:
         return df.iloc[0:0]
-    if start_date and start_date < min_time:
+    if end_date is not None and end_date < min_time:
+        return df.iloc[0:0]
+    if start_date is not None and start_date < min_time:
         start_date = min_time
-    if end_date and end_date > max_time:
+    if end_date is not None and end_date > max_time:
         end_date = max_time
 
-    if start_date and end_date:
-        if isinstance(end_date, datetime) and end_date.hour == 0 and end_date.minute == 0:
-            end_date = end_date + timedelta(days=1) - timedelta(seconds=1)
+    if start_date is not None and end_date is not None:
         return df[df["visit_time"].between(start_date, end_date)]
-    if start_date:
+    if start_date is not None:
         return df[df["visit_time"] >= start_date]
-    if end_date:
+    if end_date is not None:
         return df[df["visit_time"] <= end_date]
     return df
+
+
+def _coerce_ts_ms(value: Any) -> Optional[int]:
+    if value is None or isinstance(value, bool) or pd.isna(value):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(num):
+        return None
+    return int(num)
 
 
 def save_as_csv(df: pd.DataFrame, output_path: str, source: Literal["plugin", "import"] = "import") -> str:
     os.makedirs(output_path, exist_ok=True)
     new_df = pd.DataFrame({
-        "url": df["url"].tolist(),
-        "title": df["title"].tolist(),
+        "url": [_sanitize_csv_cell("" if pd.isna(v) else v) for v in df["url"].tolist()],
+        "title": [_sanitize_csv_cell("" if pd.isna(v) else v) for v in df["title"].tolist()],
         "text": [""] * len(df),
-        "ts": df["ts"].tolist(),
-        "source": [source] * len(df),
+        "ts": ["" if _coerce_ts_ms(v) is None else _coerce_ts_ms(v) for v in df["ts"].tolist()],
+        "source": [_sanitize_csv_cell(source)] * len(df),
         "lang": [""] * len(df),
         "channel": [""] * len(df),
         "author": [""] * len(df),
@@ -217,7 +298,7 @@ def save_as_csv(df: pd.DataFrame, output_path: str, source: Literal["plugin", "i
         "meta": [""] * len(df),
     })
     file_path = os.path.join(output_path, "history_data.csv")
-    new_df.to_csv(file_path, index=False)
+    new_df.to_csv(file_path, index=False, encoding="utf-8-sig")
     logger.info("Saved %d records to CSV export", len(new_df))
     return file_path
 
@@ -225,18 +306,26 @@ def save_as_csv(df: pd.DataFrame, output_path: str, source: Literal["plugin", "i
 def save_as_jsonl(df: pd.DataFrame, output_path: str, source: Literal["plugin", "import"] = "import") -> str:
     os.makedirs(output_path, exist_ok=True)
     file_path = os.path.join(output_path, "history_data.jsonl")
-    records = [
-        {
-            "url": row["url"],
-            "title": row["title"],
-            "ts": int(row["ts"]),
+    records = []
+    skipped = 0
+    for _, row in df.iterrows():
+        ts = _coerce_ts_ms(row.get("ts"))
+        if ts is None:
+            skipped += 1
+            continue
+        url = "" if pd.isna(row.get("url")) else str(row["url"])
+        title = "" if pd.isna(row.get("title")) else str(row["title"])
+        records.append({
+            "url": url,
+            "title": title,
+            "ts": ts,
             "source": source,
-        }
-        for _, row in df.iterrows()
-    ]
+        })
+    if skipped:
+        logger.warning("Skipped %d history rows with invalid timestamps during JSONL export", skipped)
     with open(file_path, "w", encoding="utf-8") as handle:
         for record in records:
-            handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+            handle.write(json.dumps(record, ensure_ascii=False, allow_nan=False) + "\n")
     logger.info("Saved %d records to JSONL export", len(records))
     return file_path
 
@@ -244,15 +333,18 @@ def save_as_jsonl(df: pd.DataFrame, output_path: str, source: Literal["plugin", 
 def to_ingest_items(df: Optional[pd.DataFrame], source: Literal["plugin", "import"] = "import") -> list[dict]:
     if df is None or df.empty:
         return []
-    return [
-        {
-            "url": row["url"],
-            "title": row["title"],
-            "ts": int(row["ts"]),
+    items = []
+    for _, row in df.iterrows():
+        ts = _coerce_ts_ms(row.get("ts"))
+        if ts is None:
+            continue
+        items.append({
+            "url": "" if pd.isna(row.get("url")) else str(row["url"]),
+            "title": "" if pd.isna(row.get("title")) else str(row["title"]),
+            "ts": ts,
             "source": source,
-        }
-        for _, row in df.iterrows()
-    ]
+        })
+    return items
 
 
 def analyze_and_plot(df: Optional[pd.DataFrame]) -> None:

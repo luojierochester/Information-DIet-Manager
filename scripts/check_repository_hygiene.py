@@ -47,6 +47,8 @@ MODEL_SUFFIXES = {
     ".pkl", ".pickle", ".h5", ".hdf5",
 }
 DATABASE_NAME = re.compile(r"\.(?:db|sqlite|sqlite3|fts5)(?:-(?:wal|shm|journal)|\.lock)?$")
+CREDENTIALS_NAME = re.compile(r"(?:^|\.)credentials\.json(?:\.(?:[0-9a-f]+\.)?new)?$")
+DIET_MODE_NAME = re.compile(r"(?:^|\.)diet_mode\.json$")
 LLM_CONFIG_NAME = re.compile(r"(?:^|\.)llm_config\.json(?:\.(?:[0-9a-f]+\.)?tmp)?$")
 ENV_TEMPLATES = {".env.example"}
 LEGACY_ROOT_NPM = {"package.json", "package-lock.json", "npm-shrinkwrap.json"}
@@ -84,10 +86,10 @@ def violation_reason(path: str) -> str | None:
             return reason
     if DATABASE_NAME.search(name):
         return "runtime database or its journal/lock file"
-    if name in {"credentials.json", "credentials.json.new"} or name.endswith(
-        (".credentials.json", ".credentials.json.new")
-    ):
+    if CREDENTIALS_NAME.search(name):
         return "local credentials"
+    if DIET_MODE_NAME.search(name):
+        return "local diet mode state"
     if LLM_CONFIG_NAME.search(name):
         return "local LLM configuration"
     if name.endswith(".lock"):
@@ -108,7 +110,7 @@ def indexed_paths(repository: Path) -> list[str]:
     """Use the index so ignored artifacts forcibly staged with -f are still checked."""
     try:
         result = subprocess.run(
-            ["git", "-c", f"safe.directory={repository}", "-C", str(repository),
+            ["git", "-c", f"safe.directory={repository.as_posix()}", "-C", str(repository),
              "ls-files", "--cached", "-z"],
             capture_output=True, env=_git_environment(),
             check=False,

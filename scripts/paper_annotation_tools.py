@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter, defaultdict
+from datetime import datetime, timezone
 import hashlib
 import ipaddress
 import json
@@ -91,6 +92,7 @@ STRIPPED_FIELDS: frozenset[str] = frozenset(
     }
 )
 HIDE_URL_FIELDS: frozenset[str] = frozenset({"url", "domain_group"})
+BLIND_ALLOWED_FIELDS: frozenset[str] = frozenset({"title", "text", "lang", "ts"})
 
 _TRACKING_QUERY_KEYS: frozenset[str] = frozenset(
     {
@@ -162,7 +164,7 @@ def sha256_file(path: Path) -> str:
 
 def read_jsonl(path: Path) -> List[Dict[str, Any]]:
     records: List[Dict[str, Any]] = []
-    with path.open("r", encoding="utf-8") as fh:
+    with path.open("r", encoding="utf-8-sig") as fh:
         for line_no, raw in enumerate(fh, start=1):
             stripped = raw.strip()
             if not stripped:
@@ -179,14 +181,17 @@ def write_jsonl(path: Path, records: Iterable[Dict[str, Any]]) -> int:
     count = 0
     with path.open("w", encoding="utf-8", newline="\n") as fh:
         for rec in records:
-            fh.write(json.dumps(rec, ensure_ascii=False, sort_keys=True) + "\n")
+            fh.write(json.dumps(rec, ensure_ascii=False, sort_keys=True, allow_nan=False) + "\n")
             count += 1
     return count
 
 
 def write_json(path: Path, payload: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    path.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True, allow_nan=False) + "\n",
+        encoding="utf-8",
+    )
 
 
 def normalize_category(value: Any, *, field_name: str = "category") -> str:
@@ -260,13 +265,13 @@ def canonicalize_url(url: Optional[str]) -> str:
         return ""
     try:
         u = urlsplit(raw)
+        port = u.port
     except Exception:
         return raw.lower()
     scheme = (u.scheme or "https").lower()
     host = (u.hostname or "").lower().rstrip(".")
     if host.startswith("www."):
         host = host[4:]
-    port = u.port
     default_port = (scheme == "http" and port == 80) or (scheme == "https" and port == 443)
     netloc = host if (port is None or default_port) else f"{host}:{port}"
     path = u.path or "/"
@@ -445,15 +450,11 @@ def cmd_export_blind(args: argparse.Namespace) -> int:
             "source": rec.get("source"),
         }
 
+        allowed_fields = BLIND_ALLOWED_FIELDS if args.hide_url else (BLIND_ALLOWED_FIELDS | HIDE_URL_FIELDS)
         blind: Dict[str, Any] = {"doc_uid": uid}
-        for k, v in rec.items():
-            if k in STRIPPED_FIELDS:
-                continue
-            if k in ("item_id", "source_index", "url_hash", "canonical_url_hash", "content_hash"):
-                continue
-            if args.hide_url and k in HIDE_URL_FIELDS:
-                continue
-            blind[k] = v
+        for k in sorted(allowed_fields):
+            if k in rec:
+                blind[k] = rec[k]
         # Always include canonical empty annotation slots for annotator ergonomics.
         blind["category"] = ""
         blind["extraction_status"] = ""
@@ -523,6 +524,7 @@ def cmd_export_blind(args: argparse.Namespace) -> int:
         "annotators": annotators,
         "shard_counts": shard_counts,
         "shard_sha256": shard_hashes,
+        "allowed_fields": sorted(BLIND_ALLOWED_FIELDS if args.hide_url else (BLIND_ALLOWED_FIELDS | HIDE_URL_FIELDS)),
         "stripped_fields": sorted(STRIPPED_FIELDS),
         "warning": "KEEP id_map.json PRIVATE — do not share with annotators or commit raw URLs.",
     }
@@ -656,8 +658,10 @@ def cmd_iaa(args: argparse.Namespace) -> int:
                 rater_counts[uid] = vals
 
         if rater_counts:
-            max_raters = max(len(v) for v in rater_counts.values())
-            exact_items = [vals for vals in rater_counts.values() if len(vals) == max_raters]
+            count_freq = Counter(len(v) for v in rater_counts.values())
+            # Select the modal rater count (>= 2); break ties by highest rater count.
+            modal_raters = max(count_freq.items(), key=lambda kv: (kv[1], kv[0]))[0]
+            exact_items = [vals for vals in rater_counts.values() if len(vals) == modal_raters]
             label_idx = {lbl: idx for idx, lbl in enumerate(labels)}
             matrix: List[List[int]] = []
             for vals in exact_items:
@@ -669,7 +673,8 @@ def cmd_iaa(args: argparse.Namespace) -> int:
             fk_val = fk_res.get("kappa")
             fleiss_results[field] = {
                 "n_items": len(exact_items),
-                "n_raters": max_raters,
+                "n_raters": modal_raters,
+                "n_items_excluded_other_rater_count": len(rater_counts) - len(exact_items),
                 "p_o": round(float(fk_res["p_o"]), 4) if fk_res.get("p_o") is not None else None,
                 "p_e": round(float(fk_res["p_e"]), 4) if fk_res.get("p_e") is not None else None,
                 "fleiss_kappa": round(float(fk_val), 4) if fk_val is not None else None,
@@ -753,6 +758,20 @@ def _parse_base_paths(values: Sequence[str]) -> List[Path]:
     return paths
 
 
+def _resolve_optional_from_base(
+    base_list: Sequence[Dict[str, Any]],
+    uid: str,
+    field: str,
+    normalizer: Any,
+) -> Optional[str]:
+    vals = [v for r in base_list if (v := normalizer(r.get(field))) is not None]
+    if len(set(vals)) > 1:
+        raise ValueError(
+            f"Unresolved {field} disagreement for {uid}: {sorted(set(vals))}. Supply resolution in --adjudicated."
+        )
+    return vals[0] if vals else None
+
+
 def cmd_merge_gold(args: argparse.Namespace) -> int:
     out_path = Path(args.out)
     if out_path.exists() and not args.force:
@@ -765,15 +784,19 @@ def cmd_merge_gold(args: argparse.Namespace) -> int:
 
     id_map_records: Dict[str, Dict[str, Any]] = {}
     if args.id_map:
-        raw_map = json.loads(Path(args.id_map).read_text(encoding="utf-8"))
+        raw_map = json.loads(Path(args.id_map).read_text(encoding="utf-8-sig"))
         id_map_records = dict(raw_map.get("records") or raw_map)
 
     annotations_by_uid: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
     for bp in base_paths:
+        seen_in_file: Set[str] = set()
         for row in read_jsonl(bp):
             uid = str(row.get("doc_uid") or "").strip()
             if not uid:
                 raise ValueError(f"{bp}: missing doc_uid")
+            if uid in seen_in_file:
+                raise ValueError(f"{bp}: duplicate doc_uid {uid!r} within base file")
+            seen_in_file.add(uid)
             annotations_by_uid[uid].append(row)
 
     adjudicated_by_uid: Dict[str, Dict[str, Any]] = {}
@@ -785,7 +808,14 @@ def cmd_merge_gold(args: argparse.Namespace) -> int:
             uid = str(row.get("doc_uid") or "").strip()
             if not uid:
                 raise ValueError(f"{adj_path}: missing doc_uid")
+            if uid in adjudicated_by_uid:
+                raise ValueError(f"{adj_path}: duplicate doc_uid {uid!r} in adjudicated file")
             adjudicated_by_uid[uid] = row
+        unknown_adj = sorted(set(adjudicated_by_uid.keys()) - set(annotations_by_uid.keys()))
+        if unknown_adj:
+            raise ValueError(
+                f"{adj_path}: unknown doc_uid(s) not present in --base: {', '.join(unknown_adj[:5])}"
+            )
 
     gold_rows: List[Dict[str, Any]] = []
     cat_counts: Counter[str] = Counter()
@@ -802,7 +832,15 @@ def cmd_merge_gold(args: argparse.Namespace) -> int:
         if adj is not None:
             cat = normalize_category(adj.get("category"), field_name=f"adjudicated category ({uid})")
             status = normalize_optional_status(adj.get("extraction_status"))
+            if status is None:
+                status = _resolve_optional_from_base(
+                    base_list, uid, "extraction_status", normalize_optional_status
+                )
             sent = normalize_optional_sentiment(adj.get("sentiment"))
+            if sent is None:
+                sent = _resolve_optional_from_base(
+                    base_list, uid, "sentiment", normalize_optional_sentiment
+                )
             was_adj = True
             adjudicated_count += 1
         else:
@@ -813,19 +851,12 @@ def cmd_merge_gold(args: argparse.Namespace) -> int:
                 )
             cat = cats[0]
 
-            statuses = [s for r in base_list if (s := normalize_optional_status(r.get("extraction_status"))) is not None]
-            if len(set(statuses)) > 1:
-                raise ValueError(
-                    f"Unresolved extraction_status disagreement for {uid}: {sorted(set(statuses))}."
-                )
-            status = statuses[0] if statuses else None
-
-            sents = [s for r in base_list if (s := normalize_optional_sentiment(r.get("sentiment"))) is not None]
-            if len(set(sents)) > 1:
-                raise ValueError(
-                    f"Unresolved sentiment disagreement for {uid}: {sorted(set(sents))}."
-                )
-            sent = sents[0] if sents else None
+            status = _resolve_optional_from_base(
+                base_list, uid, "extraction_status", normalize_optional_status
+            )
+            sent = _resolve_optional_from_base(
+                base_list, uid, "sentiment", normalize_optional_sentiment
+            )
             was_adj = False
 
         sample = base_list[0]
@@ -1008,6 +1039,33 @@ def _greedy_stratified_assign(
     return assigned
 
 
+def _parse_record_ts(value: Any, doc_uid: str) -> int | float:
+    """Parse a required numeric or ISO-8601 timestamp (epoch ms for ISO-8601 strings)."""
+    if value is None or isinstance(value, bool):
+        raise ValueError(f"temporal_group mode requires valid timestamp 'ts' for doc_uid={doc_uid!r}, got {value!r}")
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(f"temporal_group mode requires finite timestamp 'ts' for doc_uid={doc_uid!r}, got {value!r}")
+        return value
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            raise ValueError(f"temporal_group mode requires non-empty timestamp 'ts' for doc_uid={doc_uid!r}")
+        try:
+            iso = raw[:-1] + "+00:00" if raw.endswith(("Z", "z")) else raw
+            dt = datetime.fromisoformat(iso)
+        except ValueError as exc:
+            raise ValueError(
+                f"temporal_group mode could not parse timestamp 'ts' for doc_uid={doc_uid!r}: {value!r}"
+            ) from exc
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return int(round(dt.timestamp() * 1000.0))
+    raise ValueError(f"temporal_group mode requires numeric or ISO-8601 'ts' for doc_uid={doc_uid!r}, got {value!r}")
+
+
 def _temporal_group_assign(
     groups: Sequence[List[int]],
     records: Sequence[Dict[str, Any]],
@@ -1015,11 +1073,15 @@ def _temporal_group_assign(
     seed: int,
 ) -> Dict[str, List[int]]:
     n_total = len(records)
+    parsed_ts = [
+        _parse_record_ts(rec.get("ts"), str(rec.get("doc_uid") or f"<row_{i}>"))
+        for i, rec in enumerate(records)
+    ]
     ordered = sorted(
         groups,
         key=lambda g: (
-            min(int(records[i].get("ts") or 0) for i in g),
-            max(int(records[i].get("ts") or 0) for i in g),
+            min(parsed_ts[i] for i in g),
+            max(parsed_ts[i] for i in g),
             _sha256_text(f"{seed}:{','.join(sorted(str(records[i]['doc_uid']) for i in g))}"),
         ),
     )
@@ -1048,6 +1110,15 @@ def _pairwise_cross_split_overlap(sets_by_split: Dict[str, Set[str]]) -> int:
     return len(overlaps)
 
 
+def _validate_jaccard_threshold(value: Any) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"--jaccard-threshold must be a finite number in (0.0, 1.0], got {value!r}")
+    out = float(value)
+    if not math.isfinite(out) or out <= 0.0 or out > 1.0:
+        raise ValueError(f"--jaccard-threshold must be in (0.0, 1.0], got {value!r}")
+    return out
+
+
 def build_group_splits(
     records: Sequence[Dict[str, Any]],
     *,
@@ -1058,6 +1129,7 @@ def build_group_splits(
 ) -> Dict[str, Any]:
     if mode not in ("domain", "neardup", "temporal_group"):
         raise ValueError(f"Unsupported mode {mode!r}; expected domain|neardup|temporal_group")
+    jaccard_threshold = _validate_jaccard_threshold(jaccard_threshold)
     if not records:
         raise ValueError("Cannot split empty gold dataset")
 
@@ -1201,6 +1273,46 @@ def build_group_splits(
             "lang_counts": dict(sorted(Counter(str(records[i].get("lang") or "unknown") for i in idxs).items())),
         }
 
+    leakage_audit: Dict[str, Any] = {
+        "all_checks_passed": all_passed,
+        "domain_enforced": domain_enforced,
+        "doc_uid_cross_split_overlap": doc_overlap,
+        "canonical_url_hash_cross_split_overlap": url_overlap,
+        "content_hash_cross_split_overlap": content_overlap,
+        "neardup_component_cross_split_overlap": nd_overlap,
+        "domain_group_cross_split_overlap": dom_overlap,
+        "max_cross_split_char5gram_jaccard": round(max_cross_j, 4) if n <= 2500 else None,
+    }
+    if mode == "temporal_group":
+        parsed_ts = [
+            _parse_record_ts(rec.get("ts"), str(rec.get("doc_uid") or f"<row_{i}>"))
+            for i, rec in enumerate(records)
+        ]
+        max_train_ts = max((parsed_ts[i] for i in assigned_idx["train"]), default=None)
+        min_cal_ts = min((parsed_ts[i] for i in assigned_idx["cal"]), default=None)
+        max_cal_ts = max((parsed_ts[i] for i in assigned_idx["cal"]), default=None)
+        min_test_ts = min((parsed_ts[i] for i in assigned_idx["test"]), default=None)
+        overlap_train_test = (
+            max_train_ts is not None and min_test_ts is not None and max_train_ts > min_test_ts
+        )
+        overlap_train_cal = (
+            max_train_ts is not None and min_cal_ts is not None and max_train_ts > min_cal_ts
+        )
+        overlap_cal_test = (
+            max_cal_ts is not None and min_test_ts is not None and max_cal_ts > min_test_ts
+        )
+        leakage_audit.update(
+            {
+                "max_train_ts": max_train_ts,
+                "min_cal_ts": min_cal_ts,
+                "max_cal_ts": max_cal_ts,
+                "min_test_ts": min_test_ts,
+                "temporal_overlap_train_cal": overlap_train_cal,
+                "temporal_overlap_cal_test": overlap_cal_test,
+                "temporal_overlap_train_test": overlap_train_test,
+            }
+        )
+
     return {
         "mode": mode,
         "seed": seed,
@@ -1211,22 +1323,14 @@ def build_group_splits(
         "neardup_edges": len(neardup_pairs),
         "splits": split_uids,
         "balance": split_balance,
-        "leakage_audit": {
-            "all_checks_passed": all_passed,
-            "domain_enforced": domain_enforced,
-            "doc_uid_cross_split_overlap": doc_overlap,
-            "canonical_url_hash_cross_split_overlap": url_overlap,
-            "content_hash_cross_split_overlap": content_overlap,
-            "neardup_component_cross_split_overlap": nd_overlap,
-            "domain_group_cross_split_overlap": dom_overlap,
-            "max_cross_split_char5gram_jaccard": round(max_cross_j, 4) if n <= 2500 else None,
-        },
+        "leakage_audit": leakage_audit,
     }
 
 
 def cmd_group_split(args: argparse.Namespace) -> int:
     gold_path = Path(args.gold)
     out_path = Path(args.out)
+    jaccard_threshold = _validate_jaccard_threshold(args.jaccard_threshold)
     records = read_jsonl(gold_path)
     ratios = _parse_ratios(args.ratios)
     payload = build_group_splits(
@@ -1234,7 +1338,7 @@ def cmd_group_split(args: argparse.Namespace) -> int:
         ratios=ratios,
         mode=args.mode,
         seed=args.seed,
-        jaccard_threshold=args.jaccard_threshold,
+        jaccard_threshold=jaccard_threshold,
     )
     payload["gold_sha256"] = sha256_file(gold_path)
     write_json(out_path, payload)
@@ -1260,7 +1364,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_exp.add_argument("--input", required=True, help="Input JSONL file")
     p_exp.add_argument("--seed", type=int, default=42)
     p_exp.add_argument("--out-dir", required=True)
-    p_exp.add_argument("--hide-url", action="store_true", help="Strip url and domain_group from blind shards")
+    p_exp.add_argument("--hide-url", action="store_true", help="Strip url and domain_group from blind shards (recommended for true blind annotation)")
     p_exp.add_argument("--overlap", type=int, default=350, help="Stratified overlap item count")
     p_exp.add_argument("--overlap-ways", type=int, default=2, help="Annotators per overlap item (default: 2)")
     p_exp.add_argument("--annotators", default="a,b,c,d", help="Comma-separated annotator IDs")

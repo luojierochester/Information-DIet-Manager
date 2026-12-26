@@ -497,6 +497,23 @@ class DependencyInventoryTests(unittest.TestCase):
         self.assertIn(actual["vendored_files"][0]["source_match"]["method"], ("byte-identical", "crlf-only"))
         self.assertEqual(set(actual["npm"]), {"frontend", "extension-test"})
 
+    def test_write_inventory_creates_missing_parent_directory(self):
+        nested_output = self.root / "new_parent" / "sub" / "inventory.json"
+        inventory.write_inventory(self.build(), nested_output, root=self.root)
+        self.assertTrue(nested_output.is_file())
+
+    def test_read_inputs_rejects_in_repo_symlink(self):
+        outside = self.root / "outside.txt"
+        outside.write_text("tool==1.0.0\n", encoding="utf-8")
+        target = self.root / inventory.DIRECT_INPUTS["toolchain"]
+        target.unlink()
+        try:
+            target.symlink_to(outside)
+        except OSError:
+            self.skipTest("OS/privilege forbids creating symlinks")
+        with self.assertRaisesRegex(ValueError, "Symlink"):
+            self.build()
+
 
 if __name__ == "__main__":
     unittest.main()

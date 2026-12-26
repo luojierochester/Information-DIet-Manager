@@ -4,6 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 import struct
 import sys
+import tempfile
 import unittest
 import zlib
 
@@ -133,6 +134,74 @@ class CwsScreenshotsTests(unittest.TestCase):
         corrupted[-5] ^= 0xFF
         with self.assertRaisesRegex(ValueError, "CRC mismatch"):
             png_to_rgb.parse_png(bytes(corrupted))
+
+    def test_parse_hex_color_strict_and_cli_requires_explicit_mode(self) -> None:
+        self.assertEqual(png_to_rgb.parse_hex_color("#060b14"), (6, 11, 20))
+        self.assertEqual(png_to_rgb.parse_hex_color("060b14"), (6, 11, 20))
+        for bad in ("-10000", "##00ff00", "#abc", "0x112233", ""):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                png_to_rgb.parse_hex_color(bad)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sample = Path(tmp) / "sample.png"
+            sample.write_bytes(png_to_rgb.encode_png_rgb(1, 1, b"\x01\x02\x03"))
+            with self.assertRaises(SystemExit) as ctx:
+                png_to_rgb.main([str(sample)])
+            self.assertEqual(ctx.exception.code, 2)
+
+    def test_parse_png_structural_guards_and_rgb_trns_flattening(self) -> None:
+        ihdr = struct.pack(">IIBBBBB", 2, 1, 8, 2, 0, 0, 0)
+        # Pixel 0 matches tRNS (10, 20, 30); pixel 1 stays (40, 50, 60)
+        raw = b"\x00\x0a\x14\x1e\x28\x32\x3c"
+        trns = struct.pack(">HHH", 10, 20, 30)
+        rgb_trns_png = (
+            png_to_rgb.PNG_SIGNATURE
+            + png_to_rgb._png_chunk(b"IHDR", ihdr)
+            + png_to_rgb._png_chunk(b"tRNS", trns)
+            + png_to_rgb._png_chunk(b"IDAT", zlib.compress(raw))
+            + png_to_rgb._png_chunk(b"IEND", b"")
+        )
+        flattened = png_to_rgb.flatten_to_rgb_png(rgb_trns_png, bg_rgb=(1, 2, 3))
+        out_info = png_to_rgb.parse_png(flattened, require_filter_zero=True)
+        self.assertFalse(out_info["has_trns"])
+        self.assertEqual(out_info["pixels"], bytes([1, 2, 3, 40, 50, 60]))
+
+        # Non-contiguous IDAT rejected
+        split_idat = (
+            png_to_rgb.PNG_SIGNATURE
+            + png_to_rgb._png_chunk(b"IHDR", ihdr)
+            + png_to_rgb._png_chunk(b"IDAT", zlib.compress(raw)[:4])
+            + png_to_rgb._png_chunk(b"tEXt", b"k\x00v")
+            + png_to_rgb._png_chunk(b"IDAT", zlib.compress(raw)[4:])
+            + png_to_rgb._png_chunk(b"IEND", b"")
+        )
+        with self.assertRaisesRegex(ValueError, "Non-contiguous IDAT"):
+            png_to_rgb.parse_png(split_idat)
+
+        # Duplicate IHDR rejected
+        dup_ihdr = (
+            png_to_rgb.PNG_SIGNATURE
+            + png_to_rgb._png_chunk(b"IHDR", ihdr)
+            + png_to_rgb._png_chunk(b"IHDR", ihdr)
+            + png_to_rgb._png_chunk(b"IDAT", zlib.compress(raw))
+            + png_to_rgb._png_chunk(b"IEND", b"")
+        )
+        with self.assertRaisesRegex(ValueError, "Duplicate IHDR"):
+            png_to_rgb.parse_png(dup_ihdr)
+
+        # Oversized decompressed payload rejected without unbounded allocation
+        bomb_png = (
+            png_to_rgb.PNG_SIGNATURE
+            + png_to_rgb._png_chunk(b"IHDR", ihdr)
+            + png_to_rgb._png_chunk(b"IDAT", zlib.compress(b"\x00" * 1024))
+            + png_to_rgb._png_chunk(b"IEND", b"")
+        )
+        with self.assertRaisesRegex(ValueError, "Unexpected decompressed PNG payload length"):
+            png_to_rgb.parse_png(bomb_png)
+
+        # Trailing bytes after IEND rejected
+        with self.assertRaisesRegex(ValueError, "Trailing bytes"):
+            png_to_rgb.parse_png(flattened + b"junk")
 
 
 if __name__ == "__main__":

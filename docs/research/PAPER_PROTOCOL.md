@@ -1,8 +1,8 @@
-# Information Diet Manager — Research Paper Protocol (Route B, 70/30)
+# Information Diet Manager — Research Paper Protocol (Calibrated Evidence Gating)
 
 > **Status**: Active Research Protocol (**no real human-annotated dataset, trained weights, or empirical paper results are committed yet**). All automated checks and `--smoke-synthetic` outputs in this repository are strictly stamped `SYNTHETIC_SMOKE_ONLY` or regression fixtures.
 > **Founding Principle Alignment**: *"Manage the information you take in every day just like you manage your diet."* (`AGENTS.md`). The paper investigates **local-first nutritional quality measurement, calibrated abstention, and bilingual retrieval** — never productivity policing or topic-bias scoring.
-> **Companion Docs**: [`references.bib`](./references.bib) (verified BibTeX), [`RELATED_WORK_AND_CITATIONS.md`](./RELATED_WORK_AND_CITATIONS.md) (70/30 positioning matrix), [`ANNOTATION_MANUAL.md`](./ANNOTATION_MANUAL.md) (blind annotation rubric v1.0), [`ARTIFACT_EVALUATION.md`](./paper_draft/ARTIFACT_EVALUATION.md) (AE & reproducibility guide), and Round 10–12 drafting/staging assets under `docs/research/paper_draft/` ([`TOP_VENUE_WRITING_BLUEPRINT.md`](./paper_draft/TOP_VENUE_WRITING_BLUEPRINT.md), [`fig1_teaser_concept.svg`](./paper_draft/fig1_teaser_concept.svg), [`algorithm1_gated_intake.tex`](./paper_draft/algorithm1_gated_intake.tex), [`missing_refs_verified_candidates.bib`](./paper_draft/missing_refs_verified_candidates.bib)). `main_lncs.tex` and `references.bib` remain untouched pending owner review and frozen real-data runs.
+> **Companion Docs**: [`references.bib`](./references.bib) (verified BibTeX), [`RELATED_WORK_AND_CITATIONS.md`](./RELATED_WORK_AND_CITATIONS.md) (calibrated evidence gating positioning matrix), [`ANNOTATION_MANUAL.md`](./ANNOTATION_MANUAL.md) (blind annotation rubric v1.0), [`ARTIFACT_EVALUATION.md`](./paper_draft/ARTIFACT_EVALUATION.md) (AE & reproducibility guide), and staged drafting/review assets under `docs/research/paper_draft/` ([`TOP_VENUE_WRITING_BLUEPRINT.md`](./paper_draft/TOP_VENUE_WRITING_BLUEPRINT.md), [`PHASE1_MERGE_CHECKLIST.md`](./paper_draft/PHASE1_MERGE_CHECKLIST.md), [`fig1_teaser_concept.svg`](./paper_draft/fig1_teaser_concept.svg), [`fig1_teaser_print.svg`](./paper_draft/fig1_teaser_print.svg), [`algorithm1_gated_intake.tex`](./paper_draft/algorithm1_gated_intake.tex), [`tables_booktabs_preview.tex`](./paper_draft/tables_booktabs_preview.tex), [`missing_refs_verified_candidates.bib`](./paper_draft/missing_refs_verified_candidates.bib)). `main_lncs.tex` and `references.bib` remain untouched pending owner review and frozen real-data runs.
 
 ---
 
@@ -17,15 +17,15 @@
 
 ---
 
-## 2. Route B Spine (70% Method & Evidence / 30% Artifact & Systems)
+## 2. Unified Thesis: Calibrated Evidence Gating
 
-Instead of pitching a broad "all-in-one app demo" (high rejection risk), the paper adopts a **70/30 Route B spine**:
+Instead of pitching a broad "all-in-one app demo" (high rejection risk), the paper adopts a unified **calibrated evidence gating** thesis — jointly governing noisy web intake and leakage-safe personal re-finding — grounded in a local-first artifact:
 
-- **70% Core Empirical & Methodological Contribution**:
+- **Core Empirical & Methodological Contribution (Intake & Re-Finding Gating)**:
   - Formalizing **noise-aware, calibrated selective classification and adaptive routing** for local bilingual web streams under realistic extraction degradation (`ok` vs `boilerplate`, `js_shell`, `paywall`, `truncated`).
   - Evaluating **zero-leakage cross-domain, near-duplicate, and temporal generalization** on paired public benchmarks (Section 6) plus a rigorously double-annotated 1,500–2,000-item bilingual web corpus.
   - Auditing **zero-download cross-lingual (`ZH ↔ EN`) hybrid retrieval** with strict metric separation (`Recall@k` vs `Hit@k`, `MRR@k`, `nDCG@k`), fusion ablations (`RRF`, linear, `CombSUM`, `CombMNZ`), temporal-decay priors (strictly pre-query), token-overlap checks, and paired statistical testing.
-- **30% Local-First Open-Source Artifact & Systems Grounding**:
+- **Local-First Open-Source Artifact & Systems Grounding**:
   - Privacy-preserving SQLite WAL + disposable FTS5 sidecar architecture (`<55 MiB` target budget at 10k items / 40k visits, single-digit-ms steady-state retrieval), explicit missing-data semantics, and human-in-the-loop priority-0 taste curation (`POST /curation/item`).
   - Reproducible evaluation harness (`scripts/paper_annotation_tools.py`, `scripts/check_annotation_readiness.py`, `scripts/paper_calibration.py`, `scripts/paper_retrieval_eval.py`, `scripts/paper_stats.py`, `scripts/paper_ml_baseline_runner.py`, `scripts/paper_figures.py`, `scripts/run_paper_experiments.py`, `scripts/run_benchmarks.py`, `scripts/verify_paper_draft.py`, and local-only `scripts/paper_datasets/` loaders) with SHA-256 dataset freezing, leakage certificates, and `booktabs` LaTeX generation.
 
@@ -126,7 +126,7 @@ To prevent overfitting to a 1.5k–2k opt-in web corpus, every primary classific
 
 ### Suggested 4-Person Ownership (Alphabetical / Contribution-Adjusted at Submission)
 - **Author A — Research Core & Statistics** (corresponds to Dept 1): calibration & risk control (`paper_calibration.py`), paired statistics & Holm correction (`paper_stats.py`), retrieval evaluation & overlap auditing (`paper_retrieval_eval.py`), adaptive routing (`adaptive_routing.py`).
-- **Author B — Data Pipeline, Annotation Chair & Reproducibility** (corresponds to Dept 2): blind export/IAA/adjudication/splits CLI (`paper_annotation_tools.py`), readiness gate (`check_annotation_readiness.py`), experiment runner & LaTeX table generator (`run_paper_experiments.py`), figure generator (`paper_figures.py`), benchmark suite (`run_benchmarks.py`), `ANNOTATION_MANUAL.md` / `PAPER_PROTOCOL.md` / `RELATED_WORK_AND_CITATIONS.md`, and staging assets (`paper_draft/TOP_VENUE_WRITING_BLUEPRINT.md`, `paper_draft/fig1_teaser_concept.svg`, `paper_draft/algorithm1_gated_intake.tex`, `paper_draft/missing_refs_verified_candidates.bib` — 14 staged candidates awaiting review/merge; `main_lncs.tex` and `references.bib` untouched).
+- **Author B — Data Pipeline, Annotation Chair & Reproducibility** (corresponds to Dept 2): blind export/IAA/adjudication/splits CLI (`paper_annotation_tools.py`), readiness gate (`check_annotation_readiness.py`), experiment runner & LaTeX table generator (`run_paper_experiments.py`), figure generator (`paper_figures.py`), benchmark suite (`run_benchmarks.py`), `ANNOTATION_MANUAL.md` / `PAPER_PROTOCOL.md` / `RELATED_WORK_AND_CITATIONS.md`, and staging assets (`paper_draft/TOP_VENUE_WRITING_BLUEPRINT.md`, `paper_draft/PHASE1_MERGE_CHECKLIST.md`, `paper_draft/fig1_teaser_concept.svg`, `paper_draft/fig1_teaser_print.svg`, `paper_draft/algorithm1_gated_intake.tex`, `paper_draft/tables_booktabs_preview.tex`, `paper_draft/missing_refs_verified_candidates.bib` — 14 staged candidates awaiting review/merge; `main_lncs.tex` and `references.bib` untouched).
 - **Author C — Runtime ML & Public Benchmarks** (corresponds to Dept 3): ONNX classifier/embedding export & inference baselines (`paper_ml_baseline_runner.py`), `training_export.py` research metadata, local-only `scripts/paper_datasets/` loaders (`THUCNews`, `TNEWS`, `AG News`, `BBC News`, `20 Newsgroups`, `ChnSentiCorp`, `Tenrec`, `MIND`).
 - **Author D — Systems Artifact, Extension Collection & Visualization** (corresponds to Depts 4–5): privacy-preserving opt-in collector, latency/memory/footprint profiling at 10k+ scale, artifact packaging, paper figures & writing polish.
 
@@ -204,7 +204,7 @@ To prevent overfitting to a 1.5k–2k opt-in web corpus, every primary classific
 # Regenerate figures standalone from an existing results.json
 .\.venv\Scripts\python.exe scripts/paper_figures.py --results out/paper_run_domain/results.json --out-dir out/paper_run_domain/figures
 ```
-Optional `run_paper_experiments.py` flags: `--baseline-model <stem>`, `--baseline-engine <engine>`, `--no-figures`. See `scripts/paper_ml_baseline_runner.py --help` for the optional prediction-generation harness (`--gold`, `--splits`, `--out-dir`, `--input-mode`, `--max-chars`, `--alpha`, `--onnx-model-dir`, loopback-only `--ollama-url`/`--ollama-model`, `--smoke-synthetic`).
+Optional `run_paper_experiments.py` flags: `--tier1-file <file>`, `--tier2-file <file>` (explicit Tier-1 / Tier-2 prediction JSONL filename inside `--predictions-dir` or path; required when multiple `tier1*.jsonl` / `tier2*.jsonl` candidates exist), `--baseline-model <stem>`, `--baseline-engine <engine>`, `--no-figures`. See `scripts/paper_ml_baseline_runner.py --help` for the optional prediction-generation harness (`--gold`, `--splits`, `--out-dir`, `--input-mode`, `--max-chars`, `--alpha`, `--onnx-model-dir`, loopback-only `--ollama-url`/`--ollama-model`, `--smoke-synthetic`).
 
 ### 9.4 Regression Benchmark Suite & Automated Pipeline Tests
 ```powershell

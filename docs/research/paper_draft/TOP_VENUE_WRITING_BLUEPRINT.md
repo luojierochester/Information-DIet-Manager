@@ -394,6 +394,8 @@ Baseline verified from `build/main_lncs.log` & `CIKM_2027_PORTING_GUIDE.md`: cur
 
 ### 8.2 Draft Stubs for the `14` Missing References
 
+> **Status update**: All `14` draft stubs below are now staged with verified metadata in [`missing_refs_verified_candidates.bib`](missing_refs_verified_candidates.bib) (`9 verified_complete`, `5 verified_preprint`, `0` duplicates against `../references.bib`).
+
 ```bibtex
 % --- A. Six Newly Discovered Direct Routing / Conformal Neighbors ---
 

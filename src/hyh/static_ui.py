@@ -14,6 +14,16 @@ from typing import Optional
 from fastapi.responses import Response
 
 _ASSET_PATH_RE = re.compile(r"^/assets/[A-Za-z0-9_.-]{1,128}\Z")
+_BLOCKED_ASSET_SUFFIXES = frozenset({".html", ".htm", ".xml", ".xhtml"})
+_SAME_ORIGIN_META_RE = re.compile(
+    r"""<meta\b[^>]*\bname\s*=\s*["']?idm-same-origin-api["']?(?=[\s/>])""",
+    re.IGNORECASE,
+)
+_DEMO_SANDBOX_META_RE = re.compile(
+    r"""<meta\b[^>]*\bname\s*=\s*["']?idm-demo-sandbox["']?(?=[\s/>])""",
+    re.IGNORECASE,
+)
+_HEAD_OPEN_RE = re.compile(r"<head(?:\s[^>]*)?>", re.IGNORECASE)
 _ROOT_FILES = frozenset({"/", "/index.html", "/vite.svg", "/favicon.svg", "/favicon.ico"})
 _CONTENT_TYPES = {
     ".html": "text/html; charset=utf-8",
@@ -81,19 +91,30 @@ def serve_ui_asset(path: str) -> Optional[Response]:
         return None
 
     suffix = target.suffix.lower()
+    if rel.startswith("assets/") and suffix in _BLOCKED_ASSET_SUFFIXES:
+        return None
     media_type = _CONTENT_TYPES.get(suffix) or mimetypes.guess_type(target.name)[0] or "application/octet-stream"
     raw = target.read_bytes()
     if rel == "index.html":
         html = raw.decode("utf-8", errors="replace")
-        marker = '<meta name="idm-same-origin-api" content="1">'
-        if demo_mode_enabled():
-            marker += '<meta name="idm-demo-sandbox" content="1">'
-        if marker not in html and "<head>" in html:
-            html = html.replace("<head>", f"<head>{marker}", 1)
+        meta_tags = []
+        if not _SAME_ORIGIN_META_RE.search(html):
+            meta_tags.append('<meta name="idm-same-origin-api" content="1">')
+        if demo_mode_enabled() and not _DEMO_SANDBOX_META_RE.search(html):
+            meta_tags.append('<meta name="idm-demo-sandbox" content="1">')
+        if meta_tags:
+            head_match = _HEAD_OPEN_RE.search(html)
+            if head_match is not None:
+                pos = head_match.end()
+                html = html[:pos] + "".join(meta_tags) + html[pos:]
         return Response(
             content=html.encode("utf-8"),
             media_type="text/html; charset=utf-8",
-            headers={**_SECURITY_HEADERS, "Content-Security-Policy": _INDEX_CSP},
+            headers={
+                **_SECURITY_HEADERS,
+                "Cache-Control": "no-store",
+                "Content-Security-Policy": _INDEX_CSP,
+            },
         )
     headers = dict(_SECURITY_HEADERS)
     if suffix == ".svg":

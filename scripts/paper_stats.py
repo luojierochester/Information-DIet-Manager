@@ -250,9 +250,11 @@ def paired_permutation_test(
     obs_sum = math.fsum(diffs)
     obs_mean = obs_sum / n
     abs_obs_sum = abs(obs_sum)
-    tol = 1e-12 * max(1.0, abs_obs_sum)
+    abs_diffs = [abs(d) for d in diffs if d != 0.0]
+    m = len(abs_diffs)
+    total_abs = math.fsum(abs_diffs)
 
-    if abs_obs_sum == 0.0 and all(d == 0.0 for d in diffs):
+    if m == 0:
         return {
             "observed_diff": 0.0,
             "p_value": 1.0,
@@ -262,16 +264,14 @@ def paired_permutation_test(
             "seed": seed_i,
         }
 
-    if n <= 16:
-        abs_diffs = [abs(d) for d in diffs if d != 0.0]
-        m = len(abs_diffs)
-        # Iterate subset sums directly (exact equivalent of flipping all 2^m signs).
-        total_abs = math.fsum(abs_diffs)
-        target = abs_obs_sum - tol
+    tol = 1e-12 * total_abs
+    target = abs_obs_sum - tol
+
+    if m <= 16:
+        # Iterate subset sums directly (exact equivalent of flipping all 2^m non-zero signs).
         # Half-sums represent s = total_abs - 2 * subset_sum; count |s| >= target.
         extreme = 0
         total_flips = 1 << m
-        # Build subset sums in two halves via meet-in-the-middle? For m<=16, 2^16 list is trivial (<5ms).
         subset_sums = [0.0]
         for val in abs_diffs:
             subset_sums.extend([s + val for s in subset_sums])
@@ -288,12 +288,10 @@ def paired_permutation_test(
         }
 
     rng = random.Random(seed_i)
-    abs_nz = [abs(d) for d in diffs if d != 0.0]
     extreme = 0
-    target = abs_obs_sum - tol
     for _ in range(r):
         # Random sign flip for each non-zero difference.
-        s = math.fsum(val if rng.getrandbits(1) else -val for val in abs_nz)
+        s = math.fsum(val if rng.getrandbits(1) else -val for val in abs_diffs)
         if abs(s) >= target:
             extreme += 1
     p_val = min(1.0, (extreme + 1) / (r + 1))
@@ -307,13 +305,42 @@ def paired_permutation_test(
     }
 
 
+def _resolve_kappa_categories(
+    a: Sequence[Any],
+    b: Sequence[Any],
+    categories: Optional[Sequence[Any]] = None,
+) -> List[Any]:
+    observed = set(a) | set(b)
+    if categories is not None:
+        if not _is_seq(categories) or len(categories) == 0:
+            raise ValueError("categories must be a non-empty sequence when provided")
+        ordered = list(dict.fromkeys(categories[i] for i in range(len(categories))))
+        if len(ordered) != len(categories):
+            raise ValueError("categories must not contain duplicates")
+        missing = [x for x in observed if x not in ordered]
+        if missing:
+            raise ValueError(f"Labels contain values absent from explicit categories: {missing[:5]!r}")
+        return ordered
+    all_numeric = all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in observed)
+    if all_numeric:
+        for x in observed:
+            if not math.isfinite(float(x)):
+                raise ValueError(f"Numeric category must be finite, got {x!r}")
+        return sorted(observed, key=lambda x: float(x))
+    return sorted(observed, key=lambda x: (type(x).__name__, str(x)))
+
+
 def cohens_kappa(
     labels_a: Any,
     labels_b: Any,
     weights: Optional[str] = None,
+    *,
+    categories: Optional[Sequence[Any]] = None,
 ) -> Dict[str, Any]:
     """Compute unweighted, linear-, or quadratic-weighted Cohen's kappa.
 
+    Homogeneous numeric categories are sorted numerically (not lexicographically).
+    Pass ``categories`` to specify an explicit ordinal category order.
     Returns ``kappa=None`` when chance agreement ``p_e == 1.0`` (never ``0.0`` or ``NaN``).
     """
     if weights not in (None, "linear", "quadratic"):
@@ -326,9 +353,9 @@ def cohens_kappa(
     a = [labels_a[i] for i in range(n)]
     b = [labels_b[i] for i in range(n)]
 
-    categories = sorted(set(a) | set(b), key=lambda x: (type(x).__name__, str(x)))
-    k = len(categories)
-    cat2idx = {c: i for i, c in enumerate(categories)}
+    resolved_categories = _resolve_kappa_categories(a, b, categories=categories)
+    k = len(resolved_categories)
+    cat2idx = {c: i for i, c in enumerate(resolved_categories)}
     cm = [[0] * k for _ in range(k)]
     row_totals = [0] * k
     col_totals = [0] * k
@@ -367,7 +394,7 @@ def cohens_kappa(
         "kappa": kappa,
         "p_o": p_o,
         "p_e": p_e,
-        "categories": categories,
+        "categories": resolved_categories,
         "confusion_matrix": cm,
         "weights": weights,
         "n_samples": n,
@@ -831,6 +858,7 @@ def kappa_bootstrap_ci(
     labels_b: Any,
     *,
     weights: Optional[str] = None,
+    categories: Optional[Sequence[Any]] = None,
     n_resamples: int = 2000,
     alpha: float = 0.05,
     seed: int = 42,
@@ -841,7 +869,7 @@ def kappa_bootstrap_ci(
     ``None``) are explicitly excluded and counted in ``n_skipped_degenerate`` rather
     than imputed with ``0.0`` or ``1.0``.
     """
-    base = cohens_kappa(labels_a, labels_b, weights=weights)
+    base = cohens_kappa(labels_a, labels_b, weights=weights, categories=categories)
     n = base["n_samples"]
     list_a = [labels_a[i] for i in range(n)]
     list_b = [labels_b[i] for i in range(n)]
@@ -860,7 +888,7 @@ def kappa_bootstrap_ci(
         idxs = rng.choices(population, k=n)
         sa = [list_a[i] for i in idxs]
         sb = [list_b[i] for i in idxs]
-        res = cohens_kappa(sa, sb, weights=weights)
+        res = cohens_kappa(sa, sb, weights=weights, categories=categories)
         k_val = res["kappa"]
         if k_val is None:
             n_skipped_degenerate += 1

@@ -124,7 +124,7 @@ def load_thucnews(
                 )
     elif resolved.suffix.lower() == ".tsv":
         with resolved.open("r", encoding="utf-8-sig", newline="") as handle:
-            reader = csv.reader(handle, delimiter="\t")
+            reader = csv.reader(handle, delimiter="\t", quoting=csv.QUOTE_NONE)
             for idx, row in enumerate(reader):
                 if limit is not None and len(records) >= limit:
                     break

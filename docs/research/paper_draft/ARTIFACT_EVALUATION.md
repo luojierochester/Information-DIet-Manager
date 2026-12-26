@@ -113,6 +113,7 @@ Optional `check_annotation_readiness.py` flag: `--min-split-items` (default `10`
   --seed 42 --n-resamples 2000 --emit-figures `
   --out-dir out/paper_run_domain
 ```
+Optional routing file flags: `--tier1-file <file>` and `--tier2-file <file>` (filename in `--predictions-dir` or path; required when multiple `tier1*.jsonl` / `tier2*.jsonl` candidates exist).
 Expected outputs under `out/paper_run_domain/`:
 - `provenance.json` and `results.json`
 - `tables/`: `classification.{csv,tex}`, `extraction_slices.{csv,tex}` (stored under `results["classification"]["extraction_slices"]`, not `results["tables"]`), `calibrators.{csv,tex}`, `stratified_calibration.{csv,tex}`, `risk_control.{csv,tex}`, `routing_policies.{csv,tex}`, `routing_pareto.{csv,tex}`, `retrieval.{csv,tex}`, `rrf_ablation.{csv,tex}` (adds a `cc_tmm_fusion` row when `rrf_ablation.cc_tmm` supplies explicit `theoretical_mins` — negate SQLite FTS5 `bm25()` scores before supplying `m_t = 0.0`)
@@ -122,10 +123,12 @@ Expected outputs under `out/paper_run_domain/`:
   - `retrieval.details.rrf_ablation.{cc_tmm, fusion_diagnostics}` (`fusion_diagnostics.methods.{rrf_base, rrf_full, linear_fusion, cc_tmm}.<metric>.{fusion_tax_pct, hurt_query_rate}`; missing/empty-fusion queries are counted in `n_skipped` without zero imputation).
 
 Staged manuscript companion assets under `docs/research/paper_draft/` (not yet integrated into `main_lncs.tex` or `references.bib`, which remain untouched with `\TBD{...}` placeholders):
-- `fig1_teaser_concept.svg` — conceptual 3-panel architecture diagram (no empirical curves plotted).
+- `fig1_teaser_concept.svg` & `fig1_teaser_print.svg` — conceptual Figure 1 architecture SVGs (no empirical curves plotted): wide schematic (`960×320`) and print-legible stacked edition (`600×320`, `6.34–7.49 pt` at LNCS `12.2 cm`).
 - `algorithm1_gated_intake.tex` — standalone `Cal-Gate` Algorithm 1 snippet using unified collision-free notation.
+- `tables_booktabs_preview.tex` — standalone LNCS `12.2 cm` `booktabs` Tables 1–5 preview (zero `\resizebox`, unified notation, `\TBD{--}` placeholders only).
 - `missing_refs_verified_candidates.bib` — 14 verified staging BibTeX candidates (`9 verified_complete`, `5 verified_preprint`, including `fox1994combination` for `CombSUM`/`CombMNZ` separate from `bruch2023fusion` CC/TMM).
 - `TOP_VENUE_WRITING_BLUEPRINT.md` — owner-review editorial and structural blueprint.
+- `PHASE1_MERGE_CHECKLIST.md` — VS Code handoff guide covering owner decisions, merge order, experiment gates, and metric specs.
 
 ---
 

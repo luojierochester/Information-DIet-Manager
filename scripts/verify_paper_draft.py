@@ -34,8 +34,9 @@ DEFAULT_FORBIDDEN_TOKENS: Tuple[str, ...] = (
     "lkjing2021345",
     "C:\\Users\\",
     "C:/Users/",
-    "d:\\",
-    "d:/",
+)
+_DEFAULT_FORBIDDEN_REGEXES: Tuple[Tuple[str, re.Pattern[str]], ...] = (
+    ("d:\\", re.compile(r"(?<![A-Za-z0-9])d:[\\/]", re.IGNORECASE)),
 )
 
 VERBATIM_ENVS: frozenset[str] = frozenset({"verbatim", "verbatim*", "lstlisting", "minted"})
@@ -99,78 +100,120 @@ def _strip_comment_from_line(line: str) -> str:
 def _blank_verb_and_verbatim(lines: Sequence[str]) -> Tuple[List[str], List[Dict[str, Any]]]:
     """Return comment-stripped lines with verbatim bodies and \\verb payloads masked.
 
-    Keeps line count and column positions identical so error line numbers stay exact.
-    Also reports any unclosed verbatim environments encountered.
+    Uses a left-to-right state machine (verbatim env -> \\verb -> % comment) so
+    delimiters never interfere across contexts while keeping line/column indices exact.
+    Also reports unclosed verbatim environments and stray \\end{<verbatim>}.
     """
     cleaned: List[str] = []
-    unclosed_verbatim: List[Dict[str, Any]] = []
+    verbatim_errors: List[Dict[str, Any]] = []
     in_verbatim: Optional[Tuple[str, int]] = None
 
     for line_no, raw_line in enumerate(lines, start=1):
-        if in_verbatim is not None:
-            env_name, _start_line = in_verbatim
-            end_pat = re.compile(r"\\end\s*\{" + re.escape(env_name) + r"\}")
-            m_end = end_pat.search(raw_line)
-            if m_end is None:
-                cleaned.append(" " * len(raw_line))
-                continue
-            # Mask body up to \end{env}, preserve \end{env} and anything after (comment-stripped).
-            prefix = " " * m_end.start()
-            suffix = _strip_comment_from_line(raw_line[m_end.start() :])
-            cleaned.append(prefix + suffix)
-            in_verbatim = None
-            continue
-
-        no_comment = _strip_comment_from_line(raw_line)
-        # Mask inline \verb*<delim>...<delim> while preserving lengths.
-        out_chars = list(no_comment)
+        out_chars = list(raw_line)
+        n = len(raw_line)
         pos = 0
-        while pos < len(no_comment):
-            idx = no_comment.find("\\verb", pos)
-            if idx == -1:
+        while pos < n:
+            if in_verbatim is not None:
+                env_name, _start_line = in_verbatim
+                end_pat = re.compile(r"\\end\s*\{" + re.escape(env_name) + r"\}")
+                m_end = end_pat.search(raw_line, pos)
+                if m_end is None:
+                    for j in range(pos, n):
+                        out_chars[j] = " "
+                    pos = n
+                else:
+                    for j in range(pos, m_end.start()):
+                        out_chars[j] = " "
+                    pos = m_end.end()
+                    in_verbatim = None
+                continue
+
+            # Normal mode: find earliest unescaped '%', '\verb', or '\begin|\end{verbatim-like}'
+            next_pct = -1
+            for i in range(pos, n):
+                if raw_line[i] == "%" and not _is_escaped(raw_line, i):
+                    next_pct = i
+                    break
+
+            next_verb = -1
+            search_pos = pos
+            while search_pos < n:
+                idx = raw_line.find("\\verb", search_pos)
+                if idx == -1:
+                    break
+                after = idx + 5
+                if after < n and raw_line[after] == "*":
+                    after += 1
+                if after < n and not raw_line[after].isalpha() and not _is_escaped(raw_line, idx):
+                    next_verb = idx
+                    break
+                search_pos = idx + 5
+
+            next_env: Optional[re.Match[str]] = None
+            env_search = pos
+            while env_search < n:
+                m_env = _ENV_TOKEN_RE.search(raw_line, env_search)
+                if m_env is None:
+                    break
+                if (
+                    m_env.group("env").strip() in VERBATIM_ENVS
+                    and not _is_escaped(raw_line, m_env.start())
+                ):
+                    next_env = m_env
+                    break
+                env_search = m_env.end()
+
+            candidates: List[Tuple[int, str]] = []
+            if next_pct != -1:
+                candidates.append((next_pct, "pct"))
+            if next_verb != -1:
+                candidates.append((next_verb, "verb"))
+            if next_env is not None:
+                candidates.append((next_env.start(), "env"))
+            if not candidates:
                 break
-            after = idx + 5
-            if after < len(no_comment) and no_comment[after] == "*":
-                after += 1
-            if after < len(no_comment) and not no_comment[after].isalpha() and not _is_escaped(no_comment, idx):
-                delim = no_comment[after]
-                close_idx = no_comment.find(delim, after + 1)
+
+            earliest_pos, kind = min(candidates, key=lambda item: item[0])
+            if kind == "pct":
+                for j in range(earliest_pos, n):
+                    out_chars[j] = " "
+                pos = n
+            elif kind == "verb":
+                after = earliest_pos + 5
+                if after < n and raw_line[after] == "*":
+                    after += 1
+                delim = raw_line[after]
+                close_idx = raw_line.find(delim, after + 1)
                 if close_idx != -1:
                     for j in range(after + 1, close_idx):
                         out_chars[j] = " "
                     pos = close_idx + 1
-                    continue
-            pos = idx + 5
-        masked = "".join(out_chars)
-
-        # Detect start of a verbatim-like environment on this line.
-        m_start = None
-        for m in _ENV_TOKEN_RE.finditer(masked):
-            if m.group("kind") == "begin" and m.group("env").strip() in VERBATIM_ENVS:
-                m_start = m
-                break
-        if m_start is not None:
-            env_name = m_start.group("env").strip()
-            end_pat = re.compile(r"\\end\s*\{" + re.escape(env_name) + r"\}")
-            m_same_end = end_pat.search(masked, m_start.end())
-            if m_same_end is not None:
-                masked = (
-                    masked[: m_start.end()]
-                    + " " * (m_same_end.start() - m_start.end())
-                    + masked[m_same_end.start() :]
-                )
+                else:
+                    pos = after + 1
             else:
-                masked = masked[: m_start.end()] + " " * (len(masked) - m_start.end())
-                in_verbatim = (env_name, line_no)
+                assert next_env is not None
+                env_name = next_env.group("env").strip()
+                if next_env.group("kind") == "begin":
+                    in_verbatim = (env_name, line_no)
+                else:
+                    verbatim_errors.append(
+                        VerifierFinding(
+                            "unexpected_end_env",
+                            f"Unexpected \\end{{{env_name}}} with no matching \\begin",
+                            line_no,
+                            next_env.start() + 1,
+                        ).to_dict()
+                    )
+                pos = next_env.end()
 
-        cleaned.append(masked)
+        cleaned.append("".join(out_chars))
 
     if in_verbatim is not None:
         env_name, start_line = in_verbatim
-        unclosed_verbatim.append(
+        verbatim_errors.append(
             VerifierFinding("unclosed_env", f"Unclosed \\begin{{{env_name}}}", start_line).to_dict()
         )
-    return cleaned, unclosed_verbatim
+    return cleaned, verbatim_errors
 
 
 def extract_bib_keys(bib_text: str) -> Set[str]:
@@ -263,6 +306,16 @@ def verify_paper_draft(
                         "forbidden_token",
                         f"Forbidden token matched: {tok}",
                         line_no,
+                    ).to_dict()
+                )
+        for _label, pat in _DEFAULT_FORBIDDEN_REGEXES:
+            for match in pat.finditer(raw_line):
+                forbidden_leaks.append(
+                    VerifierFinding(
+                        "forbidden_token",
+                        f"Forbidden token matched: {match.group(0)}",
+                        line_no,
+                        match.start() + 1,
                     ).to_dict()
                 )
         if check_emails:
@@ -438,7 +491,7 @@ def verify_paper_draft(
         "warnings": {
             "unused_labels": unused_labels,
         },
-        "forbidden_tokens_checked": forbidden_tokens,
+        "forbidden_tokens_checked": [*forbidden_tokens, *(pat.pattern for _lbl, pat in _DEFAULT_FORBIDDEN_REGEXES)],
         "fail_on_tbd": bool(fail_on_tbd),
     }
 
