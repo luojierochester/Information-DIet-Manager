@@ -126,7 +126,7 @@ Check all 3 certifications in the CWS Developer Dashboard:
 - [x] `icons/icon-128.png` (128×128 PNG, bundled in zip, verified by packager; current asset uses `6px` margin for crisp toolbar display)
 - [x] `privacy.html` (bundled formatted local Apple App Privacy Label policy linked from `#privacyLink`)
 - [x] Dashboard store icon: `store-assets/store-icon-128.png` (`128×128` PNG with **`16px` transparent margin** around a `96×96` canvas — uploaded separately on the CWS Dashboard)
-- [ ] Screenshots: **`1280×800`** (or `640×400`), **24-bit RGB no-alpha** PNG/JPEG, 1–5 slides, synthetic content only
+- [x] Screenshots: **`1280×800`**, **24-bit RGB no-alpha** PNG (5 slides in `store-assets/screenshot-{1..5}-*-1280x800.png`, full-bleed square corners, synthetic demo content only)
 - [x] Small promo tile: **`440×280`**, **24-bit RGB no-alpha** PNG/JPEG
 - [x] Marquee promo tile (optional): `1400×560`, **24-bit RGB no-alpha** PNG/JPEG
 - [ ] Hosted public `https://` Privacy Policy URL (hosting `chrome-extension/PRIVACY.md` or `privacy.html`)

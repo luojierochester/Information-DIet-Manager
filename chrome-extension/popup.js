@@ -53,7 +53,10 @@ const operations = new Set();
 function updateButtons() {
   const busySettings = operations.has('settings');
   const readySettings = settingsLoaded && !busySettings;
-  for (const id of ['toggleBtn', 'pairBtn', 'smartFilter', 'ambientNudge', 'toggleSiteBlockBtn', 'disconnectBtn', 'saveBtn']) {
+  for (const id of [
+    'toggleBtn', 'pairBtn', 'smartFilter', 'ambientNudge', 'toggleSiteBlockBtn', 'disconnectBtn', 'saveBtn',
+    'apiToken', 'endpoint', 'flushIntervalMinutes', 'minTextLength', 'blockedDomains',
+  ]) {
     if ($(id)) $(id).disabled = !readySettings;
   }
   for (const btn of document.querySelectorAll('#dietModeBar .mode-pill')) {

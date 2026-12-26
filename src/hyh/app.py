@@ -1906,12 +1906,15 @@ def _reindex_embeddings_sync(*, force: bool, limit: int) -> Dict[str, Any]:
         rows = [(int(r["id"]), r["title"], r["text"]) for r in raw_rows]
 
     reindexed = 0
+    model_changed = False
     chunk_size = 128
     for start in range(0, len(rows), chunk_size):
         chunk = rows[start : start + chunk_size]
         inputs = [_embedding_input_text(title, text) for _id, title, text in chunk]
         # Compute embeddings outside any write transaction so reads and ingestion remain unblocked.
         vecs, model_id, dim = embed_texts(inputs, db_path=db.DB_PATH)
+        if (model_id, dim) != (active_model, active_dim):
+            model_changed = True
         chunk_ids = [item_id for item_id, _t, _b in chunk]
         placeholders = ",".join("?" for _ in chunk_ids)
         with get_conn() as conn:
@@ -1944,6 +1947,9 @@ def _reindex_embeddings_sync(*, force: bool, limit: int) -> Dict[str, Any]:
                 )
                 reindexed += len(params)
 
+    if model_changed:
+        active_model, active_dim, tier = active_embedding_spec(db.DB_PATH)
+
     with get_conn() as conn:
         conn.execute("BEGIN")
         remaining = int(
@@ -1964,6 +1970,7 @@ def _reindex_embeddings_sync(*, force: bool, limit: int) -> Dict[str, Any]:
         "model": active_model,
         "dim": active_dim,
         "backend": tier,
+        "model_changed": model_changed,
     }
 
 

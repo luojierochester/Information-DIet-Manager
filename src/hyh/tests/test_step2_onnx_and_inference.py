@@ -814,7 +814,33 @@ def test_r3_3_inference_status_fallback_label_guards_fingerprint_cache_and_reind
     summary = api._reindex_embeddings_sync(force=False, limit=100)
     assert summary["reindexed"] == 1
     assert summary["remaining"] == 1
+    assert summary["model_changed"] is False
     with db.get_conn() as conn:
         emb_ids = [r[0] for r in conn.execute("SELECT item_id FROM embeddings ORDER BY item_id").fetchall()]
     assert emb_ids == [1]
+
+    # 6. _reindex_embeddings_sync sets model_changed=True and re-counts remaining when active model switches mid-run
+    active_spec_calls = {"n": 0}
+    real_spec = api.active_embedding_spec
+
+    def switching_spec(_db_path):
+        active_spec_calls["n"] += 1
+        if active_spec_calls["n"] == 1:
+            return ("hybrid-concept-v2", 256, "hybrid-concept")
+        return ("onnx:switched-mid-run:4", 4, "onnxruntime")
+
+    def switched_embed(texts, *, db_path=None):
+        _ = db_path
+        return ([[1.0, 0.0, 0.0, 0.0] for _ in texts], "onnx:switched-mid-run:4", 4)
+
+    monkeypatch.setattr(api, "active_embedding_spec", switching_spec)
+    monkeypatch.setattr(api, "embed_texts", switched_embed)
+    switched_summary = api._reindex_embeddings_sync(force=False, limit=100)
+    assert switched_summary["model_changed"] is True
+    assert switched_summary["model"] == "onnx:switched-mid-run:4"
+    assert switched_summary["dim"] == 4
+    assert switched_summary["backend"] == "onnxruntime"
+    assert switched_summary["reindexed"] == 1
+    # Item 1 still holds hybrid-concept-v2 (256-d), so remaining against the new spec is 1.
+    assert switched_summary["remaining"] == 1
     taste_curation.remove_curation_sidecar(db_file)

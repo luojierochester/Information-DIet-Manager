@@ -307,8 +307,14 @@ async function run() {
   assert.equal(await delayedPopup.locator('#ambientNudge').isDisabled(), true, 'ambientNudge must stay disabled while GET_SETTINGS is pending');
   assert.equal(await delayedPopup.locator('#pairBtn').isDisabled(), true, 'pairBtn must stay disabled while GET_SETTINGS is pending');
   assert.equal(await delayedPopup.locator('#dietModeBar [data-mode="deep_work"]').isDisabled(), true, 'mode pills must stay disabled while GET_SETTINGS is pending');
+  for (const sel of ['#apiToken', '#endpoint', '#flushIntervalMinutes', '#minTextLength', '#blockedDomains']) {
+    assert.equal(await delayedPopup.locator(sel).isDisabled(), true, `${sel} must stay disabled while GET_SETTINGS is pending`);
+  }
   await delayedPopup.evaluate(() => window.__releaseSettings());
   await delayedPopup.waitForFunction(() => !document.querySelector('#toggleSiteBlockBtn').disabled);
+  for (const sel of ['#apiToken', '#endpoint', '#flushIntervalMinutes', '#minTextLength', '#blockedDomains']) {
+    assert.equal(await delayedPopup.locator(sel).isDisabled(), false, `${sel} must enable after GET_SETTINGS resolves`);
+  }
   await delayedPopup.close();
   pass('delayed GET_SETTINGS keeps toggleSiteBlockBtn and settings controls disabled until loaded');
 

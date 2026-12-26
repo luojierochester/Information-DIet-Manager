@@ -145,25 +145,25 @@
               <label for="apiToken">采集密钥（只写凭证 collector_token）</label>
               <button id="disconnectBtn" type="button" class="inline-danger-btn" hidden disabled>断开配对</button>
             </div>
-            <input id="apiToken" type="password" autocomplete="off" spellcheck="false" placeholder="点击上方一键配对，或粘贴采集密钥">
+            <input id="apiToken" type="password" autocomplete="off" spellcheck="false" placeholder="点击上方一键配对，或粘贴采集密钥" disabled>
           </div>
           <div>
             <label for="endpoint">本机回环接口</label>
-            <input id="endpoint" type="url" placeholder="http://127.0.0.1:8000/collect">
+            <input id="endpoint" type="url" placeholder="http://127.0.0.1:8000/collect" disabled>
           </div>
           <div class="grid-2">
             <div>
               <label for="flushIntervalMinutes">同步间隔（1–30m）</label>
-              <input id="flushIntervalMinutes" type="number" min="1" max="30">
+              <input id="flushIntervalMinutes" type="number" min="1" max="30" disabled>
             </div>
             <div>
               <label for="minTextLength">起收正文（20–500字）</label>
-              <input id="minTextLength" type="number" min="20" max="500">
+              <input id="minTextLength" type="number" min="20" max="500" disabled>
             </div>
           </div>
           <div>
             <label for="blockedDomains">不记录域名（每行一个，含子域名）</label>
-            <textarea id="blockedDomains" rows="2" placeholder="mail.example.com"></textarea>
+            <textarea id="blockedDomains" rows="2" placeholder="mail.example.com" disabled></textarea>
           </div>
         </div>
 

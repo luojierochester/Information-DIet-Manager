@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import secrets
 import sqlite3
 import threading
 import time
@@ -115,21 +116,29 @@ def set_active_diet_mode(db_path: str | Path, mode: str) -> dict[str, Any]:
         sidecar = _mode_sidecar_path(db_path)
         if sidecar is not None and sidecar.parent.is_dir():
             is_new = not sidecar.exists()
-            tmp = sidecar.with_suffix(".tmp")
+            tmp = sidecar.with_name(f"{sidecar.name}.{secrets.token_hex(6)}.tmp")
+            created = False
+            replaced = False
             try:
-                tmp.write_text(
-                    json.dumps({"mode": clean, "updated_at": now_ms}, ensure_ascii=False),
-                    encoding="utf-8",
-                )
-                if os.name != "nt":
-                    os.chmod(tmp, 0o600)
-                tmp.replace(sidecar)
-            except Exception:
+                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                created = True
                 try:
-                    tmp.unlink(missing_ok=True)
-                except Exception:
-                    pass
-                raise
+                    stream = os.fdopen(fd, "w", encoding="utf-8")
+                except BaseException:
+                    os.close(fd)
+                    raise
+                with stream:
+                    json.dump({"mode": clean, "updated_at": now_ms}, stream, ensure_ascii=False)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(tmp, sidecar)
+                replaced = True
+            finally:
+                if created and not replaced:
+                    try:
+                        tmp.unlink(missing_ok=True)
+                    except OSError:
+                        pass
             # Harden Windows NTFS ACL once on initial creation outside _MODE_LOCK to avoid
             # PowerShell subprocess overhead on every tray/UI mode toggle.
             if is_new and os.name == "nt":
@@ -147,7 +156,10 @@ def remove_diet_mode_sidecar(db_path: str | Path) -> None:
         sidecar = _mode_sidecar_path(db_path)
         if sidecar is None:
             return
-        for path in (sidecar, sidecar.with_suffix(".tmp")):
+        targets = [sidecar, sidecar.with_suffix(".tmp")]
+        if sidecar.parent.is_dir():
+            targets.extend(sidecar.parent.glob(f"{sidecar.name}.*.tmp"))
+        for path in targets:
             try:
                 path.unlink(missing_ok=True)
             except OSError:

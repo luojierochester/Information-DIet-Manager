@@ -683,3 +683,75 @@ test('background worker enforces bounded last-5 per-tab URL LRU on RECORD_VISIT 
   }, content);
   assert.equal(afterClose.reason, 'invalid_url', 'closed tab LRU must be cleared');
 });
+
+test('background worker clears tabUrlHistory when disabled and ignores navigations until re-enabled', async () => {
+  let listener, onUpdatedListener;
+  const stored = {}, sessionStored = {};
+  let tabUrl = 'https://example.test/before-disable';
+  const chrome = {
+    runtime: {
+      id: 'id',
+      getURL: name => `chrome-extension://id/${name}`,
+      getManifest: () => ({ version: 'test' }),
+      onMessage: { addListener: fn => { listener = fn; } },
+      onInstalled: { addListener() {} },
+      onStartup: { addListener() {} },
+    },
+    alarms: { get: async () => null, create: async () => {}, onAlarm: { addListener() {} } },
+    storage: {
+      local: {
+        get: async keys => structuredClone(Object.fromEntries(keys.map(k => [k, stored[k]]))),
+        set: async val => Object.assign(stored, structuredClone(val)),
+        remove: async keys => keys.forEach(k => delete stored[k]),
+        setAccessLevel: async () => {},
+      },
+      session: {
+        get: async keys => structuredClone(Object.fromEntries(keys.map(k => [k, sessionStored[k]]))),
+        set: async val => Object.assign(sessionStored, structuredClone(val)),
+        remove: async keys => keys.forEach(k => delete sessionStored[k]),
+        setAccessLevel: async () => {},
+      },
+    },
+    tabs: {
+      get: async () => ({ url: tabUrl, incognito: false }),
+      query: async () => [],
+      sendMessage: async () => {},
+      onUpdated: { addListener: fn => { onUpdatedListener = fn; } },
+      onRemoved: { addListener() {} },
+    },
+  };
+  const mockFetch = async () => ({ ok: true, status: 200, text: async () => JSON.stringify({ recorded: 1 }) });
+  vm.runInNewContext(source('background.js'), { chrome, IDMCollector: core, importScripts() {}, fetch: mockFetch, URL });
+  const send = (message, sender) => new Promise(resolve => listener(message, sender, resolve));
+  const popup = { id: 'id', url: chrome.runtime.getURL('popup.html') };
+  const content = { id: 'id', tab: { id: 7, incognito: false }, frameId: 0, url: tabUrl };
+
+  await send({ type: 'UPDATE_SETTINGS', payload: { enabled: true, apiToken: 't'.repeat(43) } }, popup);
+  assert.equal((await send({ type: 'CAN_COLLECT' }, content)).ok, true);
+
+  // Disable collection: in-memory tabUrlHistory must be wiped immediately.
+  assert.equal((await send({ type: 'UPDATE_SETTINGS', payload: { enabled: false } }, popup)).ok, true);
+  onUpdatedListener(7, { url: 'https://example.test/while-disabled' }, { incognito: false });
+  tabUrl = 'https://example.test/while-disabled-msg';
+  assert.equal((await send({ type: 'CAN_COLLECT' }, content)).enabled, false);
+  const disabledVisit = await send({
+    type: 'RECORD_VISIT',
+    payload: { url: 'https://example.test/before-disable', visitedAt: 1000, activeDwellMs: 5000 },
+  }, content);
+  assert.equal(disabledVisit.reason, 'disabled');
+
+  // After re-enabling, neither the pre-disable URL nor URLs seen while disabled may remain in history.
+  await send({ type: 'UPDATE_SETTINGS', payload: { enabled: true } }, popup);
+  tabUrl = 'about:blank';
+  for (const staleUrl of [
+    'https://example.test/before-disable',
+    'https://example.test/while-disabled',
+    'https://example.test/while-disabled-msg',
+  ]) {
+    const res = await send({
+      type: 'RECORD_VISIT',
+      payload: { url: staleUrl, visitedAt: 2000, activeDwellMs: 5000 },
+    }, content);
+    assert.equal(res.reason, 'invalid_url', `URL ${staleUrl} must not survive disabled mode in tabUrlHistory`);
+  }
+});

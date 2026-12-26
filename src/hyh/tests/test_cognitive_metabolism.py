@@ -181,3 +181,75 @@ def test_metabolism_rings_pca_constellation_and_serendipity_end_to_end(isolated_
     assert len(snap2["serendipity"]) >= 1
     gem_urls = [g["url"] for g in snap2["serendipity"]]
     assert "https://sqlite.org/wal-internals" in gem_urls
+
+
+def test_set_active_diet_mode_uses_exclusive_unique_private_temp_file_and_cleans_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import json as json_mod
+    import threading
+    from src.hyh import cognitive_metabolism as cm
+
+    db_file = tmp_path / "mode_atomic.sqlite3"
+    sidecar = cm._mode_sidecar_path(db_file)
+    assert sidecar is not None
+
+    open_calls: list[tuple[Path, int, int]] = []
+    real_open = os.open
+
+    def spy_open(path, flags, mode=0o777, *args, **kwargs):
+        open_calls.append((Path(path), flags, mode))
+        return real_open(path, flags, mode, *args, **kwargs)
+
+    monkeypatch.setattr(cm.os, "open", spy_open)
+    res = cm.set_active_diet_mode(db_file, "deep_work")
+    assert res["mode"] == "deep_work"
+    assert len(open_calls) == 1
+    tmp_path_used, flags, mode = open_calls[0]
+    assert tmp_path_used != sidecar.with_suffix(".tmp")
+    assert tmp_path_used.name.startswith(f"{sidecar.name}.")
+    assert tmp_path_used.name.endswith(".tmp")
+    assert flags == (os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+    assert mode == 0o600
+    assert list(tmp_path.glob("*.tmp")) == []
+    assert json_mod.loads(sidecar.read_text(encoding="utf-8"))["mode"] == "deep_work"
+
+    # Failure during write cleans up the unique temp file and preserves existing mode file.
+    def boom_dump(*_args, **_kwargs):
+        raise RuntimeError("disk write failed")
+
+    monkeypatch.setattr(cm.json, "dump", boom_dump)
+    with pytest.raises(RuntimeError, match="disk write failed"):
+        cm.set_active_diet_mode(db_file, "detox")
+    assert list(tmp_path.glob("*.tmp")) == []
+    assert json_mod.loads(sidecar.read_text(encoding="utf-8"))["mode"] == "deep_work"
+    monkeypatch.undo()
+
+    # Concurrent toggles never collide on a shared .tmp path.
+    modes = ["balanced", "deep_work", "exploration", "detox"] * 5
+    errors: list[BaseException] = []
+
+    def worker(target_mode: str) -> None:
+        try:
+            cm.set_active_diet_mode(db_file, target_mode)
+        except BaseException as exc:  # pragma: no cover
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(m,)) for m in modes]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert errors == []
+    assert list(tmp_path.glob("*.tmp")) == []
+    assert cm.get_active_diet_mode(db_file)["mode"] in set(modes)
+
+    # remove_diet_mode_sidecar cleans sidecar plus legacy and unique leftover temp files.
+    stale_legacy = sidecar.with_suffix(".tmp")
+    stale_unique = sidecar.with_name(f"{sidecar.name}.deadbeef1234.tmp")
+    stale_legacy.write_text("stale", encoding="utf-8")
+    stale_unique.write_text("stale", encoding="utf-8")
+    cm.remove_diet_mode_sidecar(db_file)
+    assert not sidecar.exists()
+    assert not stale_legacy.exists()
+    assert not stale_unique.exists()
