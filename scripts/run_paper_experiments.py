@@ -26,7 +26,7 @@ import sqlite3
 import subprocess
 import sys
 import time
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -52,6 +52,7 @@ FROZEN_STAMP = "FROZEN_EVAL"
 DEFAULT_RISK_ALPHAS: Tuple[float, ...] = (0.05, 0.10, 0.15, 0.20)
 DEFAULT_LTT_DELTA = 0.05
 DEFAULT_SWEEP_BUDGETS: Tuple[float, ...] = (0.0, 0.05, 0.1, 0.15, 0.2, 0.3, 0.4, 0.5, 0.7, 1.0)
+DEFAULT_CPT_TARGETS: Tuple[float, ...] = (0.5, 0.8)
 
 
 def _sha256_file(path: Path) -> str:
@@ -150,6 +151,13 @@ def _fmt_round(val: Optional[float], digits: int = 4) -> Optional[float]:
     if val is None or not math.isfinite(val):
         return None
     return round(float(val), digits)
+
+
+def _finite_or_none(val: Any) -> Optional[float]:
+    if val is None or isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    out = float(val)
+    return out if math.isfinite(out) else None
 
 
 def _fmt_ci(val: Optional[float], lo: Optional[float], hi: Optional[float], digits: int = 4) -> str:
@@ -1210,6 +1218,199 @@ def _evaluate_cascade_gain_curve(
     }
 
 
+def _delta_ibc_with_reason(
+    method_perf: Optional[float],
+    method_cost: Optional[float],
+    weak_perf: Optional[float],
+    weak_cost: Optional[float],
+    strong_perf: Optional[float],
+    strong_cost: Optional[float],
+) -> Tuple[Optional[float], Optional[str]]:
+    val = _finite_or_none(
+        pc.delta_ibc(method_perf, method_cost, weak_perf, weak_cost, strong_perf, strong_cost)
+    )
+    if val is not None:
+        return val, None
+    if None in (method_perf, method_cost, weak_perf, weak_cost, strong_perf, strong_cost):
+        return None, "missing_or_nonfinite_input"
+    assert (
+        method_perf is not None
+        and method_cost is not None
+        and weak_perf is not None
+        and weak_cost is not None
+        and strong_perf is not None
+        and strong_cost is not None
+    )
+    reasons: List[str] = []
+    if strong_cost <= weak_cost:
+        reasons.append("strong_cost_le_weak_cost")
+    if strong_perf <= weak_perf:
+        reasons.append("strong_perf_le_weak_perf")
+    if method_cost <= weak_cost:
+        reasons.append("method_cost_le_weak_cost")
+    return None, ";".join(reasons) if reasons else "undefined_delta_ibc"
+
+
+def _compute_routing_efficiency_diagnostics(
+    curves_by_policy: Mapping[str, Sequence[Mapping[str, Any]]],
+    operating_policies: Mapping[str, Mapping[str, Any]],
+    *,
+    quality_key: str = "macro_f1",
+    operating_budget_frac: float = 0.2,
+    cpt_targets: Sequence[float] = DEFAULT_CPT_TARGETS,
+    gain_res: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Compute RouteLLM (APGR, CPT) and AutoMix (Delta_IBC) diagnostics with strict None semantics."""
+    all_curves: Dict[str, Sequence[Mapping[str, Any]]] = {
+        pol: list(pts) for pol, pts in curves_by_policy.items()
+    }
+    all_operating: Dict[str, Mapping[str, Any]] = dict(operating_policies)
+    if isinstance(gain_res, Mapping) and isinstance(gain_res.get("curve"), Sequence):
+        g_curve = list(gain_res["curve"])
+        all_curves["cascade_router_gain"] = g_curve
+        g_op = next(
+            (p for p in g_curve if abs(float(p["target_budget"]) - operating_budget_frac) < 1e-6),
+            None,
+        )
+        if g_op is not None:
+            all_operating["cascade_router_gain"] = g_op
+
+    metric_keys: List[str] = [quality_key]
+    if "accuracy" not in metric_keys:
+        metric_keys.append("accuracy")
+
+    per_metric: Dict[str, Any] = {}
+    for mkey in metric_keys:
+        weak_pts = all_curves.get("tier1_only") or []
+        strong_pts = all_curves.get("tier2_only") or []
+        weak_op = all_operating.get("tier1_only")
+        strong_op = all_operating.get("tier2_only")
+
+        weak_perf = _finite_or_none(
+            weak_op.get(mkey) if isinstance(weak_op, Mapping) else (weak_pts[0].get(mkey) if weak_pts else None)
+        )
+        weak_cost = _finite_or_none(
+            weak_op.get("mean_latency_ms")
+            if isinstance(weak_op, Mapping)
+            else (weak_pts[0].get("mean_latency_ms") if weak_pts else None)
+        )
+        strong_perf = _finite_or_none(
+            strong_op.get(mkey) if isinstance(strong_op, Mapping) else (strong_pts[0].get(mkey) if strong_pts else None)
+        )
+        strong_cost = _finite_or_none(
+            strong_op.get("mean_latency_ms")
+            if isinstance(strong_op, Mapping)
+            else (strong_pts[0].get("mean_latency_ms") if strong_pts else None)
+        )
+
+        apgr_map: Dict[str, Optional[float]] = {}
+        apgr_none_reasons: Dict[str, Optional[str]] = {}
+        cpt_map: Dict[str, Dict[str, Optional[float]]] = {}
+        cost_span_map: Dict[str, Optional[List[float]]] = {}
+        op_ibc_map: Dict[str, Optional[float]] = {}
+        op_ibc_reasons: Dict[str, Optional[str]] = {}
+        sweep_ibc_map: Dict[str, List[Dict[str, Any]]] = {}
+
+        for pol in sorted(all_curves.keys()):
+            pts = all_curves[pol]
+            cost_fracs = [_finite_or_none(p.get("t2_rate")) for p in pts]
+            perfs = [_finite_or_none(p.get(mkey)) for p in pts]
+            valid_pairs = [(c, r) for c, r in zip(cost_fracs, perfs) if c is not None and r is not None]
+            distinct_costs = sorted({c for c, _ in valid_pairs})
+            cost_span_map[pol] = [distinct_costs[0], distinct_costs[-1]] if distinct_costs else None
+
+            apgr_val = _finite_or_none(pc.apgr(cost_fracs, perfs, weak_perf, strong_perf))
+            apgr_map[pol] = apgr_val
+            if apgr_val is not None:
+                apgr_none_reasons[pol] = None
+            elif weak_perf is None or strong_perf is None:
+                apgr_none_reasons[pol] = "missing_or_nonfinite_baseline"
+            elif strong_perf <= weak_perf:
+                apgr_none_reasons[pol] = "strong_perf_le_weak_perf"
+            elif len(distinct_costs) < 2:
+                apgr_none_reasons[pol] = "fewer_than_two_distinct_t2_rates"
+            else:
+                apgr_none_reasons[pol] = "undefined_apgr"
+
+            cpt_map[pol] = {
+                f"{float(t):g}": _finite_or_none(pc.cpt(cost_fracs, perfs, weak_perf, strong_perf, target_pgr=float(t)))
+                for t in cpt_targets
+            }
+
+            op_pt = all_operating.get(pol)
+            op_perf = _finite_or_none(op_pt.get(mkey)) if isinstance(op_pt, Mapping) else None
+            op_cost = _finite_or_none(op_pt.get("mean_latency_ms")) if isinstance(op_pt, Mapping) else None
+            op_ibc, op_reason = _delta_ibc_with_reason(
+                op_perf, op_cost, weak_perf, weak_cost, strong_perf, strong_cost
+            )
+            op_ibc_map[pol] = op_ibc
+            op_ibc_reasons[pol] = op_reason
+
+            sweep_entries: List[Dict[str, Any]] = []
+            for p, c_frac, p_val in zip(pts, cost_fracs, perfs):
+                m_cost = _finite_or_none(p.get("mean_latency_ms"))
+                d_ibc, d_reason = _delta_ibc_with_reason(
+                    p_val, m_cost, weak_perf, weak_cost, strong_perf, strong_cost
+                )
+                sweep_entries.append(
+                    {
+                        "target_budget": _finite_or_none(p.get("target_budget")),
+                        "t2_rate": c_frac,
+                        "mean_latency_ms": m_cost,
+                        mkey: p_val,
+                        "delta_ibc_pct": d_ibc,
+                        "none_reason": d_reason,
+                    }
+                )
+            sweep_ibc_map[pol] = sweep_entries
+
+        per_metric[mkey] = {
+            "weak_perf": weak_perf,
+            "strong_perf": strong_perf,
+            "weak_cost_ms": weak_cost,
+            "strong_cost_ms": strong_cost,
+            "apgr_by_policy": apgr_map,
+            "apgr_none_reasons": apgr_none_reasons,
+            "cpt_by_policy": cpt_map,
+            "cost_span_by_policy": cost_span_map,
+            "delta_ibc_by_policy": op_ibc_map,
+            "delta_ibc_none_reasons": op_ibc_reasons,
+            "delta_ibc_by_budget": sweep_ibc_map,
+        }
+
+    primary = per_metric[quality_key]
+    return {
+        "weak_policy": "tier1_only",
+        "strong_policy": "tier2_only",
+        "quality_key": quality_key,
+        "cost_frac_source": "realized_t2_rate",
+        "operating_budget_frac": float(operating_budget_frac),
+        "cpt_targets": [float(t) for t in cpt_targets],
+        "weak_perf": primary["weak_perf"],
+        "strong_perf": primary["strong_perf"],
+        "weak_cost_ms": primary["weak_cost_ms"],
+        "strong_cost_ms": primary["strong_cost_ms"],
+        "apgr_by_policy": primary["apgr_by_policy"],
+        "apgr_none_reasons": primary["apgr_none_reasons"],
+        "cpt_by_policy": primary["cpt_by_policy"],
+        "cost_span_by_policy": primary["cost_span_by_policy"],
+        "delta_ibc_by_policy": primary["delta_ibc_by_policy"],
+        "delta_ibc_none_reasons": primary["delta_ibc_none_reasons"],
+        "delta_ibc_by_budget": primary["delta_ibc_by_budget"],
+        "by_metric": per_metric,
+        "honesty_note": (
+            "APGR and CPT (RouteLLM; Ong et al., ICLR 2025) use realized strong-model call fraction "
+            "(t2_rate) without extrapolating beyond each policy's observed cost span; single-tier "
+            "policies with <2 distinct t2_rate values yield None for APGR, and unreachable target_pgr "
+            "values yield None for CPT. Delta_IBC (AutoMix; Aggarwal et al., NeurIPS 2024) uses "
+            "mean_latency_ms as cost relative to weak=tier1_only and strong=tier2_only; it returns "
+            "None (never 0.0) when method_cost <= weak_cost (e.g., Tier-0 early exits lowering mean "
+            "latency below tier1_only), strong_cost <= weak_cost, or strong_perf <= weak_perf "
+            "(zero/inverted baseline gap)."
+        ),
+    }
+
+
 def _evaluate_routing(
     routing_bundle: Dict[str, Any],
     seed: int,
@@ -1320,6 +1521,14 @@ def _evaluate_routing(
         budgets=DEFAULT_SWEEP_BUDGETS,
         ref_point=ref_pt,
     )
+    eff_diag = _compute_routing_efficiency_diagnostics(
+        sweep_res["curves_by_policy"],
+        res,
+        quality_key=str(sweep_res["quality_key"]),
+        operating_budget_frac=0.2,
+        cpt_targets=DEFAULT_CPT_TARGETS,
+        gain_res=gain_res,
+    )
 
     global_frontier_keys = {
         (p.get("policy"), round(float(p["mean_latency_ms"]), 6), round(float(p["macro_f1"]), 6))
@@ -1395,6 +1604,11 @@ def _evaluate_routing(
         "pairwise_mcnemar": mcnemar_records,
         "policies": res,
         "pareto_frontier": frontier,
+        "delta_ibc_by_policy": eff_diag["delta_ibc_by_policy"],
+        "delta_ibc_none_reasons": eff_diag["delta_ibc_none_reasons"],
+        "apgr_by_policy": eff_diag["apgr_by_policy"],
+        "cpt_by_policy": eff_diag["cpt_by_policy"],
+        "efficiency_honesty_note": eff_diag["honesty_note"],
     }
     pareto_payload: Dict[str, Any] = {
         "budgets": list(sweep_res["budgets"]),
@@ -1406,8 +1620,268 @@ def _evaluate_routing(
         "global_pareto_frontier": sweep_res["global_pareto_frontier"],
         "global_hypervolume": global_hv,
         "cascade_router_gain": gain_res,
+        "apgr_by_policy": eff_diag["apgr_by_policy"],
+        "cpt_by_policy": eff_diag["cpt_by_policy"],
+        "delta_ibc_by_policy": eff_diag["delta_ibc_by_policy"],
+        "efficiency_diagnostics": eff_diag,
     }
     return rows, rt_details, pareto_rows, pareto_payload
+
+
+def _per_query_metric_maps(
+    runs: Mapping[str, Sequence[Any]],
+    relevances: Mapping[str, Sequence[Any]],
+    *,
+    metric_keys: Sequence[str],
+    graded_relevances: Optional[Mapping[str, Mapping[str, float]]] = None,
+) -> Dict[str, Dict[str, Optional[float]]]:
+    """Compute per-query IR metrics aligned by query ID; missing/dropped queries map to None."""
+    sorted_qids = sorted(relevances.keys())
+    out: Dict[str, Dict[str, Optional[float]]] = {mkey: {} for mkey in metric_keys}
+    for mkey in metric_keys:
+        m_name, k_str = mkey.split("@", 1)
+        k_int = int(k_str)
+        for qid in sorted_qids:
+            if qid not in runs:
+                out[mkey][qid] = None
+                continue
+            ret_q = runs[qid]
+            rel_q = relevances[qid]
+            if m_name == "ndcg":
+                if graded_relevances is not None and qid in graded_relevances:
+                    val = pre.ndcg_at_k(ret_q, graded_relevances[qid], k_int)
+                else:
+                    val = pre.ndcg_at_k(ret_q, {d: 1.0 for d in set(rel_q)}, k_int)
+            elif m_name == "mrr":
+                val = pre.mrr_at_k(ret_q, rel_q, k_int)
+            elif m_name == "recall":
+                val = pre.true_recall_at_k(ret_q, rel_q, k_int)
+            elif m_name == "hit":
+                val = pre.hit_at_k(ret_q, rel_q, k_int)
+            elif m_name == "map":
+                val = pre.ap_at_k(ret_q, rel_q, k_int)
+            else:
+                raise ValueError(f"Unsupported per-query diagnostic metric: {mkey!r}")
+            out[mkey][qid] = _finite_or_none(val)
+    return out
+
+
+def _evaluate_cc_tmm_ablation(
+    cc_cfg: Any,
+    test_relevances: Mapping[str, Sequence[Any]],
+    *,
+    ks: Sequence[int] = (1, 5, 10),
+    graded_relevances: Optional[Mapping[str, Mapping[str, float]]] = None,
+) -> Tuple[Dict[str, Any], Optional[Dict[str, List[str]]]]:
+    """Evaluate CC/TMM fusion when explicit theoretical_mins are supplied (never guesses bounds)."""
+    sorted_qids = sorted(test_relevances.keys())
+    if not isinstance(cc_cfg, dict):
+        return (
+            {
+                "status": "skipped_missing_config",
+                "eval": None,
+                "n_queries_total": len(sorted_qids),
+                "n_queries_evaluated": 0,
+                "n_queries_skipped_empty_fusion": 0,
+                "skipped_query_ids": [],
+                "score_range_note": (
+                    "Provide rrf_ablation.cc_tmm with test_score_maps, weights, and explicit "
+                    "theoretical_mins (e.g. 0.0 for BM25 >= 0, -1.0 for cosine in [-1, 1]; negate "
+                    "SQLite FTS5 bm25() scores before supplying m_t=0.0). Runner refuses to guess bounds."
+                ),
+            },
+            None,
+        )
+
+    for req_key in ("test_score_maps", "weights", "theoretical_mins"):
+        if req_key not in cc_cfg:
+            raise ValueError(f"rrf_ablation.cc_tmm missing required key {req_key!r}")
+
+    test_score_maps = cc_cfg["test_score_maps"]
+    if not isinstance(test_score_maps, Mapping):
+        raise ValueError("rrf_ablation.cc_tmm.test_score_maps must be a mapping of qid -> list of score maps")
+    weights = list(cc_cfg["weights"])
+    theoretical_mins = list(cc_cfg["theoretical_mins"])
+    theoretical_maxs = list(cc_cfg["theoretical_maxs"]) if cc_cfg.get("theoretical_maxs") is not None else None
+    missing_policy = str(cc_cfg.get("missing_policy", "zero"))
+    retriever_names = list(cc_cfg["retriever_names"]) if cc_cfg.get("retriever_names") is not None else None
+
+    cc_runs: Dict[str, List[str]] = {}
+    skipped_empty_ids: List[str] = []
+    missing_score_ids: List[str] = []
+    for qid in sorted_qids:
+        if qid not in test_score_maps:
+            missing_score_ids.append(qid)
+            continue
+        fused = pre.fuse_cc_tmm(
+            test_score_maps[qid],
+            weights,
+            theoretical_mins,
+            theoretical_maxs=theoretical_maxs,
+            missing_policy=missing_policy,
+        )
+        if not fused:
+            skipped_empty_ids.append(qid)
+            continue
+        cc_runs[qid] = [str(d) for d, _ in fused]
+
+    active_rels = {q: test_relevances[q] for q in sorted(cc_runs.keys())}
+    cc_eval = (
+        pre.evaluate_retrieval_run(cc_runs, active_rels, ks=ks, graded_relevances=graded_relevances)
+        if active_rels
+        else None
+    )
+    status = "ok" if cc_eval is not None else "empty_valid_queries"
+    return (
+        {
+            "status": status,
+            "retriever_names": retriever_names,
+            "weights": weights,
+            "theoretical_mins": theoretical_mins,
+            "theoretical_maxs": theoretical_maxs,
+            "missing_policy": missing_policy,
+            "score_range_note": str(cc_cfg.get("score_range_note") or ""),
+            "n_queries_total": len(sorted_qids),
+            "n_queries_evaluated": len(active_rels),
+            "n_queries_skipped_empty_fusion": len(skipped_empty_ids),
+            "n_queries_missing_score_maps": len(missing_score_ids),
+            "skipped_query_ids": skipped_empty_ids,
+            "missing_score_map_query_ids": missing_score_ids,
+            "eval": cc_eval,
+        },
+        cc_runs,
+    )
+
+
+def _compute_fusion_diagnostics(
+    test_queries: Mapping[str, Sequence[Sequence[Any]]],
+    test_relevances: Mapping[str, Sequence[Any]],
+    fused_runs: Mapping[str, Optional[Mapping[str, Sequence[Any]]]],
+    *,
+    diag_metrics: Sequence[str] = ("ndcg@10", "mrr@10"),
+    ks: Sequence[int] = (1, 5, 10),
+    retriever_names: Optional[Sequence[str]] = None,
+    graded_relevances: Optional[Mapping[str, Mapping[str, float]]] = None,
+) -> Dict[str, Any]:
+    """Compute fusion_tax_pct and per-query hurt_query_rate against component single retrievers."""
+    sorted_qids = sorted(test_relevances.keys())
+    if not sorted_qids:
+        raise ValueError("test_relevances must be non-empty")
+
+    n_ret: Optional[int] = None
+    for qid in sorted_qids:
+        if qid not in test_queries:
+            raise ValueError(f"Query {qid!r} missing from test_queries")
+        cur_len = len(test_queries[qid])
+        if cur_len == 0:
+            raise ValueError(f"test_queries[{qid!r}] must contain at least one retriever list")
+        if n_ret is None:
+            n_ret = cur_len
+        elif cur_len != n_ret:
+            raise ValueError(
+                f"Inconsistent retriever count in test_queries[{qid!r}]: {cur_len} != {n_ret}"
+            )
+    assert n_ret is not None
+
+    if retriever_names is not None:
+        if len(retriever_names) != n_ret or len(set(retriever_names)) != n_ret:
+            raise ValueError("retriever_names must be unique and match test_queries retriever count")
+        single_names = [str(name) for name in retriever_names]
+    else:
+        single_names = [f"retriever_{i}" for i in range(n_ret)]
+
+    single_runs: Dict[str, Dict[str, List[str]]] = {
+        name: {qid: [str(d) for d in test_queries[qid][i]] for qid in sorted_qids}
+        for i, name in enumerate(single_names)
+    }
+    single_evals: Dict[str, Dict[str, Any]] = {
+        name: pre.evaluate_retrieval_run(single_runs[name], test_relevances, ks=ks, graded_relevances=graded_relevances)
+        for name in single_names
+    }
+    single_per_q: Dict[str, Dict[str, Dict[str, Optional[float]]]] = {
+        name: _per_query_metric_maps(
+            single_runs[name],
+            test_relevances,
+            metric_keys=diag_metrics,
+            graded_relevances=graded_relevances,
+        )
+        for name in single_names
+    }
+
+    def _mean_over(values: Sequence[Optional[float]]) -> Optional[float]:
+        valid = [float(v) for v in values if v is not None and math.isfinite(float(v))]
+        if not valid:
+            return None
+        return math.fsum(valid) / len(valid)
+
+    def _best_single_over(mkey: str, qids: Sequence[str]) -> Tuple[Optional[str], Optional[float]]:
+        best_name: Optional[str] = None
+        best_score: Optional[float] = None
+        for name in single_names:
+            sc = _mean_over([single_per_q[name][mkey][q] for q in qids])
+            if sc is not None and (best_score is None or sc > best_score):
+                best_name = name
+                best_score = sc
+        return best_name, best_score
+
+    best_single_overall: Dict[str, Dict[str, Any]] = {}
+    for mkey in diag_metrics:
+        b_name, b_score = _best_single_over(mkey, sorted_qids)
+        best_single_overall[mkey] = {"retriever": b_name, "score": b_score}
+
+    single_summary: Dict[str, Any] = {}
+    for name in single_names:
+        entry: Dict[str, Any] = {"eval": single_evals[name]}
+        for mkey in diag_metrics:
+            _, k_str = mkey.split("@", 1)
+            entry[mkey] = _finite_or_none(single_evals[name]["by_k"][int(k_str)][mkey])
+        single_summary[name] = entry
+
+    methods_out: Dict[str, Any] = {}
+    for method_name, m_runs in fused_runs.items():
+        if m_runs is None:
+            methods_out[method_name] = None
+            continue
+        m_per_q = _per_query_metric_maps(
+            m_runs,
+            test_relevances,
+            metric_keys=diag_metrics,
+            graded_relevances=graded_relevances,
+        )
+        matched_qids = [q for q in sorted_qids if q in m_runs]
+        method_metrics: Dict[str, Any] = {}
+        for mkey in diag_metrics:
+            fused_mean = _mean_over([m_per_q[mkey][q] for q in matched_qids]) if matched_qids else None
+            best_s_name, best_s_mean = _best_single_over(mkey, matched_qids) if matched_qids else (None, None)
+            tax_pct = _finite_or_none(pre.fusion_tax_pct(best_s_mean, fused_mean))
+            hqr = pre.hurt_query_rate(
+                m_per_q[mkey],
+                {name: single_per_q[name][mkey] for name in single_names},
+            )
+            method_metrics[mkey] = {
+                "fused_score": fused_mean,
+                "best_single_retriever": best_s_name,
+                "best_single_score": best_s_mean,
+                "n_queries_matched_for_tax": len(matched_qids),
+                "fusion_tax_pct": tax_pct,
+                "hurt_query_rate": hqr,
+            }
+        methods_out[method_name] = method_metrics
+
+    return {
+        "metrics": list(diag_metrics),
+        "retriever_names": single_names,
+        "single_retrievers": single_summary,
+        "best_single": best_single_overall,
+        "methods": methods_out,
+        "note": (
+            "fusion_tax_pct = (best_single - fused) / best_single * 100 (>0 means fusion degraded "
+            "relative to best single retriever mean; <0 means net gain; None when best_single <= 0 or "
+            "missing). hurt_query_rate aligns fused(q) vs max_i single_i(q) per query ID "
+            "(mean_delta = fused - best_single, opposite sign from fusion_tax_pct); missing or "
+            "empty-fusion queries are counted in n_skipped without zero imputation."
+        ),
+    }
 
 
 def _evaluate_retrieval(
@@ -1634,6 +2108,10 @@ def _evaluate_retrieval(
     rrf_ablation_out: Optional[Dict[str, Any]] = None
     rrf_cfg = qrels_payload.get("rrf_ablation")
     if isinstance(rrf_cfg, dict):
+        metric_k = int(rrf_cfg.get("metric_k", 10))
+        selection_metric = str(rrf_cfg.get("selection_metric", "ndcg"))
+        ab_ks = tuple(sorted({1, 5, 10, metric_k}))
+        test_graded = rrf_cfg.get("test_graded_relevances")
         ab = pre.ablate_rrf_grid(
             rrf_cfg["dev_queries"],
             rrf_cfg["dev_relevances"],
@@ -1651,13 +2129,51 @@ def _evaluate_retrieval(
             beta_grid=tuple(rrf_cfg.get("beta_grid", (0.0, 0.25, 0.5))),
             gamma_grid=tuple(rrf_cfg.get("gamma_grid", (0.0, 0.25))),
             mode=str(rrf_cfg.get("mode", "multiplicative")),
-            metric_k=int(rrf_cfg.get("metric_k", 10)),
-            selection_metric=str(rrf_cfg.get("selection_metric", "ndcg")),
+            metric_k=metric_k,
+            selection_metric=selection_metric,
+            dev_graded_relevances=rrf_cfg.get("dev_graded_relevances"),
+            test_graded_relevances=test_graded,
+            eval_ks=ab_ks,
         )
+
+        # Reconstruct locked wRRF test ranked lists (base_rrf and full) for per-query diagnostics.
+        bp = ab["best_params"]
+        rrf_mode = str(bp.get("mode", "multiplicative"))
+        rrf_base_runs: Dict[str, List[str]] = {}
+        rrf_full_runs: Dict[str, List[str]] = {}
+        test_dp = rrf_cfg.get("test_depth_priors")
+        test_cp = rrf_cfg.get("test_curation_priors")
+        test_rp = rrf_cfg.get("test_recency_priors")
+        for qid in sorted(rrf_cfg["test_relevances"].keys()):
+            fused_base = pre.compute_weighted_rrf(
+                rrf_cfg["test_queries"][qid],
+                rrf_cfg["weights"],
+                k=bp["k"],
+                alpha=0.0,
+                beta=0.0,
+                gamma=0.0,
+                mode=rrf_mode,
+            )
+            fused_full = pre.compute_weighted_rrf(
+                rrf_cfg["test_queries"][qid],
+                rrf_cfg["weights"],
+                k=bp["k"],
+                depth_priors=(test_dp.get(qid) if test_dp is not None else None),
+                curation_priors=(test_cp.get(qid) if test_cp is not None else None),
+                recency_priors=(test_rp.get(qid) if test_rp is not None else None),
+                alpha=bp["alpha"],
+                beta=bp["beta"],
+                gamma=bp["gamma"],
+                mode=rrf_mode,
+            )
+            rrf_base_runs[qid] = [str(d) for d, _ in fused_base]
+            rrf_full_runs[qid] = [str(d) for d, _ in fused_full]
+
         lin_summary: Optional[Dict[str, Any]] = None
+        lin_runs: Optional[Dict[str, List[str]]] = None
         lin_cfg = rrf_cfg.get("linear_fusion")
         if isinstance(lin_cfg, dict):
-            lin_runs: Dict[str, List[str]] = {}
+            lin_runs = {}
             for qid, smaps in lin_cfg["test_score_maps"].items():
                 fused = pre.compute_linear_fusion(
                     smaps,
@@ -1666,13 +2182,50 @@ def _evaluate_retrieval(
                     comb_mode=str(lin_cfg.get("comb_mode", "sum")),
                 )
                 lin_runs[qid] = [str(d) for d, _ in fused]
-            lin_summary = pre.evaluate_retrieval_run(lin_runs, rrf_cfg["test_relevances"], ks=(1, 5, 10))
+            if test_graded is not None:
+                lin_summary = pre.evaluate_retrieval_run(
+                    lin_runs, rrf_cfg["test_relevances"], ks=ab_ks, graded_relevances=test_graded
+                )
+            else:
+                lin_summary = pre.evaluate_retrieval_run(lin_runs, rrf_cfg["test_relevances"], ks=(1, 5, 10))
+
+        cc_tmm_info, cc_tmm_runs = _evaluate_cc_tmm_ablation(
+            rrf_cfg.get("cc_tmm"),
+            rrf_cfg["test_relevances"],
+            ks=ab_ks,
+            graded_relevances=test_graded,
+        )
+
+        diag_keys: List[str] = ["ndcg@10", "mrr@10"]
+        sel_key = f"{selection_metric}@{metric_k}"
+        if sel_key not in diag_keys:
+            diag_keys.append(sel_key)
+        fused_for_diag: Dict[str, Optional[Mapping[str, Sequence[Any]]]] = {
+            "rrf_base": rrf_base_runs,
+            "rrf_full": rrf_full_runs,
+        }
+        if lin_runs is not None:
+            fused_for_diag["linear_fusion"] = lin_runs
+        if cc_tmm_runs is not None:
+            fused_for_diag["cc_tmm"] = cc_tmm_runs
+        fusion_diagnostics = _compute_fusion_diagnostics(
+            rrf_cfg["test_queries"],
+            rrf_cfg["test_relevances"],
+            fused_for_diag,
+            diag_metrics=diag_keys,
+            ks=ab_ks,
+            retriever_names=rrf_cfg.get("retriever_names"),
+            graded_relevances=test_graded,
+        )
+
         rrf_ablation_out = {
             "best_params": ab["best_params"],
             "selection_metric": ab["selection_metric"],
             "best_dev_score": ab["best_dev_score"],
             "leave_one_prior_out": ab["leave_one_prior_out"],
             "linear_fusion_eval": lin_summary,
+            "cc_tmm": cc_tmm_info,
+            "fusion_diagnostics": fusion_diagnostics,
         }
         details["rrf_ablation"] = rrf_ablation_out
 
@@ -1816,6 +2369,7 @@ def _build_synthetic_smoke_data(seed: int) -> Tuple[Dict[str, Dict[str, Any]], L
             "alpha_grid": [0.0],
             "beta_grid": [0.0],
             "gamma_grid": [0.0, 0.25],
+            "retriever_names": ["00_lexical_syn", "01_hybrid_syn"],
             "linear_fusion": {
                 "weights": [0.4, 0.6],
                 "norm": "minmax",
@@ -1824,6 +2378,23 @@ def _build_synthetic_smoke_data(seed: int) -> Tuple[Dict[str, Dict[str, Any]], L
                     q: [
                         {d: float(len(lex_run[q]) - r) for r, d in enumerate(lex_run[q])},
                         {d: float(len(hyb_run[q]) - r) for r, d in enumerate(hyb_run[q])},
+                    ]
+                    for q in test_qids
+                },
+            },
+            "cc_tmm": {
+                "retriever_names": ["00_lexical_syn", "01_hybrid_syn"],
+                "weights": [0.4, 0.6],
+                "theoretical_mins": [0.0, -1.0],
+                "missing_policy": "zero",
+                "score_range_note": (
+                    "SYNTHETIC_SMOKE_ONLY: synthetic non-negative BM25-scale scores (>= 0.0) and "
+                    "synthetic cosine-scale scores ([-1.0, 1.0]); NOT real SQLite FTS5 or embedding scores."
+                ),
+                "test_score_maps": {
+                    q: [
+                        {d: [3.5, 2.1, 0.8][r] for r, d in enumerate(lex_run[q])},
+                        {d: [0.82, 0.35, -0.15][r] for r, d in enumerate(hyb_run[q])},
                     ]
                     for q in test_qids
                 },
@@ -2379,6 +2950,21 @@ def run_experiments(args: argparse.Namespace) -> Dict[str, Any]:
                         "recall_at_5": _fmt_round(l_ev["by_k"][5]["recall@5"], 4),
                         "mrr_at_10": _fmt_round(l_ev["by_k"][10]["mrr@10"], 4),
                         "ndcg_at_10": _fmt_round(l_ev["by_k"][10]["ndcg@10"], 4),
+                    }
+                )
+            cc_info = rrf_ablation_out.get("cc_tmm")
+            if isinstance(cc_info, dict) and cc_info.get("eval") is not None:
+                c_ev = cc_info["eval"]
+                lopo_rows.append(
+                    {
+                        "config": "cc_tmm_fusion",
+                        "k": None,
+                        "alpha": None,
+                        "beta": None,
+                        "gamma": None,
+                        "recall_at_5": _fmt_round(c_ev["by_k"][5]["recall@5"], 4),
+                        "mrr_at_10": _fmt_round(c_ev["by_k"][10]["mrr@10"], 4),
+                        "ndcg_at_10": _fmt_round(c_ev["by_k"][10]["ndcg@10"], 4),
                     }
                 )
             rrf_csv = tables_dir / "rrf_ablation.csv"

@@ -755,3 +755,135 @@ test('background worker clears tabUrlHistory when disabled and ignores navigatio
     assert.equal(res.reason, 'invalid_url', `URL ${staleUrl} must not survive disabled mode in tabUrlHistory`);
   }
 });
+
+test('popup openStudioBtn enforces strict loopback origins and detectActiveTab isolates [::]', async () => {
+  const createdUrls = [], openedUrls = [];
+  const elements = new Map();
+  const makeEl = id => {
+    const el = {
+      id, value: '', textContent: '', hidden: false, disabled: false, checked: false,
+      className: '', placeholder: '', open: false, attrs: {}, listeners: {}, dataset: {}, tabIndex: 0,
+      classList: {
+        toggle() {},
+        contains() { return false; },
+      },
+      setAttribute(k, v) { this.attrs[k] = v; },
+      removeAttribute(k) { delete this.attrs[k]; },
+      addEventListener(ev, fn) { this.listeners[ev] = fn; },
+    };
+    elements.set(id, el);
+    return el;
+  };
+  for (const id of [
+    'openStudioBtn', 'toggleBtn', 'toggleSiteBlockBtn', 'smartFilter', 'ambientNudge', 'saveBtn',
+    'disconnectBtn', 'pairBtn', 'flushBtn', 'retryBtn', 'clearBtn', 'dietModeBar', 'endpoint',
+    'apiToken', 'flushIntervalMinutes', 'minTextLength', 'blockedDomains', 'result', 'pairHint',
+    'activeSiteHost', 'activeSiteBadge', 'activeSiteDesc', 'optInBanner', 'statusOrb', 'pairBadge',
+    'ackCount', 'queueSize', 'blockedCount', 'lastError', 'queueState', 'dietModeHint', 'settingsDetails',
+  ]) makeEl(id);
+
+  let activeTabUrl = 'http://[::]:8000/secret';
+  let useTabsCreate = true;
+  const chrome = {
+    runtime: {
+      lastError: null,
+      sendMessage(msg, cb) {
+        if (msg.type === 'GET_SETTINGS') {
+          cb({ ok: true, settings: { ...core.DEFAULT_SETTINGS, endpoint: 'http://127.0.0.1:9100/collect', hasApiToken: false } });
+        } else if (msg.type === 'GET_STATUS') {
+          cb({
+            ok: true, enabled: false, paired: false, queueSize: 0, visitQueueSize: 0, feedQueueSize: 0,
+            blockedCount: 0, syncing: false, stats: { acknowledged: 0, lastError: null },
+            localDietMode: 'sync', serverDietMode: null,
+          });
+        } else if (msg.type === 'PAIRING_STATUS') {
+          cb({ ok: true, pending: false, verificationCode: null });
+        } else cb({ ok: true });
+      },
+    },
+    tabs: {
+      query: async () => [{ id: 1, url: activeTabUrl }],
+      getCurrent: async () => null,
+      get create() {
+        return useTabsCreate ? (async opts => { createdUrls.push(opts.url); }) : undefined;
+      },
+    },
+  };
+  const window = {
+    confirm: () => true,
+    open: (url, target, features) => openedUrls.push({ url, target, features }),
+    addEventListener() {},
+  };
+  const document = {
+    getElementById: id => elements.get(id) || null,
+    querySelectorAll: () => [],
+    activeElement: null,
+  };
+  vm.runInNewContext(source('popup.js'), {
+    chrome, window, document, IDMCollector: core, URL, structuredClone,
+    setInterval: () => 1, clearInterval() {}, Date,
+  });
+  await tick(); await tick();
+
+  // IPv6 unspecified address [::] must be treated as loopback/isolated
+  assert.equal(elements.get('activeSiteBadge').textContent, '天然隔离');
+  assert.equal(elements.get('toggleSiteBlockBtn').hidden, true);
+  assert.ok(elements.get('activeSiteHost').textContent.includes('::'));
+
+  const clickStudio = () => elements.get('openStudioBtn').listeners.click();
+  elements.get('endpoint').value = 'https://localhost:8443/collect';
+  await clickStudio();
+  elements.get('endpoint').value = 'http://[::1]:8123/collect';
+  await clickStudio();
+  for (const untrusted of [
+    'https://evil.example/collect',
+    'javascript:alert(1)',
+    'http://0.0.0.0:8000/collect',
+    'http://[::]:8000/collect',
+    'http://127.0.0.2:8000/collect',
+    'http://user:pass@127.0.0.1:8000/collect',
+    'http://127.0.0.1:8000/other',
+  ]) {
+    elements.get('endpoint').value = untrusted;
+    await clickStudio();
+  }
+  assert.deepEqual(createdUrls, [
+    'https://localhost:8443/',
+    'http://[::1]:8123/',
+    'http://127.0.0.1:9100/',
+    'http://127.0.0.1:9100/',
+    'http://127.0.0.1:9100/',
+    'http://127.0.0.1:9100/',
+    'http://127.0.0.1:9100/',
+    'http://127.0.0.1:9100/',
+    'http://127.0.0.1:9100/',
+  ]);
+
+  // Verify window.open fallback also refuses untrusted endpoint
+  useTabsCreate = false;
+  elements.get('endpoint').value = 'https://attacker.test/collect';
+  await clickStudio();
+  assert.deepEqual(openedUrls, [{ url: 'http://127.0.0.1:9100/', target: '_blank', features: 'noopener' }]);
+});
+
+test('privacy.html and PRIVACY.md stay aligned on storage areas, keys, LRU, smartFilter fallback, tag limits, and CLEAR_QUEUE', () => {
+  const html = source('privacy.html');
+  const md = source('PRIVACY.md');
+  const enSection = md.slice(md.indexOf('## English'), md.indexOf('## 中文说明'));
+  const zhSection = md.slice(md.indexOf('## 中文说明'));
+
+  assert.equal(/<script\b/i.test(html), false, 'privacy.html must contain zero script tags');
+  assert.equal(/<(?:link[^>]+href|img[^>]+src)=["']https?:/i.test(html), false, 'privacy.html must contain zero external assets');
+
+  const requiredShared = [
+    '/collect', '/collect/visit', '/collect/feed', '/diet/pulse', '/pair/request', '/pair/claim',
+    'chrome.storage.local', 'chrome.storage.session', 'TRUSTED_CONTEXTS',
+    'idm_state_v1', 'idm_session_state_v1', 'idm_pending_pairing_v1',
+    'tabUrlHistory', '200', '5', 'smartFilter', 'CLEAR_QUEUE', 'recentVisits', '4', '10', '[::]',
+  ];
+  for (const token of requiredShared) {
+    assert.ok(html.includes(token), `privacy.html missing ${token}`);
+    assert.ok(enSection.includes(token), `PRIVACY.md English missing ${token}`);
+    assert.ok(zhSection.includes(token), `PRIVACY.md Chinese missing ${token}`);
+  }
+});

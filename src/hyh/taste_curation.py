@@ -769,13 +769,46 @@ def evict_item_curation(db_path: Path | str, *, item_id: int) -> None:
         conn = _get_curation_conn(db_path, create_if_missing=False)
         if conn is None:
             return
+        key = _sidecar_key(db_path)
         try:
             cursor = conn.execute("DELETE FROM item_curation WHERE item_id = ?", (int(item_id),))
             conn.commit()
             if cursor.rowcount:
                 _MUTATION_SEQ += 1
-        except sqlite3.Error:
-            pass
+        except sqlite3.Error as exc:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            if _CURATION_CONNS.get(key) is conn:
+                _CURATION_CONNS.pop(key, None)
+            try:
+                conn.close()
+            except Exception:
+                pass
+            logger.warning("Failed to evict curation record (%s)", type(exc).__name__)
+            return
+        try:
+            cp = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            if cp is not None and int(cp[0]) != 0:
+                logger.warning(
+                    "Curation sidecar WAL checkpoint remained busy (busy=%s, log=%s, checkpointed=%s)",
+                    int(cp[0]),
+                    int(cp[1]),
+                    int(cp[2]),
+                )
+        except sqlite3.Error as exc:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            if _CURATION_CONNS.get(key) is conn:
+                _CURATION_CONNS.pop(key, None)
+            try:
+                conn.close()
+            except Exception:
+                pass
+            logger.warning("Failed to checkpoint curation sidecar WAL (%s)", type(exc).__name__)
 
 
 def remove_curation_sidecar(db_path: Path | str) -> None:

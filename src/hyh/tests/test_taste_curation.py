@@ -426,3 +426,68 @@ def test_curation_sidecar_database_id_mismatch_upgrade_controls_and_unlink_warni
     with caplog.at_level("WARNING", logger=taste_curation.__name__):
         taste_curation.remove_curation_sidecar(db_file)
     assert any("Failed to unlink curation sidecar file" in rec.message for rec in caplog.records)
+
+
+def test_evict_item_curation_rolls_back_resets_handle_and_checks_wal_checkpoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog
+):
+    import sqlite3
+    from src.hyh import taste_curation
+
+    db_file = tmp_path / "evict_cur.sqlite3"
+    conn = taste_curation._get_curation_conn(db_file, create_if_missing=True)
+    assert conn is not None
+    sidecar_key = taste_curation._sidecar_key(db_file)
+
+    events = {"rolled_back": False, "closed": False}
+
+    class FailingConn:
+        def execute(self, sql, *args, **kwargs):
+            if sql.startswith("DELETE"):
+                raise sqlite3.OperationalError("synthetic secret-title error")
+            return conn.execute(sql, *args, **kwargs)
+
+        def commit(self):
+            return conn.commit()
+
+        def rollback(self):
+            events["rolled_back"] = True
+
+        def close(self):
+            events["closed"] = True
+
+    class BusyCheckpointConn:
+        def execute(self, sql, *args, **kwargs):
+            if "wal_checkpoint" in sql:
+                return type("_Cur", (), {"fetchone": lambda _s: (1, 8, 0)})()
+            return conn.execute(sql, *args, **kwargs)
+
+        def commit(self):
+            return conn.commit()
+
+        def rollback(self):
+            return conn.rollback()
+
+        def close(self):
+            return conn.close()
+
+    try:
+        monkeypatch.setattr(taste_curation, "_CURATION_CONNS", {sidecar_key: FailingConn()})
+        monkeypatch.setattr(taste_curation, "_get_curation_conn", lambda *_a, **_k: taste_curation._CURATION_CONNS.get(sidecar_key))
+        with caplog.at_level("WARNING", logger=taste_curation.__name__):
+            taste_curation.evict_item_curation(db_file, item_id=1)
+        assert events["rolled_back"] is True
+        assert events["closed"] is True
+        assert sidecar_key not in taste_curation._CURATION_CONNS
+        assert any("Failed to evict curation record" in rec.message for rec in caplog.records)
+        assert all("secret-title" not in rec.message for rec in caplog.records)
+
+        caplog.clear()
+        monkeypatch.setattr(taste_curation, "_CURATION_CONNS", {sidecar_key: BusyCheckpointConn()})
+        with caplog.at_level("WARNING", logger=taste_curation.__name__):
+            taste_curation.evict_item_curation(db_file, item_id=1)
+        assert any("WAL checkpoint remained busy" in rec.message for rec in caplog.records)
+    finally:
+        conn.close()
+        taste_curation._CURATION_CONNS.clear()
+        taste_curation.remove_curation_sidecar(db_file)

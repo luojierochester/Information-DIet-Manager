@@ -79,7 +79,7 @@ function setTextWithTitle(el, text) {
 }
 
 function isLoopbackHost(host) {
-  return ['localhost', '0.0.0.0', '::1'].includes(host)
+  return ['localhost', '0.0.0.0', '::1', '::'].includes(host)
     || host.endsWith('.localhost')
     || /^127\./.test(host)
     || /^::ffff:7f[0-9a-f]{2}:/.test(host);
@@ -310,11 +310,20 @@ async function update(patch) {
   return response.settings;
 }
 
+function resolveStudioOrigin(...candidates) {
+  for (const raw of candidates) {
+    const value = typeof raw === 'string' ? raw.trim() : '';
+    if (!value) continue;
+    try {
+      const validated = IDMCollector.validateSettings({ endpoint: value }).endpoint;
+      return new URL(validated).origin + '/';
+    } catch { /* ignore invalid or non-loopback endpoint candidate */ }
+  }
+  return 'http://127.0.0.1:8000/';
+}
+
 $('openStudioBtn').addEventListener('click', async () => {
-  let studioOrigin = 'http://127.0.0.1:8000/';
-  try {
-    studioOrigin = new URL(($('endpoint').value || currentSettings.endpoint || studioOrigin).trim()).origin + '/';
-  } catch { /* fallback to default local origin */ }
+  const studioOrigin = resolveStudioOrigin($('endpoint').value, currentSettings.endpoint);
   if (chrome.tabs?.create) await chrome.tabs.create({ url: studioOrigin });
   else window.open(studioOrigin, '_blank', 'noopener');
 });

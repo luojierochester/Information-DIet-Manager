@@ -90,23 +90,56 @@ def _apply_synchronous_for_journal_mode(conn: sqlite3.Connection, *, enable_wal:
         conn.execute("PRAGMA synchronous = FULL")
 
 
+def _is_memory_db(path: Path | str) -> bool:
+    raw = str(path or "")
+    return not raw or raw == ":memory:" or raw.startswith("file::memory:")
+
+
+def _security_helpers():
+    # Support standalone module loading used by isolated DB unit tests.
+    if __package__:
+        from .security import protect_private_directory, protect_private_files
+    else:
+        from src.hyh.security import protect_private_directory, protect_private_files
+    return protect_private_directory, protect_private_files
+
+
 def init_db(schema_path: Path) -> None:
     # A missing/unreadable schema must not create an empty database file.
     schema = schema_path.read_text(encoding="utf-8")
-    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    is_memory = _is_memory_db(DB_PATH)
+    protect_private_directory, protect_private_files = _security_helpers()
+    parent_created = False
+    if not is_memory:
+        parent_created = not DB_PATH.parent.exists()
+        DB_PATH.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if parent_created:
+            protect_private_directory(DB_PATH.parent)
+        if os.name != "nt" and not DB_PATH.exists():
+            try:
+                fd = os.open(DB_PATH, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                os.close(fd)
+            except FileExistsError:
+                pass
     with _connection_scope(sqlite3.connect(DB_PATH)) as conn:
+        conn.execute("PRAGMA trusted_schema = OFF")
         _validate_existing_timestamp_column(conn)
         # executescript otherwise commits each DDL statement independently.
         # Keep additive setup atomic without attempting to migrate old tables.
         conn.executescript("BEGIN IMMEDIATE;\n" + schema + "\nCOMMIT;")
         if wal_enabled():
             _apply_synchronous_for_journal_mode(conn, enable_wal=True)
+        if not is_memory:
+            protect_private_files(
+                [Path(f"{DB_PATH}{suffix}") for suffix in ("", "-wal", "-shm", "-journal")]
+            )
 
 
 @contextmanager
 def get_conn(*, timeout: float = 5.0) -> Generator[sqlite3.Connection, None, None]:
     with _connection_scope(sqlite3.connect(DB_PATH, timeout=timeout)) as conn:
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA trusted_schema = OFF")
         conn.execute("PRAGMA foreign_keys = ON")
         conn.execute("PRAGMA secure_delete = ON")
         conn.execute("PRAGMA temp_store = MEMORY")

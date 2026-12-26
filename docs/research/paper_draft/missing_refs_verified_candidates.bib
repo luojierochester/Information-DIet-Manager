@@ -1,0 +1,262 @@
+% Information Diet Manager — Verified Staging BibTeX Candidates
+% Source list: docs/research/paper_draft/TOP_VENUE_WRITING_BLUEPRINT.md (Section 8.2, 14 missing entries)
+% Duplicate audit: Checked against all 46 keys, DOIs, eprints, and titles in docs/research/references.bib — 0 duplicates.
+% Edit status: Owner-review staging file ONLY. Do NOT merge blindly; review % TODO notes before integrating.
+%
+% ============================================================================
+% Verification Summary Table (14 candidates total)
+% ============================================================================
+% Status counts:
+%   verified_complete     : 9  (peer-reviewed / published venue, authors, vol/pages/year verified)
+%   verified_preprint     : 5  (arXiv preprint metadata verified; no archival peer-reviewed venue confirmed)
+%   unverified_or_missing : 0  (0 entries wholly unverified; 5 minor sub-fields flagged below)
+%
+% Key                       | Blueprint Stub             | Status            | Venue / ID                        | Pending Sub-Field Check
+% --------------------------|----------------------------|-------------------|-----------------------------------|----------------------------------------
+% su2026cprouter            | cprouter_2025              | verified_complete | AAAI 2026, 40(39):33065--33073    | None (upgraded from 2025 preprint!)
+% hou2026edgecloudexpert    | edge_cloud_expert_2026     | verified_complete | IEEE TCOM 2026, 74:9713--9728     | IEEE issue number & DOI
+% farquhar2024semantic      | farquhar2024semantic       | verified_complete | Nature 2024, 630(8017):625--630   | None
+% tan2025eatac              | tan2025eatac               | verified_complete | IEEE TPAMI 2025, 47(8):6274--6289 | None
+% fox1994combination        | fox1994combination         | verified_complete | TREC-2 (NIST SP 500-215):243--252 | None
+% wang2026balancing         | wang2025balancing          | verified_complete | PVLDB 2026, 19(8):1715--1730      | PVLDB DOI (10.14778/...)
+% chauhan2026fusiontax      | chauhan2026fusiontax       | verified_complete | IEEE Access 2026, 14:159620--637  | None (upgraded from preprint!)
+% zerhoudi2026memex         | zerhoudi2026memex          | verified_complete | ACM ICTIR '26:425--435            | None
+% ko2025crown               | ko2025crown                | verified_complete | ACM WWW '25:1911--1921            | Unverified "Oral" label omitted
+% lu2024c3                  | c3_2024_cascade            | verified_preprint | arXiv:2402.15991 (Feb 2024)       | Check future peer-reviewed venue
+% huang2025conformalalign.  | conformal_alignment_2025   | verified_preprint | arXiv:2510.17543 (Oct 2025)       | Check future peer-reviewed venue
+% kotte2026ucci             | ucci_2026                  | verified_preprint | arXiv:2605.18796 (May 2026)       | Forecast@ICML 2026 archival status
+% zhang2026cauc             | cauc_2026                  | verified_preprint | arXiv:2609.11446 (Sep 2026)       | Check future peer-reviewed venue
+% yang2026personatrail      | yang2026personatrail       | verified_preprint | arXiv:2607.20482 (2026)           | Exact v1/v2 submission date; ARR status
+%
+% Key-renaming note vs. blueprint stubs:
+%   - su2026cprouter (was cprouter_2025) reflects AAAI-26 publication year.
+%   - wang2026balancing (was wang2025balancing) reflects PVLDB 19(8) / VLDB 2026 publication year.
+%   - Full key for Row 11 in the table above is huang2025conformalalignment.
+%
+% ============================================================================
+% A. Direct Routing, Cascading & Conformal Gating Neighbors (6 entries)
+% ============================================================================
+
+% verified_complete — AAAI-26 (upgraded from May 2025 arXiv preprint)
+% Sources: https://doi.org/10.1609/aaai.v40i39.40589 ; https://arxiv.org/abs/2505.19970
+@inproceedings{su2026cprouter,
+  author        = {Su, Jiayuan and Lin, Fulin and Feng, Zhaopeng and Zheng, Han and Wang, Teng and Xiao, Zhenyu and Zhao, Xinlong and Liu, Zuozhu and Cheng, Lu and Wang, Hongwei},
+  title         = {{CP-Router}: An Uncertainty-Aware Router Between {LLM} and {LRM}},
+  booktitle     = {Proceedings of the {AAAI} Conference on Artificial Intelligence ({AAAI})},
+  volume        = {40},
+  number        = {39},
+  pages         = {33065--33073},
+  year          = {2026},
+  doi           = {10.1609/aaai.v40i39.40589},
+  eprint        = {2505.19970},
+  archivePrefix = {arXiv},
+  primaryClass  = {cs.CL}
+}
+
+% verified_complete — IEEE TCOM 2026 (DBLP: journals/tcom/HouPZCYSM26)
+% TODO: verify IEEE issue number and DOI from IEEE Xplore PDF header (omitted here because unverified).
+% Sources: https://dblp.org/rec/journals/tcom/HouPZCYSM26 ; https://arxiv.org/abs/2512.20012
+@article{hou2026edgecloudexpert,
+  author        = {Hou, Qiushuo and Park, Sangwoo and Zecchin, Matteo and Cai, Yunlong and Yu, Guanding and Simeone, Osvaldo and Melodia, Tommaso},
+  title         = {Reliable {LLM}-Based Edge-Cloud-Expert Cascades for Telecom Knowledge Systems},
+  journal       = {{IEEE} Transactions on Communications},
+  volume        = {74},
+  pages         = {9713--9728},
+  year          = {2026},
+  eprint        = {2512.20012},
+  archivePrefix = {arXiv},
+  primaryClass  = {eess.SP}
+}
+
+% verified_preprint — no peer-reviewed venue confirmed (DBLP: journals/corr/abs-2402-15991)
+% Sources: https://arxiv.org/abs/2402.15991 ; https://dblp.org/rec/journals/corr/abs-2402-15991
+@article{lu2024c3,
+  author        = {Lu, Taixi and Wang, Haoyu and Shao, Huajie and Gao, Jing and Yao, Huaxiu},
+  title         = {{$C^3$}: Confidence Calibration Model Cascade for Inference-Efficient Cross-Lingual Natural Language Understanding},
+  journal       = {arXiv preprint arXiv:2402.15991},
+  month         = feb,
+  year          = {2024},
+  eprint        = {2402.15991},
+  archivePrefix = {arXiv},
+  primaryClass  = {cs.CL}
+}
+
+% verified_preprint — no peer-reviewed venue confirmed
+% Sources: https://arxiv.org/abs/2510.17543
+@article{huang2025conformalalignment,
+  author        = {Huang, Jiayi and Park, Sangwoo and Paoletti, Nicola and Simeone, Osvaldo},
+  title         = {Reliable Inference in Edge-Cloud Model Cascades via Conformal Alignment},
+  journal       = {arXiv preprint arXiv:2510.17543},
+  month         = oct,
+  year          = {2025},
+  eprint        = {2510.17543},
+  archivePrefix = {arXiv},
+  primaryClass  = {cs.LG}
+}
+
+% verified_preprint — arXiv preprint; also presented as a poster at the non-archival ICML 2026
+% Forecast Workshop (OpenReview) under the alternate title:
+% "Forecasting Model Success at Inference Time: Calibrated Probabilistic Forecasts for Cost-Optimal LLM Cascades"
+% TODO: confirm whether Forecast@ICML 2026 has archival proceedings before switching entry type.
+% Sources: https://arxiv.org/abs/2605.18796 ; OpenReview (Forecast@ICML 2026)
+@article{kotte2026ucci,
+  author        = {Kotte, Varun},
+  title         = {{UCCI}: Calibrated Uncertainty for Cost-Optimal {LLM} Cascade Routing},
+  journal       = {arXiv preprint arXiv:2605.18796},
+  month         = may,
+  year          = {2026},
+  eprint        = {2605.18796},
+  archivePrefix = {arXiv},
+  primaryClass  = {cs.LG},
+  note          = {Also presented under an alternate title at the {ICML} 2026 Forecast Workshop}
+}
+
+% verified_preprint — no peer-reviewed venue confirmed (DBLP: journals/corr/abs-2609-11446)
+% Sources: https://arxiv.org/abs/2609.11446 ; https://dblp.org/rec/journals/corr/abs-2609-11446
+@article{zhang2026cauc,
+  author        = {Zhang, Yilin and Jiang, Han and Xu, Cai and Liu, Ying and Zhao, Wei},
+  title         = {Calibration-Aware Uncertainty Cascades for Efficient Heterogeneous Model Collaboration},
+  journal       = {arXiv preprint arXiv:2609.11446},
+  month         = sep,
+  year          = {2026},
+  eprint        = {2609.11446},
+  archivePrefix = {arXiv},
+  primaryClass  = {cs.AI}
+}
+
+% ============================================================================
+% B. Top-Venue Uncertainty & Shift-Calibration Anchors (2 entries)
+% ============================================================================
+
+% verified_complete — Nature 2024 (DBLP: journals/nature/FarquharKKG24)
+% Sources: https://www.nature.com/articles/s41586-024-07421-0 ; https://dblp.org/rec/journals/nature/FarquharKKG24
+@article{farquhar2024semantic,
+  author    = {Farquhar, Sebastian and Kossen, Jannik and Kuhn, Lorenz and Gal, Yarin},
+  title     = {Detecting hallucinations in large language models using semantic entropy},
+  journal   = {Nature},
+  volume    = {630},
+  number    = {8017},
+  pages     = {625--630},
+  month     = jun,
+  year      = {2024},
+  doi       = {10.1038/s41586-024-07421-0}
+}
+
+% verified_complete — IEEE TPAMI 2025 (DBLP: journals/pami/TanCWZCZN25)
+% Sources: https://doi.org/10.1109/TPAMI.2025.3560696 ; https://dblp.org/rec/journals/pami/TanCWZCZN25 ; https://arxiv.org/abs/2403.11491
+@article{tan2025eatac,
+  author        = {Tan, Mingkui and Chen, Guohao and Wu, Jiaxiang and Zhang, Yifan and Chen, Yaofo and Zhao, Peilin and Niu, Shuaicheng},
+  title         = {Uncertainty-Calibrated Test-Time Model Adaptation Without Forgetting},
+  journal       = {{IEEE} Transactions on Pattern Analysis and Machine Intelligence},
+  volume        = {47},
+  number        = {8},
+  pages         = {6274--6289},
+  year          = {2025},
+  doi           = {10.1109/TPAMI.2025.3560696},
+  eprint        = {2403.11491},
+  archivePrefix = {arXiv},
+  primaryClass  = {cs.LG}
+}
+
+% ============================================================================
+% C. Hybrid IR, Local-First & Re-Finding Anchors (6 entries)
+% ============================================================================
+
+% verified_complete — TREC-2 proceedings (NIST SP 500-215, Mar 1994)
+% Note: Published proceedings order is Fox & Shaw; an internal Virginia Tech technical report reversed the order to Shaw & Fox.
+% Sources: NIST TREC-2 proceedings (NIST SP 500-215, ed. D. K. Harman, Mar 1994, pp. 243--252)
+@inproceedings{fox1994combination,
+  author    = {Fox, Edward A. and Shaw, Joseph A.},
+  title     = {Combination of Multiple Searches},
+  booktitle = {The Second Text {RE}trieval Conference ({TREC-2})},
+  editor    = {Harman, D. K.},
+  series    = {{NIST} Special Publication 500-215},
+  publisher = {National Institute of Standards and Technology},
+  address   = {Gaithersburg, MD},
+  pages     = {243--252},
+  month     = mar,
+  year      = {1994}
+}
+
+% verified_complete — PVLDB 2026 (VLDB 2026; upgraded from 2025 arXiv preprint)
+% TODO: verify exact PVLDB DOI (10.14778/...) from vldb.org or ACM DL PDF header (omitted here because unverified).
+% Sources: https://arxiv.org/abs/2508.01405 ; DBLP / VLDB vol. 19 no. 8 pp. 1715--1730
+@article{wang2026balancing,
+  author        = {Wang, Mengzhao and Tan, Boyu and Gao, Yunjun and Jin, Hai and Zhang, Yingfeng and Ke, Xiangyu and Xu, Xiaoliang and Zhu, Yifan},
+  title         = {Balancing the Blend: An Experimental Analysis of Trade-offs in Hybrid Search},
+  journal       = {Proceedings of the {VLDB} Endowment},
+  volume        = {19},
+  number        = {8},
+  pages         = {1715--1730},
+  year          = {2026},
+  eprint        = {2508.01405},
+  archivePrefix = {arXiv},
+  primaryClass  = {cs.DB}
+}
+
+% verified_complete — IEEE Access 2026 (DBLP: journals/access/ChauhanA26; upgraded from arXiv preprint)
+% Sources: https://doi.org/10.1109/ACCESS.2026.3743502 ; https://dblp.org/rec/journals/access/ChauhanA26 ; https://arxiv.org/abs/2610.30612
+@article{chauhan2026fusiontax,
+  author        = {Chauhan, Aaditya and Agarwal, Arun},
+  title         = {The Fusion Tax: A Diagnostic Analysis of When Hybrid Retrieval Hurts},
+  journal       = {{IEEE} Access},
+  volume        = {14},
+  pages         = {159620--159637},
+  month         = oct,
+  year          = {2026},
+  doi           = {10.1109/ACCESS.2026.3743502},
+  eprint        = {2610.30612},
+  archivePrefix = {arXiv},
+  primaryClass  = {cs.IR}
+}
+
+% verified_complete — ACM ICTIR '26 (DBLP: conf/ictir/ZerhoudiRMG26)
+% Sources: https://doi.org/10.1145/3805713.3820402 ; https://dblp.org/rec/conf/ictir/ZerhoudiRMG26 ; https://arxiv.org/abs/2606.29652
+@inproceedings{zerhoudi2026memex,
+  author        = {Zerhoudi, Saber and Roegiest, Adam and Mitrovi{\'c}, Jelena and Granitzer, Michael},
+  title         = {As We May Search},
+  booktitle     = {Proceedings of the 2026 International {ACM} {SIGIR} Conference on Innovative Concepts and Theories in Information Retrieval ({ICTIR} '26)},
+  pages         = {425--435},
+  year          = {2026},
+  doi           = {10.1145/3805713.3820402},
+  eprint        = {2606.29652},
+  archivePrefix = {arXiv},
+  primaryClass  = {cs.IR}
+}
+
+% verified_preprint — arXiv preprint (no peer-reviewed acceptance confirmed; OpenReview shows ACL ARR submission tracking)
+% TODO: confirm exact v1/v2 submission date on https://arxiv.org/abs/2607.20482 (search snippet listed May 30 / Aug 4, 2026 despite 2607 prefix, so month is omitted).
+% Sources: https://arxiv.org/abs/2607.20482 ; OpenReview (ACL ARR tracking)
+@article{yang2026personatrail,
+  author        = {Yang, Seungbin and Ki, Chaewoon and Lee, Dohyun and Choo, Jaegul and Park, ChaeHun},
+  title         = {{PersonaTrail}: Benchmarking Personalized Web Agents through Browsing Trails},
+  journal       = {arXiv preprint arXiv:2607.20482},
+  year          = {2026},
+  eprint        = {2607.20482},
+  archivePrefix = {arXiv},
+  primaryClass  = {cs.AI}
+}
+
+% verified_complete — ACM WWW '25 (proceedings DOI 10.1145/3696410; paper pp. 1911--1921)
+% Note: Blueprint noted "Oral"; this presentation format was NOT confirmed in retrieved sources and is omitted here.
+% Sources: https://doi.org/10.1145/3696410.3714752 ; https://arxiv.org/abs/2310.09401
+@inproceedings{ko2025crown,
+  author        = {Ko, Yunyong and Ryu, Seongeun and Kim, Sang-Wook},
+  title         = {{CROWN}: A Novel Approach to Comprehending Users' Preferences for Accurate Personalized News Recommendation},
+  booktitle     = {Proceedings of the {ACM} on Web Conference 2025 ({WWW} '25)},
+  pages         = {1911--1921},
+  year          = {2025},
+  doi           = {10.1145/3696410.3714752},
+  eprint        = {2310.09401},
+  archivePrefix = {arXiv},
+  primaryClass  = {cs.IR}
+}
+
+% ============================================================================
+% UNVERIFIED / NEEDS MANUAL PDF CHECK (micro-fields only; 0 whole entries missing)
+% ============================================================================
+% 1. hou2026edgecloudexpert (IEEE TCOM 74:9713--9728, 2026): verify issue number and IEEE DOI on IEEE Xplore PDF header.
+% 2. wang2026balancing (PVLDB 19(8):1715--1730, 2026): verify exact 10.14778/... DOI on vldb.org or ACM DL PDF header.
+% 3. ko2025crown (WWW '25, 1911--1921): verify whether it was an Oral presentation before asserting "Oral" in prose.
+% 4. yang2026personatrail (arXiv:2607.20482): verify exact v1/v2 submission dates (May 30 / Aug 4 vs. 2607 prefix) and ACL ARR / venue outcome.
+% 5. kotte2026ucci (arXiv:2605.18796): verify whether Forecast@ICML 2026 workshop paper is non-archival or has proceedings metadata.

@@ -393,17 +393,17 @@
           <tbody>
             <tr>
               <td><span class="method">POST</span><code>/collect</code></td>
-              <td>净菜摘要记录：脱敏 URL、标题（≤300 字）、正文摘录或视听元信息（≤1,000 字）、语言、频道、作者、最多 4 个标签、时间戳与 <code>meta.pluginVersion</code>。</td>
+              <td>净菜摘要记录：脱敏 URL、标题（≤300 字）、正文摘录或视听元信息（≤1,000 字）、语言、频道、作者、最多提纯 4 个主题标签（队列规范化最多接受 10 个，单个 ≤40 字）、时间戳与 <code>meta.pluginVersion</code>。</td>
               <td><code>Bearer</code> 采集密钥</td>
             </tr>
             <tr>
               <td><span class="method">POST</span><code>/collect/visit</code></td>
-              <td>阅读消化节律：脱敏 URL、访问时间戳、前台可见停留时长（<code>active_dwell_ms</code>）与最大滚动深度百分比（<code>max_scroll_pct</code>）。</td>
+              <td>阅读消化节律：脱敏 URL（经当前标签页或内存 <code>tabUrlHistory</code> 最近 5 条 LRU 校验）、访问时间戳、前台可见停留时长（<code>active_dwell_ms</code>）与最大滚动深度百分比（<code>max_scroll_pct</code>）。</td>
               <td><code>Bearer</code> 采集密钥</td>
             </tr>
             <tr>
               <td><span class="method">POST</span><code>/collect/feed</code></td>
-              <td>门户瀑布流节律：<strong>仅站点 Origin</strong>（不含路径与查询参数）、频道、开始时间、前台停留时长与滚动脉冲数；绝不抓取信息流正文。</td>
+              <td>门户瀑布流节律：<strong>仅站点 Origin</strong>（不含路径与查询参数；来源 URL 同样经 <code>tabUrlHistory</code> 校验）、频道、开始时间、前台停留时长与滚动脉冲数；绝不抓取信息流正文。</td>
               <td><code>Bearer</code> 采集密钥</td>
             </tr>
             <tr>
@@ -418,7 +418,7 @@
             </tr>
             <tr>
               <td><span class="method">POST</span><code>/pair/claim</code></td>
-              <td>携带 <code>request_id</code> 与 <code>code_verifier</code> 轮询领取只写 <code>collector_token</code>，写入仅限 <code>TRUSTED_CONTEXTS</code> 的扩展存储。</td>
+              <td>携带 <code>request_id</code> 与 <code>code_verifier</code> 轮询领取只写 <code>collector_token</code>，写入仅限 <code>TRUSTED_CONTEXTS</code> 的 <code>chrome.storage.local</code>。</td>
               <td>PKCE 校验</td>
             </tr>
           </tbody>
@@ -428,7 +428,41 @@
       <div class="note-box">
         <strong>关于本机 HTTP 明文与回环阻断边界（Transport &amp; Loopback Isolation）：</strong><br>
         1. <strong>回环明文说明：</strong>默认本机地址使用 <code>http://127.0.0.1:&lt;port&gt;</code>，流量严格限制在操作系统本地回环（OS loopback），不会离开您的设备或经过公共网络；同时扩展 CSP 与校验器也完整支持 HTTPS 本机回环（<code>https://127.0.0.1:*</code>、<code>https://localhost:*</code>、<code>https://[::1]:*</code>）。<br>
-        2. <strong>双重回环排除机制：</strong>清单文件 <code>exclude_matches</code> 静态排除了 <code>localhost</code>、<code>*.localhost</code>、<code>127.0.0.1</code>、<code>[::1]</code> 与 <code>0.0.0.0</code>；扩展 JavaScript URL 校验层还额外拦截整个 IPv4 回环网段（<code>^127\.</code>）及 IPv4 映射 IPv6 回环地址（<code>^::ffff:7f[0-9a-f]{2}:</code>）。
+        2. <strong>双重回环排除机制：</strong>清单文件 <code>exclude_matches</code> 静态排除了 <code>localhost</code>、<code>*.localhost</code>、<code>127.0.0.1</code>、<code>[::1]</code> 与 <code>0.0.0.0</code>；扩展 JavaScript URL 校验层还额外拦截 <code>[::]</code>（<code>::</code>）、整个 IPv4 回环网段（<code>^127\.</code>）及 IPv4 映射 IPv6 回环地址（<code>^::ffff:7f[0-9a-f]{2}:</code>）。<br>
+        3. <strong>关闭净菜过滤时的行为（<code>smartFilter</code> 关闭）：</strong>停用双账本 <code>/collect/feed</code> 瀑布流节律模式；门户首页、搜索结果页与工具页会回退为常规 <code>/collect</code> 页面提取，但仍受回环排除、<code>blockedDomains</code>、无痕窗口禁止、密码/敏感字段拦截与 <code>minTextLength</code> 字数门槛约束。
+      </div>
+    </section>
+
+    <section class="card" aria-labelledby="storageTitle">
+      <h2 id="storageTitle">本地存储分区与内存状态（Storage &amp; In-Memory Boundaries）</h2>
+      <p>两个浏览器存储区均通过 <code>setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' })</code> 锁定，网页脚本无法读取：</p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>存储区 / 生命周期</th>
+              <th>键名与保存内容</th>
+              <th>清理与过期方式</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>chrome.storage.local</code><br>（持久化，<code>TRUSTED_CONTEXTS</code>）</td>
+              <td><code>idm_state_v1</code>：显式开启开关（opt-in <code>enabled</code>）、同步与过滤配置、待同步文章队列（<code>queue</code>）、统计计数及只写采集密钥（<code>apiToken</code> / <code>collector_token</code>）。旧键 <code>idm_queue</code>、<code>idm_settings</code>、<code>idm_stats</code> 仅在迁移后移除。</td>
+              <td>「清空队列」仅移除待同步文章队列；「断开配对」清除 <code>collector_token</code>；卸载扩展删除全部数据。</td>
+            </tr>
+            <tr>
+              <td><code>chrome.storage.session</code><br>（会话级临时，<code>TRUSTED_CONTEXTS</code>）</td>
+              <td><code>idm_session_state_v1</code>：轻提醒静默截止时间（<code>snoozedUntil</code>）、近 10 分钟最多 30 条访问记录（<code>recentVisits</code>，仅含时间戳与停留时长，不含 URL）、缓存的食谱脉搏（<code>cachedPulse</code>）以及待重试的 <code>visitQueue</code> 与 <code>feedQueue</code>（各上限 100 条）。<br><code>idm_pending_pairing_v1</code>：临时 PKCE S256 配对握手状态（<code>requestId</code>、<code>codeVerifier</code>、<code>verificationCode</code>、<code>baseUrl</code>、<code>collectHref</code>、<code>expiresAt</code>）。</td>
+              <td>浏览器重启自动清空；<code>recentVisits</code> 超过 10 分钟自动过期；<code>idm_pending_pairing_v1</code> 在配对完成、被拒、过期或修改地址/密钥时清除；「清空队列」清空 <code>visitQueue</code> 与 <code>feedQueue</code>。</td>
+            </tr>
+            <tr>
+              <td>Service Worker 内存<br>（仅运行期间）</td>
+              <td><code>tabUrlHistory</code> LRU：最多追踪 <code>200</code> 个标签页、每个标签页仅保留最近 <code>5</code> 条规范化 URL，仅用于校验导航切换后 <code>pagehide</code> 上报的 <code>/collect/visit</code> 与 <code>/collect/feed</code>，防止来源伪造。</td>
+              <td>暂停采集时立即全部清空；关闭标签页时删除对应条目；工作线程重启后自动消失。</td>
+            </tr>
+          </tbody>
+        </table>
       </div>
     </section>
 
@@ -451,11 +485,11 @@
         数据仅用于向您本人提供纯本地阅读营养分析、消化节律度量与轻提醒功能；绝不出售、绝不转让给第三方、绝不用于广告投放或信用评估，也绝不用于训练通用外部 AI/ML 模型。
       </p>
       <p>
-        In compliance with the Chrome Web Store User Data Policy (including Limited Use requirements), this loopback-only extension processes data strictly on your own device after explicit opt-in, stores the write-only <code>collector_token</code> in <code>TRUSTED_CONTEXTS</code> storage, and never transmits browsing data to external servers.
+        In compliance with the Chrome Web Store User Data Policy (including Limited Use requirements), this loopback-only extension processes data strictly on your own device after explicit opt-in, stores persistent state and the write-only <code>collector_token</code> in <code>TRUSTED_CONTEXTS</code>-restricted <code>chrome.storage.local</code>, stores ephemeral session state (<code>idm_session_state_v1</code>) and PKCE handshake state (<code>idm_pending_pairing_v1</code>) in <code>TRUSTED_CONTEXTS</code>-restricted <code>chrome.storage.session</code>, and never transmits browsing data to external servers.
       </p>
       <ul>
-        <li><strong>暂停与隔离：</strong>随时在弹窗点击「暂停」会立即终止在途请求；点击「不记录此站」可一键拉黑当前域名。</li>
-        <li><strong>清空与断连：</strong>点击「清空队列」永久删除扩展内待同步队列；在设置中点击「断开配对」清除本地密钥。</li>
+        <li><strong>暂停与隔离：</strong>随时在弹窗点击「暂停」会立即终止在途请求并清空内存中的 <code>tabUrlHistory</code>；点击「不记录此站」可一键拉黑当前域名。</li>
+        <li><strong>清空队列（<code>CLEAR_QUEUE</code>）与断连：</strong>点击「清空队列」永久删除 <code>chrome.storage.local</code>（<code>idm_state_v1</code>）中的待同步文章队列并重置 <code>lastError</code>，同时清空 <code>chrome.storage.session</code>（<code>idm_session_state_v1</code>）中的 <code>visitQueue</code> 与 <code>feedQueue</code>；该操作不清除不含 URL 的 <code>recentVisits</code>（10 分钟或重启浏览器后自动过期）、<code>snoozedUntil</code>、<code>cachedPulse</code> 或内存 <code>tabUrlHistory</code>（暂停、关闭标签页或工作线程重启时清空）。在设置中点击「断开配对」仅清除本地 <code>collector_token</code> 并作废未完成的配对握手。</li>
         <li><strong>工作台数据：</strong>已入库记录保存在您电脑上的本地 SQLite 文件中，可在工作台内删除或直接移除数据库文件。</li>
       </ul>
     </section>

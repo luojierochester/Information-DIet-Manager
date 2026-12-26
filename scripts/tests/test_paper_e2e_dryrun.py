@@ -503,6 +503,7 @@ def test_full_paper_pipeline_end_to_end_real_cli(tmp_path: Path):
                     "alpha_grid": [0.0],
                     "beta_grid": [0.0],
                     "gamma_grid": [0.0, 0.25],
+                    "retriever_names": ["fts_bm25", "hybrid_rrf"],
                     "linear_fusion": {
                         "weights": [0.4, 0.6],
                         "norm": "minmax",
@@ -511,6 +512,22 @@ def test_full_paper_pipeline_end_to_end_real_cli(tmp_path: Path):
                             q: [
                                 {d: float(len(lex_run[q]) - r) for r, d in enumerate(lex_run[q])},
                                 {d: float(len(hyb_run[q]) - r) for r, d in enumerate(hyb_run[q])},
+                            ]
+                            for q in test_q
+                        },
+                    },
+                    "cc_tmm": {
+                        "retriever_names": ["fts_bm25", "hybrid_rrf"],
+                        "weights": [0.4, 0.6],
+                        "theoretical_mins": [0.0, -1.0],
+                        "missing_policy": "zero",
+                        "score_range_note": (
+                            "Synthetic test BM25-scale scores (>= 0.0) and cosine-scale scores ([-1.0, 1.0])."
+                        ),
+                        "test_score_maps": {
+                            q: [
+                                {d: [3.2, 1.8, 0.6][r] for r, d in enumerate(lex_run[q])},
+                                {d: [0.85, 0.40, -0.10][r] for r, d in enumerate(hyb_run[q])},
                             ]
                             for q in test_q
                         },
@@ -546,8 +563,11 @@ def test_full_paper_pipeline_end_to_end_real_cli(tmp_path: Path):
         str(exp_out),
     )
 
-    prov = json.loads((exp_out / "provenance.json").read_text(encoding="utf-8"))
-    results = json.loads((exp_out / "results.json").read_text(encoding="utf-8"))
+    def _reject_nan(tok: str) -> None:
+        raise AssertionError(f"Non-standard JSON constant emitted: {tok}")
+
+    prov = json.loads((exp_out / "provenance.json").read_text(encoding="utf-8"), parse_constant=_reject_nan)
+    results = json.loads((exp_out / "results.json").read_text(encoding="utf-8"), parse_constant=_reject_nan)
     assert prov["data_regime"] == "FROZEN_EVAL"
     assert prov["smoke_only"] is False
     assert results["data_regime"] == "FROZEN_EVAL"
@@ -580,6 +600,49 @@ def test_full_paper_pipeline_end_to_end_real_cli(tmp_path: Path):
         if b["count"] == 0:
             assert b["mean_conf"] is None and b["mean_acc"] is None and b["gap"] is None
     assert results["retrieval"]["details"]["overlap_findings"] == []
+
+    # Verify Route B retrieval ablation metrics (CC/TMM, fusion_tax_pct, hurt_query_rate).
+    rrf_abl = results["retrieval"]["details"]["rrf_ablation"]
+    for legacy_key in ("best_params", "selection_metric", "best_dev_score", "leave_one_prior_out", "linear_fusion_eval"):
+        assert legacy_key in rrf_abl
+    cc_tmm = rrf_abl["cc_tmm"]
+    assert cc_tmm["status"] == "ok"
+    assert cc_tmm["theoretical_mins"] == [0.0, -1.0]
+    assert cc_tmm["n_queries_evaluated"] == len(test_q)
+    assert cc_tmm["eval"] is not None
+    fdiag = rrf_abl["fusion_diagnostics"]
+    assert fdiag["retriever_names"] == ["fts_bm25", "hybrid_rrf"]
+    assert "ndcg@10" in fdiag["metrics"] and "mrr@10" in fdiag["metrics"]
+    for method_name in ("rrf_base", "rrf_full", "linear_fusion", "cc_tmm"):
+        for mkey in ("ndcg@10", "mrr@10"):
+            entry = fdiag["methods"][method_name][mkey]
+            assert "fusion_tax_pct" in entry
+            hqr = entry["hurt_query_rate"]
+            assert hqr["n_valid"] == len(test_q)
+            assert hqr["n_skipped"] == 0
+            assert hqr["hurt_count"] + hqr["helped_count"] + hqr["tied_count"] == hqr["n_valid"]
+
+    # Verify Route B routing efficiency metrics (APGR, CPT, Delta_IBC) and honest None semantics.
+    rp_out = results["routing_pareto"]
+    eff = rp_out["efficiency_diagnostics"]
+    assert eff["cost_frac_source"] == "realized_t2_rate"
+    assert "method_cost <= weak_cost" in eff["honesty_note"]
+    assert "strong_perf <= weak_perf" in eff["honesty_note"]
+    assert rp_out["apgr_by_policy"] == eff["apgr_by_policy"]
+    assert rp_out["cpt_by_policy"] == eff["cpt_by_policy"]
+    assert rp_out["delta_ibc_by_policy"] == eff["delta_ibc_by_policy"]
+    assert results["routing"]["details"]["delta_ibc_by_policy"] == eff["delta_ibc_by_policy"]
+    for single_pol in ("rule_only", "tier1_only", "tier2_only"):
+        assert eff["apgr_by_policy"][single_pol] is None
+        assert eff["apgr_none_reasons"][single_pol] == "fewer_than_two_distinct_t2_rates"
+    for pol, cpt_dict in eff["cpt_by_policy"].items():
+        assert set(cpt_dict.keys()) == {"0.5", "0.8"}
+    for pol in ("tier1_only", "rule_only"):
+        assert eff["delta_ibc_by_policy"][pol] is None
+        assert eff["delta_ibc_none_reasons"][pol] == "method_cost_le_weak_cost"
+    assert eff["delta_ibc_by_policy"]["tier2_only"] == pytest.approx(0.0, abs=1e-9) or (
+        eff["strong_perf"] <= eff["weak_perf"] and eff["delta_ibc_by_policy"]["tier2_only"] is None
+    )
 
     # Verify all expected tables exist & have FROZEN_EVAL regime (no smoke stamp).
     expected_tables = (

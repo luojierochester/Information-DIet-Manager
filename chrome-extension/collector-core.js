@@ -6,6 +6,7 @@ globalThis.IDMCollector = (() => {
   const SESSION_STATE_KEY = 'idm_session_state_v1';
   const MAX_VISIT_QUEUE = 100;
   const MAX_FEED_QUEUE = 100;
+  const MAX_RESPONSE_BYTES = 4096;
   const LEGACY_KEYS = ['idm_queue', 'idm_settings', 'idm_stats'];
   const DEFAULT_SETTINGS = Object.freeze({
     enabled: false, endpoint: 'http://127.0.0.1:8000/collect',
@@ -122,7 +123,7 @@ globalThis.IDMCollector = (() => {
     try {
       const url = new URL(normalizeUrl(value));
       const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
-      if (['localhost', '0.0.0.0', '::1'].includes(host) || host.endsWith('.localhost')
+      if (['localhost', '0.0.0.0', '::1', '::'].includes(host) || host.endsWith('.localhost')
         || /^127\./.test(host) || /^::ffff:7f[0-9a-f]{2}:/.test(host)) return false;
       if (settings.blockedDomains.some(domain => host === domain || host.endsWith('.' + domain))) return false;
       if (settings.smartFilter !== false && isNoiseUrl(url.href)) return false;
@@ -133,7 +134,7 @@ globalThis.IDMCollector = (() => {
     try {
       const url = new URL(normalizeUrl(value));
       const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
-      if (['localhost', '0.0.0.0', '::1'].includes(host) || host.endsWith('.localhost')
+      if (['localhost', '0.0.0.0', '::1', '::'].includes(host) || host.endsWith('.localhost')
         || /^127\./.test(host) || /^::ffff:7f[0-9a-f]{2}:/.test(host)) return false;
       if (settings.blockedDomains.some(domain => host === domain || host.endsWith('.' + domain))) return false;
       return settings.smartFilter !== false && isPortalFeedUrl(url.href);
@@ -166,6 +167,36 @@ globalThis.IDMCollector = (() => {
     const encoded = new TextEncoder().encode(input);
     const digest = await crypto.subtle.digest('SHA-256', encoded);
     return [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, '0')).join('');
+  }
+  async function readBoundedText(res, maxBytes = MAX_RESPONSE_BYTES) {
+    if (res?.body && typeof res.body.getReader === 'function') {
+      const reader = res.body.getReader();
+      const chunks = [];
+      let total = 0;
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (!value) continue;
+          const bytes = value instanceof Uint8Array ? value : new Uint8Array(value);
+          total += bytes.byteLength;
+          if (total > maxBytes) {
+            await reader.cancel().catch(() => {});
+            throw failure('invalid_ack');
+          }
+          chunks.push(bytes);
+        }
+      } finally {
+        reader.releaseLock?.();
+      }
+      const merged = new Uint8Array(total);
+      let offset = 0;
+      for (const chunk of chunks) { merged.set(chunk, offset); offset += chunk.byteLength; }
+      return new TextDecoder().decode(merged);
+    }
+    const raw = await res.text();
+    if (new TextEncoder().encode(raw).byteLength > maxBytes) throw failure('invalid_ack');
+    return raw;
   }
   function createCollector({ storage, sessionStorage = null, fetchImpl, clock = Date.now, uuid = () => crypto.randomUUID(),
     random = Math.random, requestTimeoutMs = 10000, batchLimit = 20, batchBudgetMs = 20000, version = 'unknown' }) {
@@ -530,8 +561,7 @@ globalThis.IDMCollector = (() => {
             error = `http_${response.status}`;
             permanent = response.status >= 400 && response.status < 500 && ![408, 429].includes(response.status);
           } else {
-            const body = await response.text();
-            if (body.length > 4096) throw failure('invalid_ack');
+            const body = await readBoundedText(response, MAX_RESPONSE_BYTES);
             try { ack = JSON.parse(body); } catch { throw failure('invalid_ack'); }
             if (!acknowledgement(ack)) throw failure('invalid_ack');
           }
@@ -729,7 +759,14 @@ globalThis.IDMCollector = (() => {
           signal: ac.signal,
         });
         if (!res.ok) return { ok: false, reason: `http_${res.status}` };
-        const data = await res.text().then(raw => JSON.parse(raw)).catch(() => null);
+        let raw;
+        try { raw = await readBoundedText(res, MAX_RESPONSE_BYTES); }
+        catch (err) {
+          if (err?.code === 'invalid_ack') return { ok: false, reason: 'invalid_ack' };
+          throw err;
+        }
+        let data = null;
+        try { data = JSON.parse(raw); } catch { data = null; }
         if (!data || typeof data.request_id !== 'string' || typeof data.verification_code !== 'string') {
           return { ok: false, reason: 'invalid_ack' };
         }
@@ -780,7 +817,17 @@ globalThis.IDMCollector = (() => {
           if (!transient) await persistPendingPairing(null);
           return { ok: false, reason: `http_${res.status}` };
         }
-        const data = await res.text().then(raw => JSON.parse(raw)).catch(() => null);
+        let raw;
+        try { raw = await readBoundedText(res, MAX_RESPONSE_BYTES); }
+        catch (err) {
+          if (myEpoch !== pairingEpoch || pendingPairing?.requestId !== current.requestId) {
+            return { ok: false, reason: 'pairing_superseded' };
+          }
+          if (err?.code === 'invalid_ack') return { ok: false, reason: 'invalid_ack' };
+          throw err;
+        }
+        let data = null;
+        try { data = JSON.parse(raw); } catch { data = null; }
         if (myEpoch !== pairingEpoch || pendingPairing?.requestId !== current.requestId) {
           return { ok: false, reason: 'pairing_superseded' };
         }
@@ -833,7 +880,11 @@ globalThis.IDMCollector = (() => {
               signal: ac.signal,
             });
             if (res.ok) {
-              const pulse = await res.text().then(txt => JSON.parse(txt)).catch(() => null);
+              const txt = await readBoundedText(res, MAX_RESPONSE_BYTES).catch(() => null);
+              let pulse = null;
+              if (txt !== null) {
+                try { pulse = JSON.parse(txt); } catch { pulse = null; }
+              }
               if (pulse && typeof pulse.mode === 'string') {
                 cachedPulse = {
                   mode: pulse.mode,

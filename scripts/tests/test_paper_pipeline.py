@@ -301,7 +301,10 @@ def test_run_paper_experiments_smoke_synthetic_stamps_all_outputs(tmp_path: Path
     assert prov["wall_clock_sec"] >= 0.0
     assert prov["artifacts_sha256"]
 
-    results = json.loads((out_dir / "results.json").read_text(encoding="utf-8"))
+    results = json.loads(
+        (out_dir / "results.json").read_text(encoding="utf-8"),
+        parse_constant=lambda tok: (_ for _ in ()).throw(AssertionError(f"Non-finite JSON token: {tok}")),
+    )
     assert results["data_regime"] == "SYNTHETIC_SMOKE_ONLY"
     assert results["smoke_only"] is True
     assert "classification" in results and "routing" in results and "retrieval" in results
@@ -381,10 +384,23 @@ def test_run_paper_experiments_smoke_synthetic_stamps_all_outputs(tmp_path: Path
     hv = rp["hypervolume_by_policy"]
     assert "raw_energy" in hv and "calibrated_energy" in hv
     assert rp["global_hypervolume"] > 0.0
+    assert "cascade_router_gain" in rp
     assert rp["cascade_router_gain"] is not None
     assert rp["cascade_router_gain"]["hypervolume"] > 0.0
+    assert "apgr_by_policy" in rp and "cpt_by_policy" in rp and "delta_ibc_by_policy" in rp
+    eff = rp["efficiency_diagnostics"]
+    assert eff["weak_policy"] == "tier1_only" and eff["strong_policy"] == "tier2_only"
+    assert eff["cost_frac_source"] == "realized_t2_rate"
+    assert eff["apgr_by_policy"]["tier1_only"] is None
+    assert eff["apgr_by_policy"]["tier2_only"] is None
+    assert eff["apgr_by_policy"]["rule_only"] is None
+    assert eff["apgr_by_policy"]["calibrated_energy"] is not None
+    assert eff["apgr_by_policy"]["cascade_router_gain"] is not None
+    assert set(eff["cpt_by_policy"]["calibrated_energy"].keys()) == {"0.5", "0.8"}
+    assert "method_cost <= weak_cost" in eff["honesty_note"]
+    assert results["routing"]["details"]["delta_ibc_by_policy"] == rp["delta_ibc_by_policy"]
 
-    # Retrieval significance upgrades (Wilcoxon + BH + bootstrap CIs + RRF ablation).
+    # Retrieval significance upgrades (Wilcoxon + BH + bootstrap CIs + RRF ablation + CC/TMM + diagnostics).
     ret_summary = results["retrieval"]["summary"]
     non_base = [r for r in ret_summary if r["engine"] != results["retrieval"]["baseline_engine_used"]]
     assert non_base
@@ -393,7 +409,19 @@ def test_run_paper_experiments_smoke_synthetic_stamps_all_outputs(tmp_path: Path
         assert r["p_raw_mrr10_wilcox"] is not None and r["q_bh_mrr10_wilcox"] is not None
         assert r["p_raw_ndcg10_wilcox"] is not None and r["q_bh_ndcg10_wilcox"] is not None
         assert r["q_bh"] is not None
-    assert "rrf_ablation" in results["retrieval"]["details"]
+    rrf_abl = results["retrieval"]["details"]["rrf_ablation"]
+    assert rrf_abl["cc_tmm"]["status"] == "ok"
+    assert rrf_abl["cc_tmm"]["theoretical_mins"] == [0.0, -1.0]
+    assert "SYNTHETIC_SMOKE_ONLY" in rrf_abl["cc_tmm"]["score_range_note"]
+    fdiag = rrf_abl["fusion_diagnostics"]
+    for m_name in ("rrf_base", "rrf_full", "linear_fusion", "cc_tmm"):
+        for mkey in ("ndcg@10", "mrr@10"):
+            m_entry = fdiag["methods"][m_name][mkey]
+            assert m_entry["hurt_query_rate"]["n_valid"] == 4
+            assert m_entry["hurt_query_rate"]["n_skipped"] == 0
+    rrf_csv_text = (out_dir / "tables" / "rrf_ablation.csv").read_text(encoding="utf-8")
+    assert "linear_fusion_baseline" in rrf_csv_text
+    assert "cc_tmm_fusion" in rrf_csv_text
 
     csv_files = list((out_dir / "tables").glob("*.csv"))
     tex_files = list((out_dir / "tables").glob("*.tex"))
@@ -735,3 +763,124 @@ def test_run_benchmarks_true_recall_overlap_audit_and_provenance():
         assert ret[mode]["recall_at_10"] <= ret[mode]["hit_at_10"]
     # Because 2 monolingual queries have 2 relevant docs and semantic returns 1, true Recall@5 < Hit@5!
     assert ret["semantic"]["recall_at_5"] < ret["semantic"]["hit_at_5"]
+
+
+def test_route_b_metrics_degenerate_slices_and_combmnz_compat(tmp_path: Path):
+    # 1. Missing cc_tmm config never guesses theoretical_mins.
+    test_rels = {"q1": ["d1"], "q2": ["d2"]}
+    skip_info, skip_runs = rpe._evaluate_cc_tmm_ablation(None, test_rels)
+    assert skip_info["status"] == "skipped_missing_config"
+    assert skip_info["eval"] is None
+    assert skip_runs is None
+
+    # 2. All-degenerate cc_tmm score maps drop empty fusions cleanly -> None diagnostics.
+    degen_cfg = {
+        "weights": [0.5, 0.5],
+        "theoretical_mins": [0.0, -1.0],
+        "test_score_maps": {
+            "q1": [{"d1": 0.0}, {"d1": float("nan")}],
+            "q2": [{"d2": None}, {"d2": -1.0}],
+        },
+    }
+    degen_info, degen_runs = rpe._evaluate_cc_tmm_ablation(degen_cfg, test_rels)
+    assert degen_info["status"] == "empty_valid_queries"
+    assert degen_info["eval"] is None
+    assert degen_info["n_queries_skipped_empty_fusion"] == 2
+    assert degen_runs == {}
+
+    # Single retrievers both miss relevant docs (score=0.0) -> fusion_tax_pct is None.
+    fdiag_degen = rpe._compute_fusion_diagnostics(
+        {"q1": [["miss_a"], ["miss_b"]], "q2": [["miss_c"], ["miss_d"]]},
+        test_rels,
+        {"cc_tmm": degen_runs, "rrf_base": {"q1": ["d1"], "q2": ["miss_d"]}},
+        diag_metrics=("ndcg@10", "mrr@10"),
+        ks=(1, 5, 10),
+    )
+    for mkey in ("ndcg@10", "mrr@10"):
+        cc_m = fdiag_degen["methods"]["cc_tmm"][mkey]
+        assert cc_m["fused_score"] is None
+        assert cc_m["fusion_tax_pct"] is None
+        assert cc_m["hurt_query_rate"]["n_valid"] == 0
+        assert cc_m["hurt_query_rate"]["n_skipped"] == 2
+        assert cc_m["hurt_query_rate"]["hurt_rate"] is None
+        assert cc_m["hurt_query_rate"]["mean_delta"] is None
+        base_m = fdiag_degen["methods"]["rrf_base"][mkey]
+        assert base_m["best_single_score"] == 0.0
+        assert base_m["fusion_tax_pct"] is None
+
+    # 3. Routing efficiency degenerate slices: strong_perf <= weak_perf and method_cost <= weak_cost.
+    degen_curves = {
+        "tier1_only": [{"target_budget": 0.0, "t2_rate": 0.0, "mean_latency_ms": 5.0, "macro_f1": 0.80, "accuracy": 0.80}],
+        "tier2_only": [{"target_budget": 1.0, "t2_rate": 1.0, "mean_latency_ms": 100.0, "macro_f1": 0.80, "accuracy": 0.80}],
+        "calibrated_energy": [
+            {"target_budget": 0.0, "t2_rate": 0.0, "mean_latency_ms": 3.5, "macro_f1": 0.82, "accuracy": 0.82},
+            {"target_budget": 0.2, "t2_rate": 0.2, "mean_latency_ms": 4.8, "macro_f1": 0.83, "accuracy": 0.83},
+            {"target_budget": 1.0, "t2_rate": 0.8, "mean_latency_ms": 85.0, "macro_f1": 0.85, "accuracy": 0.85},
+        ],
+    }
+    degen_op = {k: v[1] if len(v) > 1 else v[0] for k, v in degen_curves.items()}
+    eff = rpe._compute_routing_efficiency_diagnostics(degen_curves, degen_op, quality_key="macro_f1")
+    assert eff["apgr_by_policy"]["calibrated_energy"] is None
+    assert eff["apgr_none_reasons"]["calibrated_energy"] == "strong_perf_le_weak_perf"
+    assert eff["cpt_by_policy"]["calibrated_energy"] == {"0.5": None, "0.8": None}
+    assert eff["delta_ibc_by_policy"]["calibrated_energy"] is None
+    assert "strong_perf_le_weak_perf" in eff["delta_ibc_none_reasons"]["calibrated_energy"]
+    assert "method_cost_le_weak_cost" in eff["delta_ibc_none_reasons"]["calibrated_energy"]
+    json.dumps(eff, allow_nan=False)
+
+    # 4. CombMNZ linear fusion backward compatibility + fail-closed leakage/sha gates.
+    qrels_mnz = {
+        "queries": {
+            "q1": {"query": "alpha", "relevant": ["d1"]},
+            "q2": {"query": "beta", "relevant": ["d2"]},
+        },
+        "runs": {
+            "fts_bm25": {"q1": ["d2", "d1"], "q2": ["d1", "d2"]},
+            "hybrid_rrf": {"q1": ["d1", "d2"], "q2": ["d2", "d1"]},
+        },
+        "rrf_ablation": {
+            "dev_queries": {"q1": [["d2", "d1"], ["d1", "d2"]]},
+            "dev_relevances": {"q1": ["d1"]},
+            "test_queries": {"q1": [["d2", "d1"], ["d1", "d2"]], "q2": [["d1", "d2"], ["d2", "d1"]]},
+            "test_relevances": {"q1": ["d1"], "q2": ["d2"]},
+            "weights": [0.4, 0.6],
+            "k_grid": [60.0],
+            "alpha_grid": [0.0],
+            "beta_grid": [0.0],
+            "gamma_grid": [0.0],
+            "linear_fusion": {
+                "weights": [0.4, 0.6],
+                "norm": "minmax",
+                "comb_mode": "mnz",
+                "test_score_maps": {
+                    "q1": [{"d2": 2.0, "d1": 1.0}, {"d1": 2.0, "d2": 1.0}],
+                    "q2": [{"d1": 2.0, "d2": 1.0}, {"d2": 2.0, "d1": 1.0}],
+                },
+            },
+        },
+    }
+    _, det, _, rrf_out = rpe._evaluate_retrieval(qrels_mnz, baseline_engine="fts_bm25", seed=7, n_resamples=20)
+    assert rrf_out is not None
+    assert rrf_out["linear_fusion_eval"]["by_k"][10]["ndcg@10"] == pytest.approx(1.0)
+    assert rrf_out["cc_tmm"]["status"] == "skipped_missing_config"
+    assert rrf_out["cc_tmm"]["eval"] is None
+    assert det["rrf_ablation"]["fusion_diagnostics"]["methods"]["linear_fusion"]["ndcg@10"]["fusion_tax_pct"] == pytest.approx(0.0)
+    json.dumps(det, allow_nan=False)
+
+    # Fail-closed gates still reject leaked splits and gold_sha256 mismatch.
+    gold_path = tmp_path / "gold.jsonl"
+    splits_path = tmp_path / "splits.json"
+    pat.write_jsonl(gold_path, [{"doc_uid": "d1", "category": "Learning"}, {"doc_uid": "d2", "category": "News"}])
+    splits_path.write_text(
+        json.dumps({"splits": {"cal": ["d1"], "test": ["d2"]}, "leakage_audit": {"all_checks_passed": False}}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="leakage_audit"):
+        rpe.main(["--gold", str(gold_path), "--splits", str(splits_path), "--out-dir", str(tmp_path / "bad_audit")])
+
+    splits_path.write_text(
+        json.dumps({"splits": {"cal": ["d1"], "test": ["d2"]}, "gold_sha256": "0" * 64}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="gold_sha256 mismatch"):
+        rpe.main(["--gold", str(gold_path), "--splits", str(splits_path), "--out-dir", str(tmp_path / "bad_sha")])

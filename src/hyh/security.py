@@ -27,6 +27,7 @@ DEFAULT_ORIGINS = "http://127.0.0.1:5173,http://localhost:5173,http://127.0.0.1:
 BODY_LIMITS = {
     "/collect": 64 * 1024,
     "/collect/batch": 256 * 1024,
+    "/collect/visit": 4 * 1024,
     "/import": 10 * 1024 * 1024,
     "/data/restore": 20 * 1024 * 1024,
     "/pair/request": 2 * 1024,
@@ -206,10 +207,12 @@ def write_new_credentials(path: Path, *, replace: bool = False) -> None:
 
 
 def valid_loopback_netloc(value: str) -> bool:
+    if not isinstance(value, str) or not value or "@" in value or value.endswith(":"):
+        return False
     try:
         parsed = urlsplit("http://" + value)
         return (parsed.hostname in {"localhost", "127.0.0.1", "::1"}
-                and not parsed.username and not parsed.password and not parsed.path
+                and parsed.username is None and parsed.password is None and not parsed.path
                 and not parsed.query and not parsed.fragment
                 and (parsed.port is None or 1 <= parsed.port <= 65535)
                 and value.lower() == parsed.netloc.lower())
@@ -239,7 +242,9 @@ class LocalSecurity:
                 if path.stat().st_size > 4096:
                     raise ValueError()
                 payload = json.loads(path.read_text(encoding="utf-8"))
-                if payload.get("version") != 1:
+                if (not isinstance(payload, dict)
+                        or type(payload.get("version")) is not int
+                        or payload.get("version") != 1):
                     raise ValueError()
                 admin, collector = payload["admin_token"], payload["collector_token"]
             except (OSError, ValueError, KeyError, AttributeError):

@@ -73,7 +73,17 @@ def test_role_and_health_contracts(client):
     assert client.get("/items").status_code == 401
 
 
-@pytest.mark.parametrize("host", ["evil.example", "127.0.0.1.evil.example", "localhost.", "localhost@evil.example", "127.0.0.1:99999"])
+@pytest.mark.parametrize("host", [
+    "evil.example",
+    "127.0.0.1.evil.example",
+    "localhost.",
+    "localhost@evil.example",
+    "@127.0.0.1:8000",
+    "127.0.0.1:",
+    "localhost:",
+    "[::1]:",
+    "127.0.0.1:99999",
+])
 def test_dns_rebinding_host_rejected_even_with_valid_key(client, host):
     assert client.get("/items", headers={**ADMIN, "Host": host}).status_code == 403
 
@@ -433,3 +443,30 @@ def test_restore_replace_rotates_database_id_and_logs_sidecar_cleanup_oserror(cl
         db_id_after = conn.execute("SELECT database_id FROM items_revision WHERE singleton = 1").fetchone()[0]
     assert db_id_after != db_id_before
     assert any("curation_sidecar" in rec.message and "OSError" in rec.message for rec in caplog.records)
+
+
+def test_credential_file_rejects_boolean_version_and_visit_body_limit_is_bounded(client, tmp_path, monkeypatch):
+    monkeypatch.delenv("IDM_ADMIN_TOKEN", raising=False)
+    monkeypatch.delenv("IDM_COLLECTOR_TOKEN", raising=False)
+    db_file = tmp_path / "boolver.sqlite3"
+    credential_path(db_file).write_text(
+        json.dumps({"version": True, "admin_token": "a" * 43, "collector_token": "c" * 43}),
+        encoding="utf-8",
+    )
+    with process_ownership(db_file), pytest.raises(RuntimeError, match="Invalid local credential file"):
+        LocalSecurity.load(db_file)
+
+    # /collect/visit rejects >4096 bytes with 413 and accepts valid 2048-char URL payloads
+    assert client.post(
+        "/collect/visit",
+        headers=COLLECTOR,
+        content=b" " * 4097,
+    ).status_code == 413
+    long_url = "https://example.invalid/" + ("x" * (2048 - len("https://example.invalid/")))
+    assert len(long_url) == 2048
+    ok = client.post(
+        "/collect/visit",
+        headers=COLLECTOR,
+        json={"url": long_url, "visited_at": 1790208000000, "active_dwell_ms": 5000, "max_scroll_pct": 50},
+    )
+    assert ok.status_code == 200

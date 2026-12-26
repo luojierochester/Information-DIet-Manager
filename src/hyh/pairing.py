@@ -8,12 +8,13 @@ Security invariants:
 """
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
 import re
 import secrets
 import threading
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Deque, Dict, List, Optional, Tuple
 
 from .utils import sha256_hex
 
@@ -21,6 +22,9 @@ _CHALLENGE_HEX_RE = re.compile(r"^[a-f0-9]{64}\Z")
 _VERIFIER_RE = re.compile(r"^[A-Za-z0-9_-]{43,128}\Z")
 _SAFE_NAME_RE = re.compile(r"^[\w .()-]{1,48}\Z")
 MAX_PENDING_PAIRINGS = 5
+MAX_PENDING_PER_ORIGIN = 2
+MAX_REQUESTS_PER_ORIGIN_WINDOW = 6
+ORIGIN_RATE_WINDOW_SECONDS = 60.0
 PAIRING_TTL_SECONDS = 120.0
 
 
@@ -50,6 +54,7 @@ class PairingCoordinator:
         self._lock = threading.RLock()
         self._desktop_ticket: Optional[_DesktopBootstrapTicket] = None
         self._pairings: Dict[str, _ExtensionPairingTicket] = {}
+        self._origin_requests: Dict[str, Deque[float]] = {}
 
     def issue_desktop_bootstrap(self, origin: str, *, ttl_seconds: float = 45.0) -> str:
         nonce = secrets.token_urlsafe(32)
@@ -88,6 +93,15 @@ class PairingCoordinator:
         expired = [rid for rid, t in self._pairings.items() if now > t.expires_mono]
         for rid in expired:
             self._pairings.pop(rid, None)
+        cutoff = now - ORIGIN_RATE_WINDOW_SECONDS
+        stale_origins: List[str] = []
+        for origin, history in self._origin_requests.items():
+            while history and history[0] <= cutoff:
+                history.popleft()
+            if not history:
+                stale_origins.append(origin)
+        for origin in stale_origins:
+            self._origin_requests.pop(origin, None)
 
     def create_pairing_request(
         self,
@@ -105,6 +119,15 @@ class PairingCoordinator:
 
         with self._lock:
             self._prune_expired_locked()
+            now_mono = time.monotonic()
+            history = self._origin_requests.get(origin)
+            if history is not None and len(history) >= MAX_REQUESTS_PER_ORIGIN_WINDOW:
+                raise OverflowError("Too many pairing requests from this origin; retry later")
+            origin_pending = sum(
+                1 for t in self._pairings.values() if t.origin == origin and t.status == "pending"
+            )
+            if origin_pending >= MAX_PENDING_PER_ORIGIN:
+                raise OverflowError("Too many pending pairing requests from this origin")
             pending_count = sum(1 for t in self._pairings.values() if t.status == "pending")
             if pending_count >= MAX_PENDING_PAIRINGS:
                 raise OverflowError("Too many pending pairing requests")
@@ -119,9 +142,13 @@ class PairingCoordinator:
                 code_challenge=clean_challenge,
                 verification_code=vcode,
                 created_at_ms=now_ms,
-                expires_mono=time.monotonic() + PAIRING_TTL_SECONDS,
+                expires_mono=now_mono + PAIRING_TTL_SECONDS,
             )
             self._pairings[request_id] = ticket
+            if history is None:
+                history = deque()
+                self._origin_requests[origin] = history
+            history.append(now_mono)
             return {
                 "request_id": request_id,
                 "verification_code": vcode,

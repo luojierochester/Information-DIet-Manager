@@ -293,3 +293,35 @@ def test_wal_synchronous_normal_gated_on_actual_wal_mode(environment, monkeypatc
         pass
     assert "PRAGMA synchronous = NORMAL" in recorded
     assert "PRAGMA synchronous = FULL" not in recorded
+
+
+def test_init_db_hardens_acl_and_disables_trusted_schema_and_skips_memory(environment, monkeypatch, tmp_path):
+    module = load_database_module()
+    dir_calls = []
+    file_calls = []
+    monkeypatch.setattr(
+        module,
+        "_security_helpers",
+        lambda: (lambda p: dir_calls.append(Path(p)), lambda ps: file_calls.append([Path(x) for x in ps])),
+    )
+    db_file = tmp_path / "fresh_acl_dir" / "primary.sqlite3"
+    module.DB_PATH = db_file
+    module.init_db(SCHEMA)
+    assert dir_calls == [db_file.parent]
+    assert len(file_calls) == 1
+    assert [p.name for p in file_calls[0]] == [
+        "primary.sqlite3",
+        "primary.sqlite3-wal",
+        "primary.sqlite3-shm",
+        "primary.sqlite3-journal",
+    ]
+    with module.get_conn() as conn:
+        assert conn.execute("PRAGMA trusted_schema").fetchone()[0] == 0
+
+    # Memory DB path skips filesystem ACL helpers entirely.
+    dir_calls.clear()
+    file_calls.clear()
+    module.DB_PATH = Path(":memory:")
+    module.init_db(SCHEMA)
+    assert dir_calls == []
+    assert file_calls == []

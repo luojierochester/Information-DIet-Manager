@@ -183,9 +183,12 @@ test('settings enforce loopback-only ingestion and typed bounds', () => {
   assert.equal(allowedUrl('https://example.test', validateSettings({ blockedDomains: ['example.test.'] })), false);
   assert.equal(allowedUrl('https://notexample.test', settings), true);
   assert.equal(allowedUrl('http://127.0.0.1', settings), false);
-  for (const url of ['http://127.0.0.2/a', 'http://[::ffff:127.0.0.1]/a', 'http://x.localhost/a', 'http://0.0.0.0/a', 'http://localhost./a', 'http://sub.localhost./a']) {
-    assert.equal(allowedUrl(url, validateSettings({ blockedDomains: [] })), false);
+  for (const url of ['http://127.0.0.2/a', 'http://[::ffff:127.0.0.1]/a', 'http://x.localhost/a', 'http://0.0.0.0/a', 'http://[::]/a', 'http://[0:0:0:0:0:0:0:0]/a', 'http://localhost./a', 'http://sub.localhost./a']) {
+    assert.equal(allowedUrl(url, validateSettings({ blockedDomains: [] })), false, `expected allowedUrl to block ${url}`);
+    assert.equal(isFeedTrackingAllowed(url, validateSettings({ blockedDomains: [] })), false, `expected isFeedTrackingAllowed to block ${url}`);
   }
+  assert.throws(() => validateSettings({ endpoint: 'http://[::]:8000/collect' }));
+  assert.throws(() => validateSettings({ endpoint: 'http://0.0.0.0:8000/collect' }));
 });
 test('disabled and short-content collection do not enqueue; empty status has no fictitious retry time', async () => {
   const f = fixture(); assert.equal((await f.collector.enqueue(record())).reason, 'disabled');
@@ -647,4 +650,100 @@ test('QUOTA_BYTES storage error maps to storage_quota_exceeded in collector-core
   }, content);
   assert.equal(res.ok, false);
   assert.equal(res.reason, 'storage_quota_exceeded');
+});
+
+test('bounded 4096-byte response reads cancel oversized streams and reject oversized bodies in flush, pairing, and pulse', async () => {
+  function streamingResponse(chunks, status = 200) {
+    let idx = 0, cancelled = false, released = false;
+    const encoded = chunks.map(c => (typeof c === 'string' ? new TextEncoder().encode(c) : c));
+    return {
+      ok: status >= 200 && status < 300,
+      status,
+      get cancelled() { return cancelled; },
+      get released() { return released; },
+      body: {
+        getReader() {
+          return {
+            async read() {
+              if (idx >= encoded.length) return { done: true, value: undefined };
+              return { done: false, value: encoded[idx++] };
+            },
+            async cancel() { cancelled = true; },
+            releaseLock() { released = true; },
+          };
+        },
+      },
+      async text() { throw new Error('must use streaming reader when body.getReader is present'); },
+    };
+  }
+
+  // 1) /collect flush rejects multi-byte UTF-8 > 4096 bytes in text() fallback
+  const oversizedText = JSON.stringify({ inserted: 1, duplicates: 0, failed: 0, pad: '字'.repeat(1500) });
+  assert.ok(oversizedText.length < 4096 && new TextEncoder().encode(oversizedText).byteLength > 4096);
+  const fText = await active({ fetchImpl: async () => ({ ok: true, status: 200, text: async () => oversizedText }) });
+  await fText.collector.enqueue(record(1));
+  const flushTextRes = await fText.collector.flush();
+  assert.equal(flushTextRes.ok, false);
+  assert.equal((await fText.collector.status()).stats.lastError, 'invalid_ack');
+
+  // 2) /collect flush cancels streaming body exceeding 4096 bytes
+  let collectStream;
+  const fStream = await active({
+    fetchImpl: async () => {
+      collectStream = streamingResponse(['{"inserted":1,', 'a'.repeat(4200), '}']);
+      return collectStream;
+    },
+  });
+  await fStream.collector.enqueue(record(2));
+  assert.equal((await fStream.collector.flush()).ok, false);
+  assert.equal(collectStream.cancelled, true);
+  assert.equal(collectStream.released, true);
+  assert.equal((await fStream.collector.status()).stats.lastError, 'invalid_ack');
+
+  // 3) /pair/request rejects and cancels oversized response stream
+  let pairReqStream;
+  const fPairReq = fixture({
+    fetchImpl: async () => {
+      pairReqStream = streamingResponse([JSON.stringify({ request_id: 'req_1', verification_code: '123-456', pad: 'x'.repeat(4200) })]);
+      return pairReqStream;
+    },
+  });
+  await fPairReq.collector.initialize();
+  const reqRes = await fPairReq.collector.requestPairing('http://127.0.0.1:8000/collect');
+  assert.deepEqual(reqRes, { ok: false, reason: 'invalid_ack' });
+  assert.equal(pairReqStream.cancelled, true);
+  assert.equal(pairReqStream.released, true);
+
+  // 4) /pair/claim rejects and cancels oversized response stream
+  let pairClaimStream;
+  const fPairClaim = fixture({
+    fetchImpl: async url => {
+      if (url.endsWith('/pair/request')) {
+        return response({ request_id: 'req_2', verification_code: '654-321', expires_in: 120 });
+      }
+      pairClaimStream = streamingResponse([JSON.stringify({ status: 'pending', pad: 'y'.repeat(4200) })]);
+      return pairClaimStream;
+    },
+  });
+  await fPairClaim.collector.initialize();
+  assert.equal((await fPairClaim.collector.requestPairing('http://127.0.0.1:8000/collect')).ok, true);
+  const claimRes = await fPairClaim.collector.pollPairing();
+  assert.deepEqual(claimRes, { ok: false, reason: 'invalid_ack' });
+  assert.equal(pairClaimStream.cancelled, true);
+  assert.equal(pairClaimStream.released, true);
+
+  // 5) /diet/pulse ignores and cancels oversized response stream without polluting cachedPulse
+  let pulseStream;
+  const fPulse = await active({
+    fetchImpl: async () => {
+      pulseStream = streamingResponse([JSON.stringify({ mode: 'detox', targets: { restricted_channels: ['ent'] }, pad: 'z'.repeat(4200) })]);
+      return pulseStream;
+    },
+  });
+  const nudgeRes = await fPulse.collector.evaluateNudge({ channel: 'ent' });
+  assert.equal(nudgeRes.ok, true);
+  assert.equal(nudgeRes.show, false);
+  assert.equal(pulseStream.cancelled, true);
+  assert.equal(pulseStream.released, true);
+  assert.equal((await fPulse.collector.status()).serverDietMode, null);
 });

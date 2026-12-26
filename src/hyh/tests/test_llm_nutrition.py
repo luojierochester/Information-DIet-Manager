@@ -832,3 +832,280 @@ def test_nutrition_sidecar_database_id_mismatch_upgrade_midflight_conflict_and_u
     with caplog.at_level("WARNING", logger=llm_nutrition.__name__):
         llm_nutrition.remove_nutrition_sidecar(db_file)
     assert any("Failed to unlink nutrition sidecar file" in rec.message for rec in caplog.records)
+
+
+def test_ssrf_dns_resolution_blocks_non_global_ips_and_pins_public_ip(monkeypatch: pytest.MonkeyPatch):
+    import socket
+    import ssl
+    from src.hyh import llm_nutrition
+
+    socket_calls = []
+
+    def fail_socket(*_args, **_kwargs):
+        socket_calls.append("socket")
+        raise AssertionError("socket.socket must not be called for blocked DNS resolution")
+
+    monkeypatch.setattr(socket, "socket", fail_socket)
+
+    bad_ips = [
+        "127.0.0.1",
+        "::1",
+        "::ffff:127.0.0.1",
+        "10.0.0.8",
+        "169.254.169.254",
+        "100.64.0.1",
+        "0.0.0.0",
+        "224.0.0.1",
+        "240.0.0.1",
+    ]
+    cfg = {
+        "provider": "openai_compatible",
+        "base_url": "https://127.0.0.1.nip.io/v1",
+        "model": "gpt-test",
+        "allow_remote_api": True,
+        "api_key": "sk-synthetic_dns_test_key_0001",
+    }
+
+    for ip in bad_ips:
+        family = socket.AF_INET6 if ":" in ip else socket.AF_INET
+        with pytest.raises(llm_nutrition.NutritionConfigError):
+            llm_nutrition._default_llm_transport(
+                cfg,
+                "{}",
+                resolver=lambda _h, _p, type=None, _ip=ip, _fam=family: [
+                    (_fam, socket.SOCK_STREAM, 6, "", (_ip, 443))
+                ],
+            )
+    # Mixed public + loopback DNS answer must also fail closed before connecting.
+    with pytest.raises(llm_nutrition.NutritionConfigError):
+        llm_nutrition._default_llm_transport(
+            cfg,
+            "{}",
+            resolver=lambda _h, _p, type=None: [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443)),
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443)),
+            ],
+        )
+    assert socket_calls == []
+
+    # Public IP pins directly, keeps SNI + Host header, and resolves DNS exactly once.
+    events = {"resolve_calls": 0, "connect_addr": None, "sni": None, "sent": b""}
+    response_bytes = (
+        b"HTTP/1.1 200 OK\r\n"
+        b"Content-Type: application/json\r\n"
+        b"Content-Length: 55\r\n"
+        b"Connection: close\r\n\r\n"
+        b'{"choices":[{"message":{"content":"{\\"ok\\":true}"}}]}'
+    )
+
+    class FakeSocket:
+        def __init__(self, family, socktype):
+            assert family == socket.AF_INET
+            assert socktype == socket.SOCK_STREAM
+            self._buf = bytearray(response_bytes)
+
+        def settimeout(self, _timeout):
+            pass
+
+        def connect(self, addr):
+            events["connect_addr"] = addr
+
+        def sendall(self, data):
+            events["sent"] += data
+
+        def makefile(self, mode="rb", *_args, **_kwargs):
+            import io
+
+            return io.BytesIO(bytes(self._buf))
+
+        def close(self):
+            pass
+
+    class FakeSSLContext:
+        def wrap_socket(self, sock, server_hostname=None):
+            events["sni"] = server_hostname
+            return sock
+
+    def public_resolver(host, port, type=None):
+        events["resolve_calls"] += 1
+        assert host == "api.example.com"
+        assert port == 443
+        assert type == socket.SOCK_STREAM
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
+
+    monkeypatch.setattr(socket, "socket", FakeSocket)
+    monkeypatch.setattr(ssl, "create_default_context", lambda: FakeSSLContext())
+
+    content = llm_nutrition._default_llm_transport(
+        {
+            "provider": "openai_compatible",
+            "base_url": "https://api.example.com/v1",
+            "model": "gpt-test",
+            "allow_remote_api": True,
+            "api_key": "sk-synthetic_pin_test_0002",
+        },
+        "{}",
+        resolver=public_resolver,
+    )
+    assert content == '{"ok":true}'
+    assert events["resolve_calls"] == 1
+    assert events["connect_addr"] == ("93.184.216.34", 443)
+    assert events["sni"] == "api.example.com"
+    assert b"Host: api.example.com\r\n" in events["sent"]
+
+    # Transport OSError suppresses exception chaining (from None).
+    def broken_resolver(_h, _p, type=None):
+        raise socket.gaierror("synthetic secret-host failure")
+
+    with pytest.raises(llm_nutrition.NutritionInferenceError) as exc_info:
+        llm_nutrition._default_llm_transport(
+            {
+                "provider": "openai_compatible",
+                "base_url": "https://api.example.com/v1",
+                "model": "gpt-test",
+                "allow_remote_api": True,
+                "api_key": "sk-synthetic_chain_test_0003",
+            },
+            "{}",
+            resolver=broken_resolver,
+        )
+    assert exc_info.value.__cause__ is None
+    assert exc_info.value.__suppress_context__ is True
+
+
+def test_read_with_deadline_and_probe_ollama_trickle_abort():
+    import time
+    from src.hyh import llm_nutrition
+
+    class TricklingResponse:
+        def __init__(self):
+            self.reads = 0
+
+        def read(self, _n):
+            self.reads += 1
+            time.sleep(0.08)
+            return b"x"
+
+    class TricklingSock:
+        def __init__(self):
+            self.timeouts = []
+
+        def settimeout(self, t):
+            self.timeouts.append(t)
+
+    sock = TricklingSock()
+    start = time.monotonic()
+    with pytest.raises(TimeoutError):
+        llm_nutrition._read_with_deadline(
+            TricklingResponse(),
+            1024,
+            start + 0.15,
+            sock=sock,
+            chunk_size=16,
+        )
+    assert sock.timeouts and all(t <= 0.16 for t in sock.timeouts)
+    assert (time.monotonic() - start) < 1.0
+
+    # End-to-end trickling local Ollama HTTP stub aborts under probe_local_ollama deadline.
+    stop_event = threading.Event()
+
+    class TrickleHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            return
+
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", "500")
+            self.end_headers()
+            for _ in range(50):
+                if stop_event.is_set():
+                    return
+                try:
+                    self.wfile.write(b"{")
+                    self.wfile.flush()
+                except OSError:
+                    return
+                stop_event.wait(0.1)
+
+    server = HTTPServer(("127.0.0.1", 0), TrickleHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        t0 = time.monotonic()
+        ok, models = llm_nutrition.probe_local_ollama(
+            f"http://127.0.0.1:{server.server_address[1]}",
+            timeout=0.35,
+        )
+        elapsed = time.monotonic() - t0
+        assert ok is False and models == []
+        assert elapsed < 1.2
+    finally:
+        stop_event.set()
+        server.shutdown()
+        server.server_close()
+
+
+def test_evict_item_nutrition_rolls_back_resets_handle_and_checks_wal_checkpoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog
+):
+    import sqlite3
+    from src.hyh import llm_nutrition
+
+    db_file = tmp_path / "evict_nut.sqlite3"
+    conn = llm_nutrition._get_nutrition_conn(db_file, create_if_missing=True)
+    assert conn is not None
+    sidecar_key = llm_nutrition._normalize_db_key(llm_nutrition.nutrition_sidecar_path(db_file))
+
+    events = {"rolled_back": False, "closed": False}
+
+    class FailingConn:
+        def execute(self, sql, *args, **kwargs):
+            if sql.startswith("DELETE"):
+                raise sqlite3.OperationalError("synthetic secret-url error")
+            return conn.execute(sql, *args, **kwargs)
+
+        def commit(self):
+            return conn.commit()
+
+        def rollback(self):
+            events["rolled_back"] = True
+
+        def close(self):
+            events["closed"] = True
+
+    class BusyCheckpointConn:
+        def execute(self, sql, *args, **kwargs):
+            if "wal_checkpoint" in sql:
+                return type("_Cur", (), {"fetchone": lambda _s: (1, 10, 0)})()
+            return conn.execute(sql, *args, **kwargs)
+
+        def commit(self):
+            return conn.commit()
+
+        def rollback(self):
+            return conn.rollback()
+
+        def close(self):
+            return conn.close()
+
+    try:
+        monkeypatch.setattr(llm_nutrition, "_NUTRITION_CONNS", {sidecar_key: FailingConn()})
+        monkeypatch.setattr(llm_nutrition, "_get_nutrition_conn", lambda *_a, **_k: llm_nutrition._NUTRITION_CONNS.get(sidecar_key))
+        with caplog.at_level("WARNING", logger=llm_nutrition.__name__):
+            llm_nutrition.evict_item_nutrition(db_file, item_id=1)
+        assert events["rolled_back"] is True
+        assert events["closed"] is True
+        assert sidecar_key not in llm_nutrition._NUTRITION_CONNS
+        assert any("Failed to evict nutrition record" in rec.message for rec in caplog.records)
+        assert all("secret-url" not in rec.message for rec in caplog.records)
+
+        caplog.clear()
+        monkeypatch.setattr(llm_nutrition, "_NUTRITION_CONNS", {sidecar_key: BusyCheckpointConn()})
+        with caplog.at_level("WARNING", logger=llm_nutrition.__name__):
+            llm_nutrition.evict_item_nutrition(db_file, item_id=1)
+        assert any("WAL checkpoint remained busy" in rec.message for rec in caplog.records)
+    finally:
+        conn.close()
+        llm_nutrition._NUTRITION_CONNS.clear()
+        llm_nutrition.remove_nutrition_sidecar(db_file)

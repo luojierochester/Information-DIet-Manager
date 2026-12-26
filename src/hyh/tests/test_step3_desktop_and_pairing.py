@@ -241,3 +241,60 @@ def test_desktop_launcher_headless_self_check_end_to_end():
     assert res.returncode == 0, res.stderr
     payload = json.loads(res.stdout.strip().splitlines()[-1])
     assert payload["desktop_self_check"] == "passed"
+
+
+def test_pairing_per_origin_pending_quota_and_sliding_window_rate_limit(client, monkeypatch):
+    from src.hyh import pairing as pairing_mod
+
+    origin_a = "chrome-extension://" + ("a" * 32)
+    origin_b = "chrome-extension://" + ("d" * 32)
+
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(pairing_mod.time, "monotonic", lambda: clock["now"])
+
+    def challenge():
+        v = secrets.token_urlsafe(32)
+        return v, hashlib.sha256(v.encode("utf-8")).hexdigest()
+
+    # 1. Per-origin pending cap = 2; third request from origin_a gets 429 without spamming native prompts
+    _v1, c1 = challenge()
+    _v2, c2 = challenge()
+    _v3, c3 = challenge()
+    r1 = client.post("/pair/request", headers={"Origin": origin_a}, json={"code_challenge": c1})
+    r2 = client.post("/pair/request", headers={"Origin": origin_a}, json={"code_challenge": c2})
+    assert r1.status_code == 200 and r2.status_code == 200
+    r3 = client.post("/pair/request", headers={"Origin": origin_a}, json={"code_challenge": c3})
+    assert r3.status_code == 429
+
+    # Native dialog queue sees ONLY the 2 accepted tickets for origin_a
+    coord = client._pairing_coord
+    prompted = []
+    while True:
+        nxt = coord.next_unprompted_for_native_dialog()
+        if nxt is None:
+            break
+        prompted.append(nxt["request_id"])
+    assert len(prompted) == 2
+
+    # Another origin is unaffected by origin_a's pending cap
+    _vb, cb = challenge()
+    assert client.post("/pair/request", headers={"Origin": origin_b}, json={"code_challenge": cb}).status_code == 200
+
+    # Resolve & burn origin_a's 2 pending tickets, then hit the 6/60s sliding-window rate limit
+    for rid in prompted:
+        coord.resolve(rid, approve=False)
+    for _ in range(4):
+        clock["now"] += 1.0
+        v, c = challenge()
+        res = client.post("/pair/request", headers={"Origin": origin_a}, json={"code_challenge": c})
+        assert res.status_code == 200
+        coord.resolve(res.json()["request_id"], approve=False)
+
+    # 7th accepted/attempted request inside 60s returns 429
+    _v7, c7 = challenge()
+    assert client.post("/pair/request", headers={"Origin": origin_a}, json={"code_challenge": c7}).status_code == 429
+
+    # After sliding window elapses (>60s), origin_a can request again
+    clock["now"] += 61.0
+    _v8, c8 = challenge()
+    assert client.post("/pair/request", headers={"Origin": origin_a}, json={"code_challenge": c8}).status_code == 200
