@@ -31,6 +31,8 @@ FIXED_FILE_MODE = 0o100644
 
 CWS_ALLOWLIST: tuple[str, ...] = tuple(sorted((
     "manifest.json",
+    "_locales/en/messages.json",
+    "_locales/zh_CN/messages.json",
     "background.js",
     "collector-core.js",
     "content.js",
@@ -48,6 +50,11 @@ CWS_ALLOWLIST: tuple[str, ...] = tuple(sorted((
     "icons/icon-48.png",
     "icons/icon-128.png",
 )))
+
+REQUIRED_LOCALES: tuple[str, ...] = ("zh_CN", "en")
+MAX_EXT_NAME_LENGTH = 75
+MAX_EXT_DESCRIPTION_LENGTH = 132
+MSG_PLACEHOLDER_PATTERN = re.compile(r"^__MSG_([A-Za-z0-9_@]+)__$")
 
 ALLOWED_PERMISSIONS = frozenset({"storage", "alarms"})
 DANGEROUS_PERMISSIONS = frozenset({
@@ -268,6 +275,123 @@ def _check_store_icon_margin_warning(payloads: Dict[str, bytes], warnings: List[
         )
 
 
+def _load_strict_json_object(raw: bytes, rel_path: str, errors: List[str]) -> dict | None:
+    def _no_duplicate_keys(pairs: list[tuple[str, object]]) -> dict:
+        obj: dict = {}
+        for key, value in pairs:
+            if key in obj:
+                raise ValueError(f"duplicate JSON key {key!r}")
+            obj[key] = value
+        return obj
+
+    try:
+        parsed = json.loads(raw.decode("utf-8"), object_pairs_hook=_no_duplicate_keys)
+    except Exception as exc:
+        errors.append(f"{rel_path}: invalid JSON ({exc})")
+        return None
+    if not isinstance(parsed, dict):
+        errors.append(f"{rel_path}: root must be an object")
+        return None
+    return parsed
+
+
+def _check_store_text_limits(label: str, text: str, max_len: int, errors: List[str]) -> None:
+    if not text.strip():
+        errors.append(f"{label}: message must not be empty")
+        return
+    if any(ch in text for ch in ("\r", "\n", "\0")):
+        errors.append(f"{label}: must be single-line plain text without control newlines/NUL")
+    char_len = len(text)
+    utf16_len = len(text.encode("utf-16-le")) // 2
+    if char_len > max_len or utf16_len > max_len:
+        errors.append(f"{label}: length {char_len} (UTF-16: {utf16_len}) exceeds CWS limit {max_len}")
+
+
+def _validate_locales(
+    manifest: dict,
+    payloads: Dict[str, bytes],
+    errors: List[str],
+) -> None:
+    parsed_locales: Dict[str, Dict[str, str]] = {}
+    key_sets: Dict[str, set[str]] = {}
+    for locale in REQUIRED_LOCALES:
+        rel = f"_locales/{locale}/messages.json"
+        if rel not in payloads:
+            errors.append(f"{rel}: missing required locale messages file")
+            continue
+        data = _load_strict_json_object(payloads[rel], rel, errors)
+        if data is None:
+            continue
+        messages: Dict[str, str] = {}
+        for key, entry in data.items():
+            if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9_@]+", key):
+                errors.append(f"{rel}: invalid message key {key!r}")
+                continue
+            if not isinstance(entry, dict):
+                errors.append(f"{rel}: entry {key!r} must be an object")
+                continue
+            msg = entry.get("message")
+            if not isinstance(msg, str) or not msg.strip():
+                errors.append(f"{rel}: entry {key!r} must have a non-empty string 'message'")
+                continue
+            if "description" in entry and not isinstance(entry["description"], str):
+                errors.append(f"{rel}: entry {key!r} 'description' must be a string")
+            if "placeholders" in entry and not isinstance(entry["placeholders"], dict):
+                errors.append(f"{rel}: entry {key!r} 'placeholders' must be an object")
+            messages[key] = msg
+        parsed_locales[locale] = messages
+        key_sets[locale] = set(data.keys())
+
+    if len(key_sets) == len(REQUIRED_LOCALES):
+        reference_locale = REQUIRED_LOCALES[0]
+        reference_keys = key_sets[reference_locale]
+        for locale in REQUIRED_LOCALES[1:]:
+            missing = sorted(reference_keys - key_sets[locale])
+            extra = sorted(key_sets[locale] - reference_keys)
+            if missing or extra:
+                errors.append(
+                    f"_locales key mismatch ({locale} vs {reference_locale}): "
+                    f"missing={missing}, extra={extra}"
+                )
+
+    default_locale = manifest.get("default_locale")
+    if not isinstance(default_locale, str) or default_locale not in REQUIRED_LOCALES:
+        errors.append(
+            f"manifest.json: default_locale must be one of {list(REQUIRED_LOCALES)}, got {default_locale!r}"
+        )
+
+    for field, max_len in (
+        ("name", MAX_EXT_NAME_LENGTH),
+        ("description", MAX_EXT_DESCRIPTION_LENGTH),
+    ):
+        raw_val = manifest.get(field)
+        if not isinstance(raw_val, str) or not raw_val.strip():
+            errors.append(f"manifest.json: {field} must be a non-empty string")
+            continue
+        match = MSG_PLACEHOLDER_PATTERN.match(raw_val)
+        if match:
+            msg_key = match.group(1)
+            for locale in REQUIRED_LOCALES:
+                if locale not in parsed_locales:
+                    continue
+                msg_text = parsed_locales[locale].get(msg_key)
+                if msg_text is None:
+                    errors.append(
+                        f"manifest.json: {field} references missing message key {msg_key!r} in _locales/{locale}/messages.json"
+                    )
+                else:
+                    _check_store_text_limits(
+                        f"_locales/{locale}/messages.json[{msg_key}] ({field})",
+                        msg_text,
+                        max_len,
+                        errors,
+                    )
+        elif "__MSG_" in raw_val:
+            errors.append(f"manifest.json: malformed __MSG_*__ placeholder in {field}: {raw_val!r}")
+        else:
+            _check_store_text_limits(f"manifest.json[{field}]", raw_val, max_len, errors)
+
+
 def _validate_manifest_and_csp(
     source_dir: Path,
     payloads: Dict[str, bytes],
@@ -282,6 +406,8 @@ def _validate_manifest_and_csp(
     if not isinstance(manifest, dict):
         errors.append("manifest.json: root must be an object")
         return "0.0.0"
+
+    _validate_locales(manifest, payloads, errors)
 
     if manifest.get("manifest_version") != 3:
         errors.append(f"manifest.json: manifest_version must be 3, got {manifest.get('manifest_version')!r}")

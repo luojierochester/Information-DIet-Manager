@@ -6,9 +6,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- `chrome-extension/_locales/{zh_CN,en}/messages.json` & `manifest.json` (`default_locale: "zh_CN"`): native bilingual ZH/EN Chrome Web Store metadata with strict duplicate-key & UTF-16 length validation in `scripts/build_extension_cws.py` (`CWS_ALLOWLIST` and `build_portable_windows.py` expanded from 17 to **19 files**).
+- `chrome-extension/OPTIONAL_HOST_PERMISSIONS_MIGRATION.md`: concrete `v0.6.0` RFC for migrating static host permissions to runtime per-site/all-sites grants.
+- `scripts/paper_ml_baseline_runner.py` & `docs/research/paper_draft/CIKM_2027_PORTING_GUIDE.md`: zero-leakage baseline runner (`tier0_rules`, pure-stdlib bilingual `tier1_mnb_chargram`, fail-closed ONNX & loopback-only Ollama hooks) and 9-page ACM `sigconf` porting guide.
+
 ### Changed
 - Refreshed [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md) with fresh `10,000`-item / `40,000`-visit / `50`-iteration measurements on commit `12fe42eced87c4e52b60f2e760c665485ae01134` (semantic P95 `5.58 ms`, hybrid P95 `7.43 ms`, cold FTS5 build `805.60 ms`, `53.00 MiB` disk; tracked tree clean, noting untracked local `docs/audit-2026-09-24/`).
-- Rebuilt and verified deterministic 17-file `output/cws/information-diet-manager-0.5.0.zip` (`110,339` bytes, SHA-256 `96545cbecdd13216579aeba23d3a94f25bffd8e0fa4fd7e181cecc39acbe9dc4`) across two isolated temporary builds and the default output path.
+- Rebuilt and verified deterministic **19-file** bilingual `output/cws/information-diet-manager-0.5.0.zip` (`111,212` bytes, SHA-256 `adbd9628756ef69f8038d70e80edd9c94bfe11135ac5c245881402c65b22b98c`) across two isolated temporary builds and the default output path.
 - Verified read-only lockfile `npm audit --registry=https://registry.npmjs.org --package-lock-only --include=dev --include=optional --include=peer --audit-level=low` returning `0 vulnerabilities` for both `frontend/` and `chrome-extension/` (default `registry.npmmirror.com` mirror returns `404 [NOT_IMPLEMENTED]` for bulk audit).
 - Updated [`docs/quality-status-2026-12-27.md`](docs/quality-status-2026-12-27.md) with all five pushed milestones (`7e4d8f7`, `44dd311`, `7aa569f`, `812591e`, `12fe42e`), exact verified test boundaries, and explicit unverified items.
 

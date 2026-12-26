@@ -1,0 +1,10 @@
+{
+  "extName": {
+    "message": "Information Diet Manager",
+    "description": "Extension name shown in Chrome toolbar, chrome://extensions, and Chrome Web Store (<= 75 chars)."
+  },
+  "extDescription": {
+    "message": "Manage daily info like a diet. Opt-in only: sends excerpts, reading rhythm & feed dwell to your local loopback. Zero cloud.",
+    "description": "Plain-text extension description (<= 132 chars) aligned with the founding principle and explicit opt-in loopback-only design."
+  }
+}

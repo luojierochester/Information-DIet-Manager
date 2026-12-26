@@ -32,6 +32,8 @@ DEFAULT_EMBED_PYTHON_URL = "https://www.python.org/ftp/python/3.12.10/python-3.1
 
 EXTENSION_RUNTIME_FILES = (
     "manifest.json",
+    "_locales/en/messages.json",
+    "_locales/zh_CN/messages.json",
     "background.js",
     "collector-core.js",
     "content.js",
@@ -171,6 +173,8 @@ def audit_portable_staging_tree(staging_dir: Path) -> List[str]:
         "assets/idm-app.ico",
         "frontend/dist/index.html",
         "chrome-extension/manifest.json",
+        "chrome-extension/_locales/en/messages.json",
+        "chrome-extension/_locales/zh_CN/messages.json",
         "chrome-extension/popup.html",
         "chrome-extension/NOTICE",
         "chrome-extension/THIRD_PARTY_LICENSES/Readability-Apache-2.0.txt",

@@ -35,7 +35,9 @@ def test_reproducible_allowlist_zip_and_sidecar(tmp_path: Path) -> None:
 
     assert res1.sha256 == res2.sha256
     assert res1.zip_path.read_bytes() == res2.zip_path.read_bytes()
-    assert len(CWS_ALLOWLIST) == 17
+    assert len(CWS_ALLOWLIST) == 19
+    assert "_locales/en/messages.json" in CWS_ALLOWLIST
+    assert "_locales/zh_CN/messages.json" in CWS_ALLOWLIST
     assert "privacy.html" in CWS_ALLOWLIST
     assert res1.file_count == len(CWS_ALLOWLIST)
     assert res1.sha256_path.read_text(encoding="utf-8") == f"{res1.sha256}  {res1.zip_path.name}\n"
@@ -52,6 +54,15 @@ def test_reproducible_allowlist_zip_and_sidecar(tmp_path: Path) -> None:
         manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
         assert manifest["manifest_version"] == 3
         assert manifest["version"] == res1.version
+        assert manifest["default_locale"] == "zh_CN"
+        assert manifest["name"] == "__MSG_extName__"
+        assert manifest["description"] == "__MSG_extDescription__"
+        zh_msgs = json.loads(zf.read("_locales/zh_CN/messages.json").decode("utf-8"))
+        en_msgs = json.loads(zf.read("_locales/en/messages.json").decode("utf-8"))
+        assert set(zh_msgs) == set(en_msgs) == {"extName", "extDescription"}
+        for msgs in (zh_msgs, en_msgs):
+            assert 1 <= len(msgs["extName"]["message"]) <= 75
+            assert 1 <= len(msgs["extDescription"]["message"]) <= 132
 
 
 def test_normalize_readability_lf_is_deterministic_and_verified(tmp_path: Path) -> None:
@@ -162,3 +173,55 @@ def test_fails_on_script_in_privacy_html(tmp_path: Path) -> None:
     )
     with pytest.raises(BuildGateError, match="privacy.html"):
         build_cws_package(source_dir=ext, output_dir=tmp_path / "out")
+
+
+def test_fails_on_missing_locale_file(tmp_path: Path) -> None:
+    ext = _copy_extension(tmp_path / "ext")
+    (ext / "_locales" / "en" / "messages.json").unlink()
+    with pytest.raises(BuildGateError, match="_locales/en/messages.json"):
+        build_cws_package(source_dir=ext, output_dir=tmp_path / "out")
+
+
+def test_fails_on_locale_key_mismatch(tmp_path: Path) -> None:
+    ext = _copy_extension(tmp_path / "ext")
+    en_path = ext / "_locales" / "en" / "messages.json"
+    en_msgs = json.loads(en_path.read_text(encoding="utf-8"))
+    en_msgs["extraKey"] = {"message": "Extra"}
+    en_path.write_text(json.dumps(en_msgs), encoding="utf-8")
+    with pytest.raises(BuildGateError, match="_locales key mismatch"):
+        build_cws_package(source_dir=ext, output_dir=tmp_path / "out")
+
+
+def test_fails_on_locale_message_length_limits_and_duplicate_keys(tmp_path: Path) -> None:
+    ext = _copy_extension(tmp_path / "ext")
+    en_path = ext / "_locales" / "en" / "messages.json"
+    en_msgs = json.loads(en_path.read_text(encoding="utf-8"))
+    en_msgs["extName"]["message"] = "A" * 76
+    en_msgs["extDescription"]["message"] = "B" * 133
+    en_path.write_text(json.dumps(en_msgs), encoding="utf-8")
+    with pytest.raises(BuildGateError) as exc_info:
+        build_cws_package(source_dir=ext, output_dir=tmp_path / "out")
+    msg = str(exc_info.value)
+    assert "exceeds CWS limit 75" in msg
+    assert "exceeds CWS limit 132" in msg
+
+    en_path.write_text(
+        '{"extName":{"message":"One"},"extName":{"message":"Two"},"extDescription":{"message":"Ok"}}',
+        encoding="utf-8",
+    )
+    with pytest.raises(BuildGateError, match="duplicate JSON key"):
+        build_cws_package(source_dir=ext, output_dir=tmp_path / "out")
+
+
+def test_fails_on_missing_default_locale_or_unknown_msg_key(tmp_path: Path) -> None:
+    ext = _copy_extension(tmp_path / "ext")
+    manifest_path = ext / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    del manifest["default_locale"]
+    manifest["name"] = "__MSG_missingName__"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(BuildGateError) as exc_info:
+        build_cws_package(source_dir=ext, output_dir=tmp_path / "out")
+    msg = str(exc_info.value)
+    assert "default_locale" in msg
+    assert "missingName" in msg

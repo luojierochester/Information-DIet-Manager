@@ -46,6 +46,8 @@ def test_portable_layout_bundles_clean_app_and_strips_dev_tests_and_secrets(tmp_
     assert (staging / "frontend" / "dist" / "index.html").is_file()
     assert (staging / "frontend" / "dist" / "assets" / "index.js").is_file()
     assert (staging / "chrome-extension" / "manifest.json").is_file()
+    assert (staging / "chrome-extension" / "_locales" / "en" / "messages.json").is_file()
+    assert (staging / "chrome-extension" / "_locales" / "zh_CN" / "messages.json").is_file()
     assert (staging / "chrome-extension" / "collector-core.js").is_file()
     assert (staging / "chrome-extension" / "popup.html").is_file()
     assert (staging / "chrome-extension" / "NOTICE").is_file()
@@ -85,6 +87,8 @@ def test_portable_layout_bundles_clean_app_and_strips_dev_tests_and_secrets(tmp_
         names = set(zf.namelist())
         assert "InformationDietManager/Start-IDM-Desktop.bat" in names
         assert "InformationDietManager/chrome-extension/manifest.json" in names
+        assert "InformationDietManager/chrome-extension/_locales/en/messages.json" in names
+        assert "InformationDietManager/chrome-extension/_locales/zh_CN/messages.json" in names
         assert "InformationDietManager/frontend/dist/index.html" in names
 
 
