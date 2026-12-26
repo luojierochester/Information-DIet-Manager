@@ -1,6 +1,6 @@
 # Paper Draft (`main_lncs.tex`) — Build & Submission Guide
 
-> **Route B Spine**: 70% confidence-calibrated adaptive routing on edge CPUs + 30% pre-query temporal-decay hybrid personal re-finding.
+> **Unified Thesis**: *Calibrated Evidence Gating for Local-First Information Diets: Jointly Governing Noisy Intake and Leakage-Safe Personal Re-Finding* — aligned with [`TOP_VENUE_WRITING_BLUEPRINT.md`](TOP_VENUE_WRITING_BLUEPRINT.md) (replacing the earlier split-ratio framing). The legacy [`main_lncs.tex`](main_lncs.tex) skeleton still awaits owner-approved integration (see [`PHASE1_MERGE_CHECKLIST.md`](PHASE1_MERGE_CHECKLIST.md)).
 > **Current Status**: **Honest LaTeX skeleton only** — zero fabricated numbers, zero `SYNTHETIC_SMOKE_ONLY` results inserted, all empirical metrics held as `\TBD{...}` placeholders pending frozen real `gold.jsonl` and model runs.
 
 ---
@@ -12,6 +12,19 @@
 | **`APWeb-WAIM 2027`** (Primary) | Springer LNCS (`llncs.cls`), **≤ 15 pp incl. references**, double-blind | Round 1: `2027-03-09` (stretch) · Round 2: **`2027-05-14`** (primary) | Matches `main_lncs.tex` directly with `splncs04.bst`. |
 | **`WISE 2027`** (Fallback) | Springer LNCS (`llncs.cls`), **≤ 15 pp incl. references**, double-blind | **`2027-07-31`** | Supports extended scale-up and revision rounds without format rewrite. |
 | **`CIKM 2027`** (Parallel / Stretch) | ACM `sigconf` (hist. **9 pp + unlimited refs**; verify 2027 CFP) | CFP TBD | Requires porting notes in Section 3 below. |
+
+### Staged Owner-Review Assets (Pending Integration)
+
+These six assets are staged alongside the untouched legacy [`main_lncs.tex`](main_lncs.tex) skeleton and [`../references.bib`](../references.bib) (`46` entries) pending owner-approved integration:
+
+| Asset | Purpose & Status |
+| :--- | :--- |
+| [`TOP_VENUE_WRITING_BLUEPRINT.md`](TOP_VENUE_WRITING_BLUEPRINT.md) | Restructuring blueprint: unified *calibrated evidence gating* thesis, editorial rules, collision-free notation table, and `main_lncs.tex` defect audit. |
+| [`PHASE1_MERGE_CHECKLIST.md`](PHASE1_MERGE_CHECKLIST.md) | VS Code handoff checklist: three required owner decisions, step-by-step merge order, experiment gate commands, and metric/missing-data specs. |
+| [`missing_refs_verified_candidates.bib`](missing_refs_verified_candidates.bib) | `14` staged BibTeX candidates (`9` `verified_complete` + `5` `verified_preprint`, `0` duplicates against `../references.bib`), awaiting PDF-header micro-checks. |
+| [`fig1_teaser_concept.svg`](fig1_teaser_concept.svg) & [`fig1_teaser_print.svg`](fig1_teaser_print.svg) | Conceptual Figure 1 SVGs (zero empirical curves): wide schematic (`960 × 320`) and print-legible stacked edition (`600 × 320`, `6.34–7.49 pt` at LNCS `12.2 cm` / `9.25–10.93 pt` at ACM `17.8 cm`). |
+| [`algorithm1_gated_intake.tex`](algorithm1_gated_intake.tex) | Standalone `algorithm2e` pseudocode (`Cal-Gate`, `0` errors in TeX Live 2025 `llncs` + `pdflatex`). |
+| [`tables_booktabs_preview.tex`](tables_booktabs_preview.tex) | Standalone LNCS `12.2 cm` `booktabs` Tables 1–5 (zero `\resizebox`, unified notation, exact `LTT` $n_{\min} = \{59, 29, 19, 14\}$ at $\delta = 0.05$, `\TBD{--}` placeholders only; `0` errors / `0` Overfull / `0` Underfull in TeX Live 2025). |
 
 ---
 

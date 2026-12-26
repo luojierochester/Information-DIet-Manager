@@ -1,6 +1,7 @@
 # CIKM 2027 ACM `sigconf` Porting & Compression Guide
 
 > **Status & CFP Caveat**: **`CIKM 2027` official CFP dates, exact page limits, and GenAI disclosure wording remain TBD until the official Call for Papers launches.** This blueprint targets the **historical ACM `sigconf` Research Track format (9 pages of main content + unlimited references + mandatory GenAI usage disclosure)** as a parallel/stretch port from our verified **15-page Springer LNCS draft (`main_lncs.tex`: 12 pp body/floats + 3 pp references)** for the **`2027-05-10` go/no-go gate** (primary LNCS venue: `APWeb-WAIM 2027` Round 2, `2027-05-14`).
+> **Unified Thesis & Integration Status**: Targets the unified *calibrated evidence gating* thesis from [`TOP_VENUE_WRITING_BLUEPRINT.md`](TOP_VENUE_WRITING_BLUEPRINT.md) (jointly governing noisy intake and leakage-safe personal re-finding, replacing legacy split-ratio wording). The legacy [`main_lncs.tex`](main_lncs.tex) skeleton still awaits owner-approved integration (see [`PHASE1_MERGE_CHECKLIST.md`](PHASE1_MERGE_CHECKLIST.md)).
 
 ---
 
@@ -34,10 +35,10 @@ Current LNCS baseline measured via TeX Live 2025 (`main_lncs.aux`): **12.0 pp bo
 
 | Section | Current LNCS Pages | Target `sigconf` Budget | Concrete Compression Action |
 | :--- | :---: | :---: | :--- |
-| Title, Abstract, CCS, Keywords | p. 1 (top ~0.5 p) | **0.45 p** | Trim abstract from ~240 to ~180 words; keep 70/30 spine + honest no-result disclaimer. |
+| Title, Abstract, CCS, Keywords | p. 1 (top ~0.5 p) | **0.45 p** | Trim abstract to ~170–180 words under the unified *calibrated evidence gating* thesis (aligned with [`TOP_VENUE_WRITING_BLUEPRINT.md`](TOP_VENUE_WRITING_BLUEPRINT.md), replacing legacy split-ratio wording pending owner-approved integration into [`main_lncs.tex`](main_lncs.tex)) + honest no-result disclaimer. |
 | **1. Introduction** (RQs + Contribs) | pp. 1–2 (~1.8 p) | **1.00 p** | Fold 4 challenges into compact inline/tight bulleted list; tighten RQ1–RQ3 to 2 lines each. |
 | **2. Related Work & Positioning** | pp. 3–4 (~1.6 p) | **0.90 p** | Keep condensed 2-col `table*` positioning matrix (`tab:positioning`); merge prose paragraphs. |
-| **3. Method** (3.1 Arch + 3.2 Routing + 3.3 Retrieval) | pp. 4–7 (~3.5 p) | **2.35 p** | Keep Eqs. (1)–(8) verbatim (70% core: 3.2 = 1.45 p; 30% core: 3.1+3.3 = 0.90 p). Move SCRC sample-size derivation note to Appendix A; summarize 7-calibrator definitions in 1 compact paragraph. |
+| **3. Method** (3.1 Arch + 3.2 Routing + 3.3 Retrieval) | pp. 4–7 (~3.5 p) | **2.35 p** | Keep Eqs. (1)–(8) under the unified *calibrated evidence gating* framing (intake gating §3.2 = 1.45 p; architecture §3.1 + re-finding gating §3.3 = 0.90 p; legacy `main_lncs.tex` headers/equations still await owner-approved integration). Move SCRC sample-size derivation note to Appendix A; summarize 7-calibrator definitions in 1 compact paragraph. |
 | **4. Experimental Protocol & Datasets** | pp. 8–9 (~1.5 p) | **1.05 p** | Compact `tab:datasets` (`table*` or trimmed 4-col single-col); move full field-stripping list & loader CLI specs to Appendix B / Artifact doc. |
 | **5. Results & Ablations** (RQ1/RQ2/RQ3) | pp. 9–12 (~2.7 p) | **2.25 p** | **Primary empirical tables + 2 compact two-panel figures** (see Section 3 below); replace skeleton `\TBD{}` with `FROZEN_EVAL` booktabs rows only. |
 | **6. Threats to Validity & Ethics** | pp. 11–12 (~0.6 p) | **0.55 p** | Convert 8 numbered threats into a tight 2-column-width `itemize` or compact risk/mitigation table (keep MIND click-only & Tenrec engagement caveats explicit!). |

@@ -1,7 +1,9 @@
 """Zero-leakage baseline prediction harness for Information Diet Manager paper runs.
 
 Generates prediction JSONL files compatible with ``scripts/run_paper_experiments.py``
-(``--predictions-dir``) alongside a SHA-256-verified ``harness_provenance.json``.
+(``--predictions-dir``; unambiguous single ``tier1*.jsonl`` / ``tier2*.jsonl``
+candidates auto-resolve, and ``--tier1-file`` / ``--tier2-file`` disambiguate
+when multiple candidates exist) alongside a SHA-256-verified ``harness_provenance.json``.
 
 Built-in baselines (zero downloads, zero sklearn required):
   - ``tier0_rules`` -> ``tier0.jsonl``: invokes the real ``src/lsj`` domain/keyword
@@ -1368,7 +1370,7 @@ def run_harness(args: argparse.Namespace) -> Dict[str, Any]:
     inputs_sha256[str(_LSJ_RULES_PATH)] = _sha256_file(_LSJ_RULES_PATH)
     models_meta: Dict[str, Any] = {}
 
-    # 1. tier0_rules -> tier0.jsonl (matches run_paper_experiments.py _load_routing_bundle)
+    # 1. tier0_rules -> tier0.jsonl (auto-resolved by run_paper_experiments.py _load_routing_bundle)
     t0_rows, t0_meta = _run_tier0_rules(eval_uids, features_by_uid, max_chars=max_chars)
     t0_path = out_dir / "tier0.jsonl"
     _write_jsonl(t0_path, t0_rows)

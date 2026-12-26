@@ -1,6 +1,6 @@
 # 2026-12-27 质量状态与迭代记录
 
-> 本文取代历史快照 [2026-11-26 质量状态](quality-status-2026-11-26.md)，记录截至 **`12fe42e`**（Round 1–5 全部已推送里程碑及本轮 R6-2 基准/打包/审计复核）的当前仓库状态。各项检查按**证据边界**严格分开陈述，不将合成回归、静态校验或本地构建与真实语料模型效果或远端 CI 状态混为一谈。
+> 本文取代历史快照 [2026-11-26 质量状态](quality-status-2026-11-26.md)，记录截至 **`316d044`**（Round 1–16 全部已推送里程碑）及 **Round 17**（本轮提交）的当前仓库状态。各项检查按**证据边界**严格分开陈述，不将合成回归、静态校验或本地构建与真实语料模型效果或远端 CI 状态混为一谈。
 
 ## 当前依赖审计状态
 
@@ -29,21 +29,20 @@
 | `b23111c` | `20` 文件 | **Round 13 Win32 原生句柄 ACL 提速（37.7×）+ 剩余 4 组件 13 项 P1 A11y/对比度清零 + 论文操作文档修复**：`security.py` 纯标准库 `ctypes` 句柄级 `SetSecurityInfo` 保持 2 主体严格策略（`init_db()` `708.3 ms → 18.78 ms`、全量 `pytest` `10m33s → 4m31s`）；修复 PNG 分享卡/错误横幅/浅色 `--accent-ink`/`is-awaiting`/`mode-pill` WCAG AA 对比度、色板 `aria`/`forced-colors`、移动端滚动标签栏与全宽三环条、漫游 `tabindex`/方向键与 24h 键盘可访问、`AmbientParticleField` RAF 节流；修复 `ANNOTATION_MANUAL.md`/`PAPER_PROTOCOL.md`/`ARTIFACT_EVALUATION.md` `python -m` 加载命令与 `--id-map` 并重采全套 10 张截图（含 `screenshot-5`） |
 | `480958f` | `17` 文件 | **Round 14 快照隔离/`/import` 上限/代谢科学正确性清零 + `b23111c` 基准与全量依赖审计 + VS Code 合入清单**：`export_lsj_training` 复用单连接 `BEGIN` 快照、`/import` `10,000` 条与 `10 MiB` 早停限流、`curation_sig`/`onnx_sig` 竞态防缓存投毒、`diet_mode.json` 绑定 `database_id` 与写前 ACL、`perspective_entropy` 频道归一化与严格窗口过滤、`adaptive_routing` 边界加固；刷新 `BENCHMARKS.md`（冷 FTS5 `506.06 ms`），双 npm 锁与 4 份 Python 哈希锁全部 `0` 漏洞；新增 `PHASE1_MERGE_CHECKLIST.md` |
 | `9e8d621` | `16` 文件 | **Round 15 印刷级 `fig1_teaser_print.svg` + `training_export`/隐私过滤 + `src/lsj` 去 `metadata.pkl`/确定性/严格标签 + CI/治理文档核验**：新增 `12.2 cm` 纸宽 `6.34–7.49 pt` 可读版 `fig1_teaser_print.svg`；扩展 `_AUTH_QUERY_KEY_RE`/`_PRIVATE_QUERY_PARAM_RE`/OAuth fragment/matrix param/4 遍解码与 7 类 `attention_metrics` 分类；`sentiment_train.py` 停写 `metadata.pkl`、剔除 `NaN`/`None` 与冲突重复行，`classifier_train.py` 局部随机种子确定性与原子 `0o600` JSON 写，`classifier.py` 严格 `_parse_id2label_json`；同步 `RELATED_WORK_AND_CITATIONS.md` 并核实 `quality.yml` 等全部治理文件无过期项 |
-| *(Round 16)* | *本轮* | **全仓收尾审计清零（扩展 `background`/`content` + ML 基线运行器 + 数据集公共库 + LNCS 表 1–5 预览）**：修复 `settingsEpoch` 竞态复活、nudge URL/暂停守卫、SPA 切换前冲刷停留遥测与灵动岛无障碍；修复 Ollama `3xx` 重定向/DNS 钉死、MNB `centered_log_joint` 消除能量反转、证书与 `gold_sha256` fail-closed、ONNX `default_id2label=None`、symlink 逃逸与截断对齐；修复 `url: None`、`zero_division=0` 与 `allow_remote_api is True`；新增零 `\resizebox` 的 `tables_booktabs_preview.tex`（TeX Live 2025 双遍 `0` 错误 `0` 溢出） |
+| `316d044` | `16` 文件 | **Round 16 全仓收尾审计清零（扩展 `background`/`content` + ML 基线运行器 + 数据集公共库 + LNCS 表 1–5 预览）**：修复 `settingsEpoch` 竞态复活、nudge URL/暂停守卫、SPA 切换前冲刷停留遥测与灵动岛无障碍；修复 Ollama `3xx` 重定向/DNS 钉死、MNB `centered_log_joint` 消除能量反转、证书与 `gold_sha256` fail-closed、ONNX `default_id2label=None`、symlink 逃逸与截断对齐；修复 `url: None`、`zero_division=0` 与 `allow_remote_api is True`；新增零 `\resizebox` 的 `tables_booktabs_preview.tex`（TeX Live 2025 双遍 `0` 错误 `0` 溢出） |
+| *(Round 17)* | *本轮* | **ML 基线→实验运行器文件名接缝闭环 + 论文草稿索引文档同步**：`run_paper_experiments.py` 新增 `<tier>.jsonl` / `<tier>_*.jsonl` 无歧义自动解析、多候选 fail-closed 报错、`--tier1-file` / `--tier2-file` 显式参数、`preferred_model` 温度锁定、`routing_source_files` 溯源与上游 `harness_provenance.json` `SYNTHETIC_SMOKE_ONLY` 传播（`+384` 行回归测试）；同步 `paper_draft/README.md` 与 `CIKM_2027_PORTING_GUIDE.md` 统一命题与 6 项待审阅资产索引（未改动 `main_lncs.tex` / `references.bib`） |
 
-## 已验证证据边界（Round 16 本地复核）
+## 已验证证据边界（截至 Round 16–17 本地复核）
 
 | 检查维度 | 结果 / 口径 |
 | --- | --- |
-| **Python 单元测试与脚本测试** | `python -m pytest src/hyh/tests src/lsj/tests scripts/tests -q`：**`2,265 passed, 195 subtests passed, 0 failed`**（**`4m36s`**；仅 `1` 条 `test_r5_2_hardening.py` 故意触发的 NumPy `overflow` 警告）。仅基于合成数据与临时库，不代表真实语料准确率 |
-| **前端单元 / 构建 / E2E / 多语言** | `b23111c` / `480958f` 基线（本轮未改前端）：单测 **`47/47`**、构建 **`399ms / 0 warnings`**、实机 Chromium E2E **`36/36`**、ZH/EN 叶子键对称性 **`352/352`** |
-| **Chrome 扩展单测 / E2E / 打包** | 本轮单元测试 **`67/67`**、实机 Chromium E2E **`17/17`**、确定性打包 **`19 files, 115,392 bytes, 7a16d61c5dd6ebf5bb4c592dd398ffaab5201886fb72f5b63464ca813b5c4063`** |
-| **10k 基准与全量依赖审计** | `b23111c`：冷 FTS5 **`506.06 ms`**、`21,625.4 items/s`、`cursor_page_50` P95 **`0.162 ms`**、`fts5_bm25` **`3.479 ms`**、`semantic_256d` **`5.501 ms`**、`hybrid_rrf` **`7.724 ms`**；官方源 `npm audit` 双锁 **`0` 漏洞**；4 份 Python 哈希锁 `pip-audit --strict --require-hashes` 全部 **`0` 漏洞、`0` 跳过** |
+| **Python 单元测试与脚本测试** | `316d044` 全量：`python -m pytest src/hyh/tests src/lsj/tests scripts/tests -q`：**`2,265 passed, 195 subtests passed, 0 failed`**（**`4m36s`**；仅 `1` 条 `test_r5_2_hardening.py` 故意触发的 NumPy `overflow` 警告）。Round 17 定向论文测试：`test_paper_ml_baseline_runner.py` / `test_paper_e2e_dryrun.py` / `test_paper_pipeline.py` **`40 passed in 32.97s`**。仅基于合成数据与临时库，不代表真实语料准确率 |
+| **前端单元 / 构建 / E2E / 多语言** | `b23111c` / `480958f` 基线（后续未改前端）：单测 **`47/47`**、构建 **`399ms / 0 warnings`**、实机 Chromium E2E **`36/36`**、ZH/EN 叶子键对称性 **`352/352`** |
+| **Chrome 扩展单测 / E2E / 打包** | `316d044` 基线（后续未改扩展）：单元测试 **`67/67`**、实机 Chromium E2E **`17/17`**、确定性打包 **`19 files, 115,392 bytes, 7a16d61c5dd6ebf5bb4c592dd398ffaab5201886fb72f5b63464ca813b5c4063`** |
+| **10k 基准与全量依赖审计** | `b23111c`：冷 FTS5 **`506.06 ms`**、`21,625.4 items/s`、`cursor_page_50` P95 **`0.162 ms`**、`fts5_bm25` **`3.479 ms`**、`semantic_256d` **`5.501 ms`**、`hybrid_rrf` **`7.724 ms`**；官方源 `npm audit` 双锁 **`0` 漏洞**；4 份 Python 哈希锁 `pip-audit --strict --require-hashes` 全部 **`0` 漏洞、`0` 跳过**。详见 [`docs/BENCHMARKS.md`](BENCHMARKS.md) |
 | **CWS 图形资产、README 展示图与多视口溢出** | 重采 `5 × 1280×800` 24-bit RGB 无透明通道商店截图与 `5 × 1280×800` README 展示图（`test_cws_screenshots.py` **`4/4`**）；`1440×900`、`1280×720`、`390×844` 明暗 6 个视口 **`0` 横向溢出**，`forced-colors` 与 `prefers-reduced-transparency` 已人工逐张复核 |
-| **LNCS 论文初稿与 BibTeX** | TeX Live 2025 编译 `15` 页 Springer LNCS PDF（`0` errors、`0` BibTeX warnings、`0` Overfull hboxes），`46/46` BibTeX 引用核验，`scripts/verify_paper_draft.py` 返回 `ok: true`（正文采用显式 `\TBD{}` 占位，零伪造实验数字） |
-| **合成检索、分类与 10k 规模基准（本轮实测复核）** | 在 `12fe42eced87c4e52b60f2e760c665485ae01134` 上重跑 `scripts/run_benchmarks.py --scale 10000 --iterations 50 --json`（已追踪工作树干净；原始 JSON 因本地未追踪旧目录 `docs/audit-2026-09-24/` 记录 `git_dirty=true`）：`48` 篇黄金回归与此前一致（披露 `2` 处 URL 词段重叠、`hybrid MRR@10=0.8854`）；10k 语义 P95 **`5.58 ms`**、混合 P95 **`7.43 ms`**、冷 FTS5 构建 **`805.60 ms`**、磁盘 **`53.00 MiB`**。详见 [`docs/BENCHMARKS.md`](BENCHMARKS.md) |
-| **依赖安全审计（本轮实测复核）** | 官方源 `npm audit --registry=https://registry.npmjs.org --package-lock-only --include=dev --include=optional --include=peer --audit-level=low`：`frontend/` **`0 vulnerabilities`**，`chrome-extension/` **`0 vulnerabilities`** |
-| **仓库卫生与静态治理** | 历史 `docs/audit-2026-09-24/` 保持未追踪且不进入提交；`output/cws/` 受 `.gitignore` 忽略，仅作本地发行包验证 |
+| **LNCS 论文初稿、BibTeX 与独立预览件** | `main_lncs.tex` 与 `references.bib` 保持未改动，TeX Live 2025 基线 `15` 页 Springer LNCS PDF（`0` errors、`0` BibTeX warnings、`0` Overfull hboxes），`46/46` 引用核验，`scripts/verify_paper_draft.py` 返回 `ok: true`；独立 `algorithm1_gated_intake.tex` 与 `tables_booktabs_preview.tex` 均为 `0` errors / `0` Overfull（正文采用显式 `\TBD{}` 占位，零伪造实验数字） |
+| **仓库卫生与静态治理** | `check_repository_hygiene.py` **`367` 索引路径通过**；历史 `docs/audit-2026-09-24/` 保持未追踪且不进入提交；`output/cws/` 受 `.gitignore` 忽略，仅作本地发行包验证 |
 
 ## 未验证边界与仍未闭环项
 

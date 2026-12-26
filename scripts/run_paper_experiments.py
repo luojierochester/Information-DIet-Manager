@@ -5,7 +5,7 @@ directly from Dept 1 modules (``src.hyh.adaptive_routing``, ``scripts.paper_cali
 ``scripts.paper_stats``, ``scripts.paper_retrieval_eval``) — zero duplicated math.
 
 Modes:
-  1. Real evaluation: ``--gold <gold.jsonl> --splits <splits.json> [--predictions-dir <dir>] [--qrels <qrels.json>] --out-dir <dir>``
+  1. Real evaluation: ``--gold <gold.jsonl> --splits <splits.json> [--predictions-dir <dir>] [--tier1-file <file>] [--tier2-file <file>] [--qrels <qrels.json>] --out-dir <dir>``
   2. End-to-end synthetic smoke test: ``--smoke-synthetic --out-dir <dir>``
      Strictly stamps ``SYNTHETIC_SMOKE_ONLY`` into EVERY emitted JSON, CSV, TeX, and SVG artifact.
 """
@@ -299,7 +299,14 @@ def _select_baseline(names: Sequence[str], explicit: str, preferred_tokens: Sequ
     return names[0]
 
 
-def _select_primary_tier1_model(model_names: Sequence[str], details_map: Dict[str, Any]) -> Optional[str]:
+def _select_primary_tier1_model(
+    model_names: Sequence[str],
+    details_map: Dict[str, Any],
+    *,
+    preferred_model: Optional[str] = None,
+) -> Optional[str]:
+    if preferred_model and preferred_model in details_map and details_map[preferred_model].get("temperature_t") is not None:
+        return preferred_model
     ordered = sorted(model_names)
     for exact in ("tier1", "01_tier1"):
         if exact in details_map and details_map[exact].get("temperature_t") is not None:
@@ -2404,31 +2411,131 @@ def _build_synthetic_smoke_data(seed: int) -> Tuple[Dict[str, Dict[str, Any]], L
     return gold_by_uid, cal_uids, test_uids, model_preds, routing_bundle, qrels
 
 
+def _list_tier_candidates(predictions_dir: Path, tier_prefix: str) -> List[Path]:
+    prefix_underscore = f"{tier_prefix}_"
+    return sorted(
+        p
+        for p in predictions_dir.glob("*.jsonl")
+        if p.is_file() and (p.stem == tier_prefix or p.stem.startswith(prefix_underscore))
+    )
+
+
+def _resolve_explicit_tier_path(predictions_dir: Path, explicit: str, flag_name: str) -> Path:
+    raw = explicit.strip()
+    cand = Path(raw)
+    if cand.is_absolute():
+        if cand.is_file():
+            return cand
+        raise ValueError(f"Explicit {flag_name} not found: {cand}")
+    in_dir = predictions_dir / cand
+    if in_dir.is_file():
+        return in_dir
+    if cand.parent != Path(".") and cand.is_file():
+        return cand
+    checked = f"{in_dir} and {cand}" if cand.parent != Path(".") else str(in_dir)
+    raise ValueError(f"Explicit {flag_name} not found: {raw!r} (checked {checked})")
+
+
+def _select_tier_path(
+    predictions_dir: Path,
+    tier_prefix: str,
+    *,
+    explicit: str = "",
+    flag_name: Optional[str] = None,
+    candidates: Optional[Sequence[Path]] = None,
+) -> Optional[Path]:
+    if explicit.strip():
+        return _resolve_explicit_tier_path(predictions_dir, explicit, flag_name or f"--{tier_prefix}-file")
+    found = list(candidates) if candidates is not None else _list_tier_candidates(predictions_dir, tier_prefix)
+    if not found:
+        return None
+    if len(found) == 1:
+        return found[0]
+    names = ", ".join(p.name for p in found)
+    hint = f" Pass {flag_name} to disambiguate." if flag_name else ""
+    raise ValueError(
+        f"Ambiguous {tier_prefix} prediction files in {predictions_dir}: [{names}]. "
+        f"Refusing to guess.{hint}"
+    )
+
+
 def _load_routing_bundle(
     predictions_dir: Path,
     test_uids: Sequence[str],
     gold_by_uid: Dict[str, Dict[str, Any]],
     *,
     cal_uids: Sequence[str] = (),
+    tier1_file: str = "",
+    tier2_file: str = "",
 ) -> Optional[Dict[str, Any]]:
-    t1_path = predictions_dir / "tier1.jsonl"
-    t2_path = predictions_dir / "tier2.jsonl"
-    if not (t1_path.is_file() and t2_path.is_file()):
+    t1_req = (tier1_file or "").strip()
+    t2_req = (tier2_file or "").strip()
+    explicit_mode = bool(t1_req or t2_req)
+
+    t1_candidates = [] if t1_req else _list_tier_candidates(predictions_dir, "tier1")
+    t2_candidates = [] if t2_req else _list_tier_candidates(predictions_dir, "tier2")
+
+    if not explicit_mode and not (t1_candidates and t2_candidates):
         return None
+
+    t1_path = _select_tier_path(
+        predictions_dir,
+        "tier1",
+        explicit=t1_req,
+        flag_name="--tier1-file",
+        candidates=t1_candidates,
+    )
+    t2_path = _select_tier_path(
+        predictions_dir,
+        "tier2",
+        explicit=t2_req,
+        flag_name="--tier2-file",
+        candidates=t2_candidates,
+    )
+    if t1_path is None or t2_path is None:
+        if explicit_mode:
+            missing_parts = []
+            if t1_path is None:
+                missing_parts.append(
+                    f"tier1 (candidates in {predictions_dir}: {[p.name for p in t1_candidates]})"
+                )
+            if t2_path is None:
+                missing_parts.append(
+                    f"tier2 (candidates in {predictions_dir}: {[p.name for p in t2_candidates]})"
+                )
+            raise ValueError(
+                "Explicit routing file flag provided, but matching file missing for: "
+                + "; ".join(missing_parts)
+            )
+        return None
+
+    t0_path = _select_tier_path(predictions_dir, "tier0")
     t1_map = {str(r["doc_uid"]): r for r in _read_jsonl(t1_path)}
     t2_map = {str(r["doc_uid"]): r for r in _read_jsonl(t2_path)}
-    if any(u not in t1_map or u not in t2_map for u in test_uids):
+    missing_t1 = [u for u in test_uids if u not in t1_map]
+    missing_t2 = [u for u in test_uids if u not in t2_map]
+    if missing_t1 or missing_t2:
+        if explicit_mode:
+            raise ValueError(
+                f"Incomplete routing predictions for test split: "
+                f"{t1_path.name} missing {len(missing_t1)}, {t2_path.name} missing {len(missing_t2)}"
+            )
         return None
+
     labels = [_label_to_id(gold_by_uid[u]["category"]) for u in test_uids]
-    t1_logits = [[float(x) for x in t1_map[u]["logits"]] for u in test_uids]
+    t1_logits: List[List[float]] = []
+    for u in test_uids:
+        raw_lg = t1_map[u].get("logits")
+        if raw_lg is None:
+            raise ValueError(f"Tier-1 routing file {t1_path.name} missing 'logits' for doc_uid={u!r}")
+        t1_logits.append([float(x) for x in raw_lg])
     t2_preds = [
         _label_to_id(t2_map[u].get("pred") if t2_map[u].get("pred") is not None else t2_map[u].get("label"))
         for u in test_uids
     ]
-    t0_path = predictions_dir / "tier0.jsonl"
     t0_map: Dict[str, Dict[str, Any]] = {}
     tier0_signals = None
-    if t0_path.is_file():
+    if t0_path is not None and t0_path.is_file():
         t0_map = {str(r["doc_uid"]): r for r in _read_jsonl(t0_path)}
         tier0_signals = [t0_map.get(u, {}).get("tier0_signal") for u in test_uids]
 
@@ -2437,6 +2544,17 @@ def _load_routing_bundle(
         "t1_logits": t1_logits,
         "t2_preds": t2_preds,
         "tier0_signals": tier0_signals,
+        "tier1_model": t1_path.stem,
+        "source_files": {
+            "tier0": t0_path.name if t0_path is not None else None,
+            "tier1": t1_path.name,
+            "tier2": t2_path.name,
+        },
+        "source_paths": {
+            "tier0": str(t0_path) if t0_path is not None else None,
+            "tier1": str(t1_path),
+            "tier2": str(t2_path),
+        },
     }
 
     if cal_uids and all(u in t1_map and t1_map[u].get("logits") is not None and u in t2_map for u in cal_uids):
@@ -2459,10 +2577,12 @@ def run_experiments(args: argparse.Namespace) -> Dict[str, Any]:
     tables_dir = out_dir / "tables"
     tables_dir.mkdir(parents=True, exist_ok=True)
 
-    if args.smoke_synthetic and (args.gold or args.splits):
+    if args.smoke_synthetic and (args.gold or args.splits or args.predictions_dir or args.tier1_file or args.tier2_file):
         raise ValueError("Do not mix --smoke-synthetic with --gold/--splits.")
     if not args.smoke_synthetic and not (args.gold and args.splits):
         raise ValueError("Provide either --smoke-synthetic OR both --gold and --splits.")
+    if (args.tier1_file or args.tier2_file) and not args.predictions_dir:
+        raise ValueError("--tier1-file and --tier2-file require --predictions-dir.")
 
     data_regime = SMOKE_STAMP if args.smoke_synthetic else FROZEN_STAMP
     smoke_only = data_regime == SMOKE_STAMP
@@ -2502,10 +2622,50 @@ def run_experiments(args: argparse.Namespace) -> Dict[str, Any]:
 
         if args.predictions_dir:
             pred_dir = Path(args.predictions_dir)
+            if not pred_dir.is_dir():
+                raise ValueError(f"--predictions-dir not found or not a directory: {pred_dir}")
+            harness_prov_path = pred_dir / "harness_provenance.json"
+            if harness_prov_path.is_file():
+                inputs_sha256[str(harness_prov_path)] = _sha256_file(harness_prov_path)
+                try:
+                    harness_prov = json.loads(harness_prov_path.read_text(encoding="utf-8"))
+                except json.JSONDecodeError as exc:
+                    raise ValueError(f"Invalid JSON in {harness_prov_path}: {exc}") from exc
+                if not isinstance(harness_prov, dict):
+                    raise ValueError(f"Expected JSON object in {harness_prov_path}")
+                if (
+                    harness_prov.get("smoke_only") is True
+                    or harness_prov.get("data_regime") == SMOKE_STAMP
+                ):
+                    data_regime = SMOKE_STAMP
+                    smoke_only = True
+            pred_paths_by_stem: Dict[str, Path] = {}
             for pf_path in sorted(pred_dir.glob("*.jsonl")):
                 inputs_sha256[str(pf_path)] = _sha256_file(pf_path)
+                pred_paths_by_stem[pf_path.stem] = pf_path
                 model_preds[pf_path.stem] = {str(r["doc_uid"]): r for r in _read_jsonl(pf_path)}
-            routing_bundle = _load_routing_bundle(pred_dir, test_uids, gold_by_uid, cal_uids=cal_uids)
+            routing_bundle = _load_routing_bundle(
+                pred_dir,
+                test_uids,
+                gold_by_uid,
+                cal_uids=cal_uids,
+                tier1_file=args.tier1_file,
+                tier2_file=args.tier2_file,
+            )
+            if routing_bundle is not None:
+                for src_path_str in routing_bundle.get("source_paths", {}).values():
+                    if not src_path_str:
+                        continue
+                    sp = Path(src_path_str)
+                    if sp.stem in pred_paths_by_stem and pred_paths_by_stem[sp.stem].resolve() != sp.resolve():
+                        raise ValueError(
+                            f"Model name collision for {sp.stem!r}: {pred_paths_by_stem[sp.stem]} vs {sp}"
+                        )
+                    if str(sp) not in inputs_sha256:
+                        inputs_sha256[str(sp)] = _sha256_file(sp)
+                    if sp.stem not in model_preds:
+                        pred_paths_by_stem[sp.stem] = sp
+                        model_preds[sp.stem] = {str(r["doc_uid"]): r for r in _read_jsonl(sp)}
 
         if args.qrels:
             qrels_path = Path(args.qrels)
@@ -2539,6 +2699,7 @@ def run_experiments(args: argparse.Namespace) -> Dict[str, Any]:
     chosen_baseline_engine: Optional[str] = None
     primary_cal_model: Optional[str] = None
     fitted_t1_used: Optional[float] = None
+    routing_source_files: Optional[Dict[str, Optional[str]]] = None
 
     if model_preds:
         cls_rows, cls_details, slice_rows, chosen_baseline_model = _evaluate_classification(
@@ -2774,9 +2935,14 @@ def run_experiments(args: argparse.Namespace) -> Dict[str, Any]:
     if routing_bundle is not None:
         fitted_t1 = 1.0
         source_model: Optional[str] = None
+        routing_source_files = routing_bundle.get("source_files")
         cls_details_map = results.get("classification", {}).get("details", {})
         if isinstance(cls_details_map, dict) and cls_details_map:
-            source_model = _select_primary_tier1_model(list(cls_details_map.keys()), cls_details_map)
+            source_model = _select_primary_tier1_model(
+                list(cls_details_map.keys()),
+                cls_details_map,
+                preferred_model=routing_bundle.get("tier1_model"),
+            )
             if source_model is not None and cls_details_map[source_model].get("temperature_t") is not None:
                 fitted_t1 = float(cls_details_map[source_model]["temperature_t"])
         rt_rows, rt_details, pareto_rows, pareto_payload = _evaluate_routing(
@@ -2786,6 +2952,7 @@ def run_experiments(args: argparse.Namespace) -> Dict[str, Any]:
             source_model=source_model,
             smoke_mode=smoke_only,
         )
+        rt_details["routing_source_files"] = routing_source_files
         fitted_t1_used = float(rt_details["temperature_t1_used"])
         rt_csv = tables_dir / "routing_policies.csv"
         rt_tex = tables_dir / "routing_policies.tex"
@@ -3020,6 +3187,7 @@ def run_experiments(args: argparse.Namespace) -> Dict[str, Any]:
         "baseline_engine": chosen_baseline_engine,
         "primary_calibration_model": primary_cal_model,
         "temperature_t1_used": fitted_t1_used,
+        "routing_source_files": routing_source_files,
         "git_sha": git_meta["git_sha"],
         "git_dirty": git_meta["git_dirty"],
         "python": sys.version.split()[0],
@@ -3041,6 +3209,16 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--gold", default="", help="Frozen gold.jsonl path")
     parser.add_argument("--splits", default="", help="Zero-leakage splits.json path")
     parser.add_argument("--predictions-dir", default="", help="Directory of <model>.jsonl predictions")
+    parser.add_argument(
+        "--tier1-file",
+        default="",
+        help="Optional explicit Tier-1 prediction JSONL (filename in --predictions-dir or path) for routing; required when multiple tier1*.jsonl candidates exist",
+    )
+    parser.add_argument(
+        "--tier2-file",
+        default="",
+        help="Optional explicit Tier-2 prediction JSONL (filename in --predictions-dir or path) for routing; required when multiple tier2*.jsonl candidates exist",
+    )
     parser.add_argument("--qrels", default="", help="Retrieval qrels+runs JSON path")
     parser.add_argument("--baseline-model", default="", help="Explicit baseline model name for classification significance tests")
     parser.add_argument("--baseline-engine", default="", help="Explicit baseline engine name for retrieval significance tests")

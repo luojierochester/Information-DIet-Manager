@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Fixed (Round 17 ML Baseline Runner Seam & Paper Draft README Sync)
+- `scripts/run_paper_experiments.py` & `scripts/paper_ml_baseline_runner.py`: closed the `paper_ml_baseline_runner.py` → `run_paper_experiments.py` filename seam with unambiguous auto-resolution of `<tier>.jsonl` / `<tier>_*.jsonl`, fail-closed ambiguity errors listing colliding candidates, explicit `--tier1-file` / `--tier2-file` flags, `preferred_model` temperature lock, `routing_source_files` provenance recording, and upstream `harness_provenance.json` `SYNTHETIC_SMOKE_ONLY` propagation; added regression tests in `scripts/tests/test_paper_ml_baseline_runner.py` (`40/40` targeted paper tests passed).
+- `docs/research/paper_draft/README.md` & `docs/research/paper_draft/CIKM_2027_PORTING_GUIDE.md`: replaced legacy `"70/30"` framing with the unified *calibrated evidence gating* thesis aligned with `TOP_VENUE_WRITING_BLUEPRINT.md`, and indexed all 6 staged owner-review assets (`17/17` relative links valid, `0` leaks; `main_lncs.tex` and `references.bib` untouched).
+
 ### Added
 - `docs/research/paper_draft/tables_booktabs_preview.tex`: standalone native `12.2 cm` LNCS `booktabs` Tables 1–5 (zero `\resizebox`, unified blueprint notation, exact Python-verified `LTT n_min = {59, 29, 19, 14}` at `δ=0.05`, TeX Live 2025 2-pass `0` errors / `0` Overfull / `0` Underfull in both minimal and host `\TBD` wrappers; `main_lncs.tex` and `references.bib` untouched) and linked in `PHASE1_MERGE_CHECKLIST.md`.
 - `docs/research/paper_draft/fig1_teaser_print.svg`: print-legible camera-ready companion SVG (`viewBox="0 0 600 320"`, all `54` text nodes `11–13 px` → **`6.34–7.49 pt`** at Springer LNCS `12.2 cm` and **`9.25–10.93 pt`** at ACM `17.8 cm`, `0` overlaps, Okabe-Ito shapes/dashes/hatching; `main_lncs.tex`, `references.bib`, and `fig1_teaser_concept.svg` untouched).

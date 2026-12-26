@@ -780,3 +780,387 @@ def test_run_tier1_onnx_passes_none_default_id2label(tmp_path: Path, monkeypatch
             batch_size=8,
         )
     assert captured["default_id2label"] is None
+
+
+def test_baseline_runner_to_experiments_direct_handoff_smoke_and_fail_closed(tmp_path: Path) -> None:
+    """Zero-mock CLI integration across the baseline runner -> experiment runner filename seam."""
+    gold_path, splits_path, rows, splits_obj = _build_bilingual_fixture(tmp_path)
+    gold_by_uid = {r["doc_uid"]: r for r in rows}
+
+    def _reject_nan(tok: str) -> None:
+        raise AssertionError(f"Non-standard JSON constant emitted: {tok}")
+
+    def _load_strict(path: Path) -> dict[str, Any]:
+        return json.loads(path.read_text(encoding="utf-8"), parse_constant=_reject_nan)
+
+    class _LoopbackOllamaHandler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            raw_body = self.rfile.read(length)
+            req_obj = json.loads(raw_body.decode("utf-8"))
+            prompt = str(req_obj.get("prompt", "")).lower()
+            if "machine learning" in prompt or "算法" in prompt or "arxiv" in prompt:
+                label = "Learning"
+            elif "film" in prompt or "纪录片" in prompt or "bilibili" in prompt:
+                label = "Entertainment"
+            elif "breaking news" in prompt or "财经" in prompt or "reuters" in prompt:
+                label = "News"
+            elif "unboxing" in prompt or "优惠券" in prompt or "taobao" in prompt:
+                label = "Shopping"
+            elif "forum" in prompt or "知乎" in prompt or "reddit" in prompt:
+                label = "Social"
+            elif "workflow" in prompt or "工作流" in prompt or "notion" in prompt:
+                label = "Tools"
+            else:
+                label = "Other"
+            payload = json.dumps({"response": label}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, _fmt: str, *_args: Any) -> None:
+            return None
+
+    server, port = _serve_local_ollama(_LoopbackOllamaHandler)
+    try:
+        # 1. Direct FROZEN_EVAL handoff (tier0.jsonl + tier1_mnb_chargram.jsonl + tier2_ollama.jsonl), NO renaming/copying.
+        pred_dir = tmp_path / "direct_preds"
+        h_proc = _run_py(
+            str(HARNESS_CLI),
+            "--gold",
+            str(gold_path),
+            "--splits",
+            str(splits_path),
+            "--ollama-url",
+            f"http://127.0.0.1:{port}",
+            "--ollama-model",
+            "syn-loopback:test",
+            "--out-dir",
+            str(pred_dir),
+        )
+        assert h_proc.returncode == 0, f"STDOUT:\n{h_proc.stdout}\nSTDERR:\n{h_proc.stderr}"
+        assert {p.name for p in pred_dir.glob("*.jsonl")} == {
+            "tier0.jsonl",
+            "tier1_mnb_chargram.jsonl",
+            "tier2_ollama.jsonl",
+        }
+
+        exp_out = tmp_path / "direct_exp"
+        e_proc = _run_py(
+            str(EXPERIMENTS_CLI),
+            "--gold",
+            str(gold_path),
+            "--splits",
+            str(splits_path),
+            "--predictions-dir",
+            str(pred_dir),
+            "--seed",
+            "42",
+            "--n-resamples",
+            "100",
+            "--no-figures",
+            "--out-dir",
+            str(exp_out),
+        )
+        assert e_proc.returncode == 0, f"STDOUT:\n{e_proc.stdout}\nSTDERR:\n{e_proc.stderr}"
+        prov = _load_strict(exp_out / "provenance.json")
+        res = _load_strict(exp_out / "results.json")
+        assert prov["data_regime"] == "FROZEN_EVAL"
+        assert prov["smoke_only"] is False
+        assert res["data_regime"] == "FROZEN_EVAL"
+        assert res["smoke_only"] is False
+        expected_files = {
+            "tier0": "tier0.jsonl",
+            "tier1": "tier1_mnb_chargram.jsonl",
+            "tier2": "tier2_ollama.jsonl",
+        }
+        assert prov["routing_source_files"] == expected_files
+        assert res["routing"]["details"]["routing_source_files"] == expected_files
+        assert res["routing"]["details"]["temperature_t1_source_model"] == "tier1_mnb_chargram"
+        t_mnb = res["classification"]["details"]["tier1_mnb_chargram"]["temperature_t"]
+        assert prov["temperature_t1_used"] == pytest.approx(t_mnb, rel=1e-9, abs=1e-12)
+        assert res["routing"]["details"]["temperature_t1_used"] == pytest.approx(t_mnb, rel=1e-9, abs=1e-12)
+        assert res["routing"]["details"]["tier0_priors_source"] == "cal_split"
+        for inp in (
+            pred_dir / "tier0.jsonl",
+            pred_dir / "tier1_mnb_chargram.jsonl",
+            pred_dir / "tier2_ollama.jsonl",
+            pred_dir / "harness_provenance.json",
+        ):
+            assert prov["inputs_sha256"][str(inp)] == _sha256(inp)
+
+        # 2. Smoke provenance propagation: runner --smoke-synthetic -> run_paper_experiments stamps SYNTHETIC_SMOKE_ONLY.
+        smoke_pred_dir = tmp_path / "smoke_preds"
+        sh_proc = _run_py(
+            str(HARNESS_CLI),
+            "--gold",
+            str(gold_path),
+            "--splits",
+            str(splits_path),
+            "--smoke-synthetic",
+            "--ollama-url",
+            f"http://127.0.0.1:{port}",
+            "--ollama-model",
+            "syn-loopback:test",
+            "--out-dir",
+            str(smoke_pred_dir),
+        )
+        assert sh_proc.returncode == 0, f"STDOUT:\n{sh_proc.stdout}\nSTDERR:\n{sh_proc.stderr}"
+        smoke_exp_out = tmp_path / "smoke_exp"
+        se_proc = _run_py(
+            str(EXPERIMENTS_CLI),
+            "--gold",
+            str(gold_path),
+            "--splits",
+            str(splits_path),
+            "--predictions-dir",
+            str(smoke_pred_dir),
+            "--seed",
+            "42",
+            "--n-resamples",
+            "100",
+            "--no-figures",
+            "--out-dir",
+            str(smoke_exp_out),
+        )
+        assert se_proc.returncode == 0, f"STDOUT:\n{se_proc.stdout}\nSTDERR:\n{se_proc.stderr}"
+        s_prov = _load_strict(smoke_exp_out / "provenance.json")
+        s_res = _load_strict(smoke_exp_out / "results.json")
+        assert s_prov["data_regime"] == "SYNTHETIC_SMOKE_ONLY"
+        assert s_prov["smoke_only"] is True
+        assert s_res["data_regime"] == "SYNTHETIC_SMOKE_ONLY"
+        assert s_res["smoke_only"] is True
+        assert "SYNTHETIC_SMOKE_ONLY" in s_res["warning"]
+        assert s_prov["routing_source_files"] == expected_files
+        for tbl in (smoke_exp_out / "tables").glob("*.csv"):
+            assert "SYNTHETIC_SMOKE_ONLY" in tbl.read_text(encoding="utf-8")
+        for tbl in (smoke_exp_out / "tables").glob("*.tex"):
+            txt = tbl.read_text(encoding="utf-8")
+            assert "SYNTHETIC_SMOKE_ONLY" in txt or r"SYNTHETIC\_SMOKE\_ONLY" in txt
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    # 3. Multiple tier1 candidates (no tier2) remain allowed for classification/calibration only.
+    eval_uids = sorted(set(splits_obj["splits"]["cal"]) | set(splits_obj["splits"]["test"]))
+    t1_onnx_rows = []
+    for idx, uid in enumerate(eval_uids):
+        true_idx = CANONICAL_LABELS.index(gold_by_uid[uid]["category"])
+        logits = [-0.8] * len(CANONICAL_LABELS)
+        chosen = true_idx if idx % 3 != 0 else ((true_idx + 1) % len(CANONICAL_LABELS))
+        logits[chosen] = 4.5
+        t1_onnx_rows.append({"doc_uid": uid, "model": "tier1_onnx", "pred": CANONICAL_LABELS[chosen], "logits": logits})
+
+    cls_only_dir = tmp_path / "cls_only_multi_t1"
+    cls_only_dir.mkdir()
+    shutil.copy2(pred_dir / "tier0.jsonl", cls_only_dir / "tier0.jsonl")
+    shutil.copy2(pred_dir / "tier1_mnb_chargram.jsonl", cls_only_dir / "tier1_mnb_chargram.jsonl")
+    _write_jsonl(cls_only_dir / "tier1_onnx.jsonl", t1_onnx_rows)
+
+    cls_only_out = tmp_path / "cls_only_exp"
+    co_proc = _run_py(
+        str(EXPERIMENTS_CLI),
+        "--gold",
+        str(gold_path),
+        "--splits",
+        str(splits_path),
+        "--predictions-dir",
+        str(cls_only_dir),
+        "--seed",
+        "42",
+        "--n-resamples",
+        "50",
+        "--no-figures",
+        "--out-dir",
+        str(cls_only_out),
+    )
+    assert co_proc.returncode == 0, co_proc.stderr
+    co_res = _load_strict(cls_only_out / "results.json")
+    assert "routing" not in co_res
+    assert {r["model"] for r in co_res["classification"]["summary"]} == {
+        "tier0",
+        "tier1_mnb_chargram",
+        "tier1_onnx",
+    }
+
+    # Explicit --tier1-file without any matching tier2 fails closed.
+    no_t2_exp = _run_py(
+        str(EXPERIMENTS_CLI),
+        "--gold",
+        str(gold_path),
+        "--splits",
+        str(splits_path),
+        "--predictions-dir",
+        str(cls_only_dir),
+        "--tier1-file",
+        "tier1_onnx.jsonl",
+        "--no-figures",
+        "--out-dir",
+        str(tmp_path / "explicit_no_t2"),
+    )
+    assert no_t2_exp.returncode != 0
+    assert "tier2" in no_t2_exp.stderr.lower()
+
+    # 4. Ambiguous tier1 candidates alongside tier2 MUST fail closed listing all candidates.
+    ambig_dir = tmp_path / "ambig_preds"
+    shutil.copytree(pred_dir, ambig_dir)
+    _write_jsonl(ambig_dir / "tier1_onnx.jsonl", t1_onnx_rows)
+
+    ambig_t1_proc = _run_py(
+        str(EXPERIMENTS_CLI),
+        "--gold",
+        str(gold_path),
+        "--splits",
+        str(splits_path),
+        "--predictions-dir",
+        str(ambig_dir),
+        "--no-figures",
+        "--out-dir",
+        str(tmp_path / "ambig_t1_out"),
+    )
+    assert ambig_t1_proc.returncode != 0
+    assert "tier1_mnb_chargram.jsonl" in ambig_t1_proc.stderr
+    assert "tier1_onnx.jsonl" in ambig_t1_proc.stderr
+    assert "--tier1-file" in ambig_t1_proc.stderr
+
+    # Explicit --tier1-file disambiguates and propagates tier1_onnx's fitted temperature T.
+    disambig_t1_out = tmp_path / "disambig_t1_out"
+    ok_t1_proc = _run_py(
+        str(EXPERIMENTS_CLI),
+        "--gold",
+        str(gold_path),
+        "--splits",
+        str(splits_path),
+        "--predictions-dir",
+        str(ambig_dir),
+        "--tier1-file",
+        "tier1_onnx.jsonl",
+        "--seed",
+        "42",
+        "--n-resamples",
+        "50",
+        "--no-figures",
+        "--out-dir",
+        str(disambig_t1_out),
+    )
+    assert ok_t1_proc.returncode == 0, ok_t1_proc.stderr
+    dt1_prov = _load_strict(disambig_t1_out / "provenance.json")
+    dt1_res = _load_strict(disambig_t1_out / "results.json")
+    assert dt1_prov["routing_source_files"] == {
+        "tier0": "tier0.jsonl",
+        "tier1": "tier1_onnx.jsonl",
+        "tier2": "tier2_ollama.jsonl",
+    }
+    assert dt1_res["routing"]["details"]["temperature_t1_source_model"] == "tier1_onnx"
+    t_onnx = dt1_res["classification"]["details"]["tier1_onnx"]["temperature_t"]
+    assert dt1_prov["temperature_t1_used"] == pytest.approx(t_onnx, rel=1e-9, abs=1e-12)
+    assert t_onnx != pytest.approx(t_mnb, rel=1e-6, abs=1e-6)
+
+    # 5. Ambiguous tier2 candidates MUST fail closed listing all candidates; --tier2-file disambiguates.
+    t2_alt_rows = [{"doc_uid": u, "pred": CANONICAL_LABELS[0]} for u in eval_uids]
+    _write_jsonl(ambig_dir / "tier2_alt.jsonl", t2_alt_rows)
+
+    ambig_t2_proc = _run_py(
+        str(EXPERIMENTS_CLI),
+        "--gold",
+        str(gold_path),
+        "--splits",
+        str(splits_path),
+        "--predictions-dir",
+        str(ambig_dir),
+        "--tier1-file",
+        "tier1_onnx.jsonl",
+        "--no-figures",
+        "--out-dir",
+        str(tmp_path / "ambig_t2_out"),
+    )
+    assert ambig_t2_proc.returncode != 0
+    assert "tier2_alt.jsonl" in ambig_t2_proc.stderr
+    assert "tier2_ollama.jsonl" in ambig_t2_proc.stderr
+    assert "--tier2-file" in ambig_t2_proc.stderr
+
+    disambig_both_out = tmp_path / "disambig_both_out"
+    ok_both_proc = _run_py(
+        str(EXPERIMENTS_CLI),
+        "--gold",
+        str(gold_path),
+        "--splits",
+        str(splits_path),
+        "--predictions-dir",
+        str(ambig_dir),
+        "--tier1-file",
+        "tier1_onnx.jsonl",
+        "--tier2-file",
+        "tier2_ollama.jsonl",
+        "--seed",
+        "42",
+        "--n-resamples",
+        "50",
+        "--no-figures",
+        "--out-dir",
+        str(disambig_both_out),
+    )
+    assert ok_both_proc.returncode == 0, ok_both_proc.stderr
+    db_prov = _load_strict(disambig_both_out / "provenance.json")
+    assert db_prov["routing_source_files"] == {
+        "tier0": "tier0.jsonl",
+        "tier1": "tier1_onnx.jsonl",
+        "tier2": "tier2_ollama.jsonl",
+    }
+
+    # 6. Ambiguous tier0 candidates alongside resolved tier1/tier2 MUST fail closed.
+    ambig_t0_dir = tmp_path / "ambig_t0_preds"
+    shutil.copytree(pred_dir, ambig_t0_dir)
+    shutil.copy2(pred_dir / "tier0.jsonl", ambig_t0_dir / "tier0_alt.jsonl")
+    ambig_t0_proc = _run_py(
+        str(EXPERIMENTS_CLI),
+        "--gold",
+        str(gold_path),
+        "--splits",
+        str(splits_path),
+        "--predictions-dir",
+        str(ambig_t0_dir),
+        "--no-figures",
+        "--out-dir",
+        str(tmp_path / "ambig_t0_out"),
+    )
+    assert ambig_t0_proc.returncode != 0
+    assert "tier0.jsonl" in ambig_t0_proc.stderr
+    assert "tier0_alt.jsonl" in ambig_t0_proc.stderr
+
+    # 7. Missing explicit --tier1-file and logits-less explicit --tier1-file both fail closed.
+    missing_proc = _run_py(
+        str(EXPERIMENTS_CLI),
+        "--gold",
+        str(gold_path),
+        "--splits",
+        str(splits_path),
+        "--predictions-dir",
+        str(pred_dir),
+        "--tier1-file",
+        "does_not_exist.jsonl",
+        "--no-figures",
+        "--out-dir",
+        str(tmp_path / "missing_t1_out"),
+    )
+    assert missing_proc.returncode != 0
+    assert "does_not_exist.jsonl" in missing_proc.stderr
+
+    nologits_proc = _run_py(
+        str(EXPERIMENTS_CLI),
+        "--gold",
+        str(gold_path),
+        "--splits",
+        str(splits_path),
+        "--predictions-dir",
+        str(pred_dir),
+        "--tier1-file",
+        "tier0.jsonl",
+        "--no-figures",
+        "--out-dir",
+        str(tmp_path / "nologits_t1_out"),
+    )
+    assert nologits_proc.returncode != 0
+    assert "logits" in nologits_proc.stderr.lower()
