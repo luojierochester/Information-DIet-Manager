@@ -1,8 +1,8 @@
-# Legacy Notice
+# Module Note
 
-`src/lsj` 为历史分析实现目录，当前推荐入口：
+`src/lsj` is the **active analysis implementation** directory (pipeline modules in `src/lsj/src/main.py`, optional experimental ML/NLP requirements in `src/lsj/requirements.txt`, and tests in `src/lsj/tests/`).
 
-- 分析引擎：`src/analysis_engine/main.py`
-- 启动命令：`python scripts/run_analysis.py ...`
+- Semantic entrypoint shim: `src/analysis_engine/main.py` (re-exports `cli_main` and `main` from `src.lsj.src.main`)
+- Recommended CLI command: `python scripts/run_analysis.py ...` (or `python -m src.analysis_engine.main ...`)
 
-为兼容旧脚本，`src/lsj` 暂时保留，不新增业务代码。
+This file retains its historical filename (`README_LEGACY.md`) for link compatibility; despite the filename, active analysis code lives here rather than in the `src/analysis_engine` shim.

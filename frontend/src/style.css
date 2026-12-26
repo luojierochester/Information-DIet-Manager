@@ -1,10 +1,15 @@
 :root {
-  font-family: 'Inter', 'SF Pro Text', -apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', 'Segoe UI', sans-serif;
+  --font-family: 'Inter', 'SF Pro Text', -apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', sans-serif;
+  --primary-color: #5e9ef5;
+  --font-weight-body: 400;
+  --font-weight-ui: 500;
+  --font-weight-numeral: 600;
+  font-family: var(--font-family);
   line-height: 1.55;
-  font-weight: 400;
+  font-weight: var(--font-weight-body);
   color-scheme: dark light;
-  color: #f1f5f9;
-  background-color: #07090f;
+  color: #ededef;
+  background-color: #0b0c0e;
   font-synthesis: none;
   font-optical-sizing: auto;
   text-rendering: optimizeLegibility;
@@ -24,7 +29,18 @@ body {
   padding: 0;
   width: 100%;
   min-height: 100vh;
-  background-color: #07090f;
+  background-color: #0b0c0e;
+}
+
+html.light-mode,
+html.light-mode body {
+  background-color: #f6f5f2;
+  color: #16181d;
+}
+
+:lang(zh-CN),
+:lang(zh) {
+  letter-spacing: 0;
 }
 
 #app {
@@ -51,7 +67,7 @@ select:focus-visible,
 [role="switch"]:focus-visible,
 [role="tab"]:focus-visible,
 [role="radio"]:focus-visible {
-  outline: 2px solid var(--focus-ring, #38bdf8);
+  outline: 2px solid var(--focus-ring, #5e9ef5);
   outline-offset: 2px;
-  box-shadow: 0 0 0 4px color-mix(in srgb, var(--focus-ring, #38bdf8) 22%, transparent);
+  box-shadow: 0 0 0 4px color-mix(in srgb, var(--focus-ring, #5e9ef5) 18%, transparent);
 }

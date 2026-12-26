@@ -114,7 +114,7 @@ class RotateLocalKeysCliTests(unittest.TestCase):
             self.assertNotEqual(current[name], ORIGINAL[name])
             self.assertNotIn(current[name], result.stdout + result.stderr)
         self.assertEqual(self.database.read_bytes(), before)
-        self.assertFalse(self.credentials.with_name(self.credentials.name + ".new").exists())
+        self.assertEqual(list(self.credentials.parent.glob(f"{self.credentials.name}*.new")), [])
 
     def test_environment_keys_and_running_process_lock_still_block_rotation(self):
         from src.hyh.security import process_ownership
@@ -124,12 +124,14 @@ class RotateLocalKeysCliTests(unittest.TestCase):
                                    "IDM_COLLECTOR_TOKEN": ORIGINAL["collector_token"]})
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Environment keys are configured", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
         self.assertEqual(self.credentials.read_bytes(), before)
         self.assertFalse(self.database.with_suffix(".lock").exists())
         with process_ownership(self.database):
             result = self.command()
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("Another IDM process", result.stderr)
+            self.assertNotIn("Traceback", result.stderr)
             self.assertEqual(self.credentials.read_bytes(), before)
 
 

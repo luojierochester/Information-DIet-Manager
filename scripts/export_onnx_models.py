@@ -12,8 +12,29 @@ import hashlib
 import json
 import math
 from pathlib import Path
+import re
 import struct
-from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
+
+# Canonical label maps aligned with src/hyh/local_analysis_pipeline.py.
+DEFAULT_CLASSIFIER_ID2LABEL: Dict[int, str] = {
+    0: "Entertainment",
+    1: "Learning",
+    2: "News",
+    3: "Other",
+    4: "Shopping",
+    5: "Social",
+    6: "Tools",
+}
+DEFAULT_SENTIMENT_ID2LABEL: Dict[int, str] = {
+    0: "Negative",
+    1: "Neutral",
+    2: "Positive",
+}
+SUPPORTED_POOLING_MODES = frozenset({"mean", "cls", "last_token"})
+OPSET_VERSION = 14
+_HF_DEFAULT_LABEL_RE = re.compile(r"^LABEL_\d+$", re.IGNORECASE)
+_INT_KEY_RE = re.compile(r"^-?\d+$")
 
 
 # ---------------------------------------------------------------------------
@@ -145,7 +166,7 @@ def write_synthetic_onnx_embedder_bundle(
 
     # Orthogonal-like structured token embeddings so related tokens align semantically
     weights: List[float] = []
-    for tok_idx, tok in enumerate(base_vocab):
+    for tok in base_vocab:
         row = [0.0] * dim
         if tok not in {"[PAD]", "[CLS]", "[SEP]"}:
             digest = hashlib.blake2b(tok.encode("utf-8"), digest_size=16).digest()
@@ -282,20 +303,130 @@ def write_synthetic_onnx_classifier_bundle(
 
 def _detect_pooling_mode(model_id: str, pooling: str) -> str:
     if pooling != "auto":
+        if pooling not in SUPPORTED_POOLING_MODES:
+            raise ValueError(f"Unsupported pooling mode: {pooling!r}")
         return pooling
     pool_cfg = Path(model_id) / "1_Pooling" / "config.json"
     if pool_cfg.is_file():
         try:
             cfg = json.loads(pool_cfg.read_text(encoding="utf-8"))
-            if cfg.get("pooling_mode_cls_token"):
-                return "cls"
-            if cfg.get("pooling_mode_mean_tokens"):
-                return "mean"
-            if cfg.get("pooling_mode_lasttoken"):
-                return "last_token"
+            if isinstance(cfg, dict):
+                if cfg.get("pooling_mode_cls_token"):
+                    return "cls"
+                if cfg.get("pooling_mode_mean_tokens"):
+                    return "mean"
+                if cfg.get("pooling_mode_lasttoken"):
+                    return "last_token"
         except (OSError, ValueError, TypeError):
             pass
     return "mean"
+
+
+def _resolve_model_name(model_id: str) -> str:
+    raw = str(model_id or "").strip()
+    if not raw:
+        return "onnx-model"
+    p = Path(raw)
+    return p.name or p.resolve().name or "onnx-model"
+
+
+def _ensure_pad_token(tokenizer: object) -> None:
+    pad_tok = getattr(tokenizer, "pad_token", None)
+    has_pad_id_attr = hasattr(tokenizer, "pad_token_id")
+    if pad_tok is not None and (not has_pad_id_attr or getattr(tokenizer, "pad_token_id", None) is not None):
+        return
+    for fallback_attr in ("eos_token", "unk_token"):
+        tok = getattr(tokenizer, fallback_attr, None)
+        tok_id_attr = f"{fallback_attr}_id"
+        tok_id = getattr(tokenizer, tok_id_attr, None)
+        if tok is not None and (tok_id is not None or not hasattr(tokenizer, tok_id_attr)):
+            setattr(tokenizer, "pad_token", tok)
+            if has_pad_id_attr and tok_id is not None:
+                setattr(tokenizer, "pad_token_id", tok_id)
+            return
+    raise ValueError(
+        "Tokenizer is missing pad_token (and no eos_token/unk_token fallback); "
+        "cannot export with padding='max_length'"
+    )
+
+
+def _validate_id2label(
+    raw_id2label: object,
+    *,
+    task: str,
+    allow_custom_labels: bool = False,
+    num_labels: Optional[int] = None,
+) -> Dict[int, str]:
+    if not isinstance(raw_id2label, dict) or not raw_id2label:
+        raise ValueError(f"{task} model requires a non-empty id2label mapping")
+    parsed: Dict[int, str] = {}
+    for k, v in raw_id2label.items():
+        if isinstance(k, bool):
+            raise ValueError(f"Boolean key in id2label is not allowed: {k!r}")
+        if isinstance(k, int):
+            idx = k
+        elif isinstance(k, str) and _INT_KEY_RE.fullmatch(k.strip()):
+            idx = int(k.strip())
+        else:
+            raise ValueError(f"Invalid integer key in id2label: {k!r}")
+        if idx < 0:
+            raise ValueError(f"Negative key in id2label is not allowed: {idx}")
+        if idx in parsed:
+            raise ValueError(f"Duplicate integer key in id2label: {idx}")
+        if not isinstance(v, str) or not v.strip():
+            raise ValueError(f"Invalid empty or non-string label for index {idx}: {v!r}")
+        parsed[idx] = v.strip()
+
+    if all(_HF_DEFAULT_LABEL_RE.fullmatch(label) for label in parsed.values()):
+        raise ValueError(
+            "Refusing to export default HuggingFace LABEL_* id2label mapping; "
+            "provide real labels via config.json or --id2label"
+        )
+
+    if num_labels is not None:
+        if isinstance(num_labels, bool) or not isinstance(num_labels, int) or num_labels <= 0:
+            raise ValueError(f"Invalid model config num_labels: {num_labels!r}")
+        expected_count = num_labels
+    else:
+        expected_count = len(parsed)
+
+    if len(parsed) != expected_count or set(parsed.keys()) != set(range(expected_count)):
+        raise ValueError(
+            f"id2label keys must be contiguous 0..{expected_count - 1}; got {sorted(parsed.keys())}"
+        )
+
+    ordered = {i: parsed[i] for i in range(expected_count)}
+    if not allow_custom_labels:
+        expected = DEFAULT_CLASSIFIER_ID2LABEL if task == "classifier" else DEFAULT_SENTIMENT_ID2LABEL
+        if ordered != expected:
+            raise ValueError(
+                f"{task} id2label does not match canonical mapping {expected!r}; got {ordered!r}. "
+                "Fix the model label order/names, pass --id2label, or pass --allow-custom-labels."
+            )
+    return ordered
+
+
+def _verify_onnx_file(onnx_path: Path) -> None:
+    if not onnx_path.is_file() or onnx_path.stat().st_size <= 0:
+        raise RuntimeError(f"Exported ONNX artifact is missing or empty: {onnx_path}")
+    try:
+        import onnxruntime as ort  # type: ignore
+    except ImportError:
+        return
+    opts = ort.SessionOptions()
+    opts.intra_op_num_threads = 1
+    opts.inter_op_num_threads = 1
+    available = list(ort.get_available_providers())
+    providers = [p for p in ("CPUExecutionProvider",) if p in available] or available
+    session = ort.InferenceSession(str(onnx_path), sess_options=opts, providers=providers)
+    del session
+
+
+def _cleanup_orphaned_onnx_data(output_dir: Path) -> None:
+    for data_file in output_dir.glob("*.onnx.data"):
+        base_onnx = data_file.with_name(data_file.name[: -len(".data")])
+        if not base_onnx.is_file():
+            data_file.unlink(missing_ok=True)
 
 
 def export_huggingface_to_onnx(
@@ -308,23 +439,61 @@ def export_huggingface_to_onnx(
     pooling: str = "auto",
     revision: Optional[str] = None,
     use_safetensors: bool = True,
+    id2label_path: Optional[Path] = None,
+    allow_custom_labels: bool = False,
 ) -> Path:
+    if task not in ("embedding", "classifier", "sentiment"):
+        raise ValueError(f"Unsupported task: {task!r}")
+    if isinstance(max_length, bool) or not isinstance(max_length, int) or max_length < 1:
+        raise ValueError(f"max_length must be a positive integer; got {max_length!r}")
+    if task == "embedding" and id2label_path is not None:
+        raise ValueError("--id2label is only supported for classifier and sentiment tasks")
+
+    override_id2label: Optional[object] = None
+    if id2label_path is not None:
+        override_id2label = json.loads(Path(id2label_path).read_text(encoding="utf-8"))
+
+    resolved_pooling = _detect_pooling_mode(model_id, pooling) if task == "embedding" else None
+
     import torch  # type: ignore
     from transformers import AutoModel, AutoModelForSequenceClassification, AutoTokenizer  # type: ignore
 
-    output_dir.mkdir(parents=True, exist_ok=True)
-    load_kwargs: Dict[str, object] = {}
+    load_kwargs: Dict[str, object] = {"trust_remote_code": False}
     if revision:
         load_kwargs["revision"] = revision
     tokenizer = AutoTokenizer.from_pretrained(model_id, **load_kwargs)
-    tokenizer.save_pretrained(output_dir)
+    _ensure_pad_token(tokenizer)
 
     model_kwargs: Dict[str, object] = {**load_kwargs, "use_safetensors": use_safetensors}
+    resolved_id2label: Optional[Dict[int, str]] = None
     if task == "embedding":
         model = AutoModel.from_pretrained(model_id, **model_kwargs)
     else:
         model = AutoModelForSequenceClassification.from_pretrained(model_id, **model_kwargs)
+        raw_id2label = (
+            override_id2label
+            if id2label_path is not None
+            else getattr(model.config, "id2label", None)
+        )
+        raw_num_labels = getattr(model.config, "num_labels", None)
+        resolved_id2label = _validate_id2label(
+            raw_id2label,
+            task=task,
+            allow_custom_labels=allow_custom_labels,
+            num_labels=raw_num_labels if raw_num_labels is not None else None,
+        )
+        model.config.id2label = dict(resolved_id2label)
+        model.config.label2id = {v: k for k, v in resolved_id2label.items()}
+        model.config.num_labels = len(resolved_id2label)
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    tokenizer.save_pretrained(output_dir)
+    if resolved_id2label is not None:
         model.config.save_pretrained(output_dir)
+        (output_dir / "id2label.json").write_text(
+            json.dumps({str(k): v for k, v in resolved_id2label.items()}, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
     model.eval()
 
     dummy = tokenizer(
@@ -349,6 +518,7 @@ def export_huggingface_to_onnx(
     dynamic_axes[output_name] = {0: "batch", 1: "seq"} if task == "embedding" else {0: "batch"}
 
     fp32_path = output_dir / "model.onnx"
+    Path(f"{fp32_path}.data").unlink(missing_ok=True)
     with torch.no_grad():
         torch.onnx.export(
             model,
@@ -357,35 +527,52 @@ def export_huggingface_to_onnx(
             input_names=input_names,
             output_names=[output_name],
             dynamic_axes=dynamic_axes,
-            opset_version=14,
+            opset_version=OPSET_VERSION,
             do_constant_folding=True,
         )
 
     final_path = fp32_path
     int8_path = output_dir / "model_quantized.onnx"
+    alt_int8_path = output_dir / "model_int8.onnx"
     if quantize_int8:
         from onnxruntime.quantization import QuantType, quantize_dynamic  # type: ignore
 
+        int8_path.unlink(missing_ok=True)
+        Path(f"{int8_path}.data").unlink(missing_ok=True)
         quantize_dynamic(
             model_input=str(fp32_path),
             model_output=str(int8_path),
             weight_type=QuantType.QInt8,
         )
+        _verify_onnx_file(int8_path)
         fp32_path.unlink(missing_ok=True)
+        alt_int8_path.unlink(missing_ok=True)
+        _cleanup_orphaned_onnx_data(output_dir)
         final_path = int8_path
     else:
+        if not fp32_path.is_file() or fp32_path.stat().st_size <= 0:
+            raise RuntimeError(f"Exported FP32 ONNX artifact is missing or empty: {fp32_path}")
         int8_path.unlink(missing_ok=True)
+        alt_int8_path.unlink(missing_ok=True)
+        _cleanup_orphaned_onnx_data(output_dir)
 
-    resolved_pooling = _detect_pooling_mode(model_id, pooling) if task == "embedding" else None
     digest = hashlib.sha256(final_path.read_bytes()).hexdigest()
     (output_dir / "idm_model_meta.json").write_text(
         json.dumps(
             {
                 "task": task,
-                "model_name": Path(model_id).name,
+                "model_name": _resolve_model_name(model_id),
                 "revision": revision,
                 "quantized_int8": quantize_int8,
                 "pooling": resolved_pooling,
+                "id2label": (
+                    {str(k): v for k, v in resolved_id2label.items()}
+                    if resolved_id2label is not None
+                    else None
+                ),
+                "num_labels": len(resolved_id2label) if resolved_id2label is not None else None,
+                "max_length": int(max_length),
+                "opset_version": OPSET_VERSION,
                 "sha256": digest,
             },
             ensure_ascii=False,
@@ -402,6 +589,13 @@ def main() -> None:
     parser.add_argument("--model-id", required=True, help="Local directory or HuggingFace model ID")
     parser.add_argument("--output-dir", required=True, type=Path)
     parser.add_argument("--pooling", choices=("auto", "mean", "cls", "last_token"), default="auto")
+    parser.add_argument("--max-length", type=int, default=256, help="Max token length recorded for runtime")
+    parser.add_argument("--id2label", type=Path, default=None, help="Optional JSON file overriding config.id2label")
+    parser.add_argument(
+        "--allow-custom-labels",
+        action="store_true",
+        help="Allow non-canonical label names/order for classifier or sentiment exports",
+    )
     parser.add_argument("--revision", default=None, help="Optional pinned HuggingFace commit/tag revision")
     parser.add_argument("--no-quantize", action="store_true", help="Keep FP32 weights instead of INT8")
     args = parser.parse_args()
@@ -410,8 +604,11 @@ def main() -> None:
         model_id=args.model_id,
         output_dir=args.output_dir,
         quantize_int8=not args.no_quantize,
+        max_length=args.max_length,
         pooling=args.pooling,
         revision=args.revision,
+        id2label_path=args.id2label,
+        allow_custom_labels=args.allow_custom_labels,
     )
     print(f"Exported ONNX bundle: {out}")
 

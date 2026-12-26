@@ -8,7 +8,11 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+try {
+    [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+} catch {
+    # Redirected or non-interactive hosts may reject console encoding changes.
+}
 
 $ProjectRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 Set-Location -LiteralPath $ProjectRoot
@@ -31,28 +35,42 @@ function Format-ProcessArg([string]$Arg) {
 
 $DesktopArgLine = (@('scripts\run_desktop.py') + $CleanForwardArgs | ForEach-Object { Format-ProcessArg $_ }) -join ' '
 
+function Test-Python312Command([string[]]$Candidate) {
+    $probe = "import platform, sys, sysconfig; ok = (platform.python_implementation().lower() == 'cpython' and sys.version_info[:2] == (3, 12) and sysconfig.get_platform() == 'win-amd64'); print('ok' if ok else 'no')"
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        if ($Candidate.Count -gt 1) {
+            $out = & $Candidate[0] $Candidate[1] -c $probe 2>$null
+        } else {
+            $out = & $Candidate[0] -c $probe 2>$null
+        }
+        return ($LASTEXITCODE -eq 0 -and "$out".Trim() -eq 'ok')
+    } catch {
+        return $false
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+}
+
 function Find-Python312 {
     if (Get-Command py -ErrorAction SilentlyContinue) {
-        try {
-            $ver = & py -3.12 -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')" 2>$null
-            if ($LASTEXITCODE -eq 0 -and "$ver".Trim() -eq '3.12') {
-                return @('py', '-3.12')
-            }
-        } catch {}
+        if (Test-Python312Command @('py', '-3.12')) {
+            return @('py', '-3.12')
+        }
     }
     foreach ($candidate in @('python', 'python3')) {
         if (Get-Command $candidate -ErrorAction SilentlyContinue) {
-            try {
-                $ver = & $candidate -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')" 2>$null
-                if ($LASTEXITCODE -eq 0 -and "$ver".Trim() -eq '3.12') {
-                    return @($candidate)
-                }
-            } catch {}
+            if (Test-Python312Command @($candidate)) {
+                return @($candidate)
+            }
         }
     }
-    $localPrograms = Join-Path $env:LOCALAPPDATA 'Programs\Python\Python312\python.exe'
-    if (Test-Path -LiteralPath $localPrograms) {
-        return @($localPrograms)
+    if ($env:LOCALAPPDATA) {
+        $localPrograms = Join-Path $env:LOCALAPPDATA 'Programs\Python\Python312\python.exe'
+        if ((Test-Path -LiteralPath $localPrograms) -and (Test-Python312Command @($localPrograms))) {
+            return @($localPrograms)
+        }
     }
     return $null
 }
@@ -71,6 +89,7 @@ if (Test-Path -LiteralPath $PortablePy) {
             Start-Process -FilePath $PortablePyW -ArgumentList $DesktopArgLine -WorkingDirectory $ProjectRoot
         } else {
             & $PortablePy 'scripts\run_desktop.py' @CleanForwardArgs
+            exit $LASTEXITCODE
         }
     }
     exit 0
@@ -108,16 +127,21 @@ if (-not (Test-Path -LiteralPath $VenvPy)) {
 
 # Check if runtime dependencies (uvicorn + fastapi) are already installed
 $DepsReady = $false
+$prevEap = $ErrorActionPreference
+$ErrorActionPreference = 'Continue'
 try {
-    & $VenvPy -c "import fastapi, uvicorn, pydantic, multipart" 2>$null
+    & $VenvPy -c "import fastapi, uvicorn, pydantic, python_multipart" 2>$null
     if ($LASTEXITCODE -eq 0) { $DepsReady = $true }
-} catch {}
+} catch {
+} finally {
+    $ErrorActionPreference = $prevEap
+}
 
 if (-not $DepsReady) {
     Write-Host '[2/4] 正在从 SHA-256 锁定清单安装最小运行时依赖...' -ForegroundColor Cyan
-    & $VenvPy -m pip --isolated install --disable-pip-version-check --index-url https://pypi.org/simple --only-binary=:all: --require-hashes -r requirements/locks/installer.txt
+    & $VenvPy -m pip --isolated install --no-input --disable-pip-version-check --index-url https://pypi.org/simple --only-binary=:all: --require-hashes -r requirements/locks/installer.txt
     if ($LASTEXITCODE -ne 0) { throw '安装 installer.txt 失败。' }
-    & $VenvPy -m pip --isolated install --disable-pip-version-check --index-url https://pypi.org/simple --only-binary=:all: --require-hashes -r requirements/locks/runtime-windows-py312.txt
+    & $VenvPy -m pip --isolated install --no-input --disable-pip-version-check --index-url https://pypi.org/simple --only-binary=:all: --require-hashes -r requirements/locks/runtime-windows-py312.txt
     if ($LASTEXITCODE -ne 0) { throw '安装 runtime-windows-py312.txt 失败。' }
 } else {
     Write-Host '[2/4] 本地 Python 运行时依赖已就绪。' -ForegroundColor Green
@@ -150,7 +174,11 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 if ($CreateShortcut) {
-    & $VenvPy -c "from scripts.run_desktop import create_windows_desktop_shortcut; create_windows_desktop_shortcut()" | Out-Null
+    & $VenvPy -c "import sys; from scripts.run_desktop import create_windows_desktop_shortcut; sys.exit(0 if create_windows_desktop_shortcut() else 1)" | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host '桌面快捷方式创建失败，请检查桌面目录权限。' -ForegroundColor Red
+        exit $LASTEXITCODE
+    }
 }
 
 if ($CheckOnly -or $NoLaunch) {
@@ -163,5 +191,6 @@ if (Test-Path -LiteralPath $VenvPyW) {
     Start-Process -FilePath $VenvPyW -ArgumentList $DesktopArgLine -WorkingDirectory $ProjectRoot
 } else {
     & $VenvPy 'scripts\run_desktop.py' @CleanForwardArgs
+    exit $LASTEXITCODE
 }
 exit 0

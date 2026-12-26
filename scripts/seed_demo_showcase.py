@@ -2,10 +2,11 @@
 
 Safety Invariant:
 - Refuses to write to the user's real default database (``%LOCALAPPDATA%/InformationDietManager/idm.sqlite3``).
-- Target path MUST reside inside the OS temporary directory OR contain ``demo`` in its path.
+- Target path MUST reside inside the OS temporary directory AND include ``demo`` as a dedicated filename marker.
 """
 from __future__ import annotations
 
+import glob
 import json
 import os
 from pathlib import Path
@@ -21,6 +22,7 @@ from src.hyh.cognitive_metabolism import remove_diet_mode_sidecar
 from src.hyh.db import _default_db_path, get_conn, init_db
 from src.hyh.llm_nutrition import _get_nutrition_conn, close_nutrition_sidecar, remove_nutrition_sidecar
 from src.hyh.models import IngestItem
+from src.hyh.search_engine import close_search_sidecar
 from src.hyh.security import credential_path, process_ownership
 from src.hyh.taste_curation import (
     close_curation_sidecar,
@@ -51,7 +53,7 @@ def _assert_safe_demo_path(target: Path) -> Path:
     in_temp = resolved.is_relative_to(temp_root)
     has_demo_marker = bool(_DEMO_FILENAME_MARKER_RE.search(resolved.name))
     if not (in_temp and has_demo_marker):
-        raise RuntimeError("Demo database path must reside in OS temp directory or include 'demo' as a dedicated filename marker.")
+        raise RuntimeError("Demo database path must reside in OS temp directory AND include 'demo' as a dedicated filename marker.")
     return resolved
 
 
@@ -145,6 +147,7 @@ def seed_isolated_demo_database(
             remove_nutrition_sidecar(demo_db)
             remove_curation_sidecar(demo_db)
             remove_diet_mode_sidecar(demo_db)
+            close_search_sidecar(demo_db)
             for suffix in (
                 "",
                 "-wal",
@@ -163,6 +166,10 @@ def seed_isolated_demo_database(
             cred_file = credential_path(demo_db)
             cred_file.unlink(missing_ok=True)
             cred_file.with_name(cred_file.name + ".new").unlink(missing_ok=True)
+            for stale_cred_tmp in cred_file.parent.glob(f"{glob.escape(cred_file.name)}.*.new"):
+                stale_cred_tmp.unlink(missing_ok=True)
+            for stale_llm_tmp in demo_db.parent.glob(f"{glob.escape(demo_db.name)}.llm_config.json.*.tmp"):
+                stale_llm_tmp.unlink(missing_ok=True)
 
         try:
             db.DB_PATH = demo_db

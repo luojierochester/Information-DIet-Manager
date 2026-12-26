@@ -11,10 +11,7 @@
     <header class="top-bar">
       <div class="brand">
         <span id="statusOrb" class="orb" aria-hidden="true"></span>
-        <div>
-          <h1>信息饮食管家</h1>
-          <span class="sub">随身信息饮食表 · 本地零上云</span>
-        </div>
+        <h1>信息饮食管家</h1>
       </div>
       <div class="top-actions">
         <button id="openStudioBtn" type="button" class="studio-btn" title="打开本地信息饮食工作台">工作台 ↗</button>
@@ -22,99 +19,100 @@
       </div>
     </header>
 
-    <section id="optInBanner" class="card disclosure-card" role="region" aria-label="首次开启隐私告知">
+    <section id="optInBanner" class="zone disclosure-zone" role="region" aria-label="首次开启隐私告知">
       <div class="disclosure-head">
         <span class="disclosure-title">首次开启前请确认 · 默认关闭</span>
+        <a id="privacyLink" class="disclosure-link" href="privacy.html" target="_blank" rel="noopener noreferrer">隐私说明 ↗</a>
       </div>
       <ul class="privacy-label-row" aria-label="本地处理摘要">
-        <li class="privacy-chip">
-          <svg class="chip-icon" width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+        <li class="privacy-item">
+          <svg class="privacy-icon" width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
             <path d="M3.5 2.5h6l3 3v8h-9v-11z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>
             <path d="M6 7.5h4M6 10h3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
           </svg>
           <span>标题与摘要</span>
         </li>
-        <li class="privacy-chip">
-          <svg class="chip-icon" width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+        <li class="privacy-item">
+          <svg class="privacy-icon" width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
             <circle cx="8" cy="8" r="5.5" stroke="currentColor" stroke-width="1.4"/>
             <path d="M8 5v3.2l2.1 1.4" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
           </svg>
           <span>停留节律</span>
         </li>
-        <li class="privacy-chip">
-          <svg class="chip-icon" width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+        <li class="privacy-item">
+          <svg class="privacy-icon" width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
             <path d="M8 2l5 2.2v3.6c0 3.1-2.1 5.3-5 6.2-2.9-.9-5-3.1-5-6.2V4.2L8 2z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>
             <path d="M5.8 8.1l1.5 1.5 3-3.1" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
           </svg>
-          <span>跳过无痕与隐私页</span>
+          <span>跳过无痕页</span>
         </li>
       </ul>
-      <div class="disclosure-foot">
-        <span class="trust-note">数据仅发往本机回环（零上云）</span>
-        <a id="privacyLink" class="disclosure-link" href="privacy.html" target="_blank" rel="noopener noreferrer">隐私说明 ↗</a>
-      </div>
+      <p class="trust-note">仅向本机回环同步，零数据上云。</p>
     </section>
 
-    <section id="activeSiteCard" class="card site-card" aria-label="当前网页食材状态" aria-live="polite">
+    <section id="activeSiteCard" class="zone site-zone" aria-label="当前网页食材状态" aria-live="polite">
       <div class="site-head">
-        <div class="site-meta">
-          <span class="eyebrow">当前浏览站点</span>
-          <strong id="activeSiteHost" class="site-host">正在识别标签页…</strong>
-        </div>
+        <strong id="activeSiteHost" class="site-host">正在识别标签页…</strong>
         <button id="toggleSiteBlockBtn" type="button" class="site-action-btn" hidden disabled>不记录此站</button>
       </div>
       <div class="site-status-row">
         <span id="activeSiteBadge" class="site-badge is-muted">待识别</span>
+        <span class="meta-dot" aria-hidden="true">·</span>
         <span id="activeSiteDesc" class="site-desc">仅向本机回环同步标题、摘要与阅读深度</span>
       </div>
     </section>
 
-    <section class="card diet-card" aria-label="随身食谱与同步状态">
+    <section class="zone diet-zone" aria-label="随身食谱与同步状态">
       <div class="section-head">
-        <span class="section-title">当前食谱节律</span>
-        <span id="dietModeHint" class="section-sub">跟随本地工作台联动</span>
+        <span class="section-title">食谱节律</span>
+        <span id="dietModeHint" class="section-sub">跟随工作台</span>
       </div>
       <div id="dietModeBar" class="mode-bar" role="radiogroup" aria-label="随身信息食谱模式（四档与跟随）">
         <button type="button" class="mode-pill is-active" role="radio" aria-checked="true" tabindex="0" data-mode="sync" disabled>跟随</button>
         <button type="button" class="mode-pill" role="radio" aria-checked="false" tabindex="-1" data-mode="balanced" disabled>均衡</button>
-        <button type="button" class="mode-pill" role="radio" aria-checked="false" tabindex="-1" data-mode="deep_work" disabled>原切深读</button>
+        <button type="button" class="mode-pill" role="radio" aria-checked="false" tabindex="-1" data-mode="deep_work" disabled>深读</button>
         <button type="button" class="mode-pill" role="radio" aria-checked="false" tabindex="-1" data-mode="exploration" disabled>漫游</button>
-        <button type="button" class="mode-pill" role="radio" aria-checked="false" tabindex="-1" data-mode="detox" disabled>低钠清淡</button>
+        <button type="button" class="mode-pill" role="radio" aria-checked="false" tabindex="-1" data-mode="detox" disabled>低钠</button>
       </div>
 
       <div class="pulse-strip">
-        <div class="pulse-cell">
-          <span class="pulse-label">累计入库</span>
+        <span class="pulse-item">
           <strong id="ackCount">0</strong>
-        </div>
-        <div class="pulse-cell">
-          <span class="pulse-label">待同步</span>
+          <span class="pulse-label">已入库</span>
+        </span>
+        <span class="pulse-sep" aria-hidden="true">·</span>
+        <span class="pulse-item">
           <strong id="queueSize">0</strong>
-        </div>
-        <div class="pulse-cell">
-          <span class="pulse-label">异常滞留</span>
+          <span class="pulse-label">待同步</span>
+        </span>
+        <span class="pulse-sep" aria-hidden="true">·</span>
+        <span class="pulse-item">
           <strong id="blockedCount">0</strong>
-        </div>
+          <span class="pulse-label">异常</span>
+        </span>
       </div>
 
       <p id="queueState" class="hint status-line"></p>
       <p id="lastError" class="hint error-hint"></p>
 
       <div class="queue-actions">
-        <button id="flushBtn" type="button" class="compact-btn primary-tint">立即同步</button>
-        <button id="retryBtn" type="button" class="compact-btn ghost">重试异常</button>
-        <button id="clearBtn" type="button" class="compact-btn danger">清空队列</button>
+        <button id="flushBtn" type="button" class="action-primary">立即同步</button>
+        <div class="queue-secondary">
+          <button id="retryBtn" type="button" class="text-btn">重试异常</button>
+          <span class="action-sep" aria-hidden="true">·</span>
+          <button id="clearBtn" type="button" class="text-btn is-destructive">清空队列</button>
+        </div>
       </div>
       <div id="result" class="result" role="status" aria-live="polite"></div>
     </section>
 
-    <details id="settingsDetails" class="card settings-card settings-details">
+    <details id="settingsDetails" class="settings-details">
       <summary class="settings-summary">
         <span class="summary-left">
-          <svg class="chevron" width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
-            <path d="M4.5 2.5L8 6L4.5 9.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+          <svg class="chevron" width="11" height="11" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+            <path d="M4.5 2.5L8 6L4.5 9.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
           </svg>
-          <span class="section-title">净菜过滤、配对与高级设置</span>
+          <span class="summary-title">过滤与连接设置</span>
         </span>
         <span id="pairBadge" class="pair-badge">待配对（本地暂存）</span>
       </summary>
@@ -122,27 +120,27 @@
       <div class="settings-body">
         <label class="check-row" for="smartFilter">
           <div class="check-copy">
-            <span class="check-title">净菜过滤（自动免录噪音页）</span>
-            <span class="check-sub">跳过搜索引擎结果页、登录结算页与纯推荐流首页</span>
+            <span class="check-title">净菜过滤</span>
+            <span class="check-sub">跳过搜索结果页、登录结算页与纯推荐流首页</span>
           </div>
           <input id="smartFilter" type="checkbox" checked disabled>
         </label>
 
         <label class="check-row" for="ambientNudge">
           <div class="check-copy">
-            <span class="check-title">网页端饮食节律轻提醒</span>
-            <span class="check-sub">连续短促快刷或偏离食谱时浮现灵动胶囊</span>
+            <span class="check-title">网页节律轻提醒</span>
+            <span class="check-sub">连续短促快刷或偏离食谱时浮现胶囊提示</span>
           </div>
           <input id="ambientNudge" type="checkbox" checked disabled>
         </label>
 
-        <button id="pairBtn" type="button" class="accent-btn" disabled>一键握手配对本机工作台</button>
+        <button id="pairBtn" type="button" class="pair-btn" disabled>一键握手配对本机工作台</button>
         <p id="pairHint" class="hint accent-hint" role="status" aria-live="polite"></p>
 
         <div class="field-stack">
           <div>
             <div class="label-row">
-              <label for="apiToken">采集密钥（只写凭证 collector_token）</label>
+              <label for="apiToken">采集密钥（只写 collector_token）</label>
               <button id="disconnectBtn" type="button" class="inline-danger-btn" hidden disabled>断开配对</button>
             </div>
             <input id="apiToken" type="password" autocomplete="off" spellcheck="false" placeholder="点击上方一键配对，或粘贴采集密钥" disabled>

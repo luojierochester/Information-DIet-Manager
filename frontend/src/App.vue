@@ -14,15 +14,24 @@
     />
 
     <div class="spatial-stage" :class="{ 'is-curtain-blurred': showSpotlight || showSettings || drawerOpen }">
-      <!-- Architectural Navigation Bar (open hairline, zero extra card chrome) -->
-      <header class="spatial-topbar tech-header" :inert="drawerOpen || showSpotlight || showSettings">
+      <!-- Calm Sticky Borderless Header -->
+      <header
+        class="spatial-topbar tech-header"
+        :class="{ 'is-scrolled': isScrolled }"
+        :inert="drawerOpen || showSpotlight || showSettings"
+      >
         <div class="brand-cluster">
-          <div class="prism-emblem" :style="{ '--emblem-accent': settings.themeColor }">
+          <div class="prism-emblem" :style="{ '--emblem-accent': settings.themeColor }" aria-hidden="true">
             <span class="prism-core"></span>
           </div>
           <div class="brand-titles">
-            <h1 class="spatial-title">Information Diet Manager</h1>
-            <span class="brand-sub">{{ t.brandSubtitle }}</span>
+            <h1 class="spatial-title" title="Information Diet Manager" aria-label="Information Diet Manager">Information Diet</h1>
+            <span
+              v-if="runtimeDemoSandbox"
+              class="demo-sandbox-tag"
+              data-testid="demo-sandbox-badge"
+              :title="lang === 'zh' ? '当前运行在系统临时目录隔离沙盒，绝不触碰或修改你的个人数据库' : 'Running in an isolated temporary sandbox; your personal database is untouched'"
+            >· {{ lang === 'zh' ? '演示沙盒' : 'Sandbox' }}</span>
           </div>
         </div>
 
@@ -37,35 +46,35 @@
             aria-keyshortcuts="Control+K Meta+K"
             data-testid="spotlight-toggle"
           >
-            <svg viewBox="0 0 24 24" width="16" height="16" stroke="currentColor" stroke-width="1.9" fill="none">
-              <circle cx="11" cy="11" r="7.5"></circle>
-              <line x1="20.5" y1="20.5" x2="16.3" y2="16.3"></line>
-            </svg>
-            <span class="nav-search-text">{{ t.spotlightTrigger }}</span>
-            <span v-if="hasActiveFilters" class="filter-dot"></span>
-            <span class="nav-search-shortcut">{{ shortcutLabel }}</span>
+            <span class="nav-search-left">
+              <svg viewBox="0 0 24 24" width="14" height="14" stroke="currentColor" stroke-width="1.8" fill="none" aria-hidden="true">
+                <circle cx="11" cy="11" r="7.5"></circle>
+                <line x1="20.5" y1="20.5" x2="16.3" y2="16.3"></line>
+              </svg>
+              <span class="nav-search-text">{{ t.spotlightTrigger }}</span>
+              <span v-if="hasActiveFilters" class="filter-dot"></span>
+            </span>
+            <kbd class="idm-kbd nav-search-shortcut">{{ shortcutLabel }}</kbd>
           </button>
 
           <div
-            v-if="runtimeDemoSandbox"
-            class="demo-sandbox-capsule"
-            data-testid="demo-sandbox-badge"
-            :title="lang === 'zh' ? '当前运行在系统临时目录隔离沙盒，绝不触碰或修改你的个人数据库' : 'Running in an isolated temporary sandbox; your personal database is untouched'"
+            class="connection-indicator"
+            :class="{ 'is-live': connected && serviceOnline !== false, 'is-warning': !connected || serviceOnline === false }"
+            role="status"
+            :title="connectionStatusLabel"
+            :aria-label="connectionStatusLabel"
           >
-            <span class="demo-sandbox-dot"></span>
-            <span class="demo-sandbox-label-full">{{ lang === 'zh' ? '演示沙盒 · 与个人库隔离' : 'Demo Sandbox · Isolated' }}</span>
-            <span class="demo-sandbox-label-short">{{ lang === 'zh' ? '演示沙盒' : 'Sandbox' }}</span>
-          </div>
-
-          <div class="connection-capsule" :class="{ 'is-live': connected }">
-            <span class="live-dot"></span>
-            <span>{{ connected ? t.connected : t.disconnected }}</span>
+            <span class="live-dot" aria-hidden="true"></span>
+            <span v-if="!connected || serviceOnline === false" class="connection-warn-text">
+              {{ serviceOnline === false ? t.serviceOffline : t.disconnected }}
+            </span>
+            <span v-else class="sr-only">{{ t.connected }}</span>
           </div>
 
           <button
             ref="settingsButton"
             type="button"
-            class="glass-pill-btn icon-pill-btn"
+            class="quiet-icon-btn"
             @click="showSettings = !showSettings"
             :title="t.prefTitle"
             :aria-label="t.prefTitle"
@@ -73,7 +82,7 @@
             aria-controls="ui-settings"
             data-testid="settings-toggle"
           >
-            <svg viewBox="0 0 24 24" width="17" height="17" stroke="currentColor" stroke-width="1.8" fill="none">
+            <svg viewBox="0 0 24 24" width="16" height="16" stroke="currentColor" stroke-width="1.7" fill="none">
               <circle cx="12" cy="12" r="3"></circle>
               <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
             </svg>
@@ -81,20 +90,24 @@
         </div>
       </header>
 
-      <!-- Unified Observatory Hero Stage -->
+      <!-- Unified Quiet Observatory Hero Stage -->
       <section
-        class="hero-bento summary-card liquid-glass spotlight-card"
+        class="hero-bento summary-card spotlight-card"
         :inert="drawerOpen || showSpotlight || showSettings"
         @mousemove="onCardPointerMove"
       >
         <div class="hero-top-row">
           <div class="hero-headline-group">
             <div class="eyebrow-row">
-              <span class="exp-pill">{{ t.experimental }}</span>
               <span class="eyebrow-label">{{ t.report }}</span>
+              <span class="eyebrow-sep" aria-hidden="true">/</span>
+              <span class="exp-whisper">{{ t.experimental }}</span>
               <span class="archive-count-inline">
                 <strong data-testid="saved-total">{{ records.total ?? '—' }}</strong>
-                <span>{{ hasActiveFilters ? t.filteredPages : t.savedPages }}</span>
+                <span>{{ hasActiveFilters ? t.filteredPages : (lang === 'zh' ? '篇' : 'pages') }}</span>
+              </span>
+              <span v-if="hasActiveFilters" class="active-filter-inline" data-testid="active-filter-strip">
+                {{ t.activeFilterBadge }}: {{ activeFilterSummary }}
               </span>
               <button
                 v-if="category !== 'global'"
@@ -103,38 +116,33 @@
                 @click="category = 'global'"
               >{{ categoryLabel(category) }} ×</button>
             </div>
-            <p class="status-primary" role="status" aria-live="polite" data-testid="analysis-status">
-              <span v-if="!connected">{{ t.connectHint }} </span>
-              <span>{{ analysisHeadline }}</span>
-              <span v-show="showProvenance" class="provenance-inline">{{ analysisCoverageDetail ? ' ' + analysisCoverageDetail : '' }}</span>
-            </p>
           </div>
 
           <div class="hero-actions">
             <button
               type="button"
-              class="glass-pill-btn primary-btn"
+              class="hero-btn hero-primary-btn"
               @click="runAnalysis"
               :disabled="!connected || maintenance || analysis.status === 'loading'"
               :title="t.analysisLimit"
               data-testid="run-analysis"
             >
-              <svg viewBox="0 0 24 24" width="15" height="15" stroke="currentColor" stroke-width="2" fill="none" :class="{ 'spin-anim': analysis.status === 'loading' }">
+              <svg viewBox="0 0 24 24" width="14" height="14" stroke="currentColor" stroke-width="1.9" fill="none" :class="{ 'spin-anim': analysis.status === 'loading' }">
                 <polyline points="23 4 23 10 17 10"></polyline>
                 <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path>
               </svg>
-              <span>{{ analysis.status === 'loading' ? t.running : t.run }}</span>
+              <span>{{ analysis.status === 'loading' ? t.running : (analysis.status === 'ready' ? t.runUpdate : t.run) }}</span>
             </button>
 
             <button
               ref="recordsButton"
               type="button"
-              class="glass-pill-btn"
+              class="hero-btn hero-ghost-btn"
               @click="openRecords()"
               :disabled="!connected || maintenance"
               data-testid="records-toggle"
             >
-              <svg viewBox="0 0 24 24" width="15" height="15" stroke="currentColor" stroke-width="1.9" fill="none">
+              <svg viewBox="0 0 24 24" width="14" height="14" stroke="currentColor" stroke-width="1.8" fill="none">
                 <path d="M4 6h16M4 12h16M4 18h11"></path>
               </svg>
               <span>{{ t.traceBtn }}</span>
@@ -142,12 +150,17 @@
 
             <button
               type="button"
-              class="glass-pill-btn provenance-btn"
+              class="hero-btn hero-provenance-btn"
               :class="{ active: showProvenance }"
               @click="showProvenance = !showProvenance"
               :aria-expanded="showProvenance"
               data-testid="provenance-toggle"
             >
+              <svg viewBox="0 0 24 24" width="13" height="13" stroke="currentColor" stroke-width="1.8" fill="none" aria-hidden="true">
+                <circle cx="12" cy="12" r="9.5"></circle>
+                <line x1="12" y1="11" x2="12" y2="16"></line>
+                <circle cx="12" cy="7.5" r="0.6" fill="currentColor" stroke="none"></circle>
+              </svg>
               <span>{{ t.provenanceBtn }}</span>
             </button>
           </div>
@@ -156,23 +169,36 @@
         <p v-if="recordsError" class="inline-error" role="alert">{{ t.recordsError }}</p>
         <p v-if="syncStatusError" class="inline-error" role="alert" data-testid="sync-status-error">{{ syncStatusError }}</p>
 
-        <div v-if="recordsUpdatedAt || hasActiveFilters || analysis.status === 'ready'" class="telemetry-strip" data-testid="analysis-telemetry">
-          <span v-if="hasActiveFilters" class="telemetry-chip accent-chip" data-testid="active-filter-strip">
-            {{ t.activeFilterBadge }}: {{ activeFilterSummary }}
-          </span>
-          <template v-if="analysis.status === 'ready'">
-            <span class="telemetry-chip">{{ analysis.dateTimezone }}（{{ analysis.cached ? t.cachedHitBadge : t.freshComputeBadge }}）</span>
-            <span v-if="peakHourLabel" class="telemetry-chip">{{ t.peakHour }} {{ peakHourLabel }}</span>
-            <span v-if="highSimilarityCount !== null" class="telemetry-chip">{{ t.highSimPairs }} {{ highSimilarityCount }}</span>
-            <span v-if="sentimentMixLabel" class="telemetry-chip">{{ sentimentMixLabel }}</span>
-          </template>
-          <span v-if="recordsUpdatedAt" class="snapshot-micro" data-testid="records-status">
-            {{ t.updated }} {{ formatTime(records.snapshotAt) }}<template v-if="recordsRefreshed"> · {{ t.recordsRefreshed }}</template><span v-if="recordsError"> · {{ t.stale }}</span>
-          </span>
-        </div>
+        <!-- Single accessible status node: visible when not ready, sr-only when ready & collapsed, inside provenance panel when expanded -->
+        <p
+          role="status"
+          aria-live="polite"
+          data-testid="analysis-status"
+          :class="analysis.status === 'ready' ? (showProvenance ? 'provenance-status-lead' : 'sr-only') : 'status-primary'"
+        >
+          <span v-if="!connected">{{ t.connectHint }} </span>
+          <span>{{ analysisHeadline }}</span>
+          <span class="provenance-inline">{{ analysisCoverageDetail ? ' ' + analysisCoverageDetail : '' }}</span>
+        </p>
 
-        <!-- Progressive Disclosure Provenance Drawer -->
-        <div v-show="showProvenance" class="provenance-drawer" data-testid="provenance-panel">
+        <!-- Progressive Disclosure Provenance Panel (all telemetry tucked cleanly here) -->
+        <div
+          v-show="showProvenance"
+          class="provenance-drawer"
+          :class="{ 'is-joined': analysis.status === 'ready' }"
+          data-testid="provenance-panel"
+        >
+          <div v-if="analysis.status === 'ready' || recordsUpdatedAt" class="provenance-meta-line">
+            <template v-if="analysis.status === 'ready'">
+              <span>{{ analysis.dateTimezone }}（{{ analysis.cached ? t.cachedHitBadge : t.freshComputeBadge }}）</span>
+              <span v-if="peakHourLabel">{{ t.peakHour }} {{ peakHourLabel }}</span>
+              <span v-if="highSimilarityCount !== null">{{ t.highSimPairs }} {{ highSimilarityCount }}</span>
+              <span v-if="sentimentMixLabel">{{ sentimentMixLabel }}</span>
+            </template>
+            <span v-if="recordsUpdatedAt" data-testid="records-status">
+              {{ t.updated }} {{ formatTime(records.snapshotAt) }}<template v-if="recordsRefreshed"> · {{ t.recordsRefreshed }}</template><span v-if="recordsError"> · {{ t.stale }}</span>
+            </span>
+          </div>
           <p>{{ t.recordLimit }} {{ t.snapshotHint }} {{ t.analysisLimit }}</p>
           <p v-if="analysis.generatedAt">{{ t.snapshot }} {{ formatTime(analysis.generatedAt) }}</p>
           <p v-if="analysis.window.from_ts != null">
@@ -186,7 +212,7 @@
           </p>
         </div>
 
-        <!-- Integrated Chronograph Dial, 24h Equalizer, Prescription Modes & Serendipity -->
+        <!-- Integrated Matte Sculpted Dial, 24h Rhythm, Mode Strip & Serendipity -->
         <CognitiveMetabolismStudio
           :metabolism="metabolismData"
           :active-diet-mode="settings.dietMode"
@@ -221,14 +247,11 @@
         @request-analysis="runAnalysis"
       />
 
-      <!-- Asymmetric 12-Column Analytics Grid -->
+      <!-- Asymmetric 12-Column Analytics Grid (Opaque Tonal Surfaces — No Glass-on-Glass) -->
       <main class="bento-grid dashboard-grid" :inert="drawerOpen || showSpotlight || showSettings" :aria-label="t.charts">
-        <article class="bento-card tech-card liquid-glass spotlight-card interactive-card bento-span-5" @mousemove="onCardPointerMove">
+        <article class="bento-card tech-card spotlight-card interactive-card bento-span-5" @mousemove="onCardPointerMove">
           <div class="bento-card-head card-header">
-            <div>
-              <h2 :title="t.categoriesHint">{{ t.categories }}</h2>
-              <p class="card-subtitle">{{ t.categoriesSub }}</p>
-            </div>
+            <h2 :title="t.categoriesHint">{{ t.categories }}</h2>
             <button
               v-if="category !== 'global'"
               type="button"
@@ -256,18 +279,15 @@
               <span class="topic-name">{{ item.label }}</span>
               <strong class="topic-pct">{{ item.countPct }}%</strong>
               <span v-if="item.dwellPct !== null" class="topic-dwell" :class="{ 'is-heavy': item.isDeepHeavy }">
-                {{ t.topicTimeTag.replace('{pct}', item.dwellPct) }}
+                · {{ t.topicTimeTag.replace('{pct}', item.dwellPct) }}
               </span>
             </button>
           </div>
         </article>
 
-        <article class="bento-card tech-card liquid-glass spotlight-card bento-span-7" @mousemove="onCardPointerMove">
+        <article class="bento-card tech-card spotlight-card bento-span-7" @mousemove="onCardPointerMove">
           <div class="bento-card-head card-header">
-            <div>
-              <h2 :title="t.graphHint">{{ category === 'global' ? t.graph : `${categoryLabel(category)} · ${t.graph}` }}</h2>
-              <p class="card-subtitle">{{ t.graphHint }}</p>
-            </div>
+            <h2 :title="t.graphHint">{{ category === 'global' ? t.graph : `${categoryLabel(category)} · ${t.graph}` }}</h2>
             <div class="card-head-tools">
               <button
                 v-if="activeCrossBridgeCount > 0"
@@ -287,18 +307,13 @@
           </div>
           <div ref="graphRef" class="chart-container" :class="{ 'chart-with-footer': isLiveConstellation }" role="img" :aria-label="t.graphHint"></div>
           <div v-if="isLiveConstellation" class="card-micro-footer">
-            <span class="micro-key-item"><i class="key-circle"></i>{{ t.constellationKeySize }}</span>
-            <span class="micro-key-item"><i class="key-dash"></i>{{ t.constellationKeyBridge }}</span>
-            <span class="micro-key-hint">{{ t.constellationKeyClick }}</span>
+            <span>{{ t.constellationKeySize }} · {{ t.constellationKeyBridge }}</span>
           </div>
         </article>
 
-        <article class="bento-card tech-card liquid-glass spotlight-card bento-span-6" @mousemove="onCardPointerMove">
+        <article class="bento-card tech-card spotlight-card bento-span-6" @mousemove="onCardPointerMove">
           <div class="bento-card-head card-header">
-            <div>
-              <h2 :title="t.repetitionHint">{{ category === 'global' ? t.repetition : `${categoryLabel(category)} · ${t.repetition}` }}</h2>
-              <p class="card-subtitle">{{ t.repetitionSub }}</p>
-            </div>
+            <h2 :title="t.repetitionHint">{{ category === 'global' ? t.repetition : `${categoryLabel(category)} · ${t.repetition}` }}</h2>
             <span
               v-if="echoDiagnosticBadge"
               class="card-pill"
@@ -310,19 +325,16 @@
           </div>
           <div ref="repeatRef" class="chart-container" :class="{ 'chart-with-footer': Boolean(echoFooterMeta) }" role="img" :aria-label="t.repetitionHint"></div>
           <div v-if="echoFooterMeta" class="card-micro-footer">
-            <span class="micro-stat emerald-stat">{{ echoFooterMeta.cleanLabel }}</span>
+            <span class="micro-stat">{{ echoFooterMeta.cleanLabel }}</span>
             <span class="micro-key-hint">{{ echoFooterMeta.peakLabel }}</span>
           </div>
         </article>
 
-        <article class="bento-card tech-card liquid-glass spotlight-card bento-span-6" @mousemove="onCardPointerMove">
+        <article class="bento-card tech-card spotlight-card bento-span-6" @mousemove="onCardPointerMove">
           <div class="bento-card-head card-header">
-            <div>
-              <h2 :title="t.sentimentHint">{{ category === 'global' ? t.sentiment : `${categoryLabel(category)} · ${t.sentiment}` }}</h2>
-              <p class="card-subtitle">{{ t.sentimentSub }}</p>
-            </div>
+            <h2 :title="t.sentimentHint">{{ category === 'global' ? t.sentiment : `${categoryLabel(category)} · ${t.sentiment}` }}</h2>
             <div class="card-head-tools">
-              <div v-if="sentimentSpectrumBar" class="mini-seg-switch" role="group" data-testid="sentiment-mode-switch">
+              <div v-if="hasSentimentSummary" class="mini-seg-switch" role="group" data-testid="sentiment-mode-switch">
                 <button
                   type="button"
                   class="mini-seg-btn"
@@ -343,13 +355,8 @@
             </div>
           </div>
           <div ref="sentimentRef" class="chart-container" :class="{ 'chart-with-footer': Boolean(sentimentFooterText) }" role="img" :aria-label="t.sentimentHint"></div>
-          <div v-if="sentimentFooterText" class="card-micro-footer sentiment-footer-row">
+          <div v-if="sentimentFooterText" class="card-micro-footer">
             <span class="micro-stat">{{ sentimentFooterText }}</span>
-            <div v-if="sentimentSpectrumBar" class="sentiment-mini-spectrum" :title="sentimentFooterText || ''" data-testid="sentiment-spectrum-bar">
-              <span class="sent-seg pos" :style="{ width: `${sentimentSpectrumBar.pos}%` }"></span>
-              <span class="sent-seg neu" :style="{ width: `${sentimentSpectrumBar.neu}%` }"></span>
-              <span class="sent-seg neg" :style="{ width: `${sentimentSpectrumBar.neg}%` }"></span>
-            </div>
           </div>
         </article>
       </main>
@@ -551,6 +558,7 @@ const showSettings = ref(false)
 const activePrefTab = ref('connection')
 const showSpotlight = ref(false)
 const showProvenance = ref(false)
+const isScrolled = ref(false)
 const highlightedRecordId = ref(null)
 const requestedDrawerLens = ref('all')
 const metabolismData = ref(null)
@@ -581,7 +589,16 @@ const isApplePlatform = typeof navigator !== 'undefined'
 const shortcutLabel = isApplePlatform ? '⌘ K' : 'Ctrl K'
 const shortcutTitleHint = isApplePlatform ? '⌘K' : 'Ctrl+K'
 
-const toggleTheme = () => { settings.isLightMode = !settings.isLightMode }
+const toggleTheme = () => {
+  const reduced = typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches
+  if (typeof document !== 'undefined' && typeof document.startViewTransition === 'function' && !reduced) {
+    document.startViewTransition(() => {
+      settings.isLightMode = !settings.isLightMode
+    })
+    return
+  }
+  settings.isLightMode = !settings.isLightMode
+}
 async function closeSettings() {
   showSettings.value = false
   await nextTick()
@@ -609,6 +626,10 @@ try {
 } catch { /* Invalid non-loopback endpoint rejected safely */ }
 
 const serviceOnline = ref(null), healthChecking = ref(false)
+const connectionStatusLabel = computed(() => {
+  if (serviceOnline.value === false) return t.value.serviceOffline
+  return connected.value ? t.value.connected : t.value.disconnected
+})
 async function probeHealth() {
   if (disposed || !api || healthChecking.value) { if (!disposed && !api) serviceOnline.value = false; return }
   healthChecking.value = true
@@ -738,12 +759,13 @@ const constellationBadgeText = computed(() => {
   if (!isLiveConstellation.value) return t.value.constellationFallbackBadge
   const c = metabolismData.value?.constellation
   const crossCount = activeCrossBridgeCount.value
+  const unit = t.value.constellationUnitPages || ''
   if (category.value === 'global') {
     const nodes = Number(c?.nodeCount || 0)
     const edges = Number(c?.edgeCount || 0)
     return edges > 0
-      ? `${t.value.constellationLiveBadge} (${nodes} · ${edges} ${t.value.constellationLinks} · ${crossCount} ${t.value.constellationBridges})`
-      : `${t.value.constellationLiveBadge} (${nodes})`
+      ? `${nodes} ${unit} · ${edges} ${t.value.constellationLinks} · ${crossCount} ${t.value.constellationBridges}`
+      : `${nodes} ${unit}`
   }
   const matchedIds = new Set(
     (c?.nodes || []).filter(s => resolveStarCategory(s) === category.value).map(s => s.id)
@@ -751,8 +773,8 @@ const constellationBadgeText = computed(() => {
   const nodes = matchedIds.size
   const edges = (c?.edges || []).filter(e => matchedIds.has(e.source) || matchedIds.has(e.target)).length
   return edges > 0
-    ? `${t.value.constellationLiveBadge} (${nodes} · ${edges} ${t.value.constellationLinks} · ${crossCount} ${t.value.constellationBridges})`
-    : `${t.value.constellationLiveBadge} (${nodes})`
+    ? `${nodes} ${unit} · ${edges} ${t.value.constellationLinks} · ${crossCount} ${t.value.constellationBridges}`
+    : `${nodes} ${unit}`
 })
 
 const echoDiagnosticBadge = computed(() => {
@@ -766,25 +788,42 @@ const echoDiagnosticBadge = computed(() => {
   return { tone: 'cyan', label: t.value.echoModerate.replace('{mean}', mean) }
 })
 
-const sentimentSpectrumBar = computed(() => {
-  if (analysis.value.status !== 'ready') return null
+const hasSentimentSummary = computed(() => {
+  if (analysis.value.status !== 'ready') return false
   if (category.value === 'global') {
     const dist = analysis.value.sentimentDistribution || {}
-    if (!Object.keys(dist).length) return null
+    if (!Object.keys(dist).length) return false
     const pos = Math.max(0, Number(dist.positive) || 0)
     const neu = Math.max(0, Number(dist.neutral) || 0)
     const neg = Math.max(0, Number(dist.negative) || 0)
-    return (pos + neu + neg) > 0 ? { pos, neu, neg } : null
+    return (pos + neu + neg) > 0
   }
   const s = analysis.value.series?.[category.value]
-  if (!s) return null
+  if (!s) return false
   const avg = arr => {
     const valid = (arr || []).filter(v => typeof v === 'number' && Number.isFinite(v))
     return valid.length ? valid.reduce((a, b) => a + b, 0) / valid.length : null
   }
   const pos = avg(s.positive), neu = avg(s.neutral), neg = avg(s.negative)
-  if (pos === null || neu === null || neg === null || (pos + neu + neg) <= 0) return null
-  return { pos, neu, neg }
+  return pos !== null && neu !== null && neg !== null && (pos + neu + neg) > 0
+})
+
+const sentimentSummaryValues = computed(() => {
+  if (!hasSentimentSummary.value) return null
+  if (category.value === 'global') {
+    const dist = analysis.value.sentimentDistribution || {}
+    return {
+      pos: Math.max(0, Number(dist.positive) || 0),
+      neu: Math.max(0, Number(dist.neutral) || 0),
+      neg: Math.max(0, Number(dist.negative) || 0),
+    }
+  }
+  const s = analysis.value.series?.[category.value]
+  const avg = arr => {
+    const valid = (arr || []).filter(v => typeof v === 'number' && Number.isFinite(v))
+    return valid.length ? valid.reduce((a, b) => a + b, 0) / valid.length : 0
+  }
+  return { pos: avg(s.positive), neu: avg(s.neutral), neg: avg(s.negative) }
 })
 
 const topicBreakdown = computed(() => {
@@ -862,15 +901,17 @@ const echoFooterMeta = computed(() => {
   const peakItem = pairs.reduce((best, cur) => (cur.val > best.val ? cur : best), pairs[0])
   return {
     cleanLabel: t.value.echoCleanDays.replace('{clean}', cleanCount).replace('{total}', pairs.length),
-    peakLabel: t.value.echoPeakDay.replace('{peak}', Number(peakItem.val.toFixed(1))).replace('{day}', peakItem.day),
+    peakLabel: peakItem.val <= 0
+      ? t.value.echoNoRepeats.replace('{days}', analysisOptions.days)
+      : t.value.echoPeakDay.replace('{peak}', Number(peakItem.val.toFixed(1))).replace('{day}', peakItem.day),
   }
 })
 
 const sentimentFooterText = computed(() => {
-  const bar = sentimentSpectrumBar.value
-  if (!bar) return null
+  const vals = sentimentSummaryValues.value
+  if (!vals) return null
   const fmt = val => Number((Number(val) || 0).toFixed(1))
-  return `${t.value.positive} ${fmt(bar.pos)}% · ${t.value.neutral} ${fmt(bar.neu)}% · ${t.value.negative} ${fmt(bar.neg)}%`
+  return `${t.value.positive} ${fmt(vals.pos)}% · ${t.value.neutral} ${fmt(vals.neu)}% · ${t.value.negative} ${fmt(vals.neg)}%`
 })
 
 const categoryLabel = key => key === 'global' ? t.value.allCategories : (t.value.cats[key] || key)
@@ -1811,6 +1852,7 @@ function updateCharts() {
 
 watch([analysis, category, settings, metabolismData, constellationBridgeOnly, sentimentViewMode], () => nextTick(updateCharts), { deep: true })
 const resize = () => charts?.resize()
+const onScroll = () => { isScrolled.value = window.scrollY > 8 }
 let forcedColorsQuery = null
 const onForcedColorsChange = () => nextTick(updateCharts)
 
@@ -1821,7 +1863,9 @@ onMounted(() => {
     starId => { openRecords(starId) }
   )
   updateCharts()
+  onScroll()
   window.addEventListener('resize', resize)
+  window.addEventListener('scroll', onScroll, { passive: true })
   window.addEventListener('keydown', onWindowKeydown)
   if (typeof window.matchMedia === 'function') {
     forcedColorsQuery = window.matchMedia('(forced-colors: active)')
@@ -1876,6 +1920,7 @@ onUnmounted(() => {
   metabolismController?.abort()
   restoreBodyScroll?.()
   window.removeEventListener('resize', resize)
+  window.removeEventListener('scroll', onScroll)
   window.removeEventListener('keydown', onWindowKeydown)
   forcedColorsQuery?.removeEventListener?.('change', onForcedColorsChange)
   forcedColorsQuery = null
@@ -1884,15 +1929,27 @@ onUnmounted(() => {
 </script>
 
 <style scoped>
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
 .spatial-stage {
   position: relative;
   z-index: 2;
   max-width: 1360px;
   margin: 0 auto;
-  padding: 8px 28px 48px;
+  padding: 0 32px 64px;
   display: flex;
   flex-direction: column;
-  gap: 22px;
+  gap: 36px;
   transition: filter 0.3s var(--spring-out), opacity 0.3s var(--spring-out);
 }
 .spatial-stage.is-curtain-blurred {
@@ -1901,236 +1958,359 @@ onUnmounted(() => {
   user-select: none;
 }
 
-/* Open Architectural Navigation Bar (no box-in-box pill container) */
+/* Calm Sticky Borderless Topbar (58px, <= 3 quiet right controls) */
 .spatial-topbar {
+  position: sticky;
+  top: 0;
+  z-index: 20;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 16px;
-  padding: 16px 2px 14px;
-  border-bottom: 1px solid var(--hairline);
+  height: 58px;
+  margin: 0 -32px -12px;
+  padding: 0 32px;
+  background: transparent;
+  border-bottom: 1px solid transparent;
+  transition: background-color 0.2s ease, border-color 0.2s ease, backdrop-filter 0.2s ease;
+}
+.spatial-topbar.is-scrolled {
+  background: color-mix(in srgb, var(--bg-canvas) 82%, transparent);
+  backdrop-filter: blur(20px) saturate(160%);
+  -webkit-backdrop-filter: blur(20px) saturate(160%);
+  border-bottom-color: var(--hairline);
 }
 
 .brand-cluster {
   display: flex;
   align-items: center;
-  gap: 13px;
+  gap: 10px;
+  min-width: 0;
 }
 
 .prism-emblem {
-  width: 32px;
-  height: 32px;
-  border-radius: 10px;
-  background: linear-gradient(135deg, color-mix(in srgb, var(--emblem-accent) 34%, transparent), rgba(129, 140, 248, 0.2));
-  border: 1px solid color-mix(in srgb, var(--emblem-accent) 45%, var(--hairline-strong));
+  width: 22px;
+  height: 22px;
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid var(--hairline);
   display: flex;
   align-items: center;
   justify-content: center;
+  flex-shrink: 0;
+}
+:global(.spatial-shell.light-mode) .prism-emblem {
+  background: rgba(15, 23, 42, 0.045);
 }
 .prism-core {
-  width: 9px;
-  height: 9px;
+  width: 6.5px;
+  height: 6.5px;
   border-radius: 50%;
   background: var(--emblem-accent);
-  box-shadow: 0 0 10px var(--emblem-accent);
 }
 
 .brand-titles {
   display: flex;
   align-items: baseline;
-  gap: 12px;
-  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
 }
 .spatial-title {
   margin: 0;
-  font-size: 1.06rem;
-  font-weight: 660;
-  letter-spacing: -0.022em;
+  font-size: 0.96rem;
+  font-weight: 580;
+  letter-spacing: -0.02em;
   color: var(--text-primary);
+  white-space: nowrap;
 }
-.brand-sub {
+.demo-sandbox-tag {
   font-size: 0.78rem;
+  font-weight: 450;
   color: var(--text-tertiary);
+  white-space: nowrap;
+  cursor: help;
 }
 
 .topbar-actions {
   display: flex;
   align-items: center;
   gap: 10px;
+  flex-shrink: 0;
 }
 
 .apple-nav-search-btn {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
-  padding: 6px 12px;
-  border-radius: 999px;
-  border: 1px solid transparent;
-  background: transparent;
-  color: var(--text-secondary);
+  justify-content: space-between;
+  gap: 18px;
+  min-width: 196px;
+  height: 32px;
+  padding: 0 7px 0 11px;
+  border-radius: 9px;
+  border: 1px solid var(--hairline);
+  background: color-mix(in srgb, var(--text-primary) 3.5%, var(--surface-card));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
+  color: var(--text-tertiary);
   font: inherit;
-  font-size: 0.82rem;
-  font-weight: 500;
+  font-size: 0.79rem;
+  font-weight: 450;
   cursor: pointer;
-  transition: color 0.18s ease, background-color 0.18s ease, border-color 0.18s ease;
+  transition: color 0.16s ease, background-color 0.16s ease, border-color 0.16s ease, box-shadow 0.16s ease;
+}
+:global(.spatial-shell.light-mode) .apple-nav-search-btn {
+  background: #ffffff;
+  border-color: rgba(17, 19, 24, 0.09);
+  box-shadow: 0 1px 2px rgba(17, 19, 24, 0.04), inset 0 1px 0 rgba(255, 255, 255, 0.85);
 }
 .apple-nav-search-btn:hover {
   color: var(--text-primary);
-  background: var(--glass-bg-subtle);
-  border-color: var(--hairline);
+  border-color: var(--hairline-strong);
+  background: color-mix(in srgb, var(--text-primary) 5.5%, var(--surface-card));
+}
+:global(.spatial-shell.light-mode) .apple-nav-search-btn:hover {
+  border-color: rgba(17, 19, 24, 0.15);
+  box-shadow: 0 2px 6px -2px rgba(17, 19, 24, 0.08);
+}
+.nav-search-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.nav-search-text {
+  white-space: nowrap;
 }
 .nav-search-shortcut {
-  font-size: 0.72rem;
-  color: var(--text-tertiary);
-  opacity: 0.75;
+  flex-shrink: 0;
+}
+@media (max-width: 600px) {
+  .apple-nav-search-btn {
+    min-width: 0;
+    width: 32px;
+    padding: 0;
+    justify-content: center;
+    gap: 0;
+    border-radius: 999px;
+    background: transparent;
+    border-color: transparent;
+    box-shadow: none;
+  }
+  .nav-search-text,
+  .nav-search-shortcut {
+    display: none;
+  }
 }
 .filter-dot {
-  width: 6px;
-  height: 6px;
+  width: 5px;
+  height: 5px;
   border-radius: 50%;
   background: var(--primary-color);
 }
 
-.connection-capsule {
+.connection-indicator {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
-  padding: 6px 12px;
-  border-radius: 999px;
-  font-size: 0.78rem;
-  font-weight: 540;
+  justify-content: center;
+  gap: 6px;
+  min-width: 24px;
+  height: 32px;
+  padding: 0 4px;
+  font-size: 0.76rem;
+  font-weight: 500;
   color: var(--text-tertiary);
 }
-.connection-capsule.is-live {
-  color: var(--text-secondary);
+.connection-indicator.is-warning {
+  color: #d4a66a;
+  padding: 0 6px;
+}
+:global(.spatial-shell.light-mode) .connection-indicator.is-warning {
+  color: #8f6324;
 }
 .live-dot {
-  width: 6px;
-  height: 6px;
+  width: 6.5px;
+  height: 6.5px;
   border-radius: 50%;
   background: #64748b;
+  flex-shrink: 0;
 }
-.connection-capsule.is-live .live-dot {
-  background: #10b981;
-  box-shadow: 0 0 8px rgba(16, 185, 129, 0.75);
+.connection-indicator.is-live .live-dot {
+  background: #3fa882;
+}
+.connection-indicator.is-warning .live-dot {
+  background: #d4a66a;
 }
 
-.demo-sandbox-capsule {
+.quiet-icon-btn {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 5px 11px;
-  border-radius: 999px;
-  font-size: 0.74rem;
-  font-weight: 600;
-  color: var(--ink-amber);
-  background: rgba(245, 158, 11, 0.11);
-  border: 1px solid rgba(245, 158, 11, 0.3);
-  white-space: nowrap;
-}
-.demo-sandbox-label-short {
-  display: none;
-}
-.demo-sandbox-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: currentColor;
-  box-shadow: 0 0 6px rgba(245, 158, 11, 0.65);
-}
-
-.icon-pill-btn {
-  width: 34px;
-  height: 34px;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
   padding: 0;
+  border-radius: 999px;
+  border: none;
+  background: transparent;
+  color: var(--text-tertiary);
+  cursor: pointer;
+  transition: color 0.16s ease, background-color 0.16s ease;
+}
+.quiet-icon-btn:hover {
+  color: var(--text-primary);
+  background: var(--glass-bg-subtle);
 }
 
-/* Unified Monumental Observatory Hero Stage */
+/* Unified Opaque Tonal Surfaces (No Glass-on-Glass) */
+.hero-bento,
+.bento-card {
+  position: relative;
+  background: var(--surface-card, #101520);
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-xl);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  box-shadow: none;
+  transition: border-color 0.22s ease, background-color 0.22s ease;
+}
+:global(.spatial-shell.light-mode) .hero-bento,
+:global(.spatial-shell.light-mode) .bento-card {
+  background: var(--surface-card, #ffffff);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
+}
+
 .hero-bento {
-  padding: 26px 30px 28px;
+  padding: 26px 28px 28px;
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 18px;
 }
 
 .hero-top-row {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
-  gap: 20px;
+  gap: 16px;
   flex-wrap: wrap;
 }
 
 .hero-headline-group {
   display: flex;
-  flex-direction: column;
-  gap: 8px;
-  max-width: 72ch;
+  align-items: center;
+  min-width: 0;
 }
 
 .eyebrow-row {
   display: flex;
-  align-items: center;
-  gap: 10px;
+  align-items: baseline;
+  gap: 8px;
   flex-wrap: wrap;
 }
-.exp-pill {
-  font-size: 0.74rem;
-  font-weight: 620;
-  color: var(--accent-ink);
-  padding: 0;
-  border: none;
-  background: transparent;
-}
 .eyebrow-label {
-  font-size: 0.96rem;
-  font-weight: 650;
-  letter-spacing: -0.015em;
+  font-size: 0.92rem;
+  font-weight: 580;
+  letter-spacing: -0.01em;
   color: var(--text-primary);
-  display: inline-flex;
-  align-items: center;
-  gap: 10px;
 }
-.eyebrow-label::before {
-  content: '·';
+.eyebrow-sep {
+  font-size: 0.78rem;
   color: var(--text-tertiary);
-  font-weight: 400;
+  opacity: 0.5;
+}
+.exp-whisper {
+  font-size: 0.76rem;
+  font-weight: 450;
+  color: var(--text-tertiary);
 }
 .archive-count-inline {
   display: inline-flex;
   align-items: baseline;
-  gap: 5px;
-  padding-left: 10px;
-  border-left: 1px solid var(--hairline-strong);
-  font-size: 0.84rem;
+  gap: 4px;
+  margin-left: 8px;
+  padding-left: 12px;
+  border-left: 1px solid var(--hairline);
+  font-size: 0.82rem;
   color: var(--text-tertiary);
+  font-variant-numeric: tabular-nums;
 }
 .archive-count-inline strong {
-  font-size: 1.08rem;
-  font-weight: 700;
+  font-size: 1.06rem;
+  font-weight: 560;
   color: var(--text-primary);
+}
+.active-filter-inline {
+  margin-left: 6px;
+  font-size: 0.76rem;
+  color: var(--accent-ink);
 }
 .reset-cat-chip {
   font: inherit;
-  font-size: 0.76rem;
-  padding: 2px 10px;
+  font-size: 0.74rem;
+  padding: 2px 9px;
   border-radius: 999px;
-  border: 1px solid color-mix(in srgb, var(--primary-color) 42%, transparent);
-  background: color-mix(in srgb, var(--primary-color) 12%, transparent);
-  color: var(--accent-ink);
+  border: none;
+  background: var(--glass-bg-subtle);
+  color: var(--text-secondary);
   cursor: pointer;
+}
+.reset-cat-chip:hover {
+  background: var(--glass-bg-hover);
+  color: var(--text-primary);
 }
 
 .hero-actions {
   display: flex;
   align-items: center;
-  gap: 9px;
+  gap: 8px;
   flex-wrap: wrap;
 }
 
-.provenance-btn.active {
-  border-color: var(--primary-color);
+.hero-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 13px;
+  border-radius: 999px;
+  font: inherit;
+  font-size: 0.79rem;
+  font-weight: 520;
+  cursor: pointer;
+  transition: background-color 0.16s ease, color 0.16s ease, border-color 0.16s ease, opacity 0.16s ease;
+}
+.hero-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.hero-primary-btn {
+  border: none;
+  background: color-mix(in srgb, var(--primary-color) 18%, transparent);
   color: var(--text-primary);
+  font-weight: 560;
+}
+.hero-primary-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--primary-color) 26%, transparent);
+}
+.hero-ghost-btn {
+  border: 1px solid var(--hairline);
+  background: transparent;
+  color: var(--text-secondary);
+}
+.hero-ghost-btn:hover:not(:disabled) {
+  background: var(--glass-bg-subtle);
+  color: var(--text-primary);
+}
+.hero-provenance-btn {
+  border: none;
+  padding: 0 8px;
+  background: transparent;
+  color: var(--text-tertiary);
+  font-size: 0.76rem;
+  font-weight: 480;
+}
+.hero-provenance-btn:hover,
+.hero-provenance-btn.active {
+  color: var(--text-primary);
+  background: var(--glass-bg-subtle);
 }
 
 .spin-anim {
@@ -2142,14 +2322,9 @@ onUnmounted(() => {
 
 .status-primary {
   margin: 0;
-  font-size: 0.86rem;
+  font-size: 0.84rem;
   color: var(--text-secondary);
   line-height: 1.55;
-}
-.snapshot-micro {
-  margin-left: auto;
-  font-size: 0.75rem;
-  color: var(--text-tertiary);
 }
 .inline-error {
   margin: 0;
@@ -2157,40 +2332,45 @@ onUnmounted(() => {
   color: var(--ink-rose);
 }
 
-.telemetry-strip {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px 0;
+.provenance-status-lead {
+  margin: 0;
+  padding: 12px 16px 6px;
+  border-left: 2px solid var(--hairline-strong);
+  background: var(--glass-bg-subtle);
+  border-radius: 0 10px 0 0;
+  font-size: 0.78rem;
+  color: var(--text-secondary);
+  line-height: 1.55;
 }
-.telemetry-chip {
-  font-size: 0.76rem;
-  font-weight: 520;
-  padding: 0;
-  color: var(--text-tertiary);
-  display: inline-flex;
-  align-items: center;
-}
-.telemetry-chip + .telemetry-chip::before {
-  content: '·';
-  margin: 0 9px;
-  color: var(--hairline-strong);
-}
-.accent-chip {
-  color: var(--accent-ink);
-  font-weight: 580;
-}
-
 .provenance-drawer {
-  padding: 12px 15px;
-  border-left: 2px solid var(--primary-color);
+  padding: 12px 16px;
+  border-left: 2px solid var(--hairline-strong);
   background: var(--glass-bg-subtle);
   border-radius: 0 10px 10px 0;
-  font-size: 0.79rem;
+  font-size: 0.77rem;
   color: var(--text-tertiary);
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 5px;
+}
+.provenance-drawer.is-joined {
+  margin-top: -18px;
+  padding-top: 4px;
+  border-radius: 0 0 10px 0;
+}
+.provenance-meta-line {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 0;
+  padding-bottom: 4px;
+  border-bottom: 1px solid var(--hairline);
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+.provenance-meta-line > span + span::before {
+  content: '·';
+  margin: 0 8px;
+  color: var(--hairline-strong);
 }
 .provenance-drawer p {
   margin: 0;
@@ -2201,7 +2381,7 @@ onUnmounted(() => {
 .bento-grid {
   display: grid;
   grid-template-columns: repeat(12, minmax(0, 1fr));
-  gap: 18px;
+  gap: 24px;
 }
 .bento-span-5 {
   grid-column: span 5;
@@ -2215,7 +2395,7 @@ onUnmounted(() => {
 
 .bento-card {
   height: 100%;
-  padding: 20px 24px;
+  padding: 26px 28px;
   display: flex;
   flex-direction: column;
   min-width: 0;
@@ -2226,27 +2406,23 @@ onUnmounted(() => {
 
 .bento-card-head {
   display: flex;
-  align-items: flex-start;
+  align-items: baseline;
   justify-content: space-between;
   gap: 12px;
-  margin-bottom: 10px;
+  margin-bottom: 12px;
 }
 .bento-card-head h2 {
   margin: 0;
-  font-size: 0.96rem;
-  font-weight: 630;
-  letter-spacing: -0.015em;
+  font-size: 0.92rem;
+  font-weight: 580;
+  letter-spacing: -0.012em;
   color: var(--text-primary);
 }
-.card-subtitle {
-  margin: 3px 0 0;
-  font-size: 0.76rem;
-  color: var(--text-tertiary);
-}
 .card-pill {
-  font-size: 0.72rem;
-  font-weight: 520;
-  padding: 2px 0;
+  font-size: 0.74rem;
+  font-weight: 480;
+  font-variant-numeric: tabular-nums;
+  padding: 0;
   color: var(--text-tertiary);
   white-space: nowrap;
 }
@@ -2258,69 +2434,45 @@ onUnmounted(() => {
   padding: 2px 9px;
   border-radius: 999px;
   background: var(--glass-bg-subtle);
-  border: 1px solid var(--hairline);
+  border: none;
   cursor: pointer;
-  transition: background-color 0.18s ease, border-color 0.18s ease;
+  transition: background-color 0.16s ease, color 0.16s ease;
 }
 .clickable-card-pill:hover {
-  background: color-mix(in srgb, var(--primary-color) 14%, transparent);
-  border-color: var(--primary-color);
+  background: var(--glass-bg-hover);
+  color: var(--text-primary);
 }
 .card-pill.tone-emerald {
-  color: var(--ink-emerald);
-  padding: 2px 9px;
-  border-radius: 999px;
-  background: rgba(16, 185, 129, 0.1);
+  color: #6bc4a0;
+}
+:global(.spatial-shell.light-mode) .card-pill.tone-emerald {
+  color: #2f7d60;
 }
 .card-pill.tone-cyan {
-  color: var(--ink-sky);
-  padding: 2px 9px;
-  border-radius: 999px;
-  background: rgba(56, 189, 248, 0.1);
+  color: var(--text-secondary);
 }
 .card-pill.tone-amber {
-  color: var(--ink-amber);
-  padding: 2px 9px;
-  border-radius: 999px;
-  background: rgba(245, 158, 11, 0.11);
+  color: #d4a66a;
 }
-.sentiment-footer-row {
-  flex-wrap: nowrap;
+:global(.spatial-shell.light-mode) .card-pill.tone-amber {
+  color: #8f6324;
 }
-.sentiment-mini-spectrum {
-  width: 112px;
-  height: 6px;
-  border-radius: 999px;
-  overflow: hidden;
-  display: flex;
-  gap: 1.5px;
-  background: var(--glass-bg-subtle);
-  flex-shrink: 0;
-  margin-left: auto;
-}
-.sent-seg {
-  height: 100%;
-  transition: width 0.35s var(--spring-out);
-}
-.sent-seg.pos { background: #10b981; }
-.sent-seg.neu { background: #94a3b8; }
-.sent-seg.neg { background: #f59e0b; }
 
 .chart-container {
   width: 100%;
-  height: 300px;
+  height: 292px;
 }
 .chart-container.pie-with-matrix {
-  height: 224px;
+  height: 228px;
 }
 .chart-container.chart-with-footer {
-  height: 268px;
+  height: 264px;
 }
 
 .card-head-tools {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 10px;
   flex-shrink: 0;
 }
 
@@ -2331,34 +2483,35 @@ onUnmounted(() => {
   color: var(--text-secondary);
 }
 .bridge-spark {
-  width: 6px;
-  height: 6px;
+  width: 5.5px;
+  height: 5.5px;
   border-radius: 50%;
   background: var(--primary-color);
   opacity: 0.72;
 }
 .bridge-lens-btn.is-active {
-  color: var(--accent-ink);
-  border-color: var(--primary-color);
-  background: color-mix(in srgb, var(--primary-color) 14%, transparent);
+  color: var(--text-primary);
+  background: color-mix(in srgb, var(--primary-color) 16%, transparent);
 }
 .bridge-lens-btn.is-active .bridge-spark {
   opacity: 1;
-  box-shadow: 0 0 8px var(--primary-color);
 }
 
 .mini-seg-switch {
   display: inline-flex;
   padding: 2px;
   border-radius: 999px;
-  background: var(--glass-bg-subtle);
-  border: 1px solid var(--hairline);
+  border: none;
+  background: rgba(255, 255, 255, 0.045);
+}
+:global(.spatial-shell.light-mode) .mini-seg-switch {
+  background: rgba(15, 23, 42, 0.045);
 }
 .mini-seg-btn {
   font: inherit;
   font-size: 0.72rem;
-  font-weight: 560;
-  padding: 2px 8px;
+  font-weight: 500;
+  padding: 2px 9px;
   border: none;
   border-radius: 999px;
   background: transparent;
@@ -2367,122 +2520,141 @@ onUnmounted(() => {
   transition: color 0.16s ease, background-color 0.16s ease;
 }
 .mini-seg-btn.active {
-  background: color-mix(in srgb, var(--primary-color) 15%, var(--glass-bg-elevated, rgba(255,255,255,0.08)));
+  background: rgba(255, 255, 255, 0.11);
   color: var(--text-primary);
 }
+:global(.spatial-shell.light-mode) .mini-seg-btn.active {
+  background: #ffffff;
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
+}
 
+/* Borderless 2-Column Editorial Legend Rows */
 .topic-pill-matrix {
   margin-top: auto;
-  padding-top: 8px;
+  padding-top: 12px;
   border-top: 1px solid var(--hairline);
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 2px 18px;
 }
 .topic-chip-btn {
   font: inherit;
-  font-size: 0.72rem;
+  font-size: 0.76rem;
   font-variant-numeric: tabular-nums;
-  display: inline-flex;
+  display: flex;
   align-items: center;
-  gap: 5px;
-  padding: 3px 8.5px;
-  border-radius: 999px;
-  border: 1px solid var(--hairline);
-  background: var(--glass-bg-subtle);
+  gap: 7px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  border: none;
+  background: transparent;
   color: var(--text-secondary);
   cursor: pointer;
-  transition: border-color 0.16s ease, background-color 0.16s ease, opacity 0.16s ease;
+  min-width: 0;
+  transition: background-color 0.15s ease, color 0.15s ease, opacity 0.15s ease;
 }
 .topic-chip-btn:hover {
-  border-color: color-mix(in srgb, var(--topic-hue) 55%, var(--hairline));
+  background: var(--glass-bg-subtle);
   color: var(--text-primary);
 }
 .topic-chip-btn.active {
-  border-color: var(--topic-hue);
-  background: color-mix(in srgb, var(--topic-hue) 13%, transparent);
+  background: color-mix(in srgb, var(--topic-hue) 12%, transparent);
   color: var(--text-primary);
 }
 .topic-chip-btn.dimmed {
-  opacity: 0.52;
+  opacity: 0.45;
 }
 .topic-dot {
-  width: 7px;
-  height: 7px;
+  width: 6.5px;
+  height: 6.5px;
   border-radius: 50%;
   background: var(--topic-hue);
   flex-shrink: 0;
 }
+.topic-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .topic-pct {
-  font-weight: 640;
+  margin-left: auto;
+  font-weight: 560;
   color: var(--text-primary);
+  white-space: nowrap;
 }
 .topic-dwell {
   font-size: 0.72rem;
-  padding-left: 4px;
-  border-left: 1px solid var(--hairline);
   color: var(--text-tertiary);
+  white-space: nowrap;
 }
 .topic-dwell.is-heavy {
-  color: var(--ink-emerald);
-  font-weight: 600;
+  color: #6bc4a0;
+}
+:global(.spatial-shell.light-mode) .topic-dwell.is-heavy {
+  color: #2f7d60;
 }
 
 .card-micro-footer {
   margin-top: auto;
-  padding-top: 8px;
+  padding-top: 10px;
   border-top: 1px solid var(--hairline);
   display: flex;
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 10px;
-  font-size: 0.72rem;
+  font-size: 0.74rem;
   font-variant-numeric: tabular-nums;
   color: var(--text-tertiary);
 }
-.micro-key-item {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-}
-.key-circle {
-  display: inline-block;
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--text-tertiary);
-  opacity: 0.65;
-}
-.key-dash {
-  display: inline-block;
-  width: 14px;
-  height: 0;
-  border-top: 1.8px dashed var(--primary-color);
-}
 .micro-stat {
-  font-weight: 560;
+  font-weight: 480;
   color: var(--text-secondary);
-}
-.emerald-stat {
-  color: var(--ink-emerald);
 }
 .micro-key-hint {
   margin-left: auto;
   color: var(--text-tertiary);
 }
 
+@media (forced-colors: active) {
+  .hero-bento,
+  .bento-card {
+    background: Canvas;
+    color: CanvasText;
+    border-color: ButtonBorder;
+  }
+  .hero-btn,
+  .apple-nav-search-btn,
+  .quiet-icon-btn,
+  .mini-seg-switch {
+    border: 1px solid ButtonBorder;
+  }
+  .topic-chip-btn.active,
+  .mini-seg-btn.active {
+    forced-color-adjust: none;
+    background: SelectedItem;
+    color: SelectedItemText;
+  }
+}
+
 @media (max-width: 1080px) {
   .spatial-stage {
-    padding: 8px 20px 38px;
+    padding: 0 20px 48px;
+    gap: 28px;
+  }
+  .spatial-topbar {
+    margin: 0 -20px -8px;
+    padding: 0 20px;
   }
 }
 @media (max-width: 840px) {
   .spatial-stage {
-    padding: 8px 16px 32px;
+    padding: 0 16px 36px;
+    gap: 24px;
   }
   .spatial-topbar {
-    flex-wrap: wrap;
+    margin: 0 -16px -6px;
+    padding: 0 16px;
   }
   .bento-span-5,
   .bento-span-7,
@@ -2492,54 +2664,39 @@ onUnmounted(() => {
 }
 @media (max-width: 600px) {
   .spatial-topbar {
+    height: auto;
+    min-height: 54px;
+    padding: 8px 16px;
     gap: 10px;
-    padding: 12px 2px;
   }
   .brand-titles {
-    gap: 2px 10px;
+    gap: 6px;
+  }
+  .spatial-title {
+    font-size: 0.9rem;
   }
   .topbar-actions {
-    width: 100%;
-    justify-content: space-between;
-    gap: 8px;
-    flex-wrap: nowrap;
+    gap: 6px;
   }
   .apple-nav-search-btn {
-    width: 34px;
-    height: 34px;
+    width: 32px;
+    height: 32px;
     padding: 0;
     justify-content: center;
-    flex-shrink: 0;
-    border-color: var(--hairline);
     background: var(--glass-bg-subtle);
   }
   .nav-search-text,
   .nav-search-shortcut {
     display: none;
   }
-  .demo-sandbox-label-full {
-    display: none;
-  }
-  .demo-sandbox-label-short {
-    display: inline;
-  }
-  .demo-sandbox-capsule {
-    padding: 5px 10px;
-    flex-shrink: 0;
-  }
-  .connection-capsule {
-    white-space: nowrap;
-    padding: 5px 8px;
-    flex-shrink: 0;
-  }
-  .icon-pill-btn {
-    flex-shrink: 0;
-  }
   .hero-bento {
     padding: 20px 18px 22px;
   }
+  .hero-top-row {
+    align-items: flex-start;
+  }
   .bento-card {
-    padding: 18px 16px;
+    padding: 20px 18px;
   }
   .bento-card-head {
     flex-wrap: wrap;
@@ -2548,8 +2705,9 @@ onUnmounted(() => {
   .card-head-tools {
     flex-wrap: wrap;
   }
-  .sentiment-footer-row {
-    flex-wrap: wrap;
+  .topic-pill-matrix {
+    grid-template-columns: 1fr;
+    gap: 2px;
   }
 }
 </style>

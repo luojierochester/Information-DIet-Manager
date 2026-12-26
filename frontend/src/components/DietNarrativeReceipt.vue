@@ -2,7 +2,7 @@
   <!-- Cold-Start First-Day Onboarding Strip (shown only when unlocked & before snapshot is ready) -->
   <section
     v-if="!isReady && showOnboarding"
-    class="diet-receipt onboarding-strip liquid-glass spotlight-card"
+    class="diet-receipt onboarding-strip spotlight-card"
     data-testid="cold-start-onboarding"
     @mousemove="onPointerMove"
   >
@@ -50,11 +50,11 @@
 
   <section
     v-else-if="isReady"
-    class="diet-receipt liquid-glass spotlight-card"
+    class="diet-receipt spotlight-card"
     data-testid="diet-narrative-receipt"
     @mousemove="onPointerMove"
   >
-    <!-- Top Editorial Row: Dynamic Reading Archetype Verdict + Export Actions -->
+    <!-- Serene Single-Line Editorial Verdict + Ghost Actions -->
     <div class="receipt-header">
       <div class="archetype-cluster">
         <span class="archetype-badge" :class="`tone-${archetype.tone}`" data-testid="diet-archetype-badge">
@@ -70,7 +70,7 @@
           class="receipt-reset-pill"
           @click="$emit('select-category', 'global')"
         >
-          {{ lang === 'zh' ? '返回全窗口 ×' : 'All topics ×' }}
+          {{ lang === 'zh' ? '全部 ×' : 'All ×' }}
         </button>
       </div>
 
@@ -82,14 +82,14 @@
           data-testid="copy-diet-brief"
           @click="copyMarkdownBrief"
         >
-          <svg v-if="!justCopied" viewBox="0 0 24 24" width="13" height="13" stroke="currentColor" stroke-width="1.9" fill="none">
+          <svg v-if="!justCopied" viewBox="0 0 24 24" width="13" height="13" stroke="currentColor" stroke-width="1.8" fill="none">
             <rect x="9" y="9" width="11" height="11" rx="2"></rect>
             <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
           </svg>
-          <svg v-else viewBox="0 0 24 24" width="13" height="13" stroke="currentColor" stroke-width="2.2" fill="none">
+          <svg v-else viewBox="0 0 24 24" width="13" height="13" stroke="currentColor" stroke-width="2.1" fill="none">
             <polyline points="20 6 9 17 4 12"></polyline>
           </svg>
-          <span>{{ justCopied ? (lang === 'zh' ? '已复制' : 'Copied') : (lang === 'zh' ? '复制周报' : 'Copy MD') }}</span>
+          <span>{{ justCopied ? (lang === 'zh' ? '已复制' : 'Copied') : (lang === 'zh' ? '复制周报' : 'Copy') }}</span>
         </button>
 
         <button
@@ -99,19 +99,19 @@
           data-testid="export-diet-card"
           @click="exportShareCardPng"
         >
-          <svg viewBox="0 0 24 24" width="13" height="13" stroke="currentColor" stroke-width="1.9" fill="none">
+          <svg viewBox="0 0 24 24" width="13" height="13" stroke="currentColor" stroke-width="1.8" fill="none">
             <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
             <polyline points="7 10 12 15 17 10"></polyline>
             <line x1="12" y1="15" x2="12" y2="3"></line>
           </svg>
-          <span>{{ justExportedPng ? (lang === 'zh' ? '已存卡片' : 'Saved') : (lang === 'zh' ? '生成分享签' : 'Share PNG') }}</span>
+          <span>{{ justExportedPng ? (lang === 'zh' ? '已存' : 'Saved') : (lang === 'zh' ? '分享签' : 'Share') }}</span>
         </button>
       </div>
     </div>
 
-    <!-- 4-Column Architectural Action Stubs (Ticket-Perforated Bento Micro-Strip) -->
+    <!-- Borderless Auto-Fit Stubs Row -->
     <div class="receipt-stubs-grid">
-      <!-- Stub 1: Deep Reading Investment (click opens drawer to Deep lens) -->
+      <!-- Stub 1: Deep Reading Investment -->
       <button
         type="button"
         class="receipt-stub interactive-stub"
@@ -123,11 +123,11 @@
           <span class="stub-arrow">↗</span>
         </div>
         <div class="stub-primary-row">
-          <strong class="stub-metric emerald-ink">
+          <strong class="stub-metric">
             {{ digestionStats.hasDwell ? digestionStats.deepCount : '—' }}
           </strong>
           <span v-if="digestionStats.hasDwell" class="stub-unit">{{ lang === 'zh' ? '篇' : 'pages' }}</span>
-          <span v-if="digestionStats.totalDwellText" class="stub-sub-pill">
+          <span v-if="digestionStats.totalDwellText" class="stub-inline-meta">
             {{ digestionStats.totalDwellText }}
           </span>
         </div>
@@ -143,17 +143,17 @@
         @click="$emit('open-drawer-lens', { lens: 'continue', itemId: null })"
       >
         <div class="stub-kicker">
-          <span>{{ lang === 'zh' ? '半途待续读' : 'Continue reading' }}</span>
-          <span class="stub-progress-tag" v-if="digestionStats.topContinuePct">
+          <span>{{ lang === 'zh' ? '待续读' : 'Continue' }}</span>
+          <span class="stub-inline-kicker" v-if="digestionStats.topContinuePct">
             {{ lang === 'zh' ? `读至 ${digestionStats.topContinuePct}%` : `${digestionStats.topContinuePct}%` }}
           </span>
         </div>
         <div class="stub-primary-row">
-          <strong class="stub-metric sky-ink">{{ digestionStats.continueCount }}</strong>
+          <strong class="stub-metric">{{ digestionStats.continueCount }}</strong>
           <span class="stub-unit">{{ lang === 'zh' ? '篇未读完' : 'unfinished' }}</span>
         </div>
         <span class="stub-caption truncate-1" :title="digestionStats.topContinueTitle">
-          {{ digestionStats.topContinueTitle || (lang === 'zh' ? '点击在右侧抽屉接着读完' : 'Resume in reading trace') }}
+          {{ digestionStats.topContinueTitle || (lang === 'zh' ? '在右侧抽屉续读' : 'Resume in reading trace') }}
         </span>
       </button>
 
@@ -165,30 +165,30 @@
         @click="topTopicTie ? $emit('select-category', 'global') : (topTopic && $emit('select-category', activeCategory === topTopic.id ? 'global' : topTopic.id))"
       >
         <div class="stub-kicker">
-          <span>{{ lang === 'zh' ? '占比最高主题' : 'Top share topic' }}</span>
+          <span>{{ lang === 'zh' ? '占比最高' : 'Top topic' }}</span>
           <span class="stub-arrow">↗</span>
         </div>
         <div class="stub-primary-row">
-          <strong class="stub-metric" :style="topTopicTie ? null : { color: topicInk(topTopic?.color) }" :class="{ 'accent-ink': Boolean(topTopicTie) }">
+          <strong class="stub-metric">
             {{ topTopicTie
               ? (topTopicTie.isAllBalanced
                 ? (lang === 'zh' ? '各主题均衡' : 'Balanced')
                 : (lang === 'zh' ? `${topTopicTie.count} 项并列` : `${topTopicTie.count} tied`))
               : (topTopic ? topTopic.label : '—') }}
           </strong>
-          <span v-if="topTopicTie" class="stub-sub-pill">{{ topTopicTie.pct }}%</span>
-          <span v-else-if="topTopic" class="stub-sub-pill">{{ topTopic.countPct }}%</span>
+          <span v-if="topTopicTie" class="stub-inline-meta">{{ topTopicTie.pct }}%</span>
+          <span v-else-if="topTopic" class="stub-inline-meta">{{ topTopic.countPct }}%</span>
         </div>
         <span class="stub-caption">
           <template v-if="topTopicTie">
             {{ topTopicTie.isAllBalanced
-              ? (lang === 'zh' ? `全部分类篇数相等（各 ${topTopicTie.pct}%）` : `Equal share across all topics (${topTopicTie.pct}% each)`)
-              : (lang === 'zh' ? `${topTopicTie.count} 个主题并列居首（各 ${topTopicTie.pct}%）` : `${topTopicTie.count} topics tied at ${topTopicTie.pct}%`) }}
+              ? (lang === 'zh' ? `各占 ${topTopicTie.pct}%` : `${topTopicTie.pct}% each`)
+              : (lang === 'zh' ? `${topTopicTie.count} 项各占 ${topTopicTie.pct}%` : `${topTopicTie.count} tied at ${topTopicTie.pct}%`) }}
           </template>
           <template v-else>
             {{ topTopic?.dwellPct != null
-              ? (lang === 'zh' ? `占据 ${topTopic.dwellPct}% 实测阅读时长` : `${topTopic.dwellPct}% of active reading time`)
-              : (lang === 'zh' ? '点击联动下方四张统计视图' : 'Click to filter charts below') }}
+              ? (lang === 'zh' ? `${topTopic.dwellPct}% 实测阅读时长` : `${topTopic.dwellPct}% active dwell`)
+              : (lang === 'zh' ? '点击筛选图表' : 'Click to filter') }}
           </template>
         </span>
       </button>
@@ -203,23 +203,22 @@
         @click="crossBridgeCount > 0 && $emit('spotlight-bridges')"
       >
         <div class="stub-kicker">
-          <span>{{ lang === 'zh' ? '跨界共鸣桥' : 'Topic bridges' }}</span>
-          <span v-if="crossBridgeCount > 0" class="stub-arrow">⚡</span>
+          <span>{{ lang === 'zh' ? '跨界共鸣' : 'Bridges' }}</span>
+          <span v-if="crossBridgeCount > 0" class="stub-arrow">↗</span>
         </div>
         <div class="stub-primary-row">
-          <strong class="stub-metric accent-ink">{{ crossBridgeCount }}</strong>
-          <span class="stub-unit">{{ lang === 'zh' ? '座跨主题连接' : 'bridges' }}</span>
+          <strong class="stub-metric" :class="{ 'is-muted-zero': crossBridgeCount <= 0 }">{{ crossBridgeCount }}</strong>
+          <span class="stub-unit" :class="{ 'is-muted-zero': crossBridgeCount <= 0 }">{{ lang === 'zh' ? '座跨主题连接' : 'bridges' }}</span>
         </div>
         <span class="stub-caption truncate-1">
           {{ topBridgePairText }}
         </span>
       </button>
 
-      <!-- Stub 4: Domain Nutrition Ratio (Top Deep Source vs. Portal Feed / Quick Skim Source) -->
+      <!-- Stub 4: Domain Nutrition Ratio (no duplicate peak hour tag) -->
       <div class="receipt-stub static-stub">
         <div class="stub-kicker">
-          <span>{{ lang === 'zh' ? '站点注意力流向' : 'Source nutrition' }}</span>
-          <span v-if="peakHourTag" class="stub-hour-tag">{{ peakHourTag }}</span>
+          <span>{{ lang === 'zh' ? '站点流向' : 'Sources' }}</span>
         </div>
         <div v-if="domainNutrition.deepDomains.length || topFeedHost" class="domain-bars">
           <div v-if="domainNutrition.deepDomains.length" class="dom-row">
@@ -244,7 +243,7 @@
           </div>
         </div>
         <span v-else class="stub-caption">
-          {{ echoMeta?.cleanLabel || (lang === 'zh' ? '等待扩展采集站点停留明细' : 'Awaiting extension site dwell data') }}
+          {{ echoMeta?.cleanLabel || (lang === 'zh' ? '等待站点停留明细' : 'Awaiting site dwell') }}
         </span>
       </div>
     </div>
@@ -620,19 +619,19 @@ const archetype = computed(() => {
 
   if (deepScore !== null && deepScore >= 70) {
     const topStr = topTopicTie.value
-      ? (topTopicTie.value.isAllBalanced ? '各主题分布均衡，' : `${topTopicTie.value.count} 个主题并列居首，`)
-      : (topTopic.value ? `「${topTopic.value.label}」占比最高，` : '')
+      ? (topTopicTie.value.isAllBalanced ? '各主题均衡，' : `${topTopicTie.value.count} 个主题并列，`)
+      : (topTopic.value ? `偏爱${topTopic.value.label}，` : '')
     const echoStr = props.echoMeta?.cleanLabel ? `${props.echoMeta.cleanLabel}。` : '跨领域口味均衡。'
     return props.lang === 'zh'
       ? {
         tone: 'emerald',
-        badge: `${periodZh}细嚼慢咽 · 原切高吸收`,
-        headline: `近 ${props.windowDays} 天长篇细读占比达 ${Math.round(deepScore)}%，${topStr}${echoStr}`,
+        badge: `${periodZh}细嚼慢咽`,
+        headline: `近 ${props.windowDays} 天长篇细读占 ${Math.round(deepScore)}%，${topStr}${echoStr}`,
       }
       : {
         tone: 'emerald',
-        badge: `${periodEn || 'Sustained'} Whole-Food Digestion`,
-        headline: `${Math.round(deepScore)}% whole-food deep reading share across ${processedCount.value} pages over ${props.windowDays} days.`,
+        badge: `${periodEn || 'Sustained'} deep reading`,
+        headline: `${Math.round(deepScore)}% deep reads over ${props.windowDays} days${topTopicTie.value ? (topTopicTie.value.isAllBalanced ? ', balanced across topics' : `, ${topTopicTie.value.count} tied`) : (topTopic.value ? `, leaning ${topTopic.value.label}` : '')}.`,
       }
   }
 
@@ -878,10 +877,18 @@ function exportShareCardPng() {
 
 <style scoped>
 .diet-receipt {
-  padding: 16px 24px 18px;
+  padding: 18px 26px 20px;
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 16px;
+  background: var(--surface-card, #101520);
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-xl);
+  position: relative;
+}
+:global(.spatial-shell.light-mode) .diet-receipt {
+  background: var(--surface-card, #ffffff);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
 }
 
 .receipt-header {
@@ -895,7 +902,7 @@ function exportShareCardPng() {
 .archetype-cluster {
   display: flex;
   align-items: center;
-  gap: 11px;
+  gap: 10px;
   flex-wrap: wrap;
   min-width: 0;
   flex: 1;
@@ -905,124 +912,145 @@ function exportShareCardPng() {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 3px 10px;
-  border-radius: 999px;
-  font-size: 0.75rem;
-  font-weight: 640;
-  letter-spacing: -0.01em;
+  padding: 0;
+  border: none;
+  background: transparent;
+  font-size: 0.78rem;
+  font-weight: 560;
+  letter-spacing: -0.005em;
   white-space: nowrap;
-  border: 1px solid var(--hairline);
+  color: var(--text-secondary);
 }
 .archetype-dot {
-  width: 6.5px;
-  height: 6.5px;
+  width: 6px;
+  height: 6px;
   border-radius: 50%;
   background: currentColor;
 }
 .archetype-badge.tone-emerald {
-  color: var(--ink-emerald);
-  border-color: rgba(16, 185, 129, 0.34);
-  background: rgba(16, 185, 129, 0.09);
+  color: #6bc4a0;
+}
+:global(.spatial-shell.light-mode) .archetype-badge.tone-emerald {
+  color: #2f7d60;
 }
 .archetype-badge.tone-cyan {
-  color: var(--accent-ink);
-  border-color: color-mix(in srgb, var(--primary-color) 36%, var(--hairline));
-  background: color-mix(in srgb, var(--primary-color) 10%, transparent);
+  color: var(--text-secondary);
 }
 .archetype-badge.tone-amber {
-  color: var(--ink-amber);
-  border-color: rgba(245, 158, 11, 0.36);
-  background: rgba(245, 158, 11, 0.09);
+  color: #d4a66a;
+}
+:global(.spatial-shell.light-mode) .archetype-badge.tone-amber {
+  color: #8f6324;
+}
+.archetype-badge::after {
+  content: '·';
+  margin-left: 4px;
+  color: var(--text-tertiary);
+  opacity: 0.55;
 }
 
 .archetype-headline {
   margin: 0;
-  font-size: 0.88rem;
-  font-weight: 530;
+  font-size: 0.87rem;
+  font-weight: 450;
   color: var(--text-primary);
   line-height: 1.5;
 }
 
 .receipt-reset-pill {
   font: inherit;
-  font-size: 0.72rem;
+  font-size: 0.73rem;
   padding: 2px 9px;
   border-radius: 999px;
-  border: 1px solid var(--hairline);
+  border: none;
   background: var(--glass-bg-subtle);
   color: var(--text-secondary);
   cursor: pointer;
 }
 .receipt-reset-pill:hover {
-  border-color: var(--primary-color);
   color: var(--text-primary);
+  background: var(--glass-bg-hover);
 }
 
 .receipt-actions {
   display: flex;
   align-items: center;
-  gap: 7px;
+  gap: 4px;
   flex-shrink: 0;
 }
 
 .receipt-tool-btn {
   font: inherit;
-  font-size: 0.72rem;
-  font-weight: 560;
+  font-size: 0.75rem;
+  font-weight: 500;
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 4px 10px;
+  padding: 5px 10px;
   border-radius: 999px;
-  border: 1px solid var(--hairline);
-  background: var(--glass-bg-subtle);
-  color: var(--text-secondary);
+  border: none;
+  background: transparent;
+  color: var(--text-tertiary);
   cursor: pointer;
-  transition: border-color 0.16s ease, color 0.16s ease, background-color 0.16s ease;
+  transition: color 0.16s ease, background-color 0.16s ease;
 }
 .receipt-tool-btn:hover {
-  border-color: var(--primary-color);
+  background: var(--glass-bg-subtle);
   color: var(--text-primary);
 }
 .receipt-tool-btn.done {
-  color: var(--ink-emerald);
-  border-color: rgba(16, 185, 129, 0.42);
-  background: rgba(16, 185, 129, 0.09);
+  color: #6bc4a0;
+}
+:global(.spatial-shell.light-mode) .receipt-tool-btn.done {
+  color: #2f7d60;
 }
 
 .receipt-stubs-grid {
-  padding-top: 2px;
-  border-top: 2px solid var(--hairline-strong);
+  padding-top: 10px;
+  border-top: 1px solid var(--hairline);
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
   gap: 0;
 }
 
 .receipt-stub {
   font: inherit;
   text-align: left;
-  padding: 13px 16px 6px;
+  padding: 8px 18px 4px;
   border: none;
-  border-radius: 0;
+  border-radius: 8px;
   background: transparent;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 5px;
   min-width: 0;
   color: var(--text-primary);
 }
 .receipt-stub + .receipt-stub {
-  border-left: 1px solid var(--hairline);
+  border-left: 1px solid rgba(255, 255, 255, 0.05);
+  border-radius: 0;
+}
+:global(.spatial-shell.light-mode) .receipt-stub + .receipt-stub {
+  border-left-color: rgba(15, 23, 42, 0.055);
+}
+.receipt-stub:first-child {
+  padding-left: 2px;
+}
+.receipt-stub:last-child {
+  padding-right: 2px;
 }
 .interactive-stub {
   cursor: pointer;
-  transition: background-color 0.18s ease;
+  transition: background-color 0.16s ease;
 }
 .interactive-stub:hover {
-  background: color-mix(in srgb, var(--primary-color) 5.5%, transparent);
+  background: rgba(255, 255, 255, 0.028);
+}
+:global(.spatial-shell.light-mode) .interactive-stub:hover {
+  background: rgba(15, 23, 42, 0.025);
 }
 .receipt-stub:disabled {
-  opacity: 0.72;
+  opacity: 0.78;
   cursor: default;
 }
 
@@ -1032,67 +1060,63 @@ function exportShareCardPng() {
   justify-content: space-between;
   gap: 6px;
   font-size: 0.72rem;
-  font-weight: 560;
+  font-weight: 480;
   color: var(--text-tertiary);
 }
 .stub-arrow {
-  font-size: 0.74rem;
+  font-size: 0.72rem;
   color: var(--text-tertiary);
-  transition: transform 0.16s ease, color 0.16s ease;
+  opacity: 0.65;
+  transition: transform 0.16s ease, color 0.16s ease, opacity 0.16s ease;
 }
 .interactive-stub:hover .stub-arrow {
-  color: var(--accent-ink);
+  color: var(--text-primary);
+  opacity: 1;
   transform: translate(1px, -1px);
 }
 
-.stub-progress-tag,
-.stub-hour-tag {
+.stub-inline-kicker {
   font-size: 0.72rem;
-  font-weight: 600;
-  padding: 1px 6px;
-  border-radius: 999px;
-  color: var(--ink-sky);
-  background: rgba(56, 189, 248, 0.10);
-}
-.stub-hour-tag {
-  color: var(--text-secondary);
-  background: rgba(148, 163, 184, 0.12);
+  font-weight: 500;
+  color: var(--text-tertiary);
 }
 
 .stub-primary-row {
   display: flex;
   align-items: baseline;
-  gap: 5px;
+  gap: 6px;
   font-variant-numeric: tabular-nums;
 }
 .stub-metric {
-  font-size: 1.24rem;
-  font-weight: 720;
-  letter-spacing: -0.02em;
+  font-size: 1.28rem;
+  font-weight: 520;
+  letter-spacing: -0.025em;
   line-height: 1.2;
+  color: var(--text-primary);
 }
-.emerald-ink { color: var(--ink-emerald); }
-.sky-ink { color: var(--ink-sky); }
-.accent-ink { color: var(--accent-ink); }
-
+.stub-metric.is-muted-zero {
+  color: var(--text-tertiary);
+  font-weight: 450;
+}
 .stub-unit {
   font-size: 0.74rem;
-  color: var(--text-secondary);
+  color: var(--text-tertiary);
 }
-.stub-sub-pill {
+.stub-unit.is-muted-zero {
+  color: var(--text-tertiary);
+  opacity: 0.75;
+}
+.stub-inline-meta {
   margin-left: auto;
-  font-size: 0.72rem;
-  font-weight: 600;
-  padding: 1px 6.5px;
-  border-radius: 999px;
-  background: rgba(16, 185, 129, 0.10);
-  color: var(--ink-emerald);
+  font-size: 0.75rem;
+  font-weight: 480;
+  color: var(--text-tertiary);
 }
 
 .stub-caption {
-  font-size: 0.73rem;
+  font-size: 0.72rem;
   color: var(--text-tertiary);
-  line-height: 1.35;
+  line-height: 1.38;
 }
 .truncate-1 {
   white-space: nowrap;
@@ -1103,7 +1127,7 @@ function exportShareCardPng() {
 .domain-bars {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 5px;
   margin-top: 2px;
   font-size: 0.74rem;
   font-variant-numeric: tabular-nums;
@@ -1115,28 +1139,31 @@ function exportShareCardPng() {
   min-width: 0;
 }
 .dom-dot {
-  width: 6px;
-  height: 6px;
+  width: 5.5px;
+  height: 5.5px;
   border-radius: 50%;
   flex-shrink: 0;
 }
-.emerald-bg { background: #10b981; }
-.amber-bg { background: #f59e0b; }
-.sky-bg { background: #38bdf8; }
+.emerald-bg { background: #3fa882; }
+.amber-bg { background: #d4a66a; }
+.sky-bg { background: #5b9bd5; }
 .dom-name {
   color: var(--text-secondary);
   flex: 1;
 }
 .dom-val {
-  font-weight: 640;
+  font-weight: 520;
   color: var(--text-primary);
 }
 .dom-skim {
   font-size: 0.72rem;
-  font-weight: 580;
-  color: var(--ink-amber);
+  font-weight: 480;
+  color: var(--text-tertiary);
 }
 
+.onboarding-strip .archetype-badge::after {
+  display: none;
+}
 .onboarding-body {
   display: flex;
   align-items: center;
@@ -1149,12 +1176,12 @@ function exportShareCardPng() {
   min-width: 240px;
   display: flex;
   flex-direction: column;
-  gap: 7px;
+  gap: 8px;
 }
 .onboarding-head {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 12px;
   flex-wrap: wrap;
 }
 .seed-capsules {
@@ -1164,18 +1191,17 @@ function exportShareCardPng() {
 }
 .seed-cap {
   width: 16px;
-  height: 5px;
+  height: 4px;
   border-radius: 999px;
   background: var(--hairline-strong);
-  transition: background 0.25s ease, box-shadow 0.25s ease;
+  transition: background 0.25s ease;
 }
 .seed-cap.filled {
   background: var(--primary-color);
-  box-shadow: 0 0 8px color-mix(in srgb, var(--primary-color) 55%, transparent);
 }
 .onboarding-copy {
   margin: 0;
-  font-size: 0.81rem;
+  font-size: 0.82rem;
   line-height: 1.5;
   color: var(--text-secondary);
 }
@@ -1186,13 +1212,20 @@ function exportShareCardPng() {
   flex-shrink: 0;
 }
 .primary-cta-pill {
-  background: color-mix(in srgb, var(--primary-color) 18%, transparent);
-  border-color: color-mix(in srgb, var(--primary-color) 52%, transparent);
+  background: color-mix(in srgb, var(--primary-color) 16%, transparent);
   color: var(--text-primary);
-  font-weight: 640;
+  font-weight: 560;
 }
 .primary-cta-pill:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--primary-color) 28%, transparent);
+  background: color-mix(in srgb, var(--primary-color) 24%, transparent);
+}
+
+@media (forced-colors: active) {
+  .diet-receipt {
+    background: Canvas;
+    color: CanvasText;
+    border-color: ButtonBorder;
+  }
 }
 
 @media (max-width: 1080px) {
@@ -1201,12 +1234,21 @@ function exportShareCardPng() {
   }
   .receipt-stub:nth-child(odd) {
     border-left: none;
+    padding-left: 2px;
   }
   .receipt-stub:nth-child(n + 3) {
-    border-top: 1px solid var(--hairline);
+    border-top: 1px solid rgba(255, 255, 255, 0.05);
+    padding-top: 12px;
+    margin-top: 6px;
+  }
+  :global(.spatial-shell.light-mode) .receipt-stub:nth-child(n + 3) {
+    border-top-color: rgba(15, 23, 42, 0.055);
   }
 }
 @media (max-width: 600px) {
+  .diet-receipt {
+    padding: 16px 18px 18px;
+  }
   .receipt-header {
     flex-direction: column;
     align-items: stretch;
@@ -1215,14 +1257,20 @@ function exportShareCardPng() {
   .archetype-cluster {
     flex-direction: column;
     align-items: flex-start;
-    gap: 6px;
+    gap: 4px;
+  }
+  .archetype-badge::after {
+    display: none;
   }
   .receipt-stubs-grid {
     grid-template-columns: 1fr;
   }
   .receipt-stub + .receipt-stub {
     border-left: none;
-    border-top: 1px solid var(--hairline);
+    border-top: 1px solid rgba(255, 255, 255, 0.05);
+  }
+  :global(.spatial-shell.light-mode) .receipt-stub + .receipt-stub {
+    border-top-color: rgba(15, 23, 42, 0.055);
   }
   .receipt-stub {
     padding: 12px 2px;

@@ -20,25 +20,25 @@ registerECharts([
   CanvasRenderer,
 ])
 
-// Disciplined Mineral & Botanical Spectrum (cohesive tonal harmony, zero carnival clash)
+// Matte editorial topic palette (harmonious equal visual lightness, zero neon glare)
 export const TOPIC_COLORS = {
-  learning: '#10b981',
-  tools: '#38bdf8',
-  news: '#60a5fa',
-  shopping: '#818cf8',
-  social: '#a78bfa',
-  entertainment: '#f59e0b',
-  other: '#64748b',
+  learning: '#689f87',      // muted sage
+  tools: '#5a96a0',         // cool teal
+  news: '#6c8bb8',          // calm slate-blue
+  shopping: '#9082b2',      // dusty lavender
+  social: '#ab8489',        // dusty rose-stone
+  entertainment: '#c2a068', // soft ochre
+  other: '#8c8b85',         // warm stone
 }
 const COLORS = TOPIC_COLORS
 const LIGHT_MODE_INK = {
-  '#10b981': '#047857',
-  '#38bdf8': '#0369a1',
-  '#60a5fa': '#1d4ed8',
-  '#818cf8': '#4338ca',
-  '#a78bfa': '#6d28d9',
-  '#f59e0b': '#b45309',
-  '#64748b': '#475569',
+  '#689f87': '#3c6e59',
+  '#5a96a0': '#2d636c',
+  '#6c8bb8': '#3f5a82',
+  '#9082b2': '#5c4e7e',
+  '#ab8489': '#784c52',
+  '#c2a068': '#85652c',
+  '#8c8b85': '#56554f',
 }
 const lightInk = hex => LIGHT_MODE_INK[String(hex || '').toLowerCase()] || hex
 
@@ -105,19 +105,19 @@ export function statisticalStructure({ analysis, category = 'global', settings, 
       name: labels.graphRoot,
       value: counts.reduce((sum, [, count]) => sum + count, 0),
       symbolSize: 40,
-      itemStyle: { color: settings.themeColor, shadowBlur: 15, shadowColor: settings.themeColor },
+      itemStyle: { color: settings.themeColor, shadowBlur: 0 },
     })
     for (const [key, count] of counts) {
       const color = colorFor(key, settings), size = Math.min(Math.max(count * 2, 15), 50)
       const id = `category:${key}`
-      nodes.push({ id, name: labels.categoryName(key), value: count, symbolSize: size, itemStyle: { color, shadowBlur: 10, shadowColor: color } })
+      nodes.push({ id, name: labels.categoryName(key), value: count, symbolSize: size, itemStyle: { color, shadowBlur: 0 } })
       links.push({ source: 'sample-root', target: id, lineStyle: { width: size / 10 } })
     }
   } else {
     const data = selectedSeries(analysis, category)
     if (!data.repeat.some(value => value !== null)) return { nodes, links }
     const color = colorFor(category, settings)
-    nodes.push({ id: 'category-root', name: labels.categoryName(category), symbolSize: 50, itemStyle: { color, shadowBlur: 20, shadowColor: color } })
+    nodes.push({ id: 'category-root', name: labels.categoryName(category), symbolSize: 50, itemStyle: { color, shadowBlur: 0 } })
     data.repeat.forEach((value, index) => {
       if (value === null) return
       const id = `date:${data.dates[index]}`
@@ -139,6 +139,40 @@ function formatDwellBrief(ms) {
   if (sec <= 0) return ''
   if (sec < 60) return `${sec}s`
   return `${Math.floor(sec / 60)}m ${sec % 60}s`
+}
+
+function stripWww(domain) {
+  return String(domain || '').replace(/^www\./i, '')
+}
+
+// Break constellation node labels cleanly at word/punctuation boundaries (never mid-word `l…` or `Write-Ahea…`).
+function truncateEditorialLabel(rawInput) {
+  const raw = String(rawInput || '').trim()
+  if (!raw) return ''
+  const cjkCount = (raw.match(/[\u3040-\u30ff\u3400-\u9fff]/g) || []).length
+  const maxLen = cjkCount >= raw.length * 0.3 ? 16 : 18
+  if (raw.length <= maxLen) return raw
+
+  const minCut = Math.max(4, Math.floor(maxLen * 0.45))
+  const boundaryRe = /[\s\-/:·—，、：；,;()[\]]/
+  let cut = -1
+  for (let i = maxLen; i >= minCut; i--) {
+    if (boundaryRe.test(raw[i])) {
+      cut = i
+      break
+    }
+  }
+  if (cut === -1 && cjkCount === 0) {
+    for (let i = minCut - 1; i >= 4; i--) {
+      if (boundaryRe.test(raw[i])) {
+        cut = i
+        break
+      }
+    }
+  }
+  const sliced = (cut > 0 ? raw.slice(0, cut) : raw.slice(0, maxLen))
+    .replace(/[\s\-/:·—，、：；,;]+$/, '')
+  return `${sliced || raw.slice(0, maxLen)}…`
 }
 
 function selectClusterLandmarks(stars, edges, cap = 6) {
@@ -260,12 +294,14 @@ function buildConstellationSeries(constellation, category, settings, ui, labels,
     }
   }
 
-  const landmarkIds = selectClusterLandmarks(constellation.nodes, constellation.edges, 6)
+  const landmarkIds = selectClusterLandmarks(constellation.nodes, constellation.edges, 4)
   const matchedStars = constellation.nodes.filter(star => matchedIds.has(star.id))
   const bridgeStars = constellation.nodes.filter(star => activeBridgeEndpointIds.has(star.id))
-  const matchedLandmarkIds = isFiltered ? selectClusterLandmarks(matchedStars, constellation.edges, 6) : landmarkIds
-  const bridgeLandmarkIds = bridgeOnly ? selectClusterLandmarks(bridgeStars, constellation.edges, 6) : landmarkIds
-  const smallGraph = constellation.nodes.length <= 6
+  const matchedLandmarkIds = isFiltered ? selectClusterLandmarks(matchedStars, constellation.edges, 4) : landmarkIds
+  const bridgeLandmarkIds = bridgeOnly ? selectClusterLandmarks(bridgeStars, constellation.edges, 4) : landmarkIds
+  const smallGraph = constellation.nodes.length <= 4
+
+  const cardSurface = ui.forced ? ui.forced.canvas : (settings.isLightMode ? '#ffffff' : '#121316')
 
   const nodes = constellation.nodes.map(star => {
     const starCat = starCatMap.get(star.id) || 'other'
@@ -279,8 +315,7 @@ function buildConstellationSeries(constellation, category, settings, ui, labels,
 
     let symbolSize = baseSize
     let opacity = 1
-    let shadowBlur = settings.isLightMode ? 0 : 13
-    let borderWidth = settings.isLightMode ? 1.5 : 1.2
+    let borderWidth = 1.5
     let z = 2
     let showLabel = false
 
@@ -288,14 +323,12 @@ function buildConstellationSeries(constellation, category, settings, ui, labels,
       if (inBridgeSpotlight) {
         symbolSize = baseSize + 2
         opacity = 1
-        shadowBlur = settings.isLightMode ? 0 : 16
-        borderWidth = 1.8
+        borderWidth = 1.5
         z = 4
         showLabel = smallGraph ? true : bridgeLandmarkIds.has(star.id)
       } else {
         symbolSize = Math.max(7, Math.round(baseSize * 0.7))
         opacity = 0.13
-        shadowBlur = 0
         borderWidth = 0
         z = 1
         showLabel = false
@@ -304,21 +337,18 @@ function buildConstellationSeries(constellation, category, settings, ui, labels,
       if (isMatch) {
         symbolSize = baseSize + 3
         opacity = 1
-        shadowBlur = settings.isLightMode ? 0 : 18
-        borderWidth = 1.7
+        borderWidth = 1.5
         z = 4
         showLabel = smallGraph ? true : matchedLandmarkIds.has(star.id)
       } else if (isNeighbor) {
         symbolSize = Math.max(9, baseSize - 1)
         opacity = 0.62
-        shadowBlur = settings.isLightMode ? 0 : 6
-        borderWidth = 1.1
+        borderWidth = 1.2
         z = 3
         showLabel = false
       } else {
         symbolSize = Math.max(7, Math.round(baseSize * 0.72))
         opacity = 0.13
-        shadowBlur = 0
         borderWidth = 0
         z = 1
         showLabel = false
@@ -326,8 +356,7 @@ function buildConstellationSeries(constellation, category, settings, ui, labels,
     } else {
       if (isLandmark) {
         symbolSize = baseSize + 2
-        shadowBlur = settings.isLightMode ? 0 : 16
-        borderWidth = 2.0
+        borderWidth = 1.5
         z = 3
       }
       showLabel = smallGraph || isLandmark
@@ -341,9 +370,9 @@ function buildConstellationSeries(constellation, category, settings, ui, labels,
       itemId: star.id,
       starCategory: starCat,
       isLandmark,
-      domain: star.domain || '',
+      domain: stripWww(star.domain || ''),
       dwellMs: Number(star.dwell_ms || 0),
-      name: star.title || star.domain || `#${star.id}`,
+      name: star.title || stripWww(star.domain || '') || `#${star.id}`,
       value: [Number(star.x || 0) * 100, Number(star.y || 0) * 100, Number(star.dwell_ms || 0)],
       x: Number(star.x || 0) * 134,
       y: Number(star.y || 0) * 104,
@@ -352,27 +381,24 @@ function buildConstellationSeries(constellation, category, settings, ui, labels,
       itemStyle: {
         color,
         opacity,
-        shadowBlur,
-        shadowColor: settings.isLightMode ? 'transparent' : `${color}99`,
-        borderColor: ui.forced ? ui.forced.canvas : (settings.isLightMode ? 'rgba(255,255,255,0.94)' : 'rgba(255,255,255,0.68)'),
+        shadowBlur: 0,
+        shadowColor: 'transparent',
+        borderColor: cardSurface,
         borderWidth: ui.forced ? 1.8 : borderWidth,
       },
       label: {
         show: showLabel,
         position: labelPos,
         distance: 7,
-        formatter: params => {
-          const raw = String(params.data?.name || '')
-          return raw.length > 10 ? raw.slice(0, 10) + '…' : raw
-        },
-        color: ui.forced ? ui.forced.canvasText : (settings.isLightMode ? '#0f172a' : '#f1f5f9'),
+        formatter: params => truncateEditorialLabel(params.data?.name || ''),
+        color: ui.forced ? ui.forced.canvasText : (settings.isLightMode ? '#1e2430' : '#e5e7eb'),
         fontSize: 11,
-        fontWeight: (isFiltered || isLandmark || bridgeOnly) ? '600' : '500',
+        fontWeight: (isFiltered || isLandmark || bridgeOnly) ? '500' : '400',
         fontFamily: ui.fontFamily,
         backgroundColor: 'transparent',
         borderColor: 'transparent',
         borderWidth: 0,
-        textBorderColor: ui.forced ? ui.forced.canvas : (settings.isLightMode ? 'rgba(255,255,255,0.88)' : 'rgba(9,13,22,0.88)'),
+        textBorderColor: ui.forced ? ui.forced.canvas : (settings.isLightMode ? 'rgba(255,255,255,0.92)' : 'rgba(18,19,22,0.92)'),
         textBorderWidth: ui.forced ? 3 : 2.5,
         padding: [1, 2],
       },
@@ -392,10 +418,10 @@ function buildConstellationSeries(constellation, category, settings, ui, labels,
           target: `star:${edge.target}`,
           value: edge.similarity,
           lineStyle: {
-            width: 2.2,
+            width: 1.6,
             type: 'dashed',
-            color: settings.themeColor,
-            opacity: 0.9,
+            color: ui.forced ? ui.forced.highlight : settings.themeColor,
+            opacity: 0.65,
             curveness: 0.24,
           },
         }
@@ -407,8 +433,8 @@ function buildConstellationSeries(constellation, category, settings, ui, labels,
         lineStyle: {
           width: 0.8,
           type: 'solid',
-          color: settings.isLightMode ? 'rgba(15,23,42,0.035)' : 'rgba(148,163,184,0.05)',
-          opacity: 0.4,
+          color: settings.isLightMode ? '#111318' : '#e5e7eb',
+          opacity: 0.05,
           curveness: 0.22,
         },
       }
@@ -421,10 +447,10 @@ function buildConstellationSeries(constellation, category, settings, ui, labels,
         target: `star:${edge.target}`,
         value: edge.similarity,
         lineStyle: {
-          width: dashed ? 1.85 : 1.1,
+          width: dashed ? 1.35 : 1.0,
           type: dashed ? 'dashed' : 'solid',
-          color: ui.forced ? (dashed ? ui.forced.highlight : ui.forced.buttonBorder) : (dashed ? settings.themeColor : (settings.isLightMode ? 'rgba(15,23,42,0.13)' : 'rgba(148,163,184,0.22)')),
-          opacity: dashed ? 0.78 : 0.65,
+          color: ui.forced ? (dashed ? ui.forced.highlight : ui.forced.buttonBorder) : (dashed ? settings.themeColor : (settings.isLightMode ? '#111318' : '#cbd5e1')),
+          opacity: ui.forced ? (dashed ? 0.82 : 0.5) : 0.14,
           curveness: 0.22,
         },
       }
@@ -435,10 +461,10 @@ function buildConstellationSeries(constellation, category, settings, ui, labels,
         target: `star:${edge.target}`,
         value: edge.similarity,
         lineStyle: {
-          width: 1.9,
+          width: 1.5,
           type: 'solid',
           color: activeColor,
-          opacity: 0.72,
+          opacity: 0.42,
           curveness: 0.22,
         },
       }
@@ -449,10 +475,10 @@ function buildConstellationSeries(constellation, category, settings, ui, labels,
         target: `star:${edge.target}`,
         value: edge.similarity,
         lineStyle: {
-          width: 2.1,
+          width: 1.6,
           type: 'dashed',
-          color: settings.themeColor,
-          opacity: 0.85,
+          color: ui.forced ? ui.forced.highlight : settings.themeColor,
+          opacity: 0.52,
           curveness: 0.22,
         },
       }
@@ -464,8 +490,8 @@ function buildConstellationSeries(constellation, category, settings, ui, labels,
       lineStyle: {
         width: 0.8,
         type: 'solid',
-        color: settings.isLightMode ? 'rgba(15,23,42,0.04)' : 'rgba(148,163,184,0.06)',
-        opacity: 0.5,
+        color: settings.isLightMode ? '#111318' : '#cbd5e1',
+        opacity: 0.05,
         curveness: 0.22,
       },
     }
@@ -474,10 +500,11 @@ function buildConstellationSeries(constellation, category, settings, ui, labels,
   return {
     type: 'graph',
     layout: 'none',
+    preserveAspect: 'contain',
     left: '11%',
     right: '11%',
-    top: '12%',
-    bottom: '12%',
+    top: '10%',
+    bottom: '10%',
     roam: true,
     draggable: false,
     data: nodes,
@@ -506,16 +533,16 @@ function buildConstellationSeries(constellation, category, settings, ui, labels,
       scale: true,
       label: {
         show: true,
-        color: settings.isLightMode ? '#0f172a' : '#f8fafc',
-        fontWeight: '600',
-        backgroundColor: settings.isLightMode ? 'rgba(255,255,255,0.94)' : 'rgba(11,16,29,0.9)',
-        borderColor: settings.isLightMode ? 'rgba(15,23,42,0.12)' : 'rgba(148,163,184,0.28)',
+        color: ui.forced ? ui.forced.canvasText : (settings.isLightMode ? '#111318' : '#f3f4f6'),
+        fontWeight: '500',
+        backgroundColor: ui.forced ? ui.forced.canvas : (settings.isLightMode ? 'rgba(255,255,255,0.95)' : 'rgba(18,19,22,0.92)'),
+        borderColor: ui.forced ? ui.forced.canvasText : (settings.isLightMode ? 'rgba(17,19,24,0.12)' : 'rgba(255,255,255,0.14)'),
         borderWidth: 1,
-        borderRadius: 5,
-        padding: [2.5, 6],
+        borderRadius: 6,
+        padding: [3, 7],
         textBorderWidth: 0,
       },
-      lineStyle: { width: 2.6, opacity: 0.95 },
+      lineStyle: { width: 2.0, opacity: 0.72 },
     },
   }
 }
@@ -592,9 +619,10 @@ export function buildCyberChartOptions(
   const effectiveLight = forced ? forced.isLightCanvas : settings.isLightMode
   const ui = {
     forced,
-    text: forced ? forced.canvasText : (settings.isLightMode ? '#334155' : '#cbd5e1'),
-    line: forced ? forced.buttonBorder : (settings.isLightMode ? 'rgba(15, 23, 42, 0.10)' : 'rgba(148, 163, 184, 0.14)'),
-    tooltip: forced ? forced.canvas : (settings.isLightMode ? 'rgba(255,255,255,0.96)' : 'rgba(10,14,24,0.96)'),
+    text: forced ? forced.canvasText : (settings.isLightMode ? '#4b5563' : '#9ca3af'),
+    line: forced ? forced.buttonBorder : (settings.isLightMode ? 'rgba(17, 19, 24, 0.06)' : 'rgba(255, 255, 255, 0.06)'),
+    tooltip: forced ? forced.canvas : (settings.isLightMode ? 'rgba(255,255,255,0.96)' : 'rgba(18,19,22,0.96)'),
+    tooltipBorder: forced ? forced.canvasText : (settings.isLightMode ? 'rgba(17,19,24,0.10)' : 'rgba(255,255,255,0.12)'),
     fontFamily: settings.fontFamily,
   }
   const textStyle = { fontFamily: ui.fontFamily }
@@ -602,8 +630,10 @@ export function buildCyberChartOptions(
     trigger,
     renderMode: 'richText',
     backgroundColor: ui.tooltip,
-    textStyle: { color: ui.text, fontFamily: ui.fontFamily },
-    borderWidth: 0,
+    textStyle: { color: forced ? forced.canvasText : (settings.isLightMode ? '#111318' : '#f3f4f6'), fontFamily: ui.fontFamily, fontSize: 12 },
+    borderColor: ui.tooltipBorder,
+    borderWidth: forced ? 1.5 : 1,
+    padding: [8, 12],
   })
 
   const noMetric = analysis?.status === 'ready' ? labels.missingMetric : labels.noData
@@ -676,22 +706,22 @@ export function buildCyberChartOptions(
             top: 0,
             style: {
               text: String(totalPie),
-              fill: forced ? forced.canvasText : (settings.isLightMode ? '#0f172a' : '#f8fafc'),
+              fill: forced ? forced.canvasText : (settings.isLightMode ? '#111318' : '#f3f4f6'),
               fontFamily: ui.fontFamily,
-              fontSize: 23,
-              fontWeight: '700',
+              fontSize: 26,
+              fontWeight: '600',
             },
           },
           {
             type: 'text',
             left: 'center',
-            top: 25,
+            top: 29,
             style: {
               text: labels.pieCenterSamples || '',
-              fill: forced ? forced.canvasText : (settings.isLightMode ? '#64748b' : '#94a3b8'),
+              fill: forced ? forced.canvasText : (settings.isLightMode ? '#6b7280' : '#8b909a'),
               fontFamily: ui.fontFamily,
               fontSize: 10.5,
-              fontWeight: '500',
+              fontWeight: '400',
             },
           },
         ],
@@ -743,9 +773,9 @@ export function buildCyberChartOptions(
       selectedOffset: 5,
       radius: ['45%', '75%'],
       center: ['50%', '45%'],
-      itemStyle: { borderRadius: 6, borderColor: forced ? forced.canvasText : (settings.isLightMode ? '#fff' : '#0b101d'), borderWidth: forced ? 2 : 2.5 },
+      itemStyle: { borderRadius: 4, borderColor: forced ? forced.canvasText : (settings.isLightMode ? '#fff' : '#121316'), borderWidth: 2 },
       label: { show: false },
-      emphasis: { scaleSize: 6, itemStyle: { shadowBlur: 16, shadowColor: 'rgba(15,23,42,0.22)' } },
+      emphasis: { scaleSize: 4, itemStyle: { shadowBlur: 0 } },
       data: pieData,
     })
     if (dwellPieData.length) {
@@ -753,9 +783,9 @@ export function buildCyberChartOptions(
         type: 'pie',
         radius: ['80%', '86%'],
         center: ['50%', '45%'],
-        itemStyle: { borderRadius: 4, borderColor: forced ? forced.canvasText : (settings.isLightMode ? '#fff' : '#0b101d'), borderWidth: 1.8 },
+        itemStyle: { borderRadius: 3, borderColor: forced ? forced.canvasText : (settings.isLightMode ? '#fff' : '#121316'), borderWidth: 1.5 },
         label: { show: false },
-        emphasis: { scaleSize: 3 },
+        emphasis: { scaleSize: 2, itemStyle: { shadowBlur: 0 } },
         data: dwellPieData,
       })
     }
@@ -830,6 +860,7 @@ export function buildCyberChartOptions(
       data: data.dates,
       axisLine: { lineStyle: { color: ui.line } },
       axisTick: { show: false },
+      splitLine: { show: false },
       axisLabel: {
         color: ui.text,
         fontFamily: ui.fontFamily,
@@ -843,7 +874,7 @@ export function buildCyberChartOptions(
       min: 0,
       max: yMax,
       interval: yMax === 50 ? 10 : (yMax === 80 ? 20 : 25),
-      splitLine: { lineStyle: { color: ui.line, type: 'dashed' } },
+      splitLine: { lineStyle: { color: ui.line, type: 'solid', width: 1 } },
       axisLabel: { color: ui.text, fontFamily: ui.fontFamily, fontSize: 11, formatter: '{value}%' },
     },
   })
@@ -851,6 +882,13 @@ export function buildCyberChartOptions(
   const hasRepeat = validRepeats.length > 0
   const maxObservedRepeat = hasRepeat ? Math.max(...validRepeats) : 0
   const repeatCeiling = maxObservedRepeat <= 38 ? 50 : (maxObservedRepeat <= 72 ? 80 : 100)
+  const alertText = labels.echoAlertLine
+    ? String(labels.echoAlertLine)
+      .replace(/连刷/, '')
+      .replace(/\s*[（(][^）)]*[）)]\s*/g, '')
+      .trim() || '35% 警戒'
+    : '35% 警戒'
+  const surfaceBorder = forced ? forced.canvasText : (settings.isLightMode ? '#ffffff' : '#121316')
   const repetition = {
     textStyle,
     tooltip: tooltip('axis'),
@@ -866,10 +904,10 @@ export function buildCyberChartOptions(
       connectNulls: false,
       showSymbol: true,
       showAllSymbol: true,
-      symbolSize: 7,
-      lineStyle: { color: settings.themeColor, width: 3.2, shadowColor: settings.themeColor, shadowBlur: settings.isLightMode ? 0 : 15 },
-      itemStyle: { color: settings.themeColor, borderWidth: 2, borderColor: settings.isLightMode ? '#ffffff' : '#0b101d' },
-      areaStyle: { color: new graphic.LinearGradient(0, 0, 0, 1, [{ offset: 0, color: `${settings.themeColor}${settings.isLightMode ? '24' : '90'}` }, { offset: 1, color: 'transparent' }]) },
+      symbolSize: 6,
+      lineStyle: { color: settings.themeColor, width: 1.75, shadowColor: `${settings.themeColor}22`, shadowBlur: settings.isLightMode ? 0 : 15 },
+      itemStyle: { color: settings.themeColor, borderWidth: 1.5, borderColor: surfaceBorder },
+      areaStyle: { color: new graphic.LinearGradient(0, 0, 0, 1, [{ offset: 0, color: `${settings.themeColor}${settings.isLightMode ? '1a' : '90'}` }, { offset: 1, color: 'transparent' }]) },
       markArea: {
         silent: true,
         data: [
@@ -877,7 +915,7 @@ export function buildCyberChartOptions(
             {
               yAxis: 0,
               itemStyle: {
-                color: settings.isLightMode ? 'rgba(16, 185, 129, 0.042)' : 'rgba(16, 185, 129, 0.055)',
+                color: settings.isLightMode ? 'rgba(30, 135, 98, 0.024)' : 'rgba(63, 182, 139, 0.028)',
               },
             },
             { yAxis: 25 },
@@ -891,24 +929,24 @@ export function buildCyberChartOptions(
           {
             yAxis: 35,
             lineStyle: {
-              color: forced ? forced.canvasText : '#f59e0b',
+              color: forced ? forced.canvasText : (effectiveLight ? '#9c7838' : '#c2a068'),
               type: 'dashed',
-              width: forced ? 1.5 : 1.2,
-              opacity: forced ? 0.9 : 0.65,
+              width: forced ? 1.5 : 1,
+              opacity: forced ? 0.9 : (effectiveLight ? 0.42 : 0.50),
             },
             label: {
               show: true,
               position: 'insideEndTop',
-              formatter: labels.echoAlertLine || '35% 连刷警戒（实验）',
-              color: forced ? forced.canvasText : (effectiveLight ? '#b45309' : '#fbbf24'),
-              backgroundColor: forced ? forced.canvas : (effectiveLight ? 'rgba(255,251,235,0.92)' : 'rgba(11,16,29,0.86)'),
-              borderColor: forced ? forced.canvasText : (effectiveLight ? 'rgba(245,158,11,0.28)' : 'rgba(245,158,11,0.32)'),
-              borderWidth: forced ? 1.5 : 1,
-              borderRadius: 4,
-              padding: [2, 6],
+              formatter: alertText,
+              color: forced ? forced.canvasText : (effectiveLight ? '#8a6b32' : '#c2a068'),
+              backgroundColor: forced ? forced.canvas : 'transparent',
+              borderColor: forced ? forced.canvasText : 'transparent',
+              borderWidth: forced ? 1.5 : 0,
+              borderRadius: forced ? 4 : 0,
+              padding: forced ? [2, 6] : [0, 2],
               fontSize: 10,
               fontFamily: ui.fontFamily,
-              fontWeight: '600',
+              fontWeight: '500',
             },
           },
         ],
@@ -917,9 +955,10 @@ export function buildCyberChartOptions(
   }
   const hasSentiment = ['positive', 'neutral', 'negative'].some(metric => data[metric].some(value => value !== null))
   const isBarSentiment = sentimentMode === 'bar'
-  const barBorder = forced ? forced.canvasText : (settings.isLightMode ? '#ffffff' : '#0b101d')
-  const neutralHue = forced ? (forced.isLightCanvas ? '#cbd5e1' : '#64748b') : (settings.isLightMode ? '#cbd5e1' : 'rgba(148, 163, 184, 0.44)')
-  const neutralLineHue = forced ? forced.canvasText : (settings.isLightMode ? '#94a3b8' : 'rgba(148, 163, 184, 0.68)')
+  const posColor = effectiveLight ? '#1e8762' : '#3fb68b'
+  const negColor = effectiveLight ? '#c04545' : '#d96868'
+  const neutralHue = forced ? (forced.isLightCanvas ? '#cbd5e1' : '#64748b') : (settings.isLightMode ? 'rgba(17, 19, 24, 0.07)' : 'rgba(255, 255, 255, 0.08)')
+  const neutralLineHue = forced ? forced.canvasText : (settings.isLightMode ? 'rgba(17, 19, 24, 0.22)' : 'rgba(255, 255, 255, 0.22)')
 
   const sentimentSeries = !hasSentiment
     ? []
@@ -929,28 +968,28 @@ export function buildCyberChartOptions(
           name: labels.sent[0],
           type: 'bar',
           stack: 'affect-spectrum',
-          barMaxWidth: 22,
-          barMinWidth: 10,
+          barMaxWidth: 16,
+          barMinWidth: 6,
           data: data.positive,
-          itemStyle: { color: '#10b981', borderRadius: [4, 4, 4, 4], borderColor: barBorder, borderWidth: 1.5 },
+          itemStyle: { color: posColor, borderRadius: 3, borderColor: surfaceBorder, borderWidth: 1.5 },
         },
         {
           name: labels.sent[1],
           type: 'bar',
           stack: 'affect-spectrum',
-          barMaxWidth: 22,
-          barMinWidth: 10,
+          barMaxWidth: 16,
+          barMinWidth: 6,
           data: data.neutral,
-          itemStyle: { color: neutralHue, borderRadius: [4, 4, 4, 4], borderColor: barBorder, borderWidth: 1.5 },
+          itemStyle: { color: neutralHue, borderRadius: 3, borderColor: surfaceBorder, borderWidth: 1.5 },
         },
         {
           name: labels.sent[2],
           type: 'bar',
           stack: 'affect-spectrum',
-          barMaxWidth: 22,
-          barMinWidth: 10,
+          barMaxWidth: 16,
+          barMinWidth: 6,
           data: data.negative,
-          itemStyle: { color: '#f59e0b', borderRadius: [4, 4, 4, 4], borderColor: barBorder, borderWidth: 1.5 },
+          itemStyle: { color: negColor, borderRadius: 3, borderColor: surfaceBorder, borderWidth: 1.5 },
         },
       ]
       : [
@@ -961,12 +1000,12 @@ export function buildCyberChartOptions(
           smoothMonotone: 'x',
           connectNulls: false,
           data: data.positive,
-          itemStyle: { color: '#10b981' },
-          lineStyle: { width: 2.8, color: '#10b981' },
+          itemStyle: { color: posColor },
+          lineStyle: { width: 1.75, color: posColor },
           areaStyle: {
             color: new graphic.LinearGradient(0, 0, 0, 1, [
-              { offset: 0, color: 'rgba(16, 185, 129, 0.16)' },
-              { offset: 1, color: 'rgba(16, 185, 129, 0)' },
+              { offset: 0, color: effectiveLight ? 'rgba(30, 135, 98, 0.10)' : 'rgba(63, 182, 139, 0.10)' },
+              { offset: 1, color: 'rgba(63, 182, 139, 0)' },
             ]),
           },
           showSymbol: true,
@@ -981,7 +1020,7 @@ export function buildCyberChartOptions(
           connectNulls: false,
           data: data.neutral,
           itemStyle: { color: neutralLineHue },
-          lineStyle: { width: 1.6, type: 'dashed', color: neutralLineHue },
+          lineStyle: { width: 1.25, type: 'dashed', color: neutralLineHue },
           showSymbol: true,
           showAllSymbol: true,
           symbolSize: isolatedPointSize(data.neutral),
@@ -993,12 +1032,12 @@ export function buildCyberChartOptions(
           smoothMonotone: 'x',
           connectNulls: false,
           data: data.negative,
-          itemStyle: { color: '#f59e0b' },
-          lineStyle: { width: 2.6, color: '#f59e0b' },
+          itemStyle: { color: negColor },
+          lineStyle: { width: 1.75, color: negColor },
           areaStyle: {
             color: new graphic.LinearGradient(0, 0, 0, 1, [
-              { offset: 0, color: 'rgba(245, 158, 11, 0.14)' },
-              { offset: 1, color: 'rgba(245, 158, 11, 0)' },
+              { offset: 0, color: effectiveLight ? 'rgba(192, 69, 69, 0.09)' : 'rgba(217, 104, 104, 0.10)' },
+              { offset: 1, color: 'rgba(217, 104, 104, 0)' },
             ]),
           },
           showSymbol: true,

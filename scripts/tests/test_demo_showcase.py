@@ -12,14 +12,22 @@ from src.hyh.static_ui import serve_ui_asset
 from src.hyh.taste_curation import close_curation_sidecar, enrich_items_with_curation
 
 
-def test_demo_sandbox_safety_guards_refuse_personal_or_non_demo_paths() -> None:
+def test_demo_sandbox_safety_guards_refuse_personal_or_non_demo_paths(tmp_path: Path) -> None:
     with pytest.raises(RuntimeError, match="personal default database"):
         seed_isolated_demo_database(_default_db_path())
 
     repo_root = Path(__file__).resolve().parents[2]
     unsafe_outside_temp = repo_root / "personal_vault.sqlite3"
-    with pytest.raises(RuntimeError, match="OS temp directory or include 'demo'"):
+    with pytest.raises(RuntimeError, match="OS temp directory AND include 'demo'"):
         seed_isolated_demo_database(unsafe_outside_temp)
+
+    unsafe_demo_outside_temp = repo_root / "demo_vault.sqlite3"
+    with pytest.raises(RuntimeError, match="OS temp directory AND include 'demo'"):
+        seed_isolated_demo_database(unsafe_demo_outside_temp)
+
+    unsafe_temp_without_demo = tmp_path / "personal_vault.sqlite3"
+    with pytest.raises(RuntimeError, match="OS temp directory AND include 'demo'"):
+        seed_isolated_demo_database(unsafe_temp_without_demo)
 
     demo_default = default_demo_db_path()
     assert demo_default != _default_db_path().resolve()

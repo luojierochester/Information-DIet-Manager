@@ -276,8 +276,8 @@
                       :title="settings.lang === 'zh' ? preset.zh : preset.en"
                       @click="settings.themeColor = preset.hex"
                     ></button>
-                    <label class="conic-wheel-swatch" :class="{ selected: !isPresetColor }" :title="t.customColorTitle">
-                      <span class="conic-inner-dot" :style="{ backgroundColor: settings.themeColor }"></span>
+                    <label class="custom-plus-swatch" :class="{ selected: !isPresetColor }" :title="t.customColorTitle">
+                      <span class="custom-plus-glyph" :style="!isPresetColor ? { color: settings.themeColor } : undefined" aria-hidden="true">+</span>
                       <input id="ui-color" class="sr-color-input" type="color" v-model="settings.themeColor" />
                     </label>
                   </div>
@@ -287,11 +287,11 @@
                   <div class="field-block">
                     <label for="ui-font">{{ t.font }}</label>
                     <select id="ui-font" class="glass-select" v-model="settings.fontFamily">
-                      <option :value="defaultFont">{{ t.fontOptions.spatial }}</option>
-                      <option value="'Segoe UI', 'Microsoft YaHei', sans-serif">{{ t.fontOptions.segoe }}</option>
-                      <option value="Helvetica, Arial, sans-serif">{{ t.fontOptions.helvetica }}</option>
-                      <option value="'Georgia', 'Songti SC', 'Times New Roman', serif">{{ t.fontOptions.serif }}</option>
-                      <option value="'JetBrains Mono', 'Cascadia Code', 'Courier New', monospace">{{ t.fontOptions.mono }}</option>
+                      <option :value="defaultFont">{{ shortFontLabel(t.fontOptions.spatial) }}</option>
+                      <option value="'Segoe UI', 'Microsoft YaHei', sans-serif">{{ shortFontLabel(t.fontOptions.segoe) }}</option>
+                      <option value="Helvetica, Arial, sans-serif">{{ shortFontLabel(t.fontOptions.helvetica) }}</option>
+                      <option value="'Georgia', 'Songti SC', 'Times New Roman', serif">{{ shortFontLabel(t.fontOptions.serif) }}</option>
+                      <option value="'JetBrains Mono', 'Cascadia Code', 'Courier New', monospace">{{ shortFontLabel(t.fontOptions.mono) }}</option>
                     </select>
                   </div>
                   <div class="field-block">
@@ -778,7 +778,17 @@
 <script setup>
 import { ref, computed, watch, nextTick } from 'vue'
 import { formatDwellDuration } from '../dashboard-data.js'
-import { ACCENT_PRESETS, DEFAULT_FONT } from '../i18n/messages.js'
+import { DEFAULT_FONT } from '../i18n/messages.js'
+
+const REFINED_SWATCHES = [
+  { id: 'slate', hex: '#6c8bb8', zh: '雾蓝', en: 'Slate Blue' },
+  { id: 'jade', hex: '#3fb68b', zh: '松烟翠', en: 'Botanical Jade' },
+  { id: 'lavender', hex: '#8f82ad', zh: '暮紫', en: 'Dusty Lavender' },
+  { id: 'ochre', hex: '#c2a068', zh: '暖赭', en: 'Soft Ochre' },
+  { id: 'terracotta', hex: '#c9786b', zh: '陶土', en: 'Muted Clay' },
+]
+
+const shortFontLabel = label => String(label || '').replace(/\s*[（(][^）)]*[）)]\s*$/, '').trim()
 
 const props = defineProps({
   open: { type: Boolean, default: false },
@@ -869,7 +879,7 @@ const scrollFadeTop = ref(false)
 const scrollFadeBottom = ref(false)
 const PREF_TABS = ['connection', 'appearance', 'engine', 'vault']
 const LLM_MODES = ['disabled', 'ollama', 'openai_compatible']
-const accentPresets = ACCENT_PRESETS
+const accentPresets = REFINED_SWATCHES
 const defaultFont = DEFAULT_FONT
 const formatDwell = ms => formatDwellDuration(ms)
 
@@ -1042,9 +1052,15 @@ const currentHeading = computed(() => {
 })
 
 watch(
-  () => props.activeTab,
-  async () => {
-    if (scrollAreaRef.value) scrollAreaRef.value.scrollTop = 0
+  [
+    () => props.activeTab,
+    () => props.connected,
+    () => props.inferenceData,
+    () => props.nutritionConfig,
+    () => props.summaryData,
+  ],
+  async ([nextTab], [prevTab]) => {
+    if (nextTab !== prevTab && scrollAreaRef.value) scrollAreaRef.value.scrollTop = 0
     await nextTick()
     updateScrollFades()
   }
@@ -1080,29 +1096,33 @@ watch(
 }
 
 .preferences-modal {
-  width: min(780px, 94vw);
-  height: min(640px, 86dvh);
-  min-height: min(360px, 86dvh);
-  max-height: 86dvh;
+  width: min(760px, 94vw);
+  min-height: min(440px, 84dvh);
+  max-height: min(580px, 84dvh);
   background: var(--glass-bg-elevated);
   box-shadow: var(--glass-inner-bevel), var(--glass-shadow);
-  display: grid;
-  grid-template-columns: 204px minmax(0, 1fr);
-  grid-template-rows: minmax(0, 1fr);
+  display: flex;
+  flex-direction: row;
+  align-items: stretch;
   overflow: hidden;
   outline: none;
 }
 
 .pref-sidebar {
-  padding: 22px 14px 18px;
+  width: 196px;
+  flex-shrink: 0;
+  padding: 22px 12px 18px;
   border-right: 1px solid var(--hairline);
-  background: var(--glass-bg-subtle);
+  background: rgba(255, 255, 255, 0.02);
   display: flex;
   flex-direction: column;
   gap: 18px;
   min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
+}
+.light-mode .pref-sidebar {
+  background: rgba(17, 19, 24, 0.02);
 }
 
 .pref-brand {
@@ -1151,17 +1171,20 @@ watch(
   color: var(--text-primary);
 }
 .pref-tab-btn.active {
-  background: color-mix(in srgb, var(--primary-color) 14%, var(--glass-bg-hover));
+  background: rgba(255, 255, 255, 0.075);
   color: var(--text-primary);
-  font-weight: 600;
+  font-weight: 560;
+}
+.light-mode .pref-tab-btn.active {
+  background: rgba(17, 19, 24, 0.065);
 }
 .pref-tab-btn svg {
   flex-shrink: 0;
-  opacity: 0.82;
+  opacity: 0.68;
 }
 .pref-tab-btn.active svg {
-  color: var(--accent-ink);
-  opacity: 1;
+  color: var(--text-primary);
+  opacity: 0.96;
 }
 
 .pref-sidebar-foot {
@@ -1197,11 +1220,11 @@ watch(
 }
 
 .pref-main {
+  flex: 1 1 auto;
   display: flex;
   flex-direction: column;
   min-width: 0;
   min-height: 0;
-  height: 100%;
   overflow: hidden;
 }
 
@@ -1415,51 +1438,65 @@ watch(
   transition: all 0.18s ease;
 }
 .seg-option.active {
-  background: color-mix(in srgb, var(--primary-color) 20%, transparent);
+  background: rgba(255, 255, 255, 0.09);
   color: var(--text-primary);
-  font-weight: 600;
+  font-weight: 580;
+}
+.light-mode .seg-option.active {
+  background: rgba(255, 255, 255, 0.92);
+  box-shadow: 0 1px 2px rgba(17, 19, 24, 0.08);
 }
 
-/* Circular Swatch Bar + Conic Prism Wheel (replaces ugly rectangular browser color input) */
+/* 5 Perceptually-Uniform Swatches + Clean Frosted + Custom Swatch */
 .swatch-bar {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 11px;
   flex-wrap: wrap;
+  padding: 2px 0;
 }
 .swatch-dot {
-  width: 26px;
-  height: 26px;
+  width: 24px;
+  height: 24px;
   border-radius: 50%;
-  border: 2px solid transparent;
+  border: none;
+  padding: 0;
   cursor: pointer;
-  transition: transform 0.18s var(--spring-out);
+  transition: transform 0.16s var(--spring-out), box-shadow 0.16s ease;
+}
+.swatch-dot:hover {
+  transform: scale(1.06);
 }
 .swatch-dot.selected {
-  transform: scale(1.12);
-  border-color: var(--text-primary);
+  box-shadow: 0 0 0 2px var(--glass-bg-elevated), 0 0 0 3.5px var(--text-primary);
 }
 
-.conic-wheel-swatch {
+.custom-plus-swatch {
   position: relative;
-  width: 26px;
-  height: 26px;
+  width: 24px;
+  height: 24px;
   border-radius: 50%;
-  padding: 3px;
-  background: conic-gradient(from 90deg, #38bdf8, #818cf8, #c084fc, #f43f5e, #f59e0b, #10b981, #38bdf8);
+  border: 1px solid var(--hairline-strong);
+  background: var(--glass-bg-subtle);
+  color: var(--text-secondary);
   display: inline-flex;
   align-items: center;
   justify-content: center;
   cursor: pointer;
+  transition: background-color 0.16s ease, border-color 0.16s ease, color 0.16s ease, box-shadow 0.16s ease;
 }
-.conic-wheel-swatch.selected {
-  box-shadow: 0 0 0 2px var(--text-primary);
+.custom-plus-swatch:hover {
+  background: var(--glass-bg-hover);
+  color: var(--text-primary);
 }
-.conic-inner-dot {
-  width: 100%;
-  height: 100%;
-  border-radius: 50%;
-  border: 1.5px solid var(--glass-bg-elevated);
+.custom-plus-swatch.selected {
+  box-shadow: 0 0 0 2px var(--glass-bg-elevated), 0 0 0 3.5px var(--text-primary);
+}
+.custom-plus-glyph {
+  font-size: 0.95rem;
+  font-weight: 500;
+  line-height: 1;
+  transform: translateY(-0.5px);
 }
 .sr-color-input {
   position: absolute;
@@ -1621,17 +1658,19 @@ watch(
 @media (max-width: 840px) {
   .preferences-modal {
     width: min(740px, 95vw);
-    grid-template-columns: 176px minmax(0, 1fr);
+  }
+  .pref-sidebar {
+    width: 172px;
   }
 }
 @media (max-width: 600px) {
   .preferences-modal {
-    grid-template-columns: minmax(0, 1fr);
-    grid-template-rows: auto minmax(0, 1fr);
-    height: min(680px, 88dvh);
+    flex-direction: column;
+    min-height: min(400px, 88dvh);
     max-height: 88dvh;
   }
   .pref-sidebar {
+    width: auto;
     border-right: none;
     border-bottom: 1px solid var(--hairline);
     padding: 12px;

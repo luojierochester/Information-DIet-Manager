@@ -249,6 +249,7 @@ test('constellation pads edges with left-placed rightmost labels and forced-colo
     constellation,
   })
   const graphSeries = charts.graph.series[0]
+  assert.equal(graphSeries.preserveAspect, 'contain')
   assert.equal(graphSeries.left, '11%')
   assert.equal(graphSeries.right, '11%')
   const byId = Object.fromEntries(graphSeries.data.map(n => [n.itemId, n]))

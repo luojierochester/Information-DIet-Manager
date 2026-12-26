@@ -416,8 +416,11 @@ def _create_ort_session(onnx_file: Path) -> Any:
     return _ort.InferenceSession(str(onnx_file), sess_options=opts, providers=providers)
 
 
+_SUPPORTED_POOLING_MODES = frozenset({"mean", "cls", "last_token"})
+
+
 class OnnxTextEmbedder:
-    """Local ONNX Runtime sentence/document embedder with masked mean pooling & L2 norm."""
+    """Local ONNX Runtime sentence/document embedder with masked mean/cls/last_token pooling & L2 norm."""
 
     def __init__(self, model_path: Path, *, max_length: int = 256):
         onnx_file = resolve_onnx_file(model_path)
@@ -448,7 +451,13 @@ class OnnxTextEmbedder:
                     type(exc).__name__,
                 )
                 meta = {}
-        self.pooling = str(meta.get("pooling") or "mean").lower()
+        raw_pooling = meta.get("pooling")
+        if raw_pooling is None or (isinstance(raw_pooling, str) and not raw_pooling.strip()):
+            self.pooling = "mean"
+        else:
+            self.pooling = str(raw_pooling).strip().lower()
+        if self.pooling not in _SUPPORTED_POOLING_MODES:
+            raise ValueError(f"Unsupported ONNX pooling mode: {self.pooling!r}")
         configured_dim = meta.get("embedding_dim")
         self._slice_dim = int(configured_dim) if isinstance(configured_dim, int) and configured_dim > 0 else None
 
@@ -461,6 +470,8 @@ class OnnxTextEmbedder:
         self.model_id = f"onnx:{safe_name}{suffix}:{self.dim}"
 
     def encode_batch(self, texts: Sequence[str], *, batch_size: int = 32) -> List[List[float]]:
+        if self.pooling not in _SUPPORTED_POOLING_MODES:
+            raise ValueError(f"Unsupported ONNX pooling mode: {self.pooling!r}")
         if not texts:
             return []
         results: List[List[float]] = []
@@ -476,10 +487,28 @@ class OnnxTextEmbedder:
             if primary.ndim == 3:
                 if self.pooling == "cls":
                     pooled = primary[:, 0, :]
-                else:
+                elif self.pooling == "mean":
                     mask = encoded["attention_mask"].astype(_np.float32)[..., None]
                     denom = _np.maximum(mask.sum(axis=1), 1e-9)
                     pooled = (primary * mask).sum(axis=1) / denom
+                elif self.pooling == "last_token":
+                    mask = _np.asarray(encoded["attention_mask"])
+                    if mask.shape != primary.shape[:2]:
+                        raise RuntimeError("ONNX attention_mask shape does not match embedding output")
+                    active = mask == 1
+                    seq_len = primary.shape[1]
+                    if seq_len == 0:
+                        pooled = _np.zeros((primary.shape[0], primary.shape[2]), dtype=_np.float32)
+                    else:
+                        positions = _np.arange(seq_len, dtype=_np.int64)[None, :]
+                        masked_pos = _np.where(active, positions, -1)
+                        last_idx = _np.argmax(masked_pos, axis=1)
+                        has_active = _np.any(active, axis=1)
+                        batch_idx = _np.arange(primary.shape[0])
+                        pooled = primary[batch_idx, last_idx, :]
+                        pooled = _np.where(has_active[:, None], pooled, 0.0)
+                else:
+                    raise ValueError(f"Unsupported ONNX pooling mode: {self.pooling!r}")
             elif primary.ndim == 2:
                 pooled = primary
             else:

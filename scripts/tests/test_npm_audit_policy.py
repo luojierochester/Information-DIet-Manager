@@ -1,7 +1,8 @@
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime, timezone
 import unittest
+from unittest.mock import patch
 
 from scripts.check_npm_audit import AuditPolicyError, check
 
@@ -117,3 +118,20 @@ class NpmAuditPolicyTests(unittest.TestCase):
             accepted,
             [f"@vue/server-renderer ({ADVISORY})", f"vue ({ADVISORY})"],
         )
+
+    def test_non_list_via_is_rejected(self) -> None:
+        audit = {
+            "vulnerabilities": {
+                "demo": {"severity": "high", "via": {"url": ADVISORY}},
+            }
+        }
+        with self.assertRaisesRegex(AuditPolicyError, "invalid via field"):
+            check(audit, policy(allowed(ADVISORY)), today=date(2026, 11, 26))
+
+    def test_default_expiry_check_uses_utc_date(self) -> None:
+        fake_now = datetime(2026, 11, 26, 0, 30, tzinfo=timezone.utc)
+        with patch("scripts.check_npm_audit.datetime") as mock_datetime:
+            mock_datetime.now.return_value = fake_now
+            with self.assertRaisesRegex(AuditPolicyError, "expired on 2026-11-25"):
+                check(report(ADVISORY), policy(allowed(ADVISORY, "2026-11-25")))
+            mock_datetime.now.assert_called_once_with(timezone.utc)

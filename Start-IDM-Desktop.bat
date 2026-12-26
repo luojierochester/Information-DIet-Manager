@@ -1,23 +1,64 @@
 @echo off
 setlocal
-cd /d "%~dp0"
+pushd "%~dp0"
+if errorlevel 1 goto pushd_failed
+
+set "IDM_CONSOLE=0"
+:parse_args
+if "%~1"=="" goto args_done
+if /i "%~1"=="--headless-check" set "IDM_CONSOLE=1"
+if /i "%~1"=="--help" set "IDM_CONSOLE=1"
+if /i "%~1"=="-h" set "IDM_CONSOLE=1"
+shift
+goto parse_args
+:args_done
 
 REM 1. Standalone Portable Bundle (zero system Python or Node required)
-if exist "runtime\python\pythonw.exe" (
-    start "" "runtime\python\pythonw.exe" "scripts\run_desktop.py" %*
-    exit /b 0
-)
-if exist "runtime\python\python.exe" (
-    "runtime\python\python.exe" "scripts\run_desktop.py" %*
-    exit /b %ERRORLEVEL%
-)
+if "%IDM_CONSOLE%"=="1" if exist "runtime\python\python.exe" goto run_portable_console
+if exist "runtime\python\pythonw.exe" goto run_portable_gui
+if exist "runtime\python\python.exe" goto run_portable_console
 
-REM 2. Existing local .venv with compiled frontend assets (instant launch)
-if exist ".venv\Scripts\pythonw.exe" if exist "frontend\dist\index.html" (
-    start "" ".venv\Scripts\pythonw.exe" "scripts\run_desktop.py" %*
-    exit /b 0
-)
+REM 2. Existing local .venv (console mode or instant GUI launch with compiled frontend assets)
+if "%IDM_CONSOLE%"=="1" if exist ".venv\Scripts\python.exe" goto run_venv_console
+if exist ".venv\Scripts\pythonw.exe" if exist "frontend\dist\index.html" goto run_venv_gui
 
 REM 3. First-run turnkey bootstrapper (creates .venv from SHA-256 locks, builds UI if needed, self-checks & launches)
-powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File "scripts\windows_bootstrap.ps1" %*
-exit /b %ERRORLEVEL%
+set "IDM_PS=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"
+if not exist "%IDM_PS%" goto ps_missing
+"%IDM_PS%" -NoLogo -NoProfile -ExecutionPolicy Bypass -File "scripts\windows_bootstrap.ps1" %*
+set "IDM_RC=%ERRORLEVEL%"
+popd
+exit /b %IDM_RC%
+
+:run_portable_gui
+start "" "runtime\python\pythonw.exe" "scripts\run_desktop.py" %*
+set "IDM_RC=%ERRORLEVEL%"
+popd
+exit /b %IDM_RC%
+
+:run_portable_console
+"runtime\python\python.exe" "scripts\run_desktop.py" %*
+set "IDM_RC=%ERRORLEVEL%"
+popd
+exit /b %IDM_RC%
+
+:run_venv_gui
+start "" ".venv\Scripts\pythonw.exe" "scripts\run_desktop.py" %*
+set "IDM_RC=%ERRORLEVEL%"
+popd
+exit /b %IDM_RC%
+
+:run_venv_console
+".venv\Scripts\python.exe" "scripts\run_desktop.py" %*
+set "IDM_RC=%ERRORLEVEL%"
+popd
+exit /b %IDM_RC%
+
+:ps_missing
+echo [IDM] Windows PowerShell was not found at "%IDM_PS%". >&2
+popd
+exit /b 1
+
+:pushd_failed
+echo [IDM] Failed to change directory to "%~dp0". >&2
+exit /b 1

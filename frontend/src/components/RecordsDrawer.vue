@@ -182,14 +182,18 @@
                 :data-record-id="item.id"
                 data-testid="record-row"
               >
-                <div v-if="!isGalleryWide" class="timeline-dot" :class="`dot-${digestionTier(item)}`"></div>
+                <div v-if="!isGalleryWide" class="timeline-dot" :class="`dot-${digestionTier(item)}`" aria-hidden="true"></div>
 
                 <div class="timeline-card" @click="onCardBodyClick(item, $event)">
                   <!-- Top Meta Row + Curation & 256-D Resonance Triggers (placed BEFORE <a class='title'> to preserve Shift+Tab focus contract) -->
                   <div class="timeline-meta">
                     <div class="meta-left">
-                      <time class="time">{{ formatShortTime(item.ts) }}</time>
                       <span v-if="hostnameOf(item.url)" class="domain-chip">{{ hostnameOf(item.url) }}</span>
+                      <span v-if="compactTelemetry(item)" class="telemetry-readout">
+                        <span v-if="hostnameOf(item.url)" class="meta-sep" aria-hidden="true">·</span>{{ compactTelemetry(item) }}
+                      </span>
+                      <span class="meta-sep" v-if="hostnameOf(item.url) || compactTelemetry(item)" aria-hidden="true">·</span>
+                      <time class="time">{{ formatShortTime(item.ts) }}</time>
                       <span v-if="tierBadgeText(item)" class="tier-pill" :class="`pill-${digestionTier(item)}`">
                         {{ tierBadgeText(item) }}
                       </span>
@@ -201,21 +205,20 @@
                     </div>
 
                     <div class="meta-right">
-                      <span v-if="compactTelemetry(item)" class="telemetry-readout">{{ compactTelemetry(item) }}</span>
                       <button
                         v-if="digestionTier(item) === 'continue'"
                         type="button"
-                        class="mark-digested-btn"
+                        class="mark-digested-btn row-action-secondary"
                         data-testid="mark-digested-btn"
                         @click.stop="$emit('curate-item', { item_id: item.id, digestion_override: 'deep' })"
                       >{{ t.markDigestedBtn }}</button>
                       <button
                         v-if="digestionTier(item) !== 'skim' && (item.nutrition || nutritionEnabled)"
                         type="button"
-                        class="nutrition-spark-btn"
+                        class="nutrition-spark-btn row-action-secondary"
                         :class="[
                           nutritionQualityClass(item.nutrition),
-                          { active: expandedNutritionId === item.id },
+                          { active: expandedNutritionId === item.id || Boolean(item.nutrition) },
                         ]"
                         @click.stop="onNutritionButtonClick(item)"
                         :title="t.nutriCardTitle"
@@ -226,7 +229,7 @@
                       </button>
                       <button
                         type="button"
-                        class="resonance-spark-btn"
+                        class="resonance-spark-btn row-action-secondary"
                         :class="{ active: expandedResonanceId === item.id }"
                         @click.stop="toggleResonance(item.id)"
                         :title="t.resonanceTitle"
@@ -242,7 +245,7 @@
                       <button
                         v-if="digestionTier(item) !== 'skim' || expandedSkims[item.id] || expandedCurationId === item.id"
                         type="button"
-                        class="curate-spark-btn"
+                        class="curate-spark-btn row-action-secondary"
                         :class="{ active: expandedCurationId === item.id || hasManualCuration(item) }"
                         :title="t.curateBtn"
                         data-testid="curate-item-toggle"
@@ -250,7 +253,7 @@
                       >{{ t.curateBtn }}</button>
                       <button
                         type="button"
-                        class="star-gem-btn"
+                        class="star-gem-btn row-action-secondary"
                         :class="{ 'is-starred': Boolean(item.curation?.starred) }"
                         :aria-pressed="Boolean(item.curation?.starred)"
                         :title="item.curation?.starred ? t.unstarBtnTitle : t.starBtnTitle"
@@ -355,7 +358,7 @@
                     <div class="nutri-card-head">
                       <div class="nutri-title-group">
                         <strong class="nutri-heading">{{ t.nutriCardTitle }}</strong>
-                        <span class="nutri-exp-pill">{{ t.nutriExpBadge }} · {{ item.nutrition.model }}</span>
+                        <span class="nutri-exp-pill">{{ item.nutrition.model }}</span>
                       </div>
                       <button
                         v-if="nutritionEnabled"
@@ -366,19 +369,20 @@
                       >{{ nutritionLoadingId === item.id ? t.nutriTriggerLoading : t.nutriReanalyzeBtn }}</button>
                     </div>
 
-                    <div class="nutri-profile-band" :class="nutritionQualityClass(item.nutrition)">
-                      <span class="nutri-profile-label">{{ nutritionButtonLabel(item) }}</span>
-                    </div>
-
                     <div class="nutri-macro-grid">
-                      <div class="nutri-macro-row">
-                        <span class="nutri-macro-k">{{ t.nutriMeasuredDwell }}</span>
-                        <strong class="nutri-macro-v">{{ formatDwell(dwellMsOf(item)) || '—' }}</strong>
-                      </div>
-                      <div class="nutri-macro-row">
-                        <span class="nutri-macro-k">{{ t.nutriScrollDepth }}</span>
-                        <strong class="nutri-macro-v">{{ scrollPctOf(item) !== null ? `${Math.round(scrollPctOf(item))}%` : '—' }}</strong>
-                      </div>
+                      <p v-if="!hasAttentionMetrics(item)" class="nutri-empty-telemetry">
+                        {{ lang === 'zh' ? '导入记录 · 无停留数据' : 'Imported record · no dwell data' }}
+                      </p>
+                      <template v-else>
+                        <div v-if="dwellMsOf(item) > 0" class="nutri-macro-row">
+                          <span class="nutri-macro-k">{{ t.nutriMeasuredDwell }}</span>
+                          <strong class="nutri-macro-v">{{ formatDwell(dwellMsOf(item)) }}</strong>
+                        </div>
+                        <div v-if="scrollPctOf(item) !== null" class="nutri-macro-row">
+                          <span class="nutri-macro-k">{{ t.nutriScrollDepth }}</span>
+                          <strong class="nutri-macro-v">{{ Math.round(scrollPctOf(item)) }}%</strong>
+                        </div>
+                      </template>
                       <div class="nutri-macro-row nutri-sodium-row">
                         <span class="nutri-macro-k">{{ t.nutriSodiumLabel }}</span>
                         <strong class="nutri-macro-v" :class="sodiumToneClass(item.nutrition.sodium_level)">
@@ -405,7 +409,7 @@
                       <span class="nutri-v is-tip">{{ item.nutrition.digestion_tip }}</span>
                     </p>
 
-                    <div class="nutri-trust-footer">{{ t.nutriTrustFooter }}</div>
+                    <div class="nutri-trust-footer">{{ lang === 'zh' ? '实验性本地 AI 估算' : 'Experimental local AI estimate' }}</div>
                   </div>
 
                   <!-- Inline 256-D Resonance Unfold Drawer (fully keyboard accessible) -->
@@ -733,16 +737,22 @@ function energyBarWidth(item) {
   return sc !== null ? Math.min(100, sc) : 0
 }
 
+function hasAttentionMetrics(item) {
+  return dwellMsOf(item) > 0 || scrollPctOf(item) !== null
+}
+
 function compactTelemetry(item) {
   const parts = []
   const dwell = formatDwell(dwellMsOf(item))
   const scroll = scrollPctOf(item)
-  const visits = visitsOf(item)
   const media = isMediaConsumptionUrl(item?.url)
+  const tier = digestionTier(item)
+  const hasContinuePct = tier === 'continue' && scroll !== null
   if (dwell) parts.push(dwell)
-  if (scroll !== null && scroll > 0 && (!media || scroll >= 80)) parts.push(`${Math.round(scroll)}%`)
-  if (visits >= 2) parts.push(props.t.visitsBadge.replace('{n}', visits))
-  if (!parts.length) {
+  if (!hasContinuePct && !dwell && scroll !== null && scroll > 0 && (!media || scroll >= 80)) {
+    parts.push(`${Math.round(scroll)}%`)
+  }
+  if (!parts.length && !hostnameOf(item.url)) {
     parts.push(item?.source === 'plugin' ? props.t.plugin : item?.source === 'import' ? props.t.imported : props.t.unknown)
   }
   return parts.join(' · ')
@@ -810,13 +820,13 @@ const tierPercents = computed(() => {
 const lensOptions = computed(() => {
   const base = [
     { id: 'all', label: props.t.lensAll, count: tierCounts.value.all, dot: null },
-    { id: 'deep', label: props.t.lensDeep, count: tierCounts.value.deep, dot: '#10b981' },
-    { id: 'continue', label: props.t.lensContinue, count: tierCounts.value.continue, dot: '#38bdf8' },
-    { id: 'skim', label: props.t.lensShallow, count: tierCounts.value.skim, dot: '#f59e0b' },
-    { id: 'revisit', label: props.t.lensRevisit, count: tierCounts.value.revisit, dot: '#818cf8' },
+    { id: 'deep', label: props.t.lensDeep, count: tierCounts.value.deep, dot: null },
+    { id: 'continue', label: props.t.lensContinue, count: tierCounts.value.continue, dot: null },
+    { id: 'skim', label: props.t.lensShallow, count: tierCounts.value.skim, dot: null },
+    { id: 'revisit', label: props.t.lensRevisit, count: tierCounts.value.revisit, dot: null },
   ]
   if (tierCounts.value.starred > 0 || activeLens.value === 'starred') {
-    base.splice(1, 0, { id: 'starred', label: props.t.lensStarred, count: tierCounts.value.starred, dot: '#fbbf24' })
+    base.splice(1, 0, { id: 'starred', label: props.t.lensStarred, count: tierCounts.value.starred, dot: null })
   }
   return base
 })
@@ -900,14 +910,14 @@ function onCardBodyClick(item, event) {
 }
 
 function hostnameOf(value) {
-  try { return new URL(value).hostname } catch { return '' }
+  try { return new URL(value).hostname.replace(/^www\./i, '') } catch { return '' }
 }
 
 function excerptOf(item) {
   const body = typeof item?.text === 'string' ? item.text.trim() : ''
   const title = typeof item?.title === 'string' ? item.title.trim() : ''
   if (!body || body === title) return ''
-  return body.length > 130 ? body.slice(0, 130) + '…' : body
+  return body.length > 220 ? body.slice(0, 220) : body
 }
 
 function dayKeyOf(ts) {
@@ -1097,7 +1107,7 @@ function onKeydown(event) {
 }
 
 .digestion-spectrum-bar {
-  height: 5px;
+  height: 3px;
   width: 100%;
   border-radius: 999px;
   overflow: hidden;
@@ -1110,61 +1120,63 @@ function onKeydown(event) {
   height: 100%;
   transition: width 0.35s var(--spring-out);
 }
-.spec-seg.deep { background: linear-gradient(90deg, #059669, #10b981); }
-.spec-seg.steady { background: linear-gradient(90deg, #0284c7, #38bdf8); }
-.spec-seg.skim { background: linear-gradient(90deg, #d97706, #f59e0b); }
+.spec-seg.deep { background: #3fb68b; }
+.spec-seg.steady { background: #6c8bb8; }
+.spec-seg.skim { background: #c2a068; }
 
 .lens-track {
   display: flex;
   flex-wrap: nowrap;
-  gap: 4px;
+  gap: 2px;
   overflow-x: auto;
   scrollbar-width: none;
-  padding-bottom: 2px;
+  border-bottom: 1px solid var(--hairline);
 }
 .lens-track::-webkit-scrollbar {
   display: none;
 }
 
 .lens-pill {
+  position: relative;
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  padding: 4px 7.5px;
-  border-radius: 999px;
-  border: 1px solid var(--hairline);
-  background: var(--glass-bg-subtle);
-  color: var(--text-secondary);
+  gap: 5px;
+  padding: 7px 9px 8px;
+  border-radius: 6px 6px 0 0;
+  border: none;
+  background: transparent;
+  color: var(--text-tertiary);
   font: inherit;
-  font-size: 0.72rem;
-  font-weight: 540;
+  font-size: 0.75rem;
+  font-weight: 480;
   white-space: nowrap;
   flex-shrink: 0;
   cursor: pointer;
-  transition: all 0.18s ease;
+  transition: color 0.16s ease, background-color 0.16s ease;
 }
 
 .lens-pill:hover {
   color: var(--text-primary);
-  border-color: var(--hairline-strong);
+  background: var(--glass-bg-subtle);
 }
 
 .lens-pill.active {
   color: var(--text-primary);
-  font-weight: 620;
-  background: color-mix(in srgb, var(--primary-color) 14%, var(--input-bg));
-  border-color: color-mix(in srgb, var(--primary-color) 48%, transparent);
+  font-weight: 600;
+  background: transparent;
+  box-shadow: inset 0 -1.5px 0 var(--text-primary);
 }
 
 .lens-dot {
-  width: 6px;
-  height: 6px;
+  width: 5px;
+  height: 5px;
   border-radius: 50%;
 }
 
 .lens-count {
   font-size: 0.72rem;
-  opacity: 0.75;
+  opacity: 0.62;
+  font-variant-numeric: tabular-nums;
 }
 
 /* 2. Multi-Select Magnetic Tag Prism */
@@ -1212,32 +1224,31 @@ function onKeydown(event) {
 .cyber-tag {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  padding: 4px 10px;
-  border-radius: 8px;
-  border: 1px solid var(--hairline);
+  gap: 4px;
+  padding: 3px 9px;
+  border-radius: 6px;
+  border: 1px solid transparent;
   background: var(--glass-bg-subtle);
   color: var(--text-secondary);
   font: inherit;
-  font-size: 0.76rem;
-  font-weight: 560;
+  font-size: 0.75rem;
+  font-weight: 480;
   line-height: 1.4;
   max-width: 100%;
   box-sizing: border-box;
   overflow-wrap: anywhere;
   text-align: left;
   cursor: pointer;
-  transition: color 0.16s ease, border-color 0.16s ease, background-color 0.16s ease, box-shadow 0.18s ease;
+  transition: color 0.16s ease, border-color 0.16s ease, background-color 0.16s ease;
 }
 
 .cyber-tag:hover:not(.is-selected) {
-  color: color-mix(in srgb, var(--tag-accent, var(--primary-color)) 84%, var(--text-primary));
-  border-color: color-mix(in srgb, var(--tag-accent, var(--primary-color)) 44%, var(--hairline));
-  background: color-mix(in srgb, var(--tag-accent, var(--primary-color)) 10%, transparent);
+  color: var(--text-primary);
+  background: var(--glass-bg-hover);
 }
 
 .cyber-tag.is-selected {
-  box-shadow: 0 4px 14px -3px color-mix(in srgb, var(--tag-accent, var(--primary-color)) 42%, transparent);
+  font-weight: 560;
 }
 
 .tag-label-text {
@@ -1289,32 +1300,23 @@ function onKeydown(event) {
   position: relative;
 }
 
-.spatial-timeline:not(.gallery-grid)::before {
-  content: '';
-  position: absolute;
-  left: 5px;
-  top: 12px;
-  bottom: 0;
-  width: 1px;
-  background: var(--hairline-strong);
-}
-
 .spatial-timeline.gallery-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 12px;
+  gap: 14px;
 }
 
 .chapter-divider {
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 6px 0 8px 22px;
+  padding: 14px 4px 6px;
 }
 
 .chapter-date {
   font-size: 0.72rem;
-  font-weight: 630;
+  font-weight: 560;
+  letter-spacing: 0.015em;
   color: var(--text-tertiary);
   white-space: nowrap;
 }
@@ -1330,61 +1332,44 @@ function onKeydown(event) {
 }
 
 .spatial-timeline:not(.gallery-grid) .stream-item {
-  padding-left: 22px;
-  margin-bottom: 11px;
+  border-bottom: 1px solid var(--hairline);
+}
+.spatial-timeline:not(.gallery-grid) .stream-item:last-child {
+  border-bottom: none;
 }
 
 .timeline-dot {
-  position: absolute;
-  left: 0;
-  top: 13px;
-  width: 11px;
-  height: 11px;
-  border-radius: 50%;
-  background: var(--bg-canvas);
-  border: 2px solid #38bdf8;
-  box-sizing: border-box;
-}
-
-.timeline-dot.dot-deep {
-  background: #10b981;
-  border-color: #10b981;
-  box-shadow: 0 0 6px rgba(16, 185, 129, 0.42);
-}
-
-.timeline-dot.dot-continue {
-  border-color: #38bdf8;
-}
-
-.timeline-dot.dot-skim {
-  width: 7px;
-  height: 7px;
-  left: 2px;
-  top: 14px;
-  border-width: 1.5px;
-  border-color: #f59e0b;
-  opacity: 0.72;
+  display: none;
 }
 
 .timeline-card {
   position: relative;
-  padding: 12px 14px 13px;
-  border-radius: 12px;
-  background: var(--input-bg);
-  border: 1px solid var(--hairline);
+  padding: 18px 20px;
+  border-radius: 0;
+  background: transparent;
+  border: none;
   overflow: hidden;
-  transition: border-color 0.2s ease, box-shadow 0.2s ease;
+  transition: background-color 0.18s ease, box-shadow 0.18s ease;
+}
+
+.spatial-timeline.gallery-grid .timeline-card {
+  height: 100%;
+  box-sizing: border-box;
+  padding: 20px;
+  border-radius: 12px;
+  border: 1px solid var(--hairline);
+  background: var(--glass-bg-subtle);
 }
 
 .stream-item.tier-deep .timeline-card {
-  border-color: rgba(16, 185, 129, 0.28);
-  background: linear-gradient(145deg, rgba(16, 185, 129, 0.055), var(--input-bg) 52%);
+  box-shadow: inset 2px 0 0 #3fb68b;
 }
 
-/* Compact folded skim silhouette so 10s distractions don't crowd out deep reads */
+/* Compact folded skim silhouette so quick distractions stay quiet */
 .stream-item.tier-skim:not(.is-skim-expanded) .timeline-card {
-  padding: 8px 12px 10px;
-  opacity: 0.82;
+  padding-top: 13px;
+  padding-bottom: 13px;
+  opacity: 0.76;
   cursor: pointer;
 }
 .stream-item.tier-skim:not(.is-skim-expanded) .timeline-card:hover {
@@ -1392,12 +1377,12 @@ function onKeydown(event) {
 }
 
 .stream-item.is-highlighted .timeline-card {
-  border-color: var(--primary-color);
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--primary-color) 28%, transparent);
+  background: color-mix(in srgb, var(--primary-color) 6%, transparent);
+  box-shadow: inset 2px 0 0 var(--primary-color);
 }
 
 .timeline-card:hover {
-  border-color: var(--hairline-strong);
+  background: var(--glass-bg-subtle);
 }
 
 .timeline-meta {
@@ -1405,7 +1390,7 @@ function onKeydown(event) {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  margin-bottom: 5px;
+  margin-bottom: 6px;
   flex-wrap: wrap;
 }
 
@@ -1413,15 +1398,81 @@ function onKeydown(event) {
 .meta-right {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   flex-wrap: wrap;
 }
 
-.time {
-  font-size: 0.72rem;
+.meta-sep {
   color: var(--text-tertiary);
+  opacity: 0.48;
+  font-size: 0.72rem;
+  margin-right: 4px;
 }
 
+.row-action-secondary {
+  opacity: 0;
+  transition: opacity 0.16s ease, color 0.16s ease, background-color 0.16s ease;
+}
+.timeline-card:hover .row-action-secondary,
+.timeline-card:focus-within .row-action-secondary,
+.row-action-secondary.active,
+.row-action-secondary.is-starred {
+  opacity: 1;
+}
+@media (hover: none) {
+  .row-action-secondary {
+    opacity: 0.72;
+  }
+}
+
+.spatial-timeline.gallery-grid .timeline-meta {
+  flex-wrap: nowrap;
+  min-width: 0;
+}
+.spatial-timeline.gallery-grid .meta-left {
+  flex-wrap: nowrap;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  padding-right: 26px;
+}
+.spatial-timeline.gallery-grid .meta-left .domain-chip {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+@media (hover: hover) {
+  .spatial-timeline.gallery-grid .meta-right {
+    position: absolute;
+    top: 12px;
+    right: 12px;
+    z-index: 2;
+    flex-wrap: nowrap;
+    padding: 3px 6px;
+    border-radius: 999px;
+    background: transparent;
+    border: 1px solid transparent;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.16s ease, background-color 0.16s ease, border-color 0.16s ease;
+  }
+  .spatial-timeline.gallery-grid .meta-right:has(.is-starred) {
+    opacity: 1;
+    pointer-events: auto;
+  }
+  .spatial-timeline.gallery-grid .timeline-card:hover .meta-right,
+  .spatial-timeline.gallery-grid .timeline-card:focus-within .meta-right,
+  .spatial-timeline.gallery-grid .meta-right:has(.active) {
+    opacity: 1;
+    pointer-events: auto;
+    background: var(--glass-bg-elevated);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    border-color: var(--hairline-strong);
+    box-shadow: 0 4px 12px -4px rgba(0, 0, 0, 0.32);
+  }
+}
+
+.time,
 .domain-chip {
   font-size: 0.72rem;
   color: var(--text-tertiary);
@@ -1429,21 +1480,22 @@ function onKeydown(event) {
 
 .tier-pill {
   font-size: 0.72rem;
-  font-weight: 630;
+  font-weight: 560;
   padding: 1px 6px;
   border-radius: 5px;
+  margin-left: 2px;
 }
 .tier-pill.pill-deep {
   color: var(--ink-emerald);
-  background: rgba(16, 185, 129, 0.13);
+  background: rgba(63, 182, 139, 0.10);
 }
 .tier-pill.pill-continue {
-  color: var(--ink-sky);
-  background: rgba(56, 189, 248, 0.13);
+  color: var(--text-secondary);
+  background: var(--glass-bg-subtle);
 }
 .tier-pill.pill-skim {
   color: var(--ink-amber);
-  background: rgba(245, 158, 11, 0.13);
+  background: rgba(194, 160, 104, 0.12);
 }
 
 .telemetry-readout {
@@ -1544,9 +1596,10 @@ function onKeydown(event) {
 
 .title {
   display: block;
-  font-size: 0.89rem;
-  font-weight: 600;
-  line-height: 1.42;
+  font-size: 0.92rem;
+  font-weight: 500;
+  line-height: 1.48;
+  text-wrap: balance;
   color: var(--text-primary);
   text-decoration: none;
   overflow-wrap: anywhere;
@@ -1556,26 +1609,31 @@ a.title:hover {
 }
 
 .record-excerpt {
-  margin: 5px 0 0;
-  font-size: 0.78rem;
-  line-height: 1.5;
+  margin: 6px 0 0;
+  font-size: 0.8125rem;
+  line-height: 1.62;
   color: var(--text-secondary);
   overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  overflow: hidden;
 }
 
 .card-inline-tags {
   display: flex;
   flex-wrap: wrap;
-  gap: 5px;
-  margin-top: 8px;
+  gap: 8px;
+  margin-top: 9px;
 }
 
 .mini-item-tag {
   font-size: 0.72rem;
-  padding: 1px 6px;
-  border-radius: 5px;
+  padding: 0;
+  border-radius: 0;
   color: var(--text-tertiary);
-  background: var(--glass-bg-subtle);
+  background: transparent;
   max-width: 100%;
   box-sizing: border-box;
   overflow: hidden;
@@ -1584,31 +1642,32 @@ a.title:hover {
 }
 .mini-item-tag.matched {
   color: var(--accent-ink);
-  font-weight: 610;
-  background: color-mix(in srgb, var(--primary-color) 14%, transparent);
+  font-weight: 580;
+  background: transparent;
 }
 
-/* 2px Optical Completion Energy Bar */
+/* Whisper Optical Completion Energy Bar */
 .energy-bar-track {
   position: absolute;
   left: 0;
   right: 0;
   bottom: 0;
-  height: 2.5px;
-  background: rgba(148, 163, 184, 0.08);
+  height: 1.5px;
+  background: transparent;
 }
 
 .energy-bar-fill {
   display: block;
   height: 100%;
+  opacity: 0.52;
   border-radius: 0 2px 2px 0;
-  background: linear-gradient(90deg, #0284c7, #38bdf8);
+  background: #6c8bb8;
 }
 .energy-bar-fill.fill-deep {
-  background: linear-gradient(90deg, #059669, #10b981, #34d399);
+  background: #3fb68b;
 }
 .energy-bar-fill.fill-skim {
-  background: linear-gradient(90deg, #d97706, #f59e0b);
+  background: #c2a068;
 }
 
 .drawer-alert {
@@ -1768,30 +1827,34 @@ a.title:focus-visible {
   background: currentColor;
 }
 .nutrition-spark-btn.is-whole {
-  background: rgba(16, 185, 129, 0.1);
+  background: rgba(63, 182, 139, 0.10);
   color: var(--ink-emerald);
 }
 .nutrition-spark-btn.is-snack {
-  background: rgba(56, 189, 248, 0.1);
-  color: var(--ink-sky);
+  background: rgba(108, 139, 184, 0.12);
+  color: var(--text-secondary);
 }
 .nutrition-spark-btn.is-sodium {
-  background: rgba(245, 158, 11, 0.12);
-  color: var(--ink-amber);
+  background: rgba(217, 104, 104, 0.12);
+  color: #d96868;
+}
+.light-mode .nutrition-spark-btn.is-sodium {
+  color: #c04545;
 }
 .nutrition-spark-btn:hover,
 .nutrition-spark-btn.active {
-  background: color-mix(in srgb, var(--primary-color) 13%, transparent);
+  background: var(--glass-bg-hover);
   color: var(--text-primary);
 }
 
-/* Signature FDA × Apple App Privacy Information Nutrition Facts Label */
+/* Clean Editorial Information Nutrition Facts Label */
 .inline-nutrition-card {
-  margin-top: 10px;
-  padding: 12px 13px 10px;
-  border-radius: var(--radius-md);
-  background: var(--glass-bg-elevated);
-  border: 1px solid var(--hairline-strong);
+  margin-top: 12px;
+  padding: 12px 14px 10px;
+  border-radius: 0 0 8px 8px;
+  background: var(--glass-bg-subtle);
+  border: none;
+  border-top: 2px solid var(--text-primary);
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -1802,55 +1865,38 @@ a.title:focus-visible {
   justify-content: space-between;
   gap: 8px;
   flex-wrap: wrap;
-  padding-bottom: 7px;
-  border-bottom: 2px solid var(--text-primary);
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--hairline-strong);
 }
 .nutri-title-group {
   display: inline-flex;
   align-items: baseline;
-  gap: 7px;
+  gap: 8px;
   flex-wrap: wrap;
 }
 .nutri-heading {
-  font-size: 0.84rem;
-  font-weight: 760;
-  letter-spacing: -0.015em;
+  font-size: 0.82rem;
+  font-weight: 680;
+  letter-spacing: -0.01em;
   color: var(--text-primary);
 }
 .nutri-exp-pill {
   font-size: 0.72rem;
   color: var(--text-tertiary);
 }
-.nutri-profile-band {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 6px 9px;
-  border-radius: var(--radius-sm);
-  font-size: 0.75rem;
-  font-weight: 620;
-  background: var(--glass-bg-subtle);
-  color: var(--text-primary);
-}
-.nutri-profile-band.is-whole {
-  background: rgba(16, 185, 129, 0.11);
-  color: var(--ink-emerald);
-}
-.nutri-profile-band.is-snack {
-  background: rgba(56, 189, 248, 0.1);
-  color: var(--ink-sky);
-}
-.nutri-profile-band.is-sodium {
-  background: rgba(245, 158, 11, 0.12);
-  color: var(--ink-amber);
+.nutri-empty-telemetry {
+  margin: 0;
+  padding-bottom: 4px;
+  font-size: 0.73rem;
+  color: var(--text-tertiary);
+  border-bottom: 1px solid var(--hairline);
 }
 .nutri-macro-grid {
   display: flex;
   flex-direction: column;
   gap: 5px;
   padding-bottom: 7px;
-  border-bottom: 1px solid var(--hairline-strong);
+  border-bottom: 1px solid var(--hairline);
 }
 .nutri-macro-row {
   display: flex;
@@ -1869,18 +1915,27 @@ a.title:focus-visible {
   color: var(--text-secondary);
 }
 .nutri-macro-v {
-  font-weight: 660;
+  font-weight: 620;
   font-variant-numeric: tabular-nums;
   color: var(--text-primary);
 }
 .nutri-macro-v.sodium-low {
-  color: var(--ink-emerald);
+  color: #3fb68b;
+}
+.light-mode .nutri-macro-v.sodium-low {
+  color: #177352;
 }
 .nutri-macro-v.sodium-mid {
-  color: var(--ink-sky);
+  color: #c2a068;
+}
+.light-mode .nutri-macro-v.sodium-mid {
+  color: #8a6b32;
 }
 .nutri-macro-v.sodium-high {
-  color: var(--ink-amber);
+  color: #d96868;
+}
+.light-mode .nutri-macro-v.sodium-high {
+  color: #c04545;
 }
 .nutri-macro-v.sodium-unknown {
   color: var(--text-tertiary);
@@ -1890,23 +1945,23 @@ a.title:focus-visible {
   display: grid;
   grid-template-columns: 25fr 35fr 40fr;
   gap: 2px;
-  height: 6px;
+  height: 5px;
   border-radius: 999px;
   overflow: visible;
-  margin-top: 2px;
+  margin-top: 3px;
 }
 .zone-seg {
   height: 100%;
   border-radius: 999px;
 }
-.zone-seg.low { background: rgba(16, 185, 129, 0.5); }
-.zone-seg.mid { background: rgba(56, 189, 248, 0.45); }
-.zone-seg.high { background: rgba(245, 158, 11, 0.55); }
+.zone-seg.low { background: rgba(63, 182, 139, 0.52); }
+.zone-seg.mid { background: rgba(194, 160, 104, 0.52); }
+.zone-seg.high { background: rgba(217, 104, 104, 0.58); }
 .zone-marker {
   position: absolute;
   top: 50%;
-  width: 10px;
-  height: 10px;
+  width: 9px;
+  height: 9px;
   border-radius: 50%;
   transform: translate(-50%, -50%);
   background: var(--text-primary);
@@ -1956,16 +2011,16 @@ a.title:focus-visible {
 }
 
 .stream-item.is-starred-card .timeline-card {
-  border-color: rgba(251, 191, 36, 0.36);
+  box-shadow: inset 2px 0 0 #c2a068;
 }
 
 .curated-cat-chip {
   font-size: 0.72rem;
-  font-weight: 620;
+  font-weight: 560;
   padding: 1px 6px;
   border-radius: 5px;
   color: var(--accent-ink);
-  background: color-mix(in srgb, var(--primary-color) 13%, transparent);
+  background: color-mix(in srgb, var(--primary-color) 11%, transparent);
 }
 
 .mark-digested-btn,
@@ -1974,24 +2029,25 @@ a.title:focus-visible {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  padding: 2px 6px;
+  padding: 2px 5px;
   border-radius: var(--radius-sm);
   border: none;
   background: transparent;
   color: var(--text-tertiary);
   font: inherit;
   font-size: 0.72rem;
-  font-weight: 560;
+  font-weight: 500;
   cursor: pointer;
-  transition: color 0.16s ease, background-color 0.16s ease;
+  transition: opacity 0.18s ease, color 0.16s ease, background-color 0.16s ease;
 }
 
 .mark-digested-btn {
-  color: var(--ink-emerald);
-  background: rgba(16, 185, 129, 0.1);
+  color: var(--text-tertiary);
+  background: transparent;
 }
 .mark-digested-btn:hover {
-  background: rgba(16, 185, 129, 0.18);
+  color: var(--ink-emerald);
+  background: rgba(63, 182, 139, 0.10);
 }
 
 .curate-spark-btn:hover,

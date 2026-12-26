@@ -844,3 +844,125 @@ def test_r3_3_inference_status_fallback_label_guards_fingerprint_cache_and_reind
     # Item 1 still holds hybrid-concept-v2 (256-d), so remaining against the new spec is 1.
     assert switched_summary["remaining"] == 1
     taste_curation.remove_curation_sidecar(db_file)
+
+
+def test_onnx_embedder_last_token_pooling_and_unknown_pooling_rejection(tmp_path, monkeypatch):
+    class FakeInput:
+        def __init__(self, name: str):
+            self.name = name
+
+    class FakeSessionOptions:
+        graph_optimization_level = None
+        intra_op_num_threads = 1
+        inter_op_num_threads = 1
+
+    class FakeGraphOpt:
+        ORT_ENABLE_ALL = 99
+
+    # Deterministic per-(batch, seq) hidden states so each position yields a unique unit vector.
+    state = {"hidden": None}
+
+    class FakeInferenceSession:
+        def __init__(self, *_a, **_kw):
+            pass
+
+        def get_inputs(self):
+            return [FakeInput("input_ids"), FakeInput("attention_mask")]
+
+        def run(self, _out_names, feed):
+            if state["hidden"] is not None:
+                return [state["hidden"]]
+            bsz, seq = np.asarray(feed["input_ids"]).shape
+            return [np.ones((bsz, seq, 4), dtype=np.float32)]
+
+    monkeypatch.setattr(
+        local_inference,
+        "_ort",
+        types.SimpleNamespace(
+            SessionOptions=FakeSessionOptions,
+            GraphOptimizationLevel=FakeGraphOpt,
+            get_available_providers=lambda: ["CPUExecutionProvider"],
+            InferenceSession=FakeInferenceSession,
+        ),
+    )
+
+    emb_dir = tmp_path / "last_token_emb"
+    emb_dir.mkdir()
+    (emb_dir / "model.onnx").write_bytes(b"onnx")
+    (emb_dir / "vocab.txt").write_text("[PAD]\n[UNK]\n[CLS]\n[SEP]\ntok\n", encoding="utf-8")
+    (emb_dir / "idm_model_meta.json").write_text(
+        json.dumps({"model_name": "qwen-emb", "pooling": " LAST_TOKEN "}),
+        encoding="utf-8",
+    )
+
+    embedder = local_inference.OnnxTextEmbedder(emb_dir, max_length=16)
+    assert embedder.pooling == "last_token"
+
+    # Override tokenizer output to test exact masking math:
+    # row 0: right-padded [1, 1, 0, 0] -> token index 1
+    # row 1: unpadded     [1, 1, 1, 1] -> token index 3
+    # row 2: left-padded  [0, 0, 1, 1] -> token index 3
+    # row 3: interior 0s  [1, 0, 1, 0] -> token index 2
+    # row 4: all-zero     [0, 0, 0, 0] -> zero vector (safe guard)
+    hidden = np.zeros((5, 4, 4), dtype=np.float32)
+    for b in range(5):
+        for s in range(4):
+            hidden[b, s, s] = 2.0  # L2-normalizes to unit basis vector e_s
+    masks = np.asarray(
+        [
+            [1, 1, 0, 0],
+            [1, 1, 1, 1],
+            [0, 0, 1, 1],
+            [1, 0, 1, 0],
+            [0, 0, 0, 0],
+        ],
+        dtype=np.int64,
+    )
+    state["hidden"] = hidden
+    monkeypatch.setattr(
+        embedder.tokenizer,
+        "encode_batch",
+        lambda texts: {
+            "input_ids": np.zeros((len(texts), 4), dtype=np.int64),
+            "attention_mask": masks,
+        },
+    )
+
+    out = embedder.encode_batch(["r0", "r1", "r2", "r3", "r4"])
+    assert out == [
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+        [0.0, 0.0, 0.0, 1.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 0.0],
+    ]
+
+    # Mismatched attention_mask shape raises RuntimeError
+    monkeypatch.setattr(
+        embedder.tokenizer,
+        "encode_batch",
+        lambda _texts: {
+            "input_ids": np.zeros((5, 4), dtype=np.int64),
+            "attention_mask": np.ones((5, 2), dtype=np.int64),
+        },
+    )
+    with pytest.raises(RuntimeError, match="attention_mask shape"):
+        embedder.encode_batch(["r0", "r1", "r2", "r3", "r4"])
+
+    # Mutated unknown pooling rejected in encode_batch with ValueError
+    embedder.pooling = "max"
+    with pytest.raises(ValueError, match="Unsupported ONNX pooling mode"):
+        embedder.encode_batch(["r0"])
+
+    # Unknown pooling in idm_model_meta.json rejected at init with ValueError
+    bad_dir = tmp_path / "bad_pooling_emb"
+    bad_dir.mkdir()
+    (bad_dir / "model.onnx").write_bytes(b"onnx")
+    (bad_dir / "vocab.txt").write_text("[PAD]\n[UNK]\n[CLS]\n[SEP]\ntok\n", encoding="utf-8")
+    (bad_dir / "idm_model_meta.json").write_text(
+        json.dumps({"model_name": "bad-emb", "pooling": "unknown_pool"}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Unsupported ONNX pooling mode"):
+        local_inference.OnnxTextEmbedder(bad_dir, max_length=16)
+

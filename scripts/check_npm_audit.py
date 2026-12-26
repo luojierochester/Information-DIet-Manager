@@ -8,7 +8,7 @@ entries. It never changes the dependency tree.
 from __future__ import annotations
 
 import argparse
-from datetime import date
+from datetime import date, datetime, timezone
 import json
 from pathlib import Path
 from typing import Any, Iterable
@@ -44,8 +44,11 @@ def _findings(report: dict[str, Any]) -> list[dict[str, Any]]:
         entry = vulnerabilities.get(package)
         if not isinstance(entry, dict):
             return []
-        result = list(_advisories(entry.get("via", [])))
-        for reference in entry.get("via", []):
+        via = entry.get("via", [])
+        if not isinstance(via, list):
+            raise AuditPolicyError(f"npm audit entry for {package!r} has an invalid via field")
+        result = list(_advisories(via))
+        for reference in via:
             if isinstance(reference, str):
                 result.extend(inherited_advisories(reference, visiting))
         return result
@@ -84,7 +87,7 @@ def _load(path: Path) -> dict[str, Any]:
 
 def check(report: dict[str, Any], policy: dict[str, Any], *, today: date | None = None) -> list[str]:
     """Return human-readable accepted findings or raise for a policy breach."""
-    today = today or date.today()
+    today = today or datetime.now(timezone.utc).date()
     if type(policy.get("schema_version")) is not int or policy["schema_version"] != 1:
         raise AuditPolicyError("Policy schema_version must be 1")
     allowed = policy.get("allowed", [])

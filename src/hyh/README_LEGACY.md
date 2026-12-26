@@ -1,8 +1,10 @@
-# Legacy Notice
+# Module Note
 
-`src/hyh` 为历史实现目录，当前推荐入口：
+`src/hyh` is the **active backend implementation** directory (FastAPI app, SQLite storage, sidecars, security, pairing, search, and tests).
 
-- 后端服务：`src/backend_api/app.py`
-- 启动命令：`python scripts/run_backend.py`
+- Semantic entrypoint shim: `src/backend_api/app.py` (re-exports `src.hyh.app:app`)
+- Recommended startup commands:
+  - Desktop launcher: `Start-IDM-Desktop.bat` / `python scripts/run_desktop.py`
+  - API server: `python scripts/run_backend.py` (single-process, no `--reload`)
 
-为兼容旧脚本，`src/hyh` 暂时保留，不新增业务代码。
+This file retains its historical filename (`README_LEGACY.md`) for link compatibility; despite the filename, active backend code lives here rather than in the `src/backend_api` shim.

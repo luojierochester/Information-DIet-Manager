@@ -909,7 +909,8 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(
-    title="Information Diet Manager (MVP)",
+    title="Information Diet Manager",
+    version="0.5.0",
     lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None,
 )
 

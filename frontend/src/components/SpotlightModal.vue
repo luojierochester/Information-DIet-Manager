@@ -8,6 +8,17 @@
       @wheel.self.prevent
       data-testid="spotlight-backdrop"
     >
+      <!-- Hidden Optical Lens Filter (Chromium progressive enhancement for Liquid Glass refraction) -->
+      <svg class="liquid-lens-defs" width="0" height="0" aria-hidden="true" focusable="false">
+        <defs>
+          <filter id="idm-liquid-lens" x="-5%" y="-5%" width="110%" height="110%">
+            <feTurbulence type="fractalNoise" baseFrequency="0.012 0.018" numOctaves="2" seed="7" result="lensField" />
+            <feGaussianBlur in="lensField" stdDeviation="2.5" result="smoothLens" />
+            <feDisplacementMap in="SourceGraphic" in2="smoothLens" scale="4.5" xChannelSelector="R" yChannelSelector="G" />
+          </filter>
+        </defs>
+      </svg>
+
       <section
         ref="dialogRef"
         class="apple-search-curtain"
@@ -23,17 +34,20 @@
         @keydown.up="onArrowKey($event, -1)"
         data-testid="spotlight-modal"
       >
-        <!-- Centered Generous Apple Editorial Container -->
+        <div class="curtain-grain-layer" aria-hidden="true"></div>
+        <!-- Centered Raycast / Apple Tahoe / Linear Command Palette Container -->
         <div class="curtain-stage">
-          <!-- Layer 1: Monumental 30px Frameless Display Input with inline Close -->
+          <!-- Layer 1: Calm Single-Line Input (Only magnifier/spinner, input, clear icon, Esc keycap) -->
           <div class="curtain-input-row">
+            <span v-if="rankedLoading || recordsLoading" class="curtain-loading-ring" aria-hidden="true"></span>
             <svg
+              v-else
               class="curtain-magnifier"
               viewBox="0 0 24 24"
-              width="23"
-              height="23"
+              width="17"
+              height="17"
               stroke="currentColor"
-              stroke-width="1.85"
+              stroke-width="1.8"
               fill="none"
               aria-hidden="true"
             >
@@ -58,50 +72,34 @@
             <div class="curtain-inline-actions">
               <button
                 type="button"
-                class="curtain-clear-circle"
-                :class="{ 'is-subtle': !filterDraft.q && !filterDraft.source && !hasActiveFilters && !rankedData }"
+                class="curtain-clear-icon"
+                :class="{ 'is-empty': !filterDraft.q && !filterDraft.source && !hasActiveFilters && !rankedData }"
                 @click="$emit('clear-filter')"
                 :disabled="!connected || maintenance || recordsLoading || rankedLoading || (!hasActiveFilters && !filterDraft.q && !filterDraft.source && !rankedData)"
                 :title="t.resetFilterBtn"
                 :aria-label="t.resetFilterBtn"
                 data-testid="clear-filter"
               >
-                <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor">
-                  <path d="M12 2a10 10 0 1 0 10 10A10 10 0 0 0 12 2zm3.54 12.12a1 1 0 0 1-1.42 1.42L12 13.41l-2.12 2.13a1 1 0 0 1-1.42-1.42L10.59 12 8.46 9.88a1 1 0 0 1 1.42-1.42L12 10.59l2.12-2.13a1 1 0 0 1 1.42 1.42L13.41 12z" />
+                <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+                  <circle cx="8" cy="8" r="6" opacity="0.55" />
+                  <path d="M5.8 5.8l4.4 4.4M10.2 5.8l-4.4 4.4" stroke-linecap="round" />
                 </svg>
               </button>
 
               <button
                 type="button"
-                class="curtain-submit-link"
-                @click="$emit('apply-filter')"
-                :disabled="!connected || maintenance || recordsLoading || rankedLoading"
-                data-testid="apply-filter"
-              >
-                <span>{{ rankedLoading || recordsLoading ? t.loading : t.filterBtn }}</span>
-                <span class="return-glyph" aria-hidden="true">↵</span>
-              </button>
-
-              <span class="curtain-inline-sep" aria-hidden="true"></span>
-
-              <button
-                type="button"
-                class="curtain-dismiss-btn"
+                class="curtain-esc-keycap idm-kbd"
                 @click="$emit('close')"
                 :aria-label="t.close"
+                :title="t.close"
                 data-testid="spotlight-close"
-              >
-                <svg viewBox="0 0 24 24" width="17" height="17" stroke="currentColor" stroke-width="1.8" fill="none">
-                  <path d="M18 6L6 18M6 6l12 12" />
-                </svg>
-              </button>
+              >Esc</button>
             </div>
           </div>
 
-          <!-- Layer 2: Crisp Subtle Hairline Pill Housings for Mode & Source Scopes -->
+          <!-- Layer 2: Precision Optical Segmented Bar + Quiet Source Filter -->
           <div class="curtain-scope-strip">
             <div class="scope-group">
-              <span class="scope-group-label" aria-hidden="true">{{ t.spotlightScopeModeLabel }}</span>
               <select
                 class="sr-select-proxy"
                 :value="filterDraft.mode"
@@ -129,36 +127,26 @@
               </button>
             </div>
 
-            <div class="scope-group">
-              <span class="scope-group-label" aria-hidden="true">{{ t.spotlightScopeSourceLabel }}</span>
+            <label class="scope-source-wrap">
               <select
-                class="sr-select-proxy"
+                class="scope-source-select"
                 :value="filterDraft.source"
                 @change="$emit('update-source', $event.target.value)"
                 :aria-label="t.sourceFilterLabel"
                 :disabled="!connected || maintenance || recordsLoading || rankedLoading"
                 data-testid="records-source"
               >
-                <option value="">{{ t.allSources }}</option>
-                <option value="plugin">{{ t.plugin }}</option>
-                <option value="import">{{ t.imported }}</option>
+                <option v-for="src in sourceOptions" :key="src.val || 'all'" :value="src.val">
+                  {{ src.label }}
+                </option>
               </select>
-
-              <button
-                v-for="src in sourceOptions"
-                :key="src.val || 'all'"
-                type="button"
-                class="scope-tab"
-                :class="{ active: filterDraft.source === src.val }"
-                :disabled="!connected || maintenance || recordsLoading || rankedLoading"
-                @click="$emit('update-source', src.val)"
-              >
-                {{ src.label }}
-              </button>
-            </div>
+              <svg class="scope-source-caret" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+                <path d="M4 6l4 4 4-4" />
+              </svg>
+            </label>
           </div>
 
-          <!-- Layer 3: Pure Archive Search Results, Recent Saved Pages & Semantic Discovery -->
+          <!-- Layer 3: Full-Width Focused Vertical Results List with Domain Monograms & Match Highlighting -->
           <div class="curtain-columns-area">
             <p v-if="searchError" class="curtain-error-note" role="alert" data-testid="spotlight-search-error">{{ searchError }}</p>
             <p v-if="!connected" class="curtain-quiet-status">{{ t.spotlightDisconnectedNote }}</p>
@@ -185,11 +173,18 @@
                     :data-key-selected="activeRowIndex === idx ? 'true' : null"
                     @mouseenter="activeRowIndex = idx"
                   >
-                    <span class="arrow-glyph" aria-hidden="true">→</span>
-                    <span class="arrow-row-title">{{ hit.title || t.untitled }}</span>
-                    <span class="arrow-row-meta" :title="matchScoreTitle(hit)">
-                      {{ [hostnameOf(hit.url), matchCueLabel(hit, idx)].filter(Boolean).join(' · ') }}
+                    <span class="row-monogram" :style="monogramStyle(hit.url)" aria-hidden="true">{{ monogramChar(hit.url, hit.title) }}</span>
+                    <span class="arrow-row-title">
+                      <template v-for="(seg, sIdx) in highlightSegments(hit.title || t.untitled)" :key="sIdx">
+                        <mark v-if="seg.match" class="match-hl">{{ seg.text }}</mark>
+                        <template v-else>{{ seg.text }}</template>
+                      </template>
                     </span>
+                    <span class="arrow-row-meta" :title="matchScoreTitle(hit)">
+                      <span v-if="hostnameOf(hit.url)" class="meta-host">{{ hostnameOf(hit.url) }}</span>
+                      <span v-if="matchCueLabel(hit, idx)" class="meta-badge" :class="{ 'is-top': idx === 0 && typeof hit?.search_meta?.score === 'number' }">{{ matchCueLabel(hit, idx) }}</span>
+                    </span>
+                    <kbd class="idm-kbd row-enter-key" aria-hidden="true">↵</kbd>
                   </a>
                   <div
                     v-else
@@ -197,118 +192,150 @@
                     :class="{ 'is-key-selected': activeRowIndex === idx }"
                     :data-key-selected="activeRowIndex === idx ? 'true' : null"
                   >
-                    <span class="arrow-glyph" aria-hidden="true">→</span>
-                    <span class="arrow-row-title">{{ hit.title || t.untitled }}</span>
-                    <span class="arrow-row-meta" :title="matchScoreTitle(hit)">{{ matchCueLabel(hit, idx) }}</span>
+                    <span class="row-monogram" :style="monogramStyle(hit.url)" aria-hidden="true">{{ monogramChar(hit.url, hit.title) }}</span>
+                    <span class="arrow-row-title">
+                      <template v-for="(seg, sIdx) in highlightSegments(hit.title || t.untitled)" :key="sIdx">
+                        <mark v-if="seg.match" class="match-hl">{{ seg.text }}</mark>
+                        <template v-else>{{ seg.text }}</template>
+                      </template>
+                    </span>
+                    <span class="arrow-row-meta" :title="matchScoreTitle(hit)">
+                      <span v-if="matchCueLabel(hit, idx)" class="meta-badge" :class="{ 'is-top': idx === 0 && typeof hit?.search_meta?.score === 'number' }">{{ matchCueLabel(hit, idx) }}</span>
+                    </span>
+                    <kbd class="idm-kbd row-enter-key" aria-hidden="true">↵</kbd>
                   </div>
                 </li>
               </ul>
             </div>
 
-            <!-- Dual Pure-Archive Columns (Recent Saved Pages + Related Topic Discovery) -->
-            <div v-if="connected && items.length" class="curtain-dual-columns has-secondary">
-              <!-- Column A: Recent Saved Archive Pages (click arrow row to fill or open) -->
-              <div class="curtain-list-block">
-                <h4 class="curtain-eyebrow">{{ t.recentPagesTitle }}</h4>
-                <ul class="apple-arrow-list">
-                  <li
-                    v-for="(item, idx) in recentPreviewItems"
-                    :key="item.id"
-                    class="arrow-list-item"
-                    :style="{ '--stagger': `${(idx + 1) * 24}ms` }"
+            <!-- Single-Column Full-Width Recent Archive List (when not viewing search hits) -->
+            <div v-else-if="connected && items.length" class="curtain-list-block">
+              <h4 class="curtain-eyebrow">{{ t.recentPagesTitle }}</h4>
+              <ul class="apple-arrow-list">
+                <li
+                  v-for="(item, idx) in recentPreviewItems"
+                  :key="item.id"
+                  class="arrow-list-item"
+                  :style="{ '--stagger': `${(idx + 1) * 24}ms` }"
+                >
+                  <a
+                    v-if="safeUrl(item.url)"
+                    :href="safeUrl(item.url)"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="arrow-row-link"
+                    :class="{ 'is-key-selected': !rankedData && activeRowIndex === idx }"
+                    :data-key-selected="!rankedData && activeRowIndex === idx ? 'true' : null"
+                    @mouseenter="!rankedData && (activeRowIndex = idx)"
                   >
-                    <a
-                      v-if="safeUrl(item.url)"
-                      :href="safeUrl(item.url)"
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      class="arrow-row-link"
-                      :class="{ 'is-key-selected': !rankedData && activeRowIndex === idx }"
-                      :data-key-selected="!rankedData && activeRowIndex === idx ? 'true' : null"
-                      @mouseenter="!rankedData && (activeRowIndex = idx)"
-                    >
-                      <span class="arrow-glyph" aria-hidden="true">→</span>
-                      <span class="arrow-row-title">{{ item.title || t.untitled }}</span>
-                      <span class="arrow-row-meta">{{ hostnameOf(item.url) }}</span>
-                    </a>
-                    <button
-                      v-else
-                      type="button"
-                      class="arrow-row-btn"
-                      :class="{ 'is-key-selected': !rankedData && activeRowIndex === idx }"
-                      :data-key-selected="!rankedData && activeRowIndex === idx ? 'true' : null"
-                      @click="$emit('update-query', item.title || ''); $emit('apply-filter')"
-                    >
-                      <span class="arrow-glyph" aria-hidden="true">→</span>
-                      <span class="arrow-row-title">{{ item.title || t.untitled }}</span>
-                    </button>
-                  </li>
-                </ul>
-              </div>
-
-              <!-- Column B: Minimalist 256-D Related Archive Discovery -->
-              <div class="curtain-list-block">
-                <h4 class="curtain-eyebrow">{{ t.similarSectionTitle }}</h4>
-                <div class="curtain-similar-bar">
-                  <select
-                    class="curtain-minimal-select"
-                    :value="selectedRecordId"
-                    @change="$emit('select-record', $event.target.value)"
-                    :aria-label="t.chooseRecord"
-                    :disabled="maintenance"
-                    data-testid="spotlight-record-select"
-                  >
-                    <option value="">{{ t.chooseRecord }}</option>
-                    <option v-for="item in items" :key="item.id" :value="String(item.id)">
-                      #{{ item.id }} {{ item.title || t.untitled }}
-                    </option>
-                  </select>
+                    <span class="row-monogram" :style="monogramStyle(item.url)" aria-hidden="true">{{ monogramChar(item.url, item.title) }}</span>
+                    <span class="arrow-row-title">{{ item.title || t.untitled }}</span>
+                    <span class="arrow-row-meta"><span v-if="hostnameOf(item.url)" class="meta-host">{{ hostnameOf(item.url) }}</span></span>
+                    <kbd class="idm-kbd row-enter-key" aria-hidden="true">↵</kbd>
+                  </a>
                   <button
+                    v-else
                     type="button"
-                    class="curtain-inline-action"
-                    @click="$emit('find-similar', selectedRecordId)"
-                    :disabled="maintenance || !selectedRecordId || similarLoading"
-                    data-testid="find-similar"
+                    class="arrow-row-btn"
+                    :class="{ 'is-key-selected': !rankedData && activeRowIndex === idx }"
+                    :data-key-selected="!rankedData && activeRowIndex === idx ? 'true' : null"
+                    @click="$emit('update-query', item.title || ''); $emit('apply-filter')"
                   >
-                    <span>{{ similarLoading ? t.loading : t.findSimilarBtn }}</span>
+                    <span class="row-monogram" :style="monogramStyle(item.url)" aria-hidden="true">{{ monogramChar(item.url, item.title) }}</span>
+                    <span class="arrow-row-title">{{ item.title || t.untitled }}</span>
+                    <kbd class="idm-kbd row-enter-key" aria-hidden="true">↵</kbd>
                   </button>
-                </div>
+                </li>
+              </ul>
+            </div>
 
-                <ul v-if="similarData" class="apple-arrow-list" data-testid="similar-records">
-                  <li v-if="!similarData.items.length" class="curtain-empty-note">{{ t.noSimilar }}</li>
-                  <li
-                    v-for="(sim, idx) in similarData.items"
-                    :key="sim.id"
-                    class="arrow-list-item"
-                    :style="{ '--stagger': `${idx * 22}ms` }"
+            <!-- Compact Related Archive Results (shown cleanly full-width when triggered) -->
+            <div v-if="connected && similarData" class="curtain-list-block similar-results-block">
+              <h4 class="curtain-eyebrow">{{ t.similarSectionTitle }}</h4>
+              <ul class="apple-arrow-list" data-testid="similar-records">
+                <li v-if="!similarData.items.length" class="curtain-empty-note">{{ t.noSimilar }}</li>
+                <li
+                  v-for="(sim, idx) in similarData.items"
+                  :key="sim.id"
+                  class="arrow-list-item"
+                  :style="{ '--stagger': `${idx * 22}ms` }"
+                >
+                  <a
+                    v-if="safeUrl(sim.url)"
+                    :href="safeUrl(sim.url)"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    class="arrow-row-link"
                   >
-                    <a
-                      v-if="safeUrl(sim.url)"
-                      :href="safeUrl(sim.url)"
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      class="arrow-row-link"
-                    >
-                      <span class="arrow-glyph" aria-hidden="true">→</span>
-                      <span class="arrow-row-title">{{ sim.title || t.untitled }}</span>
-                      <span class="arrow-row-meta">
-                        {{ sim.similarity_score != null ? `${Math.round(sim.similarity_score * 100)}%` : '—' }}
-                      </span>
-                    </a>
-                    <div v-else class="arrow-row-link is-static">
-                      <span class="arrow-glyph" aria-hidden="true">→</span>
-                      <span class="arrow-row-title">{{ sim.title || t.untitled }}</span>
-                      <span class="arrow-row-meta">
-                        {{ sim.similarity_score != null ? `${Math.round(sim.similarity_score * 100)}%` : '—' }}
-                      </span>
-                    </div>
-                  </li>
-                </ul>
-              </div>
+                    <span class="row-monogram" :style="monogramStyle(sim.url)" aria-hidden="true">{{ monogramChar(sim.url, sim.title) }}</span>
+                    <span class="arrow-row-title">{{ sim.title || t.untitled }}</span>
+                    <span class="arrow-row-meta">
+                      <span v-if="hostnameOf(sim.url)" class="meta-host">{{ hostnameOf(sim.url) }}</span>
+                      <span class="meta-badge">{{ sim.similarity_score != null ? `${Math.round(sim.similarity_score * 100)}%` : '—' }}</span>
+                    </span>
+                    <kbd class="idm-kbd row-enter-key" aria-hidden="true">↵</kbd>
+                  </a>
+                  <div v-else class="arrow-row-link is-static">
+                    <span class="row-monogram" :style="monogramStyle(sim.url)" aria-hidden="true">{{ monogramChar(sim.url, sim.title) }}</span>
+                    <span class="arrow-row-title">{{ sim.title || t.untitled }}</span>
+                    <span class="arrow-row-meta">
+                      <span class="meta-badge">{{ sim.similarity_score != null ? `${Math.round(sim.similarity_score * 100)}%` : '—' }}</span>
+                    </span>
+                  </div>
+                </li>
+              </ul>
             </div>
           </div>
 
-          <p class="curtain-shortcut-legend" aria-hidden="true">{{ t.spotlightShortcutLegend }}</p>
+          <!-- Layer 4: Minimal Ghost Utility Footer with Physical Keycaps -->
+          <footer class="curtain-utility-bar">
+            <div v-if="connected && items.length" class="curtain-similar-bar">
+              <label class="ghost-select-chip">
+                <select
+                  class="curtain-minimal-select"
+                  :value="selectedRecordId"
+                  @change="$emit('select-record', $event.target.value)"
+                  :aria-label="t.chooseRecord"
+                  :disabled="maintenance"
+                  data-testid="spotlight-record-select"
+                >
+                  <option value="">{{ t.chooseRecord }}</option>
+                  <option v-for="item in items" :key="item.id" :value="String(item.id)">
+                    #{{ item.id }} {{ item.title || t.untitled }}
+                  </option>
+                </select>
+                <svg class="ghost-select-caret" viewBox="0 0 16 16" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+                  <path d="M4 6l4 4 4-4" />
+                </svg>
+              </label>
+              <button
+                type="button"
+                class="curtain-inline-action"
+                @click="$emit('find-similar', selectedRecordId)"
+                :disabled="maintenance || !selectedRecordId || similarLoading"
+                data-testid="find-similar"
+              >
+                <span>{{ similarLoading ? t.loading : t.findSimilarBtn }}</span>
+              </button>
+            </div>
+            <div class="curtain-footer-keys">
+              <span class="footer-key-hint" aria-hidden="true">
+                <kbd class="idm-kbd">↑</kbd>
+                <kbd class="idm-kbd">↓</kbd>
+                <span>{{ isZh ? '选择' : 'Select' }}</span>
+              </span>
+              <button
+                type="button"
+                class="footer-submit-btn"
+                @click="$emit('apply-filter')"
+                :disabled="!connected || maintenance || recordsLoading || rankedLoading"
+                data-testid="apply-filter"
+              >
+                <span>{{ rankedLoading || recordsLoading ? t.loading : t.filterBtn }}</span>
+                <kbd class="idm-kbd">↵</kbd>
+              </button>
+            </div>
+          </footer>
         </div>
 
         <div class="curtain-bottom-fade" :class="{ 'is-visible': hasOverflowBelow }" aria-hidden="true"></div>
@@ -486,7 +513,55 @@ function matchScoreTitle(hit) {
 
 const safeUrl = url => safeHttpUrl(url)
 function hostnameOf(value) {
-  try { return new URL(value).hostname } catch { return '' }
+  try { return new URL(value).hostname.replace(/^www\./i, '') } catch { return '' }
+}
+
+const MONOGRAM_TONES = [
+  { bg: 'rgba(104, 159, 135, 0.14)', fg: '#6bb395', lightFg: '#2a6f55' },
+  { bg: 'rgba(94, 158, 245, 0.14)', fg: '#78aef8', lightFg: '#255bb5' },
+  { bg: 'rgba(194, 160, 104, 0.15)', fg: '#d4ae72', lightFg: '#825d21' },
+  { bg: 'rgba(144, 130, 178, 0.15)', fg: '#a99ac9', lightFg: '#56457d' },
+  { bg: 'rgba(171, 132, 137, 0.15)', fg: '#c4979c', lightFg: '#7a494f' },
+  { bg: 'rgba(90, 150, 160, 0.15)', fg: '#72adb6', lightFg: '#26616a' },
+]
+
+function hashDomain(str) {
+  let h = 0
+  for (let i = 0; i < str.length; i++) h = ((h << 5) - h + str.charCodeAt(i)) | 0
+  return Math.abs(h) % MONOGRAM_TONES.length
+}
+
+function monogramChar(url, title) {
+  const host = hostnameOf(url)
+  const src = host || String(title || '').trim()
+  return src ? src[0].toUpperCase() : '·'
+}
+
+function monogramStyle(url) {
+  const key = hostnameOf(url) || 'archive'
+  const tone = MONOGRAM_TONES[hashDomain(key)]
+  return {
+    backgroundColor: tone.bg,
+    color: props.isLightMode ? tone.lightFg : tone.fg,
+  }
+}
+
+function escapeRegExp(s) {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+function highlightSegments(rawText) {
+  const text = String(rawText || '')
+  const rawQuery = String(props.filterDraft?.q || '').trim()
+  if (!rawQuery || !text) return [{ text, match: false }]
+  const tokens = rawQuery.split(/\s+/).filter(Boolean).slice(0, 5)
+  if (!tokens.length) return [{ text, match: false }]
+  const re = new RegExp(`(${tokens.map(escapeRegExp).join('|')})`, 'gi')
+  const parts = text.split(re)
+  const lowerSet = new Set(tokens.map(tok => tok.toLowerCase()))
+  return parts
+    .filter(part => part.length > 0)
+    .map(part => ({ text: part, match: lowerSet.has(part.toLowerCase()) }))
 }
 
 watch(
@@ -523,56 +598,98 @@ watch(
 
 <style scoped>
 /* ==========================================================================
-   Apple.com Global Nav Curtain Flyout + Heavy Frosted Lower Viewport
-   Zero floating modal boxes, zero input borders, pure editorial space.
+   Centered 640px Apple Tahoe Liquid Glass × Raycast × Linear Command Palette
    ========================================================================== */
+.liquid-lens-defs {
+  position: fixed;
+  width: 0;
+  height: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+
 .curtain-backdrop {
   position: fixed;
   inset: 0;
   z-index: 1100;
-  /* Crystal-clear high-transparency click-away zone (single 9px lens blur lives on .spatial-stage) */
-  background: rgba(2, 6, 16, 0.16);
+  background: rgba(5, 6, 8, 0.42);
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
   display: flex;
   flex-direction: column;
-  align-items: stretch;
+  align-items: center;
   justify-content: flex-start;
+  padding: 13vh 20px 24px;
+  box-sizing: border-box;
 }
 
 .curtain-backdrop.is-light {
-  background: rgba(15, 23, 42, 0.05);
+  background: rgba(17, 19, 24, 0.16);
 }
 
-/* Full-Bleed Edge-to-Edge Top Curtain (100vw, pure opaque surface prevents any ghost bleed) */
 .apple-search-curtain {
   color-scheme: dark;
-  --curtain-bg: #0c0f18;
-  --curtain-ink: #f5f5f7;
-  --curtain-secondary: #94a3b8;
-  --curtain-muted: #8b9ab0;
-  --curtain-hover-bg: rgba(255, 255, 255, 0.055);
-  --curtain-hairline: rgba(255, 255, 255, 0.08);
-  --curtain-shadow: 0 28px 60px -16px rgba(0, 0, 0, 0.65);
+  --curtain-bg: rgba(19, 20, 24, 0.78);
+  --curtain-ink: #f2f3f5;
+  --curtain-secondary: #9ca1ab;
+  --curtain-muted: #787e89;
+  --curtain-hover-bg: rgba(255, 255, 255, 0.065);
+  --curtain-hairline: rgba(255, 255, 255, 0.075);
+  --curtain-track-bg: rgba(0, 0, 0, 0.28);
+  --curtain-thumb-bg: rgba(255, 255, 255, 0.11);
+  --curtain-shadow:
+    0 36px 96px -20px rgba(0, 0, 0, 0.78),
+    0 8px 24px -6px rgba(0, 0, 0, 0.42),
+    inset 0 1px 0 rgba(255, 255, 255, 0.18),
+    inset 0 0 0 0.5px rgba(255, 255, 255, 0.06);
 
   position: relative;
-  width: 100%;
-  max-height: 78dvh;
+  width: min(640px, 100%);
+  max-height: 74dvh;
   overflow-y: auto;
   overscroll-behavior: contain;
   scrollbar-gutter: stable;
   scrollbar-width: thin;
   scrollbar-color: color-mix(in srgb, var(--curtain-muted) 45%, transparent) transparent;
-  background: var(--curtain-bg);
-  border-bottom: 1px solid var(--curtain-hairline);
+  background: linear-gradient(180deg, rgba(28, 30, 36, 0.84) 0%, var(--curtain-bg) 32%);
+  backdrop-filter: blur(32px) saturate(190%);
+  -webkit-backdrop-filter: blur(32px) saturate(190%);
+  border: 1px solid rgba(255, 255, 255, 0.13);
+  border-radius: 18px;
   box-shadow: var(--curtain-shadow);
   color: var(--curtain-ink);
   outline: none;
 }
+
+@supports (corner-shape: squircle) {
+  .apple-search-curtain {
+    border-radius: 24px;
+    corner-shape: squircle;
+  }
+}
+
+@supports (backdrop-filter: url(#idm-liquid-lens)) {
+  .apple-search-curtain {
+    backdrop-filter: blur(26px) saturate(195%) url(#idm-liquid-lens);
+  }
+}
+
+.curtain-grain-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  opacity: 0.028;
+  border-radius: inherit;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='140' height='140'%3E%3Cfilter id='g'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.82' numOctaves='2' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23g)'/%3E%3C/svg%3E");
+  mix-blend-mode: overlay;
+}
+
 .apple-search-curtain::-webkit-scrollbar {
-  width: 8px;
+  width: 7px;
 }
 .apple-search-curtain::-webkit-scrollbar-track {
   background: transparent;
-  margin: 6px 0;
+  margin: 10px 0;
 }
 .apple-search-curtain::-webkit-scrollbar-thumb {
   background: color-mix(in srgb, var(--curtain-muted) 42%, transparent);
@@ -581,75 +698,69 @@ watch(
   background-clip: padding-box;
 }
 .apple-search-curtain::-webkit-scrollbar-thumb:hover {
-  background: color-mix(in srgb, var(--primary-color) 65%, var(--curtain-secondary));
+  background: color-mix(in srgb, var(--curtain-secondary) 65%, transparent);
   border: 2px solid transparent;
   background-clip: padding-box;
 }
 
-/* Light Mode: Exact Apple.com Pure Porcelain Curtain (#fbfbfd) */
 .apple-search-curtain.is-light {
   color-scheme: light;
-  --curtain-bg: #fbfbfd;
-  --curtain-ink: #1d1d1f;
-  --curtain-secondary: #6e6e73;
-  --curtain-muted: #66666b;
-  --curtain-hover-bg: rgba(0, 0, 0, 0.04);
-  --curtain-hairline: rgba(0, 0, 0, 0.065);
-  --curtain-shadow: 0 24px 48px -18px rgba(15, 23, 42, 0.09);
+  --curtain-bg: rgba(252, 252, 250, 0.86);
+  --curtain-ink: #14161b;
+  --curtain-secondary: #4e5561;
+  --curtain-muted: #606672;
+  --curtain-hover-bg: rgba(17, 19, 24, 0.05);
+  --curtain-hairline: rgba(17, 19, 24, 0.075);
+  --curtain-track-bg: rgba(17, 19, 24, 0.045);
+  --curtain-thumb-bg: #ffffff;
+  --curtain-shadow:
+    0 32px 84px -20px rgba(17, 19, 24, 0.22),
+    0 6px 20px -6px rgba(17, 19, 24, 0.08),
+    inset 0 1px 0 rgba(255, 255, 255, 0.92),
+    inset 0 0 0 0.5px rgba(255, 255, 255, 0.65);
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.92) 0%, var(--curtain-bg) 38%);
+  border-color: rgba(17, 19, 24, 0.11);
 }
 
-/* Seamless Inline Dismiss Control */
-.curtain-inline-sep {
-  width: 1px;
-  height: 16px;
-  background: var(--curtain-hairline);
-  margin: 0 2px;
-  flex-shrink: 0;
-}
-
-.curtain-dismiss-btn {
-  width: 30px;
-  height: 30px;
-  border-radius: 50%;
-  border: none;
-  background: transparent;
-  color: var(--curtain-secondary);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  cursor: pointer;
-  flex-shrink: 0;
-  transition: background-color 0.18s ease, color 0.18s ease;
-}
-.curtain-dismiss-btn:hover {
-  background: var(--curtain-hover-bg);
-  color: var(--curtain-ink);
-}
-
-/* Generous Centered Apple Editorial Stage */
 .curtain-stage {
-  max-width: 980px;
-  margin: 0 auto;
-  padding: 20px 32px 24px;
+  position: relative;
+  z-index: 1;
+  width: 100%;
+  box-sizing: border-box;
   display: flex;
   flex-direction: column;
 }
 
-/* Layer 1: Monumental Frameless Display Input */
+/* Layer 1: Calm Command Input */
 .curtain-input-row {
   display: flex;
   align-items: center;
-  gap: 14px;
+  gap: 12px;
+  padding: 16px 16px 14px 18px;
+  border-bottom: 1px solid var(--curtain-hairline);
 }
 
 .curtain-magnifier {
   color: var(--curtain-muted);
   flex-shrink: 0;
-  transition: color 0.2s ease;
+  transition: color 0.18s ease;
+}
+
+.curtain-loading-ring {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  border: 1.8px solid var(--curtain-hairline);
+  border-top-color: var(--accent-ink);
+  flex-shrink: 0;
+  animation: curtain-spin 0.7s linear infinite;
+}
+@keyframes curtain-spin {
+  to { transform: rotate(360deg); }
 }
 
 .curtain-input-row:focus-within .curtain-magnifier {
-  color: var(--curtain-ink);
+  color: var(--accent-ink);
 }
 
 .curtain-display-input {
@@ -659,21 +770,20 @@ watch(
   background: transparent;
   color: var(--curtain-ink);
   font: inherit;
-  font-size: clamp(1.38rem, 2.05vw, 1.68rem);
-  font-weight: 610;
-  letter-spacing: -0.022em;
-  line-height: 1.28;
-  padding: 4px 0;
+  font-size: 1.06rem;
+  font-weight: 460;
+  letter-spacing: -0.012em;
+  line-height: 1.35;
+  padding: 2px 0;
   outline: none;
   caret-color: var(--primary-color);
 }
 
 .curtain-display-input::placeholder {
   color: var(--curtain-muted);
-  font-weight: 560;
+  font-weight: 420;
 }
 
-/* Keep crisp editorial legibility even before session unlock */
 .curtain-display-input:disabled {
   opacity: 1;
   color: var(--curtain-muted);
@@ -689,92 +799,116 @@ watch(
 .curtain-inline-actions {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   flex-shrink: 0;
 }
 
-.curtain-clear-circle {
-  width: 26px;
-  height: 26px;
-  border-radius: 50%;
-  border: none;
-  background: transparent;
-  color: var(--curtain-muted);
+.curtain-clear-icon {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  cursor: pointer;
-  padding: 0;
-  transition: color 0.16s ease, opacity 0.16s ease;
-}
-.curtain-clear-circle:hover:not(:disabled) {
-  color: var(--curtain-ink);
-}
-.curtain-clear-circle.is-subtle,
-.curtain-clear-circle:disabled {
-  opacity: 0.28;
-  cursor: default;
-}
-
-.curtain-submit-link {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 5px 12px;
+  width: 24px;
+  height: 24px;
   border-radius: 999px;
   border: none;
-  background: var(--curtain-hover-bg);
-  color: var(--curtain-ink);
-  font: inherit;
-  font-size: 0.78rem;
-  font-weight: 540;
+  background: transparent;
+  color: var(--curtain-secondary);
   cursor: pointer;
-  transition: background-color 0.18s ease, color 0.18s ease, opacity 0.18s ease;
+  transition: color 0.15s ease, background-color 0.15s ease, opacity 0.15s ease;
 }
-.curtain-submit-link:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--primary-color) 16%, transparent);
-  color: var(--accent-ink);
+.curtain-clear-icon:hover:not(:disabled) {
+  color: var(--curtain-ink);
+  background: var(--curtain-hover-bg);
 }
-.curtain-submit-link:disabled {
-  opacity: 0.36;
-  cursor: default;
-}
-.return-glyph {
-  font-size: 0.76rem;
-  opacity: 0.72;
+.curtain-clear-icon.is-empty,
+.curtain-clear-icon:disabled {
+  opacity: 0;
+  pointer-events: none;
 }
 
-/* Layer 2: Crisp Subtle Hairline Pill Housings for Scopes (Aligned to input text start: 23px + 14px = 37px) */
+.curtain-esc-keycap {
+  height: 22px;
+  padding: 0 6.5px;
+  cursor: pointer;
+  transition: color 0.15s ease, border-color 0.15s ease, background-color 0.15s ease;
+}
+.curtain-esc-keycap:hover {
+  color: var(--curtain-ink);
+  border-color: rgba(255, 255, 255, 0.22);
+}
+.is-light .curtain-esc-keycap:hover {
+  color: var(--curtain-ink);
+  border-color: rgba(17, 19, 24, 0.22);
+}
+
+/* Layer 2: Precision Optical Segmented Bar + Quiet Source Dropdown */
 .curtain-scope-strip {
   position: relative;
-  margin-top: 12px;
-  padding-left: 37px;
+  padding: 9px 16px;
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   align-items: center;
-  gap: 10px;
+  justify-content: space-between;
+  gap: 12px;
+  border-bottom: 1px solid var(--curtain-hairline);
 }
 
 .scope-group {
   position: relative;
   display: inline-flex;
   align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-  padding: 3px 10px 3px 11px;
-  border-radius: 999px;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 9px;
+  background: var(--curtain-track-bg);
   border: 1px solid var(--curtain-hairline);
-  background: color-mix(in srgb, var(--curtain-hover-bg) 72%, transparent);
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.scope-group::-webkit-scrollbar {
+  display: none;
 }
 
-.scope-group-label {
-  font-size: 0.72rem;
-  font-weight: 580;
-  letter-spacing: 0.02em;
+.scope-source-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.scope-source-select {
+  appearance: none;
+  -webkit-appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--curtain-secondary);
+  font: inherit;
+  font-size: 0.76rem;
+  font-weight: 480;
+  padding: 4px 22px 4px 9px;
+  border-radius: 7px;
+  cursor: pointer;
+  transition: background-color 0.16s ease, color 0.16s ease, border-color 0.16s ease;
+}
+.scope-source-select:hover:not(:disabled) {
+  background: var(--curtain-hover-bg);
+  border-color: var(--curtain-hairline);
+  color: var(--curtain-ink);
+}
+.scope-source-select:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.scope-source-select option {
+  background: var(--option-bg, #141519);
+  color: var(--curtain-ink);
+}
+.scope-source-caret {
+  position: absolute;
+  right: 6px;
+  pointer-events: none;
   color: var(--curtain-muted);
-  padding-right: 7px;
-  border-right: 1px solid var(--curtain-hairline);
-  user-select: none;
 }
 
 .sr-select-proxy {
@@ -790,16 +924,17 @@ watch(
 
 .scope-tab {
   position: relative;
-  padding: 2.5px 6px;
-  border-radius: 999px;
+  padding: 4px 10px;
+  border-radius: 6px;
   border: none;
-  background: none;
+  background: transparent;
   color: var(--curtain-muted);
   font: inherit;
-  font-size: 0.76rem;
+  font-size: 0.75rem;
   font-weight: 480;
+  white-space: nowrap;
   cursor: pointer;
-  transition: color 0.16s ease, background-color 0.16s ease;
+  transition: color 0.16s ease, background-color 0.16s ease, box-shadow 0.16s ease;
 }
 
 .scope-tab:hover:not(:disabled) {
@@ -808,58 +943,57 @@ watch(
 
 .scope-tab.active {
   color: var(--curtain-ink);
-  font-weight: 600;
-  background: color-mix(in srgb, var(--curtain-ink) 8%, transparent);
+  font-weight: 560;
+  background: var(--curtain-thumb-bg);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.24), inset 0 1px 0 rgba(255, 255, 255, 0.14);
+}
+.is-light .scope-tab.active {
+  box-shadow: 0 1px 3px rgba(17, 19, 24, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.9);
 }
 
 .scope-tab:disabled {
   cursor: default;
 }
 
-/* Layer 3: Frameless Staggered Apple Quick-Link Columns */
+/* Layer 3: Full-Width Focused Vertical List */
 .curtain-columns-area {
-  margin-top: 26px;
-  padding-left: 37px;
+  padding: 12px 12px 14px;
   display: flex;
   flex-direction: column;
-  gap: 26px;
+  gap: 16px;
 }
 
 .curtain-quiet-status {
-  margin: 0;
+  margin: 4px 6px;
   font-size: 0.82rem;
   color: var(--curtain-muted);
-  line-height: 1.5;
+  line-height: 1.55;
 }
 .curtain-error-note {
-  margin: 0;
+  margin: 0 6px;
   font-size: 0.82rem;
   color: var(--ink-rose);
   line-height: 1.5;
 }
 
-.curtain-dual-columns {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 36px;
-}
-
-.curtain-dual-columns.has-secondary {
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr);
-}
-
 .curtain-list-block {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 4px;
+}
+
+.similar-results-block {
+  padding-top: 12px;
+  border-top: 1px solid var(--curtain-hairline);
 }
 
 .curtain-eyebrow {
-  margin: 0 0 4px;
-  font-size: 0.75rem;
-  font-weight: 500;
-  letter-spacing: 0.02em;
-  color: var(--curtain-secondary);
+  margin: 0 0 2px;
+  padding: 0 8px;
+  font-size: 0.7rem;
+  font-weight: 560;
+  letter-spacing: 0.03em;
+  color: var(--curtain-muted);
 }
 
 .apple-arrow-list {
@@ -872,14 +1006,14 @@ watch(
 }
 
 .arrow-list-item {
-  animation: curtain-item-in 0.32s var(--spring-out) both;
+  animation: curtain-item-in 0.28s var(--spring-out) both;
   animation-delay: var(--stagger, 0ms);
 }
 
 @keyframes curtain-item-in {
   from {
     opacity: 0;
-    transform: translateY(-6px);
+    transform: translateY(-4px);
   }
   to {
     opacity: 1;
@@ -890,22 +1024,22 @@ watch(
 .arrow-row-btn,
 .arrow-row-link {
   width: 100%;
+  min-height: 42px;
   display: flex;
-  align-items: baseline;
-  gap: 11px;
+  align-items: center;
+  gap: 10px;
   padding: 7px 10px;
-  margin-left: -10px;
-  border-radius: 8px;
-  border: none;
+  border-radius: 9px;
+  border: 1px solid transparent;
   background: transparent;
   color: var(--curtain-ink);
   font: inherit;
-  font-size: 0.88rem;
-  font-weight: 540;
+  font-size: 0.86rem;
+  font-weight: 500;
   text-align: left;
   text-decoration: none;
   cursor: pointer;
-  transition: background-color 0.16s ease, color 0.16s ease;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
 }
 
 .arrow-row-btn:hover:not(:disabled),
@@ -913,50 +1047,48 @@ watch(
 .arrow-row-btn.is-key-selected,
 .arrow-row-link.is-key-selected {
   background: var(--curtain-hover-bg);
+  border-color: var(--curtain-hairline);
 }
 
-.arrow-row-btn:hover:not(:disabled) .arrow-glyph,
-.arrow-row-link:hover:not(.is-static) .arrow-glyph,
-.arrow-row-btn.is-key-selected .arrow-glyph,
-.arrow-row-link.is-key-selected .arrow-glyph {
-  transform: translateX(3px);
-  color: var(--accent-ink);
-}
-
-.arrow-row-btn:hover:not(:disabled) .arrow-row-title,
-.arrow-row-link:hover:not(.is-static) .arrow-row-title,
-.arrow-row-btn.is-key-selected .arrow-row-title,
-.arrow-row-link.is-key-selected .arrow-row-title {
-  color: var(--accent-ink);
-}
-
-.arrow-row-btn.is-key-selected::after,
-.arrow-row-link.is-key-selected::after {
-  content: '↵';
-  font-size: 0.74rem;
+.row-monogram {
+  width: 24px;
+  height: 24px;
+  border-radius: 7px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 0.72rem;
+  font-weight: 600;
   line-height: 1;
-  color: var(--accent-ink);
-  opacity: 0.8;
-  margin-left: 2px;
+  flex-shrink: 0;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+}
+
+.match-hl {
+  background: color-mix(in srgb, var(--primary-color) 20%, transparent);
+  color: inherit;
+  border-radius: 3px;
+  padding: 0 2px;
+  margin: 0 -1px;
+}
+.is-light .match-hl {
+  background: color-mix(in srgb, var(--primary-color) 18%, transparent);
+}
+
+.row-enter-key {
+  display: none;
   flex-shrink: 0;
 }
-
-.arrow-row-btn.is-accent .arrow-row-title,
-.arrow-row-btn.is-accent .arrow-glyph {
-  color: var(--accent-ink);
-  font-weight: 600;
+.arrow-row-btn:hover:not(:disabled) .row-enter-key,
+.arrow-row-link:hover:not(.is-static) .row-enter-key,
+.arrow-row-btn.is-key-selected .row-enter-key,
+.arrow-row-link.is-key-selected .row-enter-key {
+  display: inline-flex;
 }
 
 .arrow-row-btn:disabled {
   opacity: 0.48;
   cursor: default;
-}
-
-.arrow-glyph {
-  font-size: 0.84rem;
-  color: var(--curtain-muted);
-  flex-shrink: 0;
-  transition: transform 0.2s var(--spring-out), color 0.18s ease;
 }
 
 .arrow-row-title {
@@ -965,100 +1097,180 @@ watch(
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  transition: color 0.16s ease;
 }
 
 .arrow-row-meta {
-  font-size: 0.74rem;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.73rem;
   font-weight: 450;
   color: var(--curtain-muted);
   white-space: nowrap;
   flex-shrink: 0;
 }
 
+.meta-badge {
+  padding: 2px 6px;
+  border-radius: 5px;
+  font-size: 0.69rem;
+  font-weight: 520;
+  color: var(--curtain-secondary);
+  background: var(--curtain-hover-bg);
+}
+.meta-badge.is-top {
+  color: var(--ink-emerald);
+  background: rgba(63, 182, 139, 0.12);
+}
+
 .curtain-empty-note {
   font-size: 0.82rem;
   color: var(--curtain-muted);
-  padding: 4px 0;
+  padding: 6px 10px;
 }
 
-/* Minimalist Related Pages Selector */
+/* Layer 4: Minimal Ghost Utility Footer with Physical Keycaps */
+.curtain-utility-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 14px;
+  border-top: 1px solid var(--curtain-hairline);
+  background: color-mix(in srgb, var(--curtain-track-bg) 72%, transparent);
+}
+
 .curtain-similar-bar {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
-  gap: 12px;
-  margin-bottom: 4px;
+  gap: 6px;
+  flex: 1;
+  min-width: 0;
+}
+
+.ghost-select-chip {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  max-width: 210px;
 }
 
 .curtain-minimal-select {
-  flex: 1;
-  min-width: 180px;
-  padding: 7px 12px;
-  border-radius: var(--radius-md);
+  appearance: none;
+  -webkit-appearance: none;
+  width: auto;
+  max-width: 210px;
+  min-width: 0;
+  field-sizing: content;
+  padding: 4px 22px 4px 9px;
+  border-radius: 7px;
   border: 1px solid transparent;
-  background: var(--curtain-hover-bg);
-  color: var(--curtain-ink);
+  background: transparent;
+  color: var(--curtain-secondary);
   font: inherit;
-  font-size: 0.82rem;
-  font-weight: 500;
-  transition: background-color 0.16s ease, border-color 0.16s ease;
+  font-size: 0.74rem;
+  font-weight: 480;
+  text-overflow: ellipsis;
+  overflow: hidden;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
 }
 .curtain-minimal-select:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--curtain-ink) 7%, transparent);
+  background: var(--curtain-hover-bg);
   border-color: var(--curtain-hairline);
-}
-.curtain-minimal-select option {
-  background: var(--curtain-bg);
   color: var(--curtain-ink);
 }
+.curtain-minimal-select option {
+  background: var(--option-bg, #141519);
+  color: var(--curtain-ink);
+}
+.ghost-select-caret {
+  position: absolute;
+  right: 6px;
+  pointer-events: none;
+  color: var(--curtain-muted);
+}
 
-.curtain-dismiss-btn:focus-visible,
-.curtain-submit-link:focus-visible,
+.curtain-footer-keys {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  flex-shrink: 0;
+  margin-left: auto;
+}
+
+.footer-key-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 0.72rem;
+  color: var(--curtain-muted);
+  user-select: none;
+}
+
+.footer-submit-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 6px 3px 9px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--curtain-secondary);
+  font: inherit;
+  font-size: 0.74rem;
+  font-weight: 520;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: color 0.15s ease, background-color 0.15s ease, border-color 0.15s ease;
+}
+.footer-submit-btn:hover:not(:disabled) {
+  color: var(--curtain-ink);
+  background: var(--curtain-hover-bg);
+  border-color: var(--curtain-hairline);
+}
+.footer-submit-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.curtain-clear-icon:focus-visible,
+.curtain-esc-keycap:focus-visible,
+.footer-submit-btn:focus-visible,
 .scope-tab:focus-visible,
+.scope-source-select:focus-visible,
 .arrow-row-btn:focus-visible,
 .arrow-row-link:focus-visible,
 .curtain-inline-action:focus-visible,
 .curtain-minimal-select:focus-visible {
-  outline: 2px solid var(--focus-ring, #38bdf8);
+  outline: 2px solid var(--focus-ring, #5e9ef5);
   outline-offset: 2px;
 }
 
 .curtain-inline-action {
-  padding: 6px 10px;
-  border-radius: 8px;
+  padding: 4px 8px;
+  border-radius: 7px;
   border: none;
   background: transparent;
-  color: var(--curtain-ink);
+  color: var(--curtain-secondary);
   font: inherit;
-  font-size: 0.82rem;
-  font-weight: 560;
+  font-size: 0.74rem;
+  font-weight: 500;
   cursor: pointer;
   white-space: nowrap;
-  transition: color 0.16s ease, background-color 0.16s ease;
+  transition: color 0.15s ease, background-color 0.15s ease;
 }
 
 .curtain-inline-action:hover:not(:disabled) {
-  color: var(--accent-ink);
+  color: var(--curtain-ink);
   background: var(--curtain-hover-bg);
 }
 
 .curtain-inline-action:disabled {
-  opacity: 0.38;
+  opacity: 0.36;
   cursor: default;
-}
-
-/* Whisper-quiet 1-line keyboard legend & sticky overflow bottom fade */
-.curtain-shortcut-legend {
-  margin: 22px 0 0;
-  padding: 12px 0 0 37px;
-  border-top: 1px solid var(--curtain-hairline);
-  font-size: 0.72rem;
-  font-weight: 480;
-  letter-spacing: 0.015em;
-  color: var(--curtain-muted);
-  opacity: 0.88;
-  user-select: none;
 }
 
 .curtain-bottom-fade {
@@ -1066,8 +1278,8 @@ watch(
   bottom: 0;
   left: 0;
   right: 0;
-  height: 34px;
-  margin-top: -34px;
+  height: 28px;
+  margin-top: -28px;
   pointer-events: none;
   background: linear-gradient(to bottom, transparent, var(--curtain-bg));
   opacity: 0;
@@ -1078,15 +1290,15 @@ watch(
   opacity: 1;
 }
 
-/* Top-Down Apple Curtain Reveal Choreography */
+/* Raycast Floating Dialog Reveal Choreography */
 .curtain-reveal-enter-active,
 .curtain-reveal-leave-active {
-  transition: opacity 0.24s var(--spring-out);
+  transition: opacity 0.2s var(--spring-out);
 }
 
 .curtain-reveal-enter-active .apple-search-curtain,
 .curtain-reveal-leave-active .apple-search-curtain {
-  transition: transform 0.28s var(--spring-out), opacity 0.24s var(--spring-out);
+  transition: transform 0.22s var(--spring-out), opacity 0.2s var(--spring-out);
 }
 
 .curtain-reveal-enter-from,
@@ -1096,12 +1308,41 @@ watch(
 
 .curtain-reveal-enter-from .apple-search-curtain,
 .curtain-reveal-leave-to .apple-search-curtain {
-  transform: translateY(-16px);
+  transform: scale(0.98) translateY(-10px);
   opacity: 0;
 }
 
+@media (prefers-reduced-transparency: reduce) {
+  .apple-search-curtain {
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+    background: #141519 !important;
+  }
+  .apple-search-curtain.is-light {
+    background: #ffffff !important;
+  }
+  .curtain-grain-layer {
+    display: none;
+  }
+}
+
+@media (forced-colors: active) {
+  .apple-search-curtain {
+    background: Canvas !important;
+    border: 2px solid CanvasText !important;
+    backdrop-filter: none !important;
+  }
+  .curtain-grain-layer {
+    display: none;
+  }
+  .match-hl {
+    outline: 1px solid Highlight;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .arrow-list-item {
+  .arrow-list-item,
+  .curtain-loading-ring {
     animation: none !important;
   }
   .curtain-reveal-enter-active .apple-search-curtain,
@@ -1110,23 +1351,25 @@ watch(
   }
 }
 
-@media (max-width: 840px) {
-  .curtain-stage {
-    padding: 18px 24px 22px;
-  }
-}
 @media (max-width: 600px) {
-  .curtain-stage {
-    padding: 18px 20px 22px;
+  .curtain-backdrop {
+    padding: 8vh 12px 16px;
   }
-  .curtain-scope-strip,
-  .curtain-columns-area,
-  .curtain-shortcut-legend {
-    padding-left: 0;
+  .curtain-scope-strip {
+    flex-wrap: wrap;
+    gap: 6px;
   }
-  .curtain-dual-columns.has-secondary {
-    grid-template-columns: minmax(0, 1fr);
-    gap: 24px;
+  .curtain-utility-bar {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .ghost-select-chip {
+    max-width: none;
+    flex: 1;
+  }
+  .curtain-footer-keys {
+    margin-left: 0;
+    justify-content: space-between;
   }
 }
 </style>

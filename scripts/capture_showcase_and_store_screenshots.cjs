@@ -32,8 +32,8 @@ const PYTHON_BIN = process.env.IDM_TEST_PYTHON || (
     : 'python'
 );
 
-const DARK_BG = '#060b14';
-const LIGHT_BG = '#f2f4f8';
+const DARK_BG = '#0b0c0e';
+const LIGHT_BG = '#f6f5f2';
 
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -206,9 +206,9 @@ function buildExtensionStageHtml(popupDataUrl, iconDataUrl) {
     width: 1280px;
     height: 800px;
     overflow: hidden;
-    background: #060b14;
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI Variable Display", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", sans-serif;
-    color: #f1f5f9;
+    background: #0b0c0e;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI Variable Display", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", sans-serif;
+    color: #ededef;
     -webkit-font-smoothing: antialiased;
   }
   .stage {
@@ -216,24 +216,23 @@ function buildExtensionStageHtml(popupDataUrl, iconDataUrl) {
     width: 1280px;
     height: 800px;
     display: grid;
-    grid-template-columns: 1.08fr 0.92fr;
+    grid-template-columns: 1.06fr 0.94fr;
     align-items: center;
-    padding: 0 78px 0 84px;
-    gap: 44px;
+    padding: 0 88px 0 92px;
+    gap: 56px;
     background:
-      radial-gradient(ellipse 68% 62% at 74% 48%, rgba(56, 189, 248, 0.16), transparent 64%),
-      radial-gradient(ellipse 52% 48% at 86% 24%, rgba(52, 211, 153, 0.12), transparent 60%),
-      radial-gradient(ellipse 55% 45% at 14% 85%, rgba(129, 140, 248, 0.11), transparent 65%),
-      linear-gradient(155deg, #070d1a 0%, #060b14 55%, #08101e 100%);
+      radial-gradient(ellipse 62% 54% at 74% 48%, rgba(255, 255, 255, 0.042), transparent 68%),
+      radial-gradient(ellipse 56% 42% at 22% 18%, rgba(255, 255, 255, 0.025), transparent 64%),
+      #0b0c0e;
   }
   .grid-overlay {
     position: absolute;
     inset: 0;
     background-image:
-      linear-gradient(rgba(148, 163, 184, 0.045) 1px, transparent 1px),
-      linear-gradient(90deg, rgba(148, 163, 184, 0.045) 1px, transparent 1px);
-    background-size: 48px 48px;
-    mask-image: radial-gradient(ellipse 78% 72% at 62% 50%, rgba(0,0,0,0.85), transparent 100%);
+      linear-gradient(rgba(255, 255, 255, 0.018) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(255, 255, 255, 0.018) 1px, transparent 1px);
+    background-size: 64px 64px;
+    mask-image: radial-gradient(ellipse 72% 68% at 54% 50%, rgba(0, 0, 0, 0.7), transparent 95%);
     pointer-events: none;
   }
   .copy-col {
@@ -241,100 +240,96 @@ function buildExtensionStageHtml(popupDataUrl, iconDataUrl) {
     z-index: 2;
     display: flex;
     flex-direction: column;
-    gap: 24px;
-    max-width: 560px;
+    gap: 22px;
+    max-width: 520px;
   }
   .brand-row {
     display: flex;
     align-items: center;
-    gap: 14px;
+    gap: 12px;
   }
   .brand-icon {
-    width: 44px;
-    height: 44px;
+    width: 34px;
+    height: 34px;
     display: block;
+    opacity: 0.94;
   }
   .eyebrow {
     display: inline-flex;
     align-items: center;
     gap: 8px;
-    padding: 5px 12px;
-    border-radius: 999px;
     font-size: 12.5px;
-    font-weight: 560;
-    letter-spacing: 0.02em;
-    color: #7dd3fc;
-    background: rgba(56, 189, 248, 0.10);
-    border: 1px solid rgba(56, 189, 248, 0.28);
+    font-weight: 500;
+    letter-spacing: 0.01em;
+    color: #949aa4;
   }
   .dot {
-    width: 7px;
-    height: 7px;
+    width: 6px;
+    height: 6px;
     border-radius: 50%;
-    background: #34d399;
-    box-shadow: 0 0 8px rgba(52, 211, 153, 0.85);
+    background: #57b88c;
   }
   h1 {
-    font-size: 46px;
-    font-weight: 720;
-    line-height: 1.14;
-    letter-spacing: -0.028em;
-    color: #f8fafc;
+    font-size: 50px;
+    font-weight: 660;
+    line-height: 1.12;
+    letter-spacing: -0.03em;
+    color: #ededef;
   }
   h1 .accent {
-    background: linear-gradient(110deg, #38bdf8 0%, #34d399 58%, #818cf8 100%);
-    -webkit-background-clip: text;
-    -webkit-text-fill-color: transparent;
+    color: #ededef;
   }
   .subtitle {
-    font-size: 18px;
-    line-height: 1.62;
-    color: #cbd5e1;
-    max-width: 510px;
+    font-size: 16.5px;
+    line-height: 1.65;
+    color: #949aa4;
+    max-width: 470px;
   }
   .feature-list {
     display: flex;
     flex-direction: column;
-    gap: 14px;
     margin-top: 6px;
+    border-top: 1px solid rgba(255, 255, 255, 0.075);
   }
   .feature-item {
     display: flex;
     align-items: flex-start;
     gap: 14px;
-    padding: 13px 16px;
-    border-radius: 14px;
-    background: rgba(15, 23, 42, 0.56);
-    border: 1px solid rgba(255, 255, 255, 0.085);
-    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+    padding: 16px 0;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.075);
   }
   .feat-badge {
     flex-shrink: 0;
-    width: 28px;
-    height: 28px;
-    border-radius: 8px;
+    width: 24px;
+    height: 24px;
     display: grid;
     place-items: center;
     margin-top: 1px;
+    color: #b8bdc7;
   }
-  .feat-badge.cyan { background: rgba(56, 189, 248, 0.14); color: #7dd3fc; border: 1px solid rgba(56, 189, 248, 0.3); }
-  .feat-badge.emerald { background: rgba(52, 211, 153, 0.14); color: #6ee7b7; border: 1px solid rgba(52, 211, 153, 0.3); }
-  .feat-badge.violet { background: rgba(129, 140, 248, 0.15); color: #c4b5fd; border: 1px solid rgba(129, 140, 248, 0.32); }
-  .feat-title { font-size: 14.5px; font-weight: 640; color: #f1f5f9; margin-bottom: 2px; }
-  .feat-desc { font-size: 12.8px; color: #94a3b8; line-height: 1.48; }
+  .feat-title {
+    font-size: 14px;
+    font-weight: 580;
+    color: #ededef;
+    margin-bottom: 3px;
+    letter-spacing: -0.01em;
+  }
+  .feat-desc {
+    font-size: 12.8px;
+    color: #949aa4;
+    line-height: 1.5;
+  }
   .meta-strip {
     display: flex;
     align-items: center;
     gap: 10px;
     margin-top: 4px;
     font-size: 12px;
-    color: #94a3b8;
+    color: #6d7480;
+    letter-spacing: 0.01em;
   }
-  .meta-pill {
-    padding: 4px 10px;
-    border-radius: 999px;
-    background: rgba(255, 255, 255, 0.045);
-    border: 1px solid rgba(255, 255, 255, 0.09);
+  .meta-sep {
+    color: #464c56;
   }
   .popup-col {
     position: relative;
@@ -345,24 +340,23 @@ function buildExtensionStageHtml(popupDataUrl, iconDataUrl) {
   }
   .popup-aura {
     position: absolute;
-    width: 440px;
-    height: 520px;
-    border-radius: 44px;
-    background: radial-gradient(circle at 50% 45%, rgba(56, 189, 248, 0.22), rgba(52, 211, 153, 0.10) 48%, transparent 74%);
-    filter: blur(26px);
+    width: 460px;
+    height: 460px;
+    border-radius: 50%;
+    background: radial-gradient(circle, rgba(255, 255, 255, 0.055), transparent 68%);
+    filter: blur(28px);
     z-index: 0;
   }
   .popup-holder {
     position: relative;
     z-index: 1;
-    border-radius: 16px;
+    border-radius: 14px;
     overflow: hidden;
-    border: 1px solid rgba(255, 255, 255, 0.18);
+    border: 1px solid rgba(255, 255, 255, 0.12);
     box-shadow:
-      0 32px 72px -18px rgba(0, 0, 0, 0.78),
-      0 0 0 1px rgba(56, 189, 248, 0.18),
-      inset 0 1px 0 rgba(255, 255, 255, 0.22);
-    background: #070b14;
+      0 36px 84px -22px rgba(0, 0, 0, 0.88),
+      0 1px 0 0 rgba(255, 255, 255, 0.08) inset;
+    background: #0f1115;
     line-height: 0;
   }
   .popup-holder img {
@@ -384,8 +378,8 @@ function buildExtensionStageHtml(popupDataUrl, iconDataUrl) {
       <p class="subtitle">默认关闭、经用户显式开启后才运行。仅向本机回环工作台同步提纯后的文章摘录与真实阅读节律。</p>
       <div class="feature-list">
         <div class="feature-item">
-          <div class="feat-badge cyan">
-            <svg width="15" height="15" viewBox="0 0 16 16" fill="none"><path d="M8 2l5 2.1v3.7c0 3-2 5.2-5 6.2-3-1-5-3.2-5-6.2V4.1L8 2z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M5.7 8.1l1.5 1.5 3.1-3.1" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <div class="feat-badge">
+            <svg width="15" height="15" viewBox="0 0 16 16" fill="none"><path d="M8 2l5 2.1v3.7c0 3-2 5.2-5 6.2-3-1-5-3.2-5-6.2V4.1L8 2z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><path d="M5.7 8.1l1.5 1.5 3.1-3.1" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
           </div>
           <div>
             <div class="feat-title">纯本机回环 · 零数据上云</div>
@@ -393,8 +387,8 @@ function buildExtensionStageHtml(popupDataUrl, iconDataUrl) {
           </div>
         </div>
         <div class="feature-item">
-          <div class="feat-badge emerald">
-            <svg width="15" height="15" viewBox="0 0 16 16" fill="none"><circle cx="8" cy="8" r="5.5" stroke="currentColor" stroke-width="1.5"/><path d="M8 4.8v3.4l2.2 1.3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <div class="feat-badge">
+            <svg width="15" height="15" viewBox="0 0 16 16" fill="none"><circle cx="8" cy="8" r="5.5" stroke="currentColor" stroke-width="1.4"/><path d="M8 4.8v3.4l2.2 1.3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
           </div>
           <div>
             <div class="feat-title">净菜提纯与双账本节律</div>
@@ -402,7 +396,7 @@ function buildExtensionStageHtml(popupDataUrl, iconDataUrl) {
           </div>
         </div>
         <div class="feature-item">
-          <div class="feat-badge violet">
+          <div class="feat-badge">
             <svg width="15" height="15" viewBox="0 0 16 16" fill="none"><circle cx="4.5" cy="8" r="1.8" stroke="currentColor" stroke-width="1.4"/><circle cx="11.5" cy="4.5" r="1.8" stroke="currentColor" stroke-width="1.4"/><circle cx="11.5" cy="11.5" r="1.8" stroke="currentColor" stroke-width="1.4"/><path d="M6.2 7.2l3.6-1.9M6.2 8.8l3.6 1.9" stroke="currentColor" stroke-width="1.3"/></svg>
           </div>
           <div>
@@ -412,9 +406,11 @@ function buildExtensionStageHtml(popupDataUrl, iconDataUrl) {
         </div>
       </div>
       <div class="meta-strip">
-        <span class="meta-pill">Opt-in Only</span>
-        <span class="meta-pill">PKCE S256 Pairing</span>
-        <span class="meta-pill">Zero Remote Code</span>
+        <span>Opt-in Only</span>
+        <span class="meta-sep">·</span>
+        <span>PKCE S256 Pairing</span>
+        <span class="meta-sep">·</span>
+        <span>Zero Remote Code</span>
       </div>
     </section>
     <section class="popup-col">
