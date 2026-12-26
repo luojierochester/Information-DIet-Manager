@@ -1,0 +1,351 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg"
+     viewBox="0 0 960 320"
+     width="960"
+     height="320"
+     font-family="Arial, Helvetica, sans-serif"
+     role="img"
+     aria-labelledby="fig1-title fig1-desc">
+  <title id="fig1-title">Information Diet Manager: Calibrated Evidence Gating Architecture</title>
+  <desc id="fig1-desc">Three-panel conceptual architecture diagram of Information Diet Manager running locally on device with zero mandatory cloud calls: Panel A covers local capture and extraction status tagging; Panel B covers three-tier calibrated intake gating with CRC, LTT, and PAV deferral; Panel C covers leakage-safe pre-query re-finding with weighted RRF versus CombSUM and CombMNZ. Conceptual architecture only; no empirical curves are plotted.</desc>
+
+  <defs>
+    <!-- Crisp Okabe-Ito arrowheads (userSpaceOnUse for uniform scale across strokes) -->
+    <marker id="arr-gray" viewBox="0 0 7 6" refX="6.4" refY="3" markerWidth="7" markerHeight="6" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0,0.4 L6.4,3 L0,5.6 L1.3,3 Z" fill="#4D4D4D"/>
+    </marker>
+    <marker id="arr-blue" viewBox="0 0 7 6" refX="6.4" refY="3" markerWidth="7" markerHeight="6" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0,0.4 L6.4,3 L0,5.6 L1.3,3 Z" fill="#0072B2"/>
+    </marker>
+    <marker id="arr-sky" viewBox="0 0 7 6" refX="6.4" refY="3" markerWidth="7" markerHeight="6" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0,0.4 L6.4,3 L0,5.6 L1.3,3 Z" fill="#56B4E9"/>
+    </marker>
+    <marker id="arr-green" viewBox="0 0 7 6" refX="6.4" refY="3" markerWidth="7" markerHeight="6" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0,0.4 L6.4,3 L0,5.6 L1.3,3 Z" fill="#009E73"/>
+    </marker>
+    <marker id="arr-amber" viewBox="0 0 7 6" refX="6.4" refY="3" markerWidth="7" markerHeight="6" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0,0.4 L6.4,3 L0,5.6 L1.3,3 Z" fill="#E69F00"/>
+    </marker>
+    <marker id="arr-verm" viewBox="0 0 7 6" refX="6.4" refY="3" markerWidth="7" markerHeight="6" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0,0.4 L6.4,3 L0,5.6 L1.3,3 Z" fill="#D55E00"/>
+    </marker>
+
+    <!-- Diagonal hatch pattern for blocked future region (accessible non-color cue) -->
+    <pattern id="hatch-verm" width="6" height="6" patternTransform="rotate(45)" patternUnits="userSpaceOnUse">
+      <line x1="0" y1="0" x2="0" y2="6" stroke="#D55E00" stroke-width="1.15" stroke-opacity="0.24"/>
+    </pattern>
+
+    <!-- Subtle clip paths for rounded panel header strips -->
+    <clipPath id="clip-pa">
+      <rect x="22" y="34" width="194" height="218" rx="6"/>
+    </clipPath>
+    <clipPath id="clip-pb">
+      <rect x="236" y="34" width="384" height="218" rx="6"/>
+    </clipPath>
+    <clipPath id="clip-pc">
+      <rect x="640" y="34" width="298" height="218" rx="6"/>
+    </clipPath>
+  </defs>
+
+  <!-- Pure white canvas -->
+  <rect x="0" y="0" width="960" height="320" fill="#FFFFFF"/>
+
+  <!-- Outer dashed privacy boundary -->
+  <rect x="10" y="18" width="940" height="262" rx="9" fill="#FBFCFD" stroke="#4D4D4D" stroke-width="1.2" stroke-dasharray="5.5,3.5"/>
+
+  <!-- Top-left boundary label (masks dashed stroke cleanly) -->
+  <rect x="24" y="9" width="398" height="17" fill="#FFFFFF"/>
+  <!-- Mini privacy shield icon (#009E73) -->
+  <g transform="translate(29, 11)">
+    <path d="M5.5,0.6 L10.2,2.4 L10.2,6.4 C10.2,9.3 8.1,11.6 5.5,12.5 C2.9,11.6 0.8,9.3 0.8,6.4 L0.8,2.4 Z" fill="#EEF8F4" stroke="#009E73" stroke-width="1.15"/>
+    <path d="M3.4,6.4 L4.9,7.9 L7.7,4.9" fill="none" stroke="#009E73" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+  <text x="45" y="21" font-size="9.0" font-weight="bold" fill="#4D4D4D" letter-spacing="0.45">USER DEVICE  ·  LOCAL-FIRST BOUNDARY  ·  ZERO MANDATORY CLOUD CALLS</text>
+
+  <!-- Top-right conceptual disclaimer badge (masks dashed stroke cleanly) -->
+  <rect x="668" y="9" width="268" height="17" rx="3" fill="#FFFFFF"/>
+  <rect x="671" y="10" width="262" height="15" rx="3" fill="#F4F6F8" stroke="#CBD5E1" stroke-width="0.8"/>
+  <text x="802" y="20.6" text-anchor="middle" font-size="8.6" font-style="italic" fill="#4D4D4D">Conceptual Architecture (no empirical curves plotted)</text>
+
+  <!-- ===================================================================== -->
+  <!-- PANEL A: Local Capture & Noise  (x=22..216, w=194, y=34..252, h=218) -->
+  <!-- ===================================================================== -->
+  <rect x="22" y="34" width="194" height="218" rx="6" fill="#FFFFFF" stroke="#B8C7D6" stroke-width="1.1"/>
+  <g clip-path="url(#clip-pa)">
+    <rect x="22" y="34" width="194" height="24" fill="#EEF5FA"/>
+    <line x1="22" y1="58" x2="216" y2="58" stroke="#0072B2" stroke-width="0.9"/>
+  </g>
+  <circle cx="36" cy="46" r="7.5" fill="#0072B2"/>
+  <text x="36" y="49.3" text-anchor="middle" font-size="9.2" font-weight="bold" fill="#FFFFFF">A</text>
+  <text x="49" y="49.5" font-size="10.4" font-weight="bold" fill="#222222">Local Capture &amp; Noise</text>
+  <text x="208" y="49.2" text-anchor="end" font-size="8.0" fill="#4D4D4D">On-Device</text>
+
+  <!-- A1: Browser DOM Capture -->
+  <rect x="33" y="67" width="172" height="44" rx="4.5" fill="#F3FAFE" stroke="#56B4E9" stroke-width="1.2"/>
+  <rect x="33" y="67" width="3.5" height="44" rx="1.5" fill="#56B4E9"/>
+  <text x="121" y="81.5" text-anchor="middle" font-size="9.8" font-weight="bold" fill="#222222">Browser DOM Capture</text>
+  <text x="121" y="93.5" text-anchor="middle" font-size="8.4" fill="#4D4D4D">ZH / EN  ·  readability.js</text>
+  <text x="121" y="105" text-anchor="middle" font-size="8.1" fill="#4D4D4D">(title, url, text)  ·  <tspan font-style="italic">L</tspan><tspan dy="1.8" font-size="6.1">max</tspan><tspan dy="-1.8"> ≤ 1,000 chars</tspan></text>
+
+  <!-- Arrow A1 -> A2 -->
+  <line x1="119" y1="111" x2="119" y2="124" stroke="#4D4D4D" stroke-width="1.15" marker-end="url(#arr-gray)"/>
+
+  <!-- A2: Extraction Status Tag q -->
+  <rect x="33" y="124" width="172" height="58" rx="4.5" fill="#FFFBF2" stroke="#E69F00" stroke-width="1.2"/>
+  <text x="119" y="138" text-anchor="middle" font-size="9.6" font-weight="bold" fill="#222222">Extraction Status  <tspan font-style="italic" fill="#0072B2">q</tspan> ∈ <tspan font-style="italic">Q</tspan></text>
+  <!-- Row 1 pills -->
+  <rect x="42" y="144" width="28" height="14.5" rx="3" fill="#EEF8F4" stroke="#009E73" stroke-width="0.9"/>
+  <text x="56" y="154" text-anchor="middle" font-size="7.9" font-weight="bold" fill="#007A59">ok</text>
+  <rect x="75" y="144" width="60" height="14.5" rx="3" fill="#FFF6E0" stroke="#E69F00" stroke-width="0.9"/>
+  <text x="105" y="154" text-anchor="middle" font-size="7.9" fill="#4D4D4D">boilerplate</text>
+  <rect x="140" y="144" width="54" height="14.5" rx="3" fill="#FFF6E0" stroke="#E69F00" stroke-width="0.9"/>
+  <text x="167" y="154" text-anchor="middle" font-size="7.9" fill="#4D4D4D">js_shell</text>
+  <!-- Row 2 pills -->
+  <rect x="61" y="162.5" width="51" height="14.5" rx="3" fill="#FDF3EE" stroke="#D55E00" stroke-width="0.9"/>
+  <text x="86.5" y="172.5" text-anchor="middle" font-size="7.9" fill="#B34700">paywall</text>
+  <rect x="118" y="162.5" width="59" height="14.5" rx="3" fill="#FFF6E0" stroke="#E69F00" stroke-width="0.9"/>
+  <text x="147.5" y="172.5" text-anchor="middle" font-size="7.9" fill="#4D4D4D">truncated</text>
+
+  <!-- Arrow A2 -> A3 -->
+  <line x1="119" y1="182" x2="119" y2="196" stroke="#4D4D4D" stroke-width="1.15" marker-end="url(#arr-gray)"/>
+
+  <!-- A3: PII Scrubber + SQLite WAL / FTS5 -->
+  <rect x="33" y="196" width="172" height="46" rx="4.5" fill="#EEF8F4" stroke="#009E73" stroke-width="1.2"/>
+  <!-- Minimalist vector database cylinder icon -->
+  <g transform="translate(42, 207.5)">
+    <path d="M0,3.5 L0,18 C0,20 9.5,21.5 9.5,21.5 C9.5,21.5 19,20 19,18 L19,3.5" fill="#DFF2EA" stroke="#009E73" stroke-width="1.1"/>
+    <ellipse cx="9.5" cy="3.5" rx="9.5" ry="3.2" fill="#FFFFFF" stroke="#009E73" stroke-width="1.1"/>
+    <path d="M0,9.5 C0,11.5 9.5,12.8 9.5,12.8 C9.5,12.8 19,11.5 19,9.5" fill="none" stroke="#009E73" stroke-width="0.9"/>
+    <path d="M0,14 C0,16 9.5,17.3 9.5,17.3 C9.5,17.3 19,16 19,14" fill="none" stroke="#009E73" stroke-width="0.9"/>
+  </g>
+  <text x="131" y="211" text-anchor="middle" font-size="9.5" font-weight="bold" fill="#222222">PII Scrub + SQLite</text>
+  <text x="131" y="222.8" text-anchor="middle" font-size="8.2" fill="#4D4D4D">WAL / FTS5 Sidecar</text>
+  <text x="131" y="234" text-anchor="middle" font-size="7.7" fill="#4D4D4D">missing → None (neutral 0.0)</text>
+
+  <!-- ========================================================================= -->
+  <!-- PANEL B: Calibrated Intake Gate  (x=236..620, w=384, y=34..252, h=218)   -->
+  <!-- ========================================================================= -->
+  <rect x="236" y="34" width="384" height="218" rx="6" fill="#FFFFFF" stroke="#B8C7D6" stroke-width="1.1"/>
+  <g clip-path="url(#clip-pb)">
+    <rect x="236" y="34" width="384" height="24" fill="#EEF5FA"/>
+    <line x1="236" y1="58" x2="620" y2="58" stroke="#0072B2" stroke-width="0.9"/>
+  </g>
+  <circle cx="250" cy="46" r="7.5" fill="#0072B2"/>
+  <text x="250" y="49.3" text-anchor="middle" font-size="9.2" font-weight="bold" fill="#FFFFFF">B</text>
+  <text x="263" y="49.5" font-size="10.4" font-weight="bold" fill="#222222">Calibrated Intake Gate</text>
+  <text x="611" y="49.2" text-anchor="end" font-size="8.0" fill="#4D4D4D">Zero-Cloud Default  ·  Extraction-Aware</text>
+
+  <!-- B1: Tier-0 Rule Gate -->
+  <rect x="247" y="67" width="111" height="44" rx="4.5" fill="#FFFFFF" stroke="#0072B2" stroke-width="1.2"/>
+  <text x="302.5" y="81.2" text-anchor="middle" font-size="9.6" font-weight="bold" fill="#222222">Tier-0 · Rules</text>
+  <text x="302.5" y="92.8" text-anchor="middle" font-size="8.0" fill="#4D4D4D">no conflict flag</text>
+  <!-- Vector circumflex centered over pi (avoids font combining-mark drift) -->
+  <path d="M288.9,98.5 L291.1,96.9 L293.3,98.5" fill="none" stroke="#0072B2" stroke-width="0.85" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="302.5" y="105.0" text-anchor="middle" font-size="8.5" fill="#0072B2"><tspan font-style="italic">π</tspan><tspan dy="1.8" font-size="6.0" font-style="italic">r</tspan><tspan dy="-1.8"> ≥ </tspan><tspan font-style="italic">τ</tspan><tspan dy="1.8" font-size="6.0">rule</tspan><tspan dy="-1.8"></tspan></text>
+
+  <!-- Arrow B1 -> B2 (miss / conflict) -->
+  <line x1="302.5" y1="111" x2="302.5" y2="128" stroke="#4D4D4D" stroke-width="1.15" marker-end="url(#arr-gray)"/>
+  <text x="307.5" y="122" font-size="7.5" fill="#4D4D4D">miss / conflict</text>
+
+  <!-- B2: Tier-1 ONNX CPU -->
+  <rect x="247" y="128" width="111" height="69" rx="4.5" fill="#F2F8FC" stroke="#0072B2" stroke-width="1.25"/>
+  <text x="302.5" y="142.5" text-anchor="middle" font-size="9.5" font-weight="bold" fill="#222222">Tier-1 · ONNX CPU</text>
+  <text x="302.5" y="154.5" text-anchor="middle" font-size="8.0" fill="#4D4D4D">logits <tspan font-weight="bold">z</tspan>(<tspan font-style="italic">x</tspan>) → Calib. <tspan font-style="italic">T</tspan><tspan dy="1.7" font-size="5.8" font-style="italic">q</tspan><tspan dy="-1.7"></tspan></text>
+  <line x1="257" y1="162" x2="348" y2="162" stroke="#C8DAEA" stroke-width="0.8"/>
+  <text x="302.5" y="174.5" text-anchor="middle" font-size="7.9" fill="#4D4D4D">7 post-hoc calibrators</text>
+  <text x="302.5" y="187.5" text-anchor="middle" font-size="8.3" font-weight="bold" fill="#0072B2"><tspan font-style="italic">s</tspan> = <tspan font-style="italic">s</tspan><tspan dy="1.7" font-size="5.8">energy</tspan><tspan dy="-1.7">(</tspan><tspan font-weight="bold">z</tspan>, <tspan font-style="italic">q</tspan>; <tspan font-style="italic">T</tspan><tspan dy="1.7" font-size="5.8" font-style="italic">q</tspan><tspan dy="-1.7">)</tspan></text>
+
+  <!-- Schematic 1D threshold orientation box under B2 -->
+  <rect x="247" y="206" width="111" height="36" rx="4" fill="#FBFCFD" stroke="#CBD5E1" stroke-width="0.9" stroke-dasharray="3,2"/>
+  <text x="302.5" y="216.5" text-anchor="middle" font-size="7.4" font-weight="bold" fill="#4D4D4D">Symbolic Threshold (<tspan font-style="italic">s</tspan> →)</text>
+  <rect x="256" y="222" width="44" height="7" rx="1.5" fill="#FBE5D8" stroke="#D55E00" stroke-width="0.75"/>
+  <rect x="300" y="222" width="49" height="7" rx="1.5" fill="#DFF2EA" stroke="#009E73" stroke-width="0.75"/>
+  <line x1="300" y1="219.5" x2="300" y2="231.5" stroke="#222222" stroke-width="1.3"/>
+  <text x="278" y="238.2" text-anchor="middle" font-size="6.9" fill="#B34700">defer / ∅</text>
+  <text x="300" y="238.2" text-anchor="middle" font-size="7.1" font-weight="bold" fill="#222222">τ*</text>
+  <text x="325.5" y="238.2" text-anchor="middle" font-size="6.9" fill="#007A59">accept</text>
+
+  <!-- Pass-through arrow B1 -> O1 (Tier-0 accept) -->
+  <line x1="358" y1="84" x2="517" y2="84" stroke="#009E73" stroke-width="1.2" marker-end="url(#arr-green)"/>
+  <rect x="401" y="75.8" width="60" height="15" rx="3" fill="#EEF8F4" stroke="#009E73" stroke-width="0.75"/>
+  <text x="431" y="85.8" text-anchor="middle" font-size="7.6" font-weight="bold" fill="#007A59">rule accept</text>
+
+  <!-- Arrow B2 -> Gate -->
+  <line x1="358" y1="162" x2="378" y2="162" stroke="#0072B2" stroke-width="1.2" marker-end="url(#arr-blue)"/>
+  <text x="367.5" y="156.8" text-anchor="middle" font-size="7.8" font-style="italic" fill="#0072B2">s, q</text>
+
+  <!-- B_gate: Chamfered octagon Evidence Gate -->
+  <polygon points="386,125 474,125 482,133 482,191 474,199 386,199 378,191 378,133" fill="#FFFDF5" stroke="#E69F00" stroke-width="1.35"/>
+  <text x="430" y="139.5" text-anchor="middle" font-size="9.3" font-weight="bold" fill="#222222">Evidence Gate</text>
+  <line x1="388" y1="144.5" x2="472" y2="144.5" stroke="#F0D28A" stroke-width="0.8"/>
+  <text x="430" y="156.2" text-anchor="middle" font-size="7.5" font-weight="bold" fill="#4D4D4D">CRC / LTT Risk</text>
+  <text x="430" y="167.4" text-anchor="middle" font-size="8.2" fill="#0072B2"><tspan font-style="italic">s</tspan> ≥ <tspan font-style="italic">τ</tspan><tspan dy="1.6" font-size="5.8">CRC</tspan><tspan dy="-1.6"> / </tspan><tspan font-style="italic">τ</tspan><tspan dy="1.6" font-size="5.8">LTT</tspan><tspan dy="-1.6"></tspan></text>
+  <text x="430" y="180" text-anchor="middle" font-size="7.5" font-weight="bold" fill="#4D4D4D">PAV Deferral Gain</text>
+  <text x="430" y="191.2" text-anchor="middle" font-size="8.2" fill="#0072B2"><tspan font-style="italic">ĝ</tspan>(<tspan font-style="italic">s</tspan>, <tspan font-style="italic">q</tspan>) ≤ <tspan font-style="italic">λ</tspan><tspan dy="1.6" font-size="5.6">cost</tspan><tspan dy="-1.6">·</tspan><tspan font-style="italic">κ</tspan><tspan dy="1.6" font-size="5.8">2</tspan><tspan dy="-1.6"></tspan></text>
+
+  <!-- Risk Guarantee Summary Box under B_gate -->
+  <rect x="378" y="206" width="104" height="36" rx="4" fill="#FBFCFD" stroke="#CBD5E1" stroke-width="0.9"/>
+  <text x="430" y="216.8" text-anchor="middle" font-size="7.4" font-weight="bold" fill="#4D4D4D">Risk Guarantee Modes</text>
+  <text x="430" y="227.6" text-anchor="middle" font-size="7.5" fill="#4D4D4D">CRC: marginal (<tspan font-style="italic">α</tspan><tspan dy="1.5" font-size="5.4">risk</tspan><tspan dy="-1.5">)</tspan></text>
+  <text x="430" y="237.8" text-anchor="middle" font-size="7.5" fill="#4D4D4D">LTT: cond. (<tspan font-style="italic">α</tspan><tspan dy="1.5" font-size="5.4">risk</tspan><tspan dy="-1.5">, </tspan><tspan font-style="italic">δ</tspan>)</text>
+
+  <!-- Branching arrows B_gate -> O1, O2, O3 (clean Gap 2->3 = x=482..517, w=35) -->
+  <!-- Pass -> O1 -->
+  <path d="M482,143 L489,143 Q493,143 493,139 L493,103 Q493,99 497,99 L517,99" fill="none" stroke="#009E73" stroke-width="1.2" marker-end="url(#arr-green)"/>
+  <rect x="488" y="109" width="24" height="11.5" rx="2" fill="#FFFFFF"/>
+  <text x="500" y="117.4" text-anchor="middle" font-size="7.4" font-weight="bold" fill="#007A59">pass</text>
+
+  <!-- Defer -> O2 -->
+  <line x1="482" y1="162" x2="517" y2="162" stroke="#E69F00" stroke-width="1.2" marker-end="url(#arr-amber)"/>
+  <rect x="486" y="149.5" width="25" height="10.5" rx="2" fill="#FFFFFF"/>
+  <text x="498.5" y="157.8" text-anchor="middle" font-size="7.4" font-weight="bold" fill="#9A6500">defer</text>
+
+  <!-- Abstain -> O3 -->
+  <path d="M482,181 L489,181 Q493,181 493,185 L493,215 Q493,219 497,219 L517,219" fill="none" stroke="#D55E00" stroke-width="1.2" stroke-dasharray="3.5,2" marker-end="url(#arr-verm)"/>
+  <rect x="484" y="196" width="31" height="11.5" rx="2" fill="#FFFFFF"/>
+  <text x="499.5" y="204.4" text-anchor="middle" font-size="7.2" font-weight="bold" fill="#B34700">abstain</text>
+
+  <!-- O1: Label + Provenance (Accept) -->
+  <rect x="517" y="67" width="92" height="45" rx="4.5" fill="#EEF8F4" stroke="#009E73" stroke-width="1.25"/>
+  <circle cx="527.5" cy="79" r="4.6" fill="#009E73"/>
+  <path d="M525.3,79.1 L526.9,80.7 L529.9,77.3" fill="none" stroke="#FFFFFF" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="564.5" y="82.2" text-anchor="middle" font-size="8.9" font-weight="bold" fill="#222222">Local Label</text>
+  <text x="564.5" y="94" text-anchor="middle" font-size="8.0" fill="#4D4D4D">+ Provenance</text>
+  <text x="564.5" y="105.2" text-anchor="middle" font-size="7.6" fill="#007A59">Tier-0 or Tier-1</text>
+
+  <!-- O2: Tier-2 Fallback -->
+  <rect x="517" y="139" width="92" height="45" rx="4.5" fill="#FFFBF2" stroke="#E69F00" stroke-width="1.2"/>
+  <text x="563" y="153.5" text-anchor="middle" font-size="8.9" font-weight="bold" fill="#222222">Tier-2 Fallback</text>
+  <text x="563" y="165" text-anchor="middle" font-size="7.6" fill="#4D4D4D">optional local cap.</text>
+  <text x="563" y="176.2" text-anchor="middle" font-size="7.9" fill="#4D4D4D">cost unit <tspan font-style="italic">κ</tspan><tspan dy="1.6" font-size="5.6">2</tspan><tspan dy="-1.6"></tspan></text>
+
+  <!-- O3: Abstain to Human -->
+  <rect x="517" y="197" width="92" height="45" rx="4.5" fill="#FDF3EE" stroke="#D55E00" stroke-width="1.2" stroke-dasharray="4,2"/>
+  <circle cx="527.5" cy="209.2" r="4.0" fill="#CC79A7"/>
+  <text x="564.5" y="212" text-anchor="middle" font-size="8.8" font-weight="bold" fill="#222222">Abstain / ∅</text>
+  <text x="564.5" y="223.8" text-anchor="middle" font-size="7.8" font-weight="bold" fill="#9E4775">Human Curation</text>
+  <text x="564.5" y="235" text-anchor="middle" font-size="7.5" fill="#4D4D4D">or Unknown tag</text>
+
+  <!-- ========================================================================= -->
+  <!-- PANEL C: Leakage-Safe Re-Finding  (x=640..938, w=298, y=34..252, h=218)   -->
+  <!-- ========================================================================= -->
+  <rect x="640" y="34" width="298" height="218" rx="6" fill="#FFFFFF" stroke="#B8C7D6" stroke-width="1.1"/>
+  <g clip-path="url(#clip-pc)">
+    <rect x="640" y="34" width="298" height="24" fill="#EEF5FA"/>
+    <line x1="640" y1="58" x2="938" y2="58" stroke="#0072B2" stroke-width="0.9"/>
+  </g>
+  <circle cx="654" cy="46" r="7.5" fill="#0072B2"/>
+  <text x="654" y="49.3" text-anchor="middle" font-size="9.2" font-weight="bold" fill="#FFFFFF">C</text>
+  <text x="667" y="49.5" font-size="10.4" font-weight="bold" fill="#222222">Leakage-Safe Re-Finding</text>
+  <text x="929" y="49.2" text-anchor="end" font-size="8.0" fill="#4D4D4D">Pre-Query Only</text>
+
+  <!-- C1a: Query node -->
+  <rect x="651" y="67" width="71" height="45" rx="4.5" fill="#F3FAFE" stroke="#56B4E9" stroke-width="1.2"/>
+  <text x="686.5" y="83" text-anchor="middle" font-size="9.2" font-weight="bold" fill="#222222">Query</text>
+  <text x="686.5" y="95.5" text-anchor="middle" font-size="8.6" font-weight="bold" fill="#0072B2">at <tspan font-style="italic">t</tspan><tspan dy="1.7" font-size="6.0" font-style="italic">q</tspan><tspan dy="-1.7"></tspan></text>
+  <text x="686.5" y="106.2" text-anchor="middle" font-size="7.3" fill="#4D4D4D">local search</text>
+
+  <!-- Arrow C1a -> C1b -->
+  <line x1="722" y1="89.5" x2="736" y2="89.5" stroke="#4D4D4D" stroke-width="1.15" marker-end="url(#arr-gray)"/>
+
+  <!-- C1b: Hard Anti-Leakage Gate + Symbolic Timeline -->
+  <rect x="736" y="67" width="191" height="45" rx="4.5" fill="#FDF3EE" stroke="#D55E00" stroke-width="1.2"/>
+  <text x="745" y="80" font-size="8.8" font-weight="bold" fill="#222222">Hard Gate:  <tspan font-style="italic" fill="#007A59">t</tspan><tspan dy="1.6" font-size="5.8" font-style="italic" fill="#007A59">i</tspan><tspan dy="-1.6" fill="#007A59"> ≤ </tspan><tspan font-style="italic" fill="#222222">t</tspan><tspan dy="1.6" font-size="5.8" font-style="italic" fill="#222222">q</tspan><tspan dy="-1.6"></tspan></text>
+  <text x="919" y="79.8" text-anchor="end" font-size="7.1" font-weight="bold" fill="#B34700">t<tspan dy="1.4" font-size="5.3">i</tspan><tspan dy="-1.4"> &gt; t</tspan><tspan dy="1.4" font-size="5.3">q</tspan><tspan dy="-1.4"> raises error</tspan></text>
+  <!-- Timeline schematic -->
+  <rect x="745" y="86.5" width="114" height="10" rx="1.5" fill="#DFF2EA" stroke="#009E73" stroke-width="0.85"/>
+  <text x="802" y="94.1" text-anchor="middle" font-size="6.9" font-weight="bold" fill="#007A59">allowed (pre-query)</text>
+  <rect x="859" y="86.5" width="60" height="10" rx="1.5" fill="url(#hatch-verm)" stroke="#D55E00" stroke-width="0.85" stroke-dasharray="2.5,1.5"/>
+  <rect x="871" y="87.8" width="36" height="7.4" rx="1.5" fill="#FDF3EE" fill-opacity="0.86"/>
+  <text x="889" y="94.1" text-anchor="middle" font-size="6.9" font-weight="bold" fill="#B34700">✗ future</text>
+  <line x1="859" y1="83.5" x2="859" y2="100" stroke="#222222" stroke-width="1.4"/>
+  <text x="745" y="106.8" font-size="6.7" fill="#4D4D4D">past items</text>
+  <text x="859" y="107.2" text-anchor="middle" font-size="7.2" font-weight="bold" fill="#222222"><tspan font-style="italic">t</tspan><tspan dy="1.4" font-size="5.2" font-style="italic">q</tspan><tspan dy="-1.4"></tspan></text>
+  <text x="919" y="106.8" text-anchor="end" font-size="6.7" fill="#B34700">blocked</text>
+
+  <!-- Split feed arrows from C1b to C2 and C3 -->
+  <line x1="831" y1="112" x2="831" y2="120" stroke="#4D4D4D" stroke-width="1.05"/>
+  <line x1="714.5" y1="120" x2="861" y2="120" stroke="#4D4D4D" stroke-width="1.05"/>
+  <line x1="714.5" y1="120" x2="714.5" y2="128" stroke="#4D4D4D" stroke-width="1.05" marker-end="url(#arr-gray)"/>
+  <line x1="861" y1="120" x2="861" y2="128" stroke="#4D4D4D" stroke-width="1.05" marker-end="url(#arr-gray)"/>
+
+  <!-- C2: 3-List Retrieval -->
+  <rect x="651" y="128" width="127" height="57" rx="4.5" fill="#F2F8FC" stroke="#0072B2" stroke-width="1.2"/>
+  <text x="714.5" y="141.5" text-anchor="middle" font-size="8.9" font-weight="bold" fill="#222222">3-List Retrieval  (<tspan font-style="italic">ω</tspan><tspan dy="1.5" font-size="5.8" font-style="italic">j</tspan><tspan dy="-1.5">)</tspan></text>
+  <line x1="659" y1="145.8" x2="770" y2="145.8" stroke="#C8DAEA" stroke-width="0.75"/>
+  <circle cx="662" cy="154.5" r="2.7" fill="#0072B2"/>
+  <text x="669" y="157.2" font-size="7.8" fill="#222222">BM25  (FTS5 lexical)</text>
+  <circle cx="662" cy="166.2" r="2.7" fill="#56B4E9"/>
+  <text x="669" y="168.9" font-size="7.8" fill="#222222">chargram-v1  (<tspan font-style="italic">n</tspan>-gram)</text>
+  <circle cx="662" cy="177.8" r="2.7" fill="#009E73"/>
+  <text x="669" y="180.5" font-size="7.8" fill="#222222">hybrid-concept-v2</text>
+
+  <!-- C3: Pre-Query Priors psi(i) -->
+  <rect x="789" y="128" width="138" height="57" rx="4.5" fill="#FBF4F8" stroke="#CC79A7" stroke-width="1.2"/>
+  <text x="858" y="141.5" text-anchor="middle" font-size="8.9" font-weight="bold" fill="#222222">Pre-Query Priors  <tspan font-style="italic">ψ</tspan>(<tspan font-style="italic">i</tspan>)</text>
+  <line x1="797" y1="145.8" x2="919" y2="145.8" stroke="#E4C6D7" stroke-width="0.75"/>
+  <circle cx="800" cy="154.5" r="2.7" fill="#0072B2"/>
+  <text x="807" y="157.2" font-size="7.8" fill="#222222"><tspan font-style="italic">d</tspan>(<tspan font-style="italic">i</tspan>) depth (<tspan font-style="italic">t</tspan><tspan dy="1.4" font-size="5.3" font-style="italic">d</tspan><tspan dy="-1.4">, </tspan><tspan font-style="italic">q</tspan><tspan dy="1.4" font-size="5.3" font-style="italic">s</tspan><tspan dy="-1.4">, </tspan><tspan font-style="italic">v</tspan><tspan dy="1.4" font-size="5.3" font-style="italic">i</tspan><tspan dy="-1.4">)</tspan></text>
+  <circle cx="800" cy="166.2" r="2.7" fill="#CC79A7"/>
+  <text x="807" y="168.9" font-size="7.8" fill="#222222"><tspan font-style="italic">u</tspan>(<tspan font-style="italic">i</tspan>) curation (±1, 0)</text>
+  <circle cx="800" cy="177.8" r="2.7" fill="#009E73"/>
+  <text x="807" y="180.5" font-size="7.8" fill="#222222"><tspan font-style="italic">ρ</tspan>(<tspan font-style="italic">i, t</tspan><tspan dy="1.4" font-size="5.3" font-style="italic">q</tspan><tspan dy="-1.4">) decay (</tspan><tspan font-style="italic">H</tspan><tspan dy="1.4" font-size="5.3">days</tspan><tspan dy="-1.4">)</tspan></text>
+
+  <!-- Parallel arrows C2 & C3 -> C4 -->
+  <line x1="714.5" y1="185" x2="714.5" y2="197" stroke="#0072B2" stroke-width="1.15" marker-end="url(#arr-blue)"/>
+  <line x1="858" y1="185" x2="858" y2="197" stroke="#009E73" stroke-width="1.15" marker-end="url(#arr-green)"/>
+  <text x="783.5" y="193.5" text-anchor="middle" font-size="7.0" fill="#4D4D4D">fuse</text>
+
+  <!-- C4: Fusion Output -->
+  <rect x="651" y="197" width="276" height="45" rx="4.5" fill="#EEF8F4" stroke="#009E73" stroke-width="1.25"/>
+  <text x="789" y="210.8" text-anchor="middle" font-size="9.2" font-weight="bold" fill="#222222">
+    <tspan fill="#0072B2">wRRF (<tspan font-style="italic">k</tspan><tspan dy="1.6" font-size="5.9">RRF</tspan><tspan dy="-1.6"> = 60)</tspan></tspan>
+    <tspan fill="#4D4D4D" font-weight="normal">  vs.  </tspan>
+    <tspan fill="#4D4D4D">CombSUM / CombMNZ</tspan>
+  </text>
+  <text x="789" y="223.8" text-anchor="middle" font-size="8.1" fill="#222222"><tspan font-style="italic">S</tspan><tspan dy="1.5" font-size="5.6">wRRF</tspan><tspan dy="-1.5">(</tspan><tspan font-style="italic">i</tspan>) = RRF(<tspan font-style="italic">i</tspan>) · max(0, 1 + <tspan font-style="italic">ψ</tspan>(<tspan font-style="italic">i</tspan>))</text>
+  <text x="789" y="236.5" text-anchor="middle" font-size="7.9" font-weight="bold" fill="#007A59">Recall@<tspan font-style="italic">K</tspan><tspan dy="1.4" font-size="5.5" font-style="italic">r</tspan><tspan dy="-1.4">  ·  Hit@</tspan><tspan font-style="italic">K</tspan><tspan dy="1.4" font-size="5.5" font-style="italic">r</tspan><tspan dy="-1.4">  ·  MRR  ·  nDCG  ·  Hurt %</tspan></text>
+
+  <!-- ===================================================================== -->
+  <!-- INTER-PANEL & ARCHIVE BUS CONNECTORS (zero crossings)                 -->
+  <!-- ===================================================================== -->
+  <!-- Live capture A3 -> B1 inside Gap A->B (x=216..236) -->
+  <path d="M205,219 L222,219 Q226,219 226,215 L226,93 Q226,89 230,89 L247,89" fill="none" stroke="#4D4D4D" stroke-width="1.2" marker-end="url(#arr-gray)"/>
+  <rect x="218" y="147" width="16" height="19" rx="2" fill="#FFFFFF"/>
+  <text x="226" y="159.4" text-anchor="middle" font-size="7.6" font-style="italic" font-weight="bold" fill="#222222">x, q</text>
+
+  <!-- Local archive read-only bus A3 -> C2 underneath Panel B (y=266) -->
+  <path d="M119,242 L119,262 Q119,266 123,266 L626,266 Q630,266 630,262 L630,160.5 Q630,156.5 634,156.5 L651,156.5" fill="none" stroke="#56B4E9" stroke-width="1.35" marker-end="url(#arr-sky)"/>
+  <rect x="315" y="258.5" width="224" height="14" rx="2.5" fill="#FBFCFD"/>
+  <text x="427" y="268.2" text-anchor="middle" font-size="7.8" font-weight="bold" fill="#0072B2">Local SQLite / FTS5 Archive Index (read-only snapshot)</text>
+
+  <!-- ===================================================================== -->
+  <!-- BOTTOM BAR: Unified Principle + Colorblind-Safe Okabe-Ito Legend      -->
+  <!-- ===================================================================== -->
+  <rect x="10" y="286" width="600" height="25" rx="4" fill="#F4F6F8" stroke="#CBD5E1" stroke-width="0.9"/>
+  <rect x="10" y="286" width="4" height="25" rx="1.5" fill="#0072B2"/>
+  <text x="312" y="302.0" text-anchor="middle" font-size="9.2" fill="#222222">
+    <tspan font-weight="bold" fill="#0072B2">Unified Gate Principle:</tspan>
+    <tspan>  Accept locally only when calibrated evidence passes risk control (</tspan><tspan font-style="italic">τ</tspan><tspan dy="1.7" font-size="6.3">CRC</tspan><tspan dy="-1.7">, </tspan><tspan font-style="italic">τ</tspan><tspan dy="1.7" font-size="6.3">LTT</tspan><tspan dy="-1.7">, </tspan><tspan font-style="italic">ĝ</tspan><tspan>) &amp; anti-leakage (</tspan><tspan font-style="italic">t</tspan><tspan dy="1.7" font-size="6.3" font-style="italic">i</tspan><tspan dy="-1.7"> ≤ </tspan><tspan font-style="italic">t</tspan><tspan dy="1.7" font-size="6.3" font-style="italic">q</tspan><tspan dy="-1.7">).</tspan>
+  </text>
+
+  <!-- Okabe-Ito Semantic Legend -->
+  <rect x="618" y="286" width="332" height="25" rx="4" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="0.9"/>
+  <rect x="626" y="294.5" width="8" height="8" rx="1.5" fill="#56B4E9" stroke="#2B8AB8" stroke-width="0.5"/>
+  <text x="637" y="301.4" font-size="7.8" fill="#4D4D4D">Input/Bus</text>
+
+  <rect x="680" y="294.5" width="8" height="8" rx="1.5" fill="#0072B2"/>
+  <text x="691" y="301.4" font-size="7.8" fill="#4D4D4D">Core</text>
+
+  <rect x="716" y="294.5" width="8" height="8" rx="1.5" fill="#009E73"/>
+  <text x="727" y="301.4" font-size="7.8" fill="#4D4D4D">Pass/Store</text>
+
+  <rect x="775" y="294.5" width="8" height="8" rx="1.5" fill="#E69F00"/>
+  <text x="786" y="301.4" font-size="7.8" fill="#4D4D4D">Gate/Defer</text>
+
+  <rect x="835" y="294.5" width="8" height="8" rx="1.5" fill="#D55E00"/>
+  <text x="846" y="301.4" font-size="7.8" fill="#4D4D4D">Block/∅</text>
+
+  <rect x="885" y="294.5" width="8" height="8" rx="1.5" fill="#CC79A7"/>
+  <text x="896" y="301.4" font-size="7.8" fill="#4D4D4D">Human/Prior</text>
+</svg>

@@ -2839,14 +2839,220 @@ def interpolate_at_budget(
     return None
 
 
+def _optional_finite_float(value: Any, name: str) -> Optional[float]:
+    if value is None:
+        return None
+    if hasattr(value, "item") and not isinstance(value, bool):
+        value = value.item()
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a real number (not bool) or None, got {type(value).__name__}")
+    out = float(value)
+    if not math.isfinite(out):
+        return None
+    return out
+
+
+def performance_gap_recovered(
+    router_perf: Optional[float],
+    weak_perf: Optional[float],
+    strong_perf: Optional[float],
+) -> Optional[float]:
+    """Compute RouteLLM Performance Gap Recovered (PGR; Ong et al., ICLR 2025).
+
+    ``PGR = (r_router - r_weak) / (r_strong - r_weak)``.
+
+    Returns ``None`` if any input is ``None``/non-finite or if ``strong_perf <= weak_perf``
+    (zero or inverted baseline gap, avoiding division by zero and sign inversion).
+    Unclamped: routers worse than weak yield ``< 0``; better than strong yield ``> 1``.
+    """
+    r_val = _optional_finite_float(router_perf, "router_perf")
+    w_val = _optional_finite_float(weak_perf, "weak_perf")
+    s_val = _optional_finite_float(strong_perf, "strong_perf")
+    if r_val is None or w_val is None or s_val is None:
+        return None
+    gap = s_val - w_val
+    if gap <= 0.0:
+        return None
+    return (r_val - w_val) / gap
+
+
+def _collect_valid_pgr_points(
+    cost_fracs: Sequence[Optional[float]],
+    router_perfs: Sequence[Optional[float]],
+    weak_perf: Optional[float],
+    strong_perf: Optional[float],
+) -> List[Tuple[float, float]]:
+    if not _is_seq(cost_fracs) or not _is_seq(router_perfs):
+        raise ValueError("cost_fracs and router_perfs must be sequences")
+    if len(cost_fracs) != len(router_perfs):
+        raise ValueError(
+            f"cost_fracs length ({len(cost_fracs)}) != router_perfs length ({len(router_perfs)})"
+        )
+    w_val = _optional_finite_float(weak_perf, "weak_perf")
+    s_val = _optional_finite_float(strong_perf, "strong_perf")
+    if w_val is None or s_val is None or s_val <= w_val:
+        return []
+    gap = s_val - w_val
+
+    points: List[Tuple[float, float]] = []
+    for i in range(len(cost_fracs)):
+        c_val = _optional_finite_float(cost_fracs[i], f"cost_fracs[{i}]")
+        r_val = _optional_finite_float(router_perfs[i], f"router_perfs[{i}]")
+        if c_val is not None and (c_val < 0.0 or c_val > 1.0):
+            raise ValueError(f"cost_fracs[{i}] must be in [0.0, 1.0], got {c_val}")
+        if c_val is None or r_val is None:
+            continue
+        points.append((c_val, (r_val - w_val) / gap))
+    return points
+
+
+def apgr(
+    cost_fracs: Sequence[Optional[float]],
+    router_perfs: Sequence[Optional[float]],
+    weak_perf: Optional[float],
+    strong_perf: Optional[float],
+    *,
+    c_min: Optional[float] = None,
+    c_max: Optional[float] = None,
+) -> Optional[float]:
+    """Compute RouteLLM Average Performance Gap Recovered (APGR; Ong et al., ICLR 2025).
+
+    Integrates PGR over strong-model call fraction via the trapezoidal rule, normalized
+    by the observed cost-fraction span ``x_max - x_min`` (no extrapolation beyond observed
+    points). Duplicate ``cost_frac`` values are averaged before integration so the result
+    is strictly invariant to input order.
+
+    Drops entries with ``None`` or non-finite values; returns ``None`` when
+    ``strong_perf <= weak_perf``, fewer than two distinct valid ``cost_frac`` points
+    remain (or fall inside ``[c_min, c_max]``), or the cost span is zero.
+    """
+    lo: Optional[float] = None
+    hi: Optional[float] = None
+    if c_min is not None:
+        lo = _require_nonneg_float(c_min, "c_min")
+        if lo > 1.0:
+            raise ValueError(f"c_min must be in [0.0, 1.0], got {lo}")
+    if c_max is not None:
+        hi = _require_nonneg_float(c_max, "c_max")
+        if hi > 1.0:
+            raise ValueError(f"c_max must be in [0.0, 1.0], got {hi}")
+    if lo is not None and hi is not None and hi <= lo:
+        raise ValueError(f"c_max ({hi}) must be > c_min ({lo})")
+
+    raw_pts = _collect_valid_pgr_points(cost_fracs, router_perfs, weak_perf, strong_perf)
+    if not raw_pts:
+        return None
+
+    grouped: Dict[float, List[float]] = {}
+    for c_val, pgr_val in raw_pts:
+        if lo is not None and c_val < lo:
+            continue
+        if hi is not None and c_val > hi:
+            continue
+        grouped.setdefault(c_val, []).append(pgr_val)
+
+    if len(grouped) < 2:
+        return None
+
+    xs = sorted(grouped.keys())
+    span = xs[-1] - xs[0]
+    if span <= 0.0:
+        return None
+    ys = [math.fsum(grouped[x]) / len(grouped[x]) for x in xs]
+    area = math.fsum(
+        0.5 * (ys[i] + ys[i + 1]) * (xs[i + 1] - xs[i])
+        for i in range(len(xs) - 1)
+    )
+    return area / span
+
+
+def cpt(
+    cost_fracs: Sequence[Optional[float]],
+    router_perfs: Sequence[Optional[float]],
+    weak_perf: Optional[float],
+    strong_perf: Optional[float],
+    target_pgr: float = 0.5,
+) -> Optional[float]:
+    """Compute RouteLLM Call-Performance Threshold CPT(x) (Ong et al., ICLR 2025).
+
+    Returns the minimum observed strong-model call fraction ``c`` such that
+    ``PGR(c) >= target_pgr`` (no interpolation/extrapolation).
+
+    Validates ``target_pgr`` in ``[0.0, 1.0]`` (e.g. ``0.5`` for CPT(50%), ``0.8``
+    for CPT(80%)). Drops ``None``/non-finite entries and returns ``None`` if
+    ``strong_perf <= weak_perf`` or no observed point meets ``target_pgr``.
+    """
+    if hasattr(target_pgr, "item") and not isinstance(target_pgr, bool):
+        target_pgr = target_pgr.item()
+    if isinstance(target_pgr, bool) or not isinstance(target_pgr, (int, float)):
+        raise ValueError("target_pgr must be a finite real in [0.0, 1.0]")
+    target_f = float(target_pgr)
+    if not math.isfinite(target_f) or target_f < 0.0 or target_f > 1.0:
+        raise ValueError(f"target_pgr must be in [0.0, 1.0], got {target_pgr!r}")
+
+    pts = _collect_valid_pgr_points(cost_fracs, router_perfs, weak_perf, strong_perf)
+    qualifying = [
+        c_val
+        for c_val, pgr_val in pts
+        if pgr_val >= target_f or math.isclose(pgr_val, target_f, rel_tol=1e-12, abs_tol=1e-15)
+    ]
+    if not qualifying:
+        return None
+    return min(qualifying)
+
+
+def delta_ibc(
+    method_perf: Optional[float],
+    method_cost: Optional[float],
+    weak_perf: Optional[float],
+    weak_cost: Optional[float],
+    strong_perf: Optional[float],
+    strong_cost: Optional[float],
+) -> Optional[float]:
+    """Compute AutoMix Incremental Benefit per Cost lift ``Delta_IBC`` (Aggarwal et al., NeurIPS 2024).
+
+    Computes ``IBC(M) = (P_M - P_weak) / (C_M - C_weak)``,
+    ``IBC_base = (P_strong - P_weak) / (C_strong - C_weak)``, and
+    ``Delta_IBC = ((IBC(M) - IBC_base) / IBC_base) * 100.0``.
+
+    Returns ``None`` when any input is ``None``/non-finite, when ``method_cost <= weak_cost``
+    or ``strong_cost <= weak_cost`` (zero/negative incremental cost), or when
+    ``strong_perf <= weak_perf`` (``IBC_base <= 0``, avoiding division by zero and
+    sign inversion).
+    """
+    pm = _optional_finite_float(method_perf, "method_perf")
+    cm = _optional_finite_float(method_cost, "method_cost")
+    pw = _optional_finite_float(weak_perf, "weak_perf")
+    cw = _optional_finite_float(weak_cost, "weak_cost")
+    ps = _optional_finite_float(strong_perf, "strong_perf")
+    cs = _optional_finite_float(strong_cost, "strong_cost")
+    if None in (pm, cm, pw, cw, ps, cs):
+        return None
+    assert pm is not None and cm is not None and pw is not None
+    assert cw is not None and ps is not None and cs is not None
+    dc_m = cm - cw
+    dc_base = cs - cw
+    dp_base = ps - pw
+    if dc_m <= 0.0 or dc_base <= 0.0 or dp_base <= 0.0:
+        return None
+    ibc_m = (pm - pw) / dc_m
+    ibc_base = dp_base / dc_base
+    if ibc_base <= 0.0:
+        return None
+    return ((ibc_m - ibc_base) / ibc_base) * 100.0
+
+
 __all__ = [
     "TemperatureScalingResult",
     "adaptive_ece",
     "accuracy",
+    "apgr",
     "apply_calibrator",
     "brier_score",
     "classwise_ece",
+    "cpt",
     "debiased_ece_l2",
+    "delta_ibc",
     "ece",
     "evaluate_routing_policies",
     "extract_pareto_frontier",
@@ -2867,6 +3073,7 @@ __all__ = [
     "nll",
     "pareto_hypervolume_2d",
     "per_class_metrics",
+    "performance_gap_recovered",
     "predict_cascade_gain",
     "reliability_diagram_bins",
     "risk_coverage_curve",

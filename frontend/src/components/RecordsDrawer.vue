@@ -1411,6 +1411,8 @@ function onKeydown(event) {
 
 .row-action-secondary {
   opacity: 0;
+  pointer-events: none;
+  visibility: hidden;
   transition: opacity 0.16s ease, color 0.16s ease, background-color 0.16s ease;
 }
 .timeline-card:hover .row-action-secondary,
@@ -1418,10 +1420,14 @@ function onKeydown(event) {
 .row-action-secondary.active,
 .row-action-secondary.is-starred {
   opacity: 1;
+  pointer-events: auto;
+  visibility: visible;
 }
 @media (hover: none) {
   .row-action-secondary {
     opacity: 0.72;
+    pointer-events: auto;
+    visibility: visible;
   }
 }
 
@@ -1455,15 +1461,19 @@ function onKeydown(event) {
     pointer-events: none;
     transition: opacity 0.16s ease, background-color 0.16s ease, border-color 0.16s ease;
   }
+  .spatial-timeline.gallery-grid .timeline-card:not(:hover):not(:focus-within) .meta-right .row-action-secondary:not(.is-starred) {
+    display: none;
+  }
   .spatial-timeline.gallery-grid .meta-right:has(.is-starred) {
     opacity: 1;
     pointer-events: auto;
+    padding: 2px;
   }
   .spatial-timeline.gallery-grid .timeline-card:hover .meta-right,
-  .spatial-timeline.gallery-grid .timeline-card:focus-within .meta-right,
-  .spatial-timeline.gallery-grid .meta-right:has(.active) {
+  .spatial-timeline.gallery-grid .timeline-card:focus-within .meta-right {
     opacity: 1;
     pointer-events: auto;
+    padding: 3px 6px;
     background: var(--glass-bg-elevated);
     backdrop-filter: blur(12px);
     -webkit-backdrop-filter: blur(12px);

@@ -348,7 +348,7 @@
   line-height: 1;
   font-variant-numeric: tabular-nums lining-nums;
   letter-spacing: 0.01em;
-  color: var(--text-tertiary);
+  color: #9ca2ae;
   background: linear-gradient(180deg, rgba(255, 255, 255, 0.065) 0%, rgba(255, 255, 255, 0.025) 100%);
   border: 1px solid rgba(255, 255, 255, 0.11);
   box-shadow: 0 1px 0 rgba(0, 0, 0, 0.52), inset 0 1px 0 rgba(255, 255, 255, 0.08);
@@ -551,7 +551,7 @@ html.light-mode body {
   .bento-surface,
   .preferences-modal,
   .drawer-panel,
-  .apple-search-curtain,
+  .curtain-shell,
   .glass-pill-btn,
   .glass-input,
   .glass-select,
@@ -602,7 +602,7 @@ html.light-mode body {
   .bento-surface,
   .preferences-modal,
   .drawer-panel,
-  .apple-search-curtain,
+  .curtain-shell,
   .glass-pill-btn,
   .glass-input,
   .glass-select,
@@ -712,6 +712,8 @@ html.light-mode body {
   .fade-leave-active,
   .curtain-reveal-enter-active,
   .curtain-reveal-leave-active,
+  .curtain-reveal-enter-active .curtain-shell,
+  .curtain-reveal-leave-active .curtain-shell,
   .curtain-reveal-enter-active .apple-search-curtain,
   .curtain-reveal-leave-active .apple-search-curtain {
     transition-duration: 0.01ms !important;

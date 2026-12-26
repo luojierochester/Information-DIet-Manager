@@ -70,6 +70,14 @@ const formatTime = value => Number.isFinite(value) && value > 0
   ? new Date(value).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit' })
   : '';
 
+function setTextWithTitle(el, text) {
+  if (!el) return;
+  const value = String(text ?? '');
+  el.textContent = value;
+  if (value.trim()) el.setAttribute('title', value);
+  else el.removeAttribute('title');
+}
+
 function isLoopbackHost(host) {
   return ['localhost', '0.0.0.0', '::1'].includes(host)
     || host.endsWith('.localhost')
@@ -123,23 +131,26 @@ function renderActiveSiteCard() {
   if (!hostEl || !badgeEl || !descEl || !actionBtn) return;
 
   if (!activeTabInfo.url || !activeTabInfo.isHttp || activeTabInfo.isLoopback) {
-    hostEl.textContent = activeTabInfo.isLoopback ? `${activeTabInfo.host}（本机回环）` : '浏览器系统页 / 新标签页';
+    setTextWithTitle(hostEl, activeTabInfo.isLoopback ? `${activeTabInfo.host}（本机回环）` : '浏览器系统页 / 新标签页');
     badgeEl.className = 'site-badge is-muted';
     badgeEl.textContent = '天然隔离';
-    descEl.textContent = '本机服务与浏览器内部页面绝不采集';
+    setTextWithTitle(descEl, '本机服务与浏览器内部页面绝不采集');
     actionBtn.hidden = true;
     return;
   }
 
-  hostEl.textContent = activeTabInfo.host;
+  setTextWithTitle(hostEl, activeTabInfo.host);
   actionBtn.hidden = false;
   const matchedBlock = findMatchingBlockedRule(activeTabInfo.host, currentSettings.blockedDomains);
   if (matchedBlock) {
     badgeEl.className = 'site-badge is-blocked';
     badgeEl.textContent = '不记录此站';
-    descEl.textContent = matchedBlock === activeTabInfo.host
-      ? '已列入不记录名单，浏览不留痕'
-      : `继承父域名 ${matchedBlock} 免记录规则`;
+    setTextWithTitle(
+      descEl,
+      matchedBlock === activeTabInfo.host
+        ? '已列入不记录名单，浏览不留痕'
+        : `继承父域名 ${matchedBlock} 免记录规则`,
+    );
     actionBtn.textContent = '恢复记录';
     actionBtn.className = 'site-action-btn is-restore';
     return;
@@ -152,25 +163,25 @@ function renderActiveSiteCard() {
     if (typeof IDMCollector.isPortalFeedUrl === 'function' && IDMCollector.isPortalFeedUrl(activeTabInfo.url)) {
       badgeEl.className = 'site-badge is-noise';
       badgeEl.textContent = '瀑布流仅计节律';
-      descEl.textContent = '仅记录停留节律，不抓取刷流正文入归档';
+      setTextWithTitle(descEl, '仅记录停留节律，不抓取刷流正文入归档');
       return;
     }
     badgeEl.className = 'site-badge is-noise';
     badgeEl.textContent = '净菜自动跳过';
-    descEl.textContent = '搜索结果、登录结算或工具页自动免录';
+    setTextWithTitle(descEl, '搜索结果、登录结算或工具页自动免录');
     return;
   }
 
   if (!enabled) {
     badgeEl.className = 'site-badge is-muted';
     badgeEl.textContent = '当前已暂停';
-    descEl.textContent = '点击右上角「开启」后正常收录本页食材';
+    setTextWithTitle(descEl, '点击右上角「开启」后正常收录本页食材');
     return;
   }
 
   badgeEl.className = 'site-badge is-recording';
   badgeEl.textContent = '● 正常收录食材';
-  descEl.textContent = '自动提纯标题、摘要、标签与阅读深度';
+  setTextWithTitle(descEl, '自动提纯标题、摘要、标签与阅读深度');
 }
 
 function renderDietModeBar(localMode, serverMode) {
@@ -187,9 +198,9 @@ function renderDietModeBar(localMode, serverMode) {
   if (!foundActive && buttons[0]) buttons[0].tabIndex = 0;
   if (mode === 'sync') {
     const label = serverMode ? SERVER_MODE_LABELS[serverMode] : null;
-    $('dietModeHint').textContent = label ? `跟随工作台 · ${label}` : '跟随工作台 · 暂未同步';
+    setTextWithTitle($('dietModeHint'), label ? `跟随工作台 · ${label}` : '跟随工作台 · 暂未同步');
   } else {
-    $('dietModeHint').textContent = MODE_HINTS[mode] || MODE_HINTS.sync;
+    setTextWithTitle($('dietModeHint'), MODE_HINTS[mode] || MODE_HINTS.sync);
   }
 }
 

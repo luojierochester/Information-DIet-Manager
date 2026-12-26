@@ -13,10 +13,13 @@ from scripts.paper_calibration import (
     _vector_scaling_obj_grad_hess,
     adaptive_ece,
     accuracy,
+    apgr,
     apply_calibrator,
     brier_score,
     classwise_ece,
+    cpt,
     debiased_ece_l2,
+    delta_ibc,
     ece,
     evaluate_routing_policies,
     extract_pareto_frontier,
@@ -37,6 +40,7 @@ from scripts.paper_calibration import (
     nll,
     pareto_hypervolume_2d,
     per_class_metrics,
+    performance_gap_recovered,
     predict_cascade_gain,
     reliability_diagram_bins,
     risk_coverage_curve,
@@ -66,10 +70,13 @@ from scripts.paper_retrieval_eval import (
     compute_temporal_decay_prior,
     compute_weighted_rrf,
     evaluate_retrieval_run,
+    fuse_cc_tmm,
+    fusion_tax_pct,
     hit_at_k,
     map_at_k,
     mrr_at_k,
     ndcg_at_k,
+    normalize_tmm,
     true_recall_at_k,
     validate_zero_overlap,
 )
@@ -954,3 +961,165 @@ def test_temporal_decay_length_depth_linear_fusion_and_ablation() -> None:
     assert set(abl["leave_one_prior_out"].keys()) == {"full", "no_depth", "no_curation", "no_recency", "base_rrf"}
     assert abl["test_eval"]["by_k"][1]["ndcg@1"] == 1.0
     assert abl["leave_one_prior_out"]["no_depth"]["eval"]["by_k"][1]["ndcg@1"] == 0.0
+
+
+def test_normalize_tmm_and_fuse_cc_tmm() -> None:
+    # BM25 (m_t=0.0): phi_TMM(s) = (s - 0) / (10 - 0)
+    bm25_norm = normalize_tmm({"d1": 10.0, "d2": 4.0, "d3": 0.0, "d4": None, "d5": float("nan"), "d6": float("inf")}, 0.0)
+    assert set(bm25_norm.keys()) == {"d1", "d2", "d3"}
+    assert math.isclose(bm25_norm["d1"], 1.0, abs_tol=1e-12)
+    assert math.isclose(bm25_norm["d2"], 0.4, abs_tol=1e-12)
+    assert math.isclose(bm25_norm["d3"], 0.0, abs_tol=1e-12)
+
+    # Cosine (m_t=-1.0): phi_TMM(s) = (s + 1) / (0.6 + 1)
+    cos_norm = normalize_tmm({"d1": 0.6, "d2": -0.2, "d3": -1.0}, -1.0)
+    assert math.isclose(cos_norm["d1"], 1.0, abs_tol=1e-12)
+    assert math.isclose(cos_norm["d2"], 0.5, abs_tol=1e-12)
+    assert math.isclose(cos_norm["d3"], 0.0, abs_tol=1e-12)
+
+    # Explicit theoretical_max overrides observed running max.
+    fixed_norm = normalize_tmm({"d1": 0.2, "d2": -0.4}, -1.0, theoretical_max=1.0)
+    assert math.isclose(fixed_norm["d1"], 0.6, abs_tol=1e-12)
+    assert math.isclose(fixed_norm["d2"], 0.3, abs_tol=1e-12)
+
+    # Constant scores strictly above m_t normalize cleanly to 1.0.
+    assert normalize_tmm({"a": 5.0, "b": 5.0}, 0.0) == {"a": 1.0, "b": 1.0}
+
+    # Empty, all-missing/non-finite, and constant-at-m_t (zero denom) return {} (never invent 0.0).
+    assert normalize_tmm({}, 0.0) == {}
+    assert normalize_tmm({"a": None, "b": float("nan"), "c": float("-inf")}, 0.0) == {}
+    assert normalize_tmm({"a": 0.0, "b": 0.0}, 0.0) == {}
+    assert normalize_tmm({"a": -1.0, "b": -1.0}, -1.0) == {}
+    assert normalize_tmm({"a": 0.0}, 0.0, theoretical_max=0.0) == {}
+
+    # Strict validation for out-of-bound scores and bool/invalid inputs.
+    with pytest.raises(ValueError, match="below theoretical_min"):
+        normalize_tmm({"a": -0.1, "b": 1.0}, 0.0)
+    with pytest.raises(ValueError, match="exceeds theoretical_max"):
+        normalize_tmm({"a": 1.2}, 0.0, theoretical_max=1.0)
+    with pytest.raises(ValueError):
+        normalize_tmm({"a": True}, 0.0)  # type: ignore[dict-item]
+    with pytest.raises(ValueError):
+        normalize_tmm({"a": 1.0}, float("nan"))
+
+    # CC/TMM fusion with BM25 (m_t=0) + cosine (m_t=-1), missing_policy="zero" vs "renormalize".
+    s_bm25 = {"d1": 10.0, "d2": 5.0}
+    s_cos = {"d2": 1.0, "d3": 0.0}  # d2->1.0, d3->0.5
+    cc_zero = dict(fuse_cc_tmm([s_bm25, s_cos], [0.6, 0.4], [0.0, -1.0], missing_policy="zero"))
+    # d1: 0.6*1.0 + 0.4*0.0 = 0.6; d2: 0.6*0.5 + 0.4*1.0 = 0.7; d3: 0.6*0.0 + 0.4*0.5 = 0.2
+    assert math.isclose(cc_zero["d1"], 0.6, abs_tol=1e-12)
+    assert math.isclose(cc_zero["d2"], 0.7, abs_tol=1e-12)
+    assert math.isclose(cc_zero["d3"], 0.2, abs_tol=1e-12)
+
+    cc_renorm = dict(fuse_cc_tmm([s_bm25, s_cos], [0.6, 0.4], [0.0, -1.0], missing_policy="renormalize"))
+    # d1 present only in bm25 -> 1.0; d2 present in both -> 0.7; d3 only in cos -> 0.5
+    assert math.isclose(cc_renorm["d1"], 1.0, abs_tol=1e-12)
+    assert math.isclose(cc_renorm["d2"], 0.7, abs_tol=1e-12)
+    assert math.isclose(cc_renorm["d3"], 0.5, abs_tol=1e-12)
+
+    # Degenerate/empty/all-NaN retriever list is dropped; surviving weights renormalize to 1.0.
+    cc_drop = dict(fuse_cc_tmm([s_bm25, {"d1": 0.0, "d2": 0.0}, {"d1": float("nan")}], [0.5, 0.3, 0.2], [0.0, 0.0, 0.0]))
+    assert math.isclose(cc_drop["d1"], 1.0, abs_tol=1e-12)
+    assert math.isclose(cc_drop["d2"], 0.5, abs_tol=1e-12)
+
+    # All lists empty/degenerate or zero weights -> [].
+    assert fuse_cc_tmm([{"a": 0.0}, {"b": None}], [0.5, 0.5], [0.0, 0.0]) == []
+    assert fuse_cc_tmm([s_bm25], [0.0], [0.0]) == []
+    with pytest.raises(ValueError):
+        fuse_cc_tmm([s_bm25], [1.0, 0.0], [0.0])
+    with pytest.raises(ValueError):
+        fuse_cc_tmm([s_bm25], [1.0], [0.0], missing_policy="invalid")
+
+
+def test_fusion_tax_pct() -> None:
+    # Degradation -> positive tax %
+    assert math.isclose(fusion_tax_pct(0.80, 0.60) or 0.0, 25.0, abs_tol=1e-12)
+    # Improvement -> negative tax %
+    assert math.isclose(fusion_tax_pct(0.50, 0.60) or 0.0, -20.0, abs_tol=1e-12)
+    # Tie -> exact 0.0
+    assert fusion_tax_pct(0.75, 0.75) == 0.0
+    # Zero / negative best_single or missing / non-finite -> None
+    assert fusion_tax_pct(0.0, 0.2) is None
+    assert fusion_tax_pct(-0.1, 0.2) is None
+    assert fusion_tax_pct(None, 0.5) is None
+    assert fusion_tax_pct(0.5, None) is None
+    assert fusion_tax_pct(float("nan"), 0.5) is None
+    assert fusion_tax_pct(0.5, float("inf")) is None
+    with pytest.raises(ValueError):
+        fusion_tax_pct(True, 0.5)  # type: ignore[arg-type]
+
+
+def test_pgr_apgr_cpt_and_delta_ibc() -> None:
+    # PGR exact values & edge cases.
+    assert math.isclose(performance_gap_recovered(0.70, 0.60, 0.80) or 0.0, 0.5, abs_tol=1e-12)
+    assert math.isclose(performance_gap_recovered(0.50, 0.60, 0.80) or 0.0, -0.5, abs_tol=1e-12)
+    assert math.isclose(performance_gap_recovered(0.90, 0.60, 0.80) or 0.0, 1.5, abs_tol=1e-12)
+    # Single-class / tied weak==strong or inverted strong<weak -> None.
+    assert performance_gap_recovered(1.0, 1.0, 1.0) is None
+    assert performance_gap_recovered(0.7, 0.8, 0.6) is None
+    assert performance_gap_recovered(None, 0.6, 0.8) is None
+    assert performance_gap_recovered(float("nan"), 0.6, 0.8) is None
+    assert performance_gap_recovered(0.7, 0.6, float("inf")) is None
+
+    # APGR linear random routing = 0.5; piecewise curve hand-checked.
+    assert math.isclose(apgr([0.0, 0.5, 1.0], [0.6, 0.7, 0.8], 0.6, 0.8) or 0.0, 0.5, abs_tol=1e-12)
+    # Shuffled with tied cost_frac=0.5 (perfs 0.7 and 0.9 -> PGR 0.5 and 1.5 -> mean 1.0).
+    # Curve: (0.0, 0.0), (0.5, 1.0), (1.0, 1.0) -> area = 0.25 + 0.5 = 0.75, span = 1.0 -> 0.75.
+    res_a = apgr([1.0, 0.5, 0.0, 0.5], [0.8, 0.7, 0.6, 0.9], 0.6, 0.8)
+    res_b = apgr([0.5, 0.0, 0.5, 1.0], [0.9, 0.6, 0.7, 0.8], 0.6, 0.8)
+    assert math.isclose(res_a or 0.0, 0.75, abs_tol=1e-12)
+    assert math.isclose(res_b or 0.0, 0.75, abs_tol=1e-12)
+
+    # Drops None / NaN / Inf and respects c_min / c_max without extrapolating.
+    res_sub = apgr(
+        [0.0, 0.2, 0.6, None, 0.8, 1.0],
+        [0.6, 0.7, 0.8, 0.75, float("nan"), 0.8],
+        0.6,
+        0.8,
+        c_min=0.2,
+        c_max=0.6,
+    )
+    # Sub-span [0.2, 0.6]: PGR goes 0.5 -> 1.0 -> avg = 0.75.
+    assert math.isclose(res_sub or 0.0, 0.75, abs_tol=1e-12)
+
+    # Zero span / < 2 valid points / single-class strong==weak -> None.
+    assert apgr([0.5, 0.5], [0.7, 0.8], 0.6, 0.8) is None
+    assert apgr([0.2, float("nan")], [0.7, 0.8], 0.6, 0.8) is None
+    assert apgr([0.0, 1.0], [1.0, 1.0], 1.0, 1.0) is None
+    with pytest.raises(ValueError):
+        apgr([1.2, 0.5], [0.7, 0.8], 0.6, 0.8)
+    with pytest.raises(ValueError):
+        apgr([0.0, 1.0], [0.6, 0.8], 0.6, 0.8, c_min=0.8, c_max=0.2)
+
+    # CPT exact discrete minimum call fraction (with ties and unreachable target).
+    costs = [0.5, 0.2, 0.2, 0.8]
+    perfs = [0.72, 0.68, 0.70, 0.80]  # PGRs: [0.6, 0.4, 0.5, 1.0]
+    assert math.isclose(cpt(costs, perfs, 0.6, 0.8, target_pgr=0.5) or 0.0, 0.2, abs_tol=1e-12)
+    assert math.isclose(cpt(costs, perfs, 0.6, 0.8, target_pgr=0.8) or 0.0, 0.8, abs_tol=1e-12)
+    assert cpt([0.0, 0.2, 0.5], [0.6, 0.65, 0.70], 0.6, 0.8, target_pgr=0.9) is None
+    assert cpt([0.2], [0.699999], 0.6, 0.8, target_pgr=0.5) is None
+    assert cpt([0.0, 1.0], [1.0, 1.0], 1.0, 1.0, target_pgr=0.5) is None
+    assert cpt([0.2, None, 0.5], [0.75, 0.8, float("inf")], 0.6, 0.8, target_pgr=0.5) == 0.2
+    with pytest.raises(ValueError):
+        cpt([0.2], [0.7], 0.6, 0.8, target_pgr=50.0)
+    with pytest.raises(ValueError):
+        cpt([True], [0.7], 0.6, 0.8)  # type: ignore[list-item]
+
+    # Delta_IBC (AutoMix): on SLM-LLM line -> 0.0; above -> positive %; below -> negative %.
+    # weak=(cost=1, perf=0.6), strong=(cost=11, perf=0.8) -> IBC_base = 0.2 / 10 = 0.02
+    assert math.isclose(delta_ibc(0.7, 6.0, 0.6, 1.0, 0.8, 11.0) or 0.0, 0.0, abs_tol=1e-12)
+    # method=(cost=6, perf=0.75) -> IBC_m = 0.15 / 5 = 0.03 -> +50%
+    assert math.isclose(delta_ibc(0.75, 6.0, 0.6, 1.0, 0.8, 11.0) or 0.0, 50.0, abs_tol=1e-12)
+    # method=(cost=6, perf=0.65) -> IBC_m = 0.05 / 5 = 0.01 -> -50%
+    assert math.isclose(delta_ibc(0.65, 6.0, 0.6, 1.0, 0.8, 11.0) or 0.0, -50.0, abs_tol=1e-12)
+    # Zero / negative cost delta, single-class zero gain, inverted baseline, NaN/Inf/None -> None.
+    assert delta_ibc(0.7, 1.0, 0.6, 1.0, 0.8, 11.0) is None  # method_cost == weak_cost
+    assert delta_ibc(0.7, 0.5, 0.6, 1.0, 0.8, 11.0) is None  # method_cost < weak_cost
+    assert delta_ibc(0.7, 6.0, 0.6, 1.0, 0.8, 1.0) is None   # strong_cost == weak_cost
+    assert delta_ibc(1.0, 6.0, 1.0, 1.0, 1.0, 11.0) is None  # single-class strong == weak
+    assert delta_ibc(0.7, 6.0, 0.8, 1.0, 0.6, 11.0) is None  # inverted strong < weak
+    assert delta_ibc(None, 6.0, 0.6, 1.0, 0.8, 11.0) is None
+    assert delta_ibc(float("nan"), 6.0, 0.6, 1.0, 0.8, 11.0) is None
+    assert delta_ibc(0.7, float("inf"), 0.6, 1.0, 0.8, 11.0) is None
+    with pytest.raises(ValueError):
+        delta_ibc(True, 6.0, 0.6, 1.0, 0.8, 11.0)  # type: ignore[arg-type]

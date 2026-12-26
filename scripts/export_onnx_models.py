@@ -11,9 +11,13 @@ import argparse
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import re
+import shutil
 import struct
+import sys
+import tempfile
 from typing import Dict, List, Optional, Sequence, Tuple
 
 # Canonical label maps aligned with src/hyh/local_analysis_pipeline.py.
@@ -301,24 +305,64 @@ def write_synthetic_onnx_classifier_bundle(
 # Offline HuggingFace -> ONNX FP32 / INT8 Quantization CLI
 # ---------------------------------------------------------------------------
 
-def _detect_pooling_mode(model_id: str, pooling: str) -> str:
+def _read_pooling_config(pool_cfg: Path) -> Optional[str]:
+    if not pool_cfg.is_file():
+        return None
+    try:
+        cfg = json.loads(pool_cfg.read_text(encoding="utf-8"))
+        if isinstance(cfg, dict):
+            if cfg.get("pooling_mode_cls_token"):
+                return "cls"
+            if cfg.get("pooling_mode_mean_tokens"):
+                return "mean"
+            if cfg.get("pooling_mode_lasttoken"):
+                return "last_token"
+    except (OSError, ValueError, TypeError):
+        return None
+    return None
+
+
+def _detect_pooling_mode(
+    model_id: str,
+    pooling: str,
+    *,
+    revision: Optional[str] = None,
+    model_type: Optional[str] = None,
+) -> str:
     if pooling != "auto":
         if pooling not in SUPPORTED_POOLING_MODES:
             raise ValueError(f"Unsupported pooling mode: {pooling!r}")
         return pooling
-    pool_cfg = Path(model_id) / "1_Pooling" / "config.json"
-    if pool_cfg.is_file():
+
+    local_path = Path(model_id)
+    if local_path.is_dir():
+        detected = _read_pooling_config(local_path / "1_Pooling" / "config.json")
+        if detected is not None:
+            return detected
+    else:
         try:
-            cfg = json.loads(pool_cfg.read_text(encoding="utf-8"))
-            if isinstance(cfg, dict):
-                if cfg.get("pooling_mode_cls_token"):
-                    return "cls"
-                if cfg.get("pooling_mode_mean_tokens"):
-                    return "mean"
-                if cfg.get("pooling_mode_lasttoken"):
-                    return "last_token"
-        except (OSError, ValueError, TypeError):
+            from huggingface_hub import hf_hub_download  # type: ignore
+
+            dl_kwargs: Dict[str, object] = {
+                "repo_id": model_id,
+                "filename": "1_Pooling/config.json",
+                "local_files_only": True,
+            }
+            if revision:
+                dl_kwargs["revision"] = revision
+            cached_cfg = hf_hub_download(**dl_kwargs)
+            detected = _read_pooling_config(Path(cached_cfg))
+            if detected is not None:
+                return detected
+        except (ImportError, OSError, ValueError, TypeError):
             pass
+
+    if "bge" in str(model_id or "").lower() or "bge" in str(model_type or "").lower():
+        print(
+            f"WARNING: Could not find 1_Pooling/config.json for {model_id!r}; "
+            "falling back to pooling='mean'. BGE models typically require --pooling cls.",
+            file=sys.stderr,
+        )
     return "mean"
 
 
@@ -429,6 +473,58 @@ def _cleanup_orphaned_onnx_data(output_dir: Path) -> None:
             data_file.unlink(missing_ok=True)
 
 
+def _promote_staged_bundle(
+    stage_dir: Path,
+    output_dir: Path,
+    *,
+    task: str,
+) -> None:
+    """Atomically promote verified staged artifacts into output_dir with rollback on error."""
+    existed_before = output_dir.exists()
+    output_dir.mkdir(parents=True, exist_ok=True)
+    staged_items = sorted(stage_dir.iterdir(), key=lambda p: p.name)
+    to_replace_names = {p.name for p in staged_items}
+    if task == "embedding":
+        to_replace_names.add("id2label.json")
+
+    backed_up: List[Tuple[Path, Path]] = []
+    promoted: List[Path] = []
+    with tempfile.TemporaryDirectory(
+        prefix=f".{output_dir.name}.backup-",
+        dir=str(output_dir.resolve().parent),
+    ) as backup_root:
+        backup_dir = Path(backup_root)
+        try:
+            for existing in sorted(output_dir.iterdir(), key=lambda p: p.name):
+                if existing.name in to_replace_names or (
+                    existing.is_file()
+                    and (existing.name.endswith(".onnx") or existing.name.endswith(".onnx.data"))
+                ):
+                    backup_path = backup_dir / existing.name
+                    os.replace(existing, backup_path)
+                    backed_up.append((backup_path, existing))
+
+            for staged in staged_items:
+                dest = output_dir / staged.name
+                os.replace(staged, dest)
+                promoted.append(dest)
+        except BaseException:
+            for dest in reversed(promoted):
+                if dest.is_dir():
+                    shutil.rmtree(dest, ignore_errors=True)
+                else:
+                    dest.unlink(missing_ok=True)
+            for backup_path, orig_path in reversed(backed_up):
+                if backup_path.exists():
+                    os.replace(backup_path, orig_path)
+            if not existed_before:
+                try:
+                    output_dir.rmdir()
+                except OSError:
+                    pass
+            raise
+
+
 def export_huggingface_to_onnx(
     *,
     task: str,
@@ -448,12 +544,12 @@ def export_huggingface_to_onnx(
         raise ValueError(f"max_length must be a positive integer; got {max_length!r}")
     if task == "embedding" and id2label_path is not None:
         raise ValueError("--id2label is only supported for classifier and sentiment tasks")
+    if pooling != "auto" and pooling not in SUPPORTED_POOLING_MODES:
+        raise ValueError(f"Unsupported pooling mode: {pooling!r}")
 
     override_id2label: Optional[object] = None
     if id2label_path is not None:
         override_id2label = json.loads(Path(id2label_path).read_text(encoding="utf-8"))
-
-    resolved_pooling = _detect_pooling_mode(model_id, pooling) if task == "embedding" else None
 
     import torch  # type: ignore
     from transformers import AutoModel, AutoModelForSequenceClassification, AutoTokenizer  # type: ignore
@@ -466,8 +562,16 @@ def export_huggingface_to_onnx(
 
     model_kwargs: Dict[str, object] = {**load_kwargs, "use_safetensors": use_safetensors}
     resolved_id2label: Optional[Dict[int, str]] = None
+    resolved_pooling: Optional[str] = None
     if task == "embedding":
         model = AutoModel.from_pretrained(model_id, **model_kwargs)
+        model_type = getattr(getattr(model, "config", None), "model_type", None)
+        resolved_pooling = _detect_pooling_mode(
+            model_id,
+            pooling,
+            revision=revision,
+            model_type=str(model_type) if model_type is not None else None,
+        )
     else:
         model = AutoModelForSequenceClassification.from_pretrained(model_id, **model_kwargs)
         raw_id2label = (
@@ -486,101 +590,108 @@ def export_huggingface_to_onnx(
         model.config.label2id = {v: k for k, v in resolved_id2label.items()}
         model.config.num_labels = len(resolved_id2label)
 
-    output_dir.mkdir(parents=True, exist_ok=True)
-    tokenizer.save_pretrained(output_dir)
-    if resolved_id2label is not None:
-        model.config.save_pretrained(output_dir)
-        (output_dir / "id2label.json").write_text(
-            json.dumps({str(k): v for k, v in resolved_id2label.items()}, ensure_ascii=False, indent=2),
+    output_dir = Path(output_dir)
+    staging_parent = output_dir.resolve().parent
+    staging_parent.mkdir(parents=True, exist_ok=True)
+    final_filename = "model_quantized.onnx" if quantize_int8 else "model.onnx"
+
+    with tempfile.TemporaryDirectory(
+        prefix=f".{output_dir.name}.staging-",
+        dir=str(staging_parent),
+    ) as staging_root:
+        stage_dir = Path(staging_root)
+        tokenizer.save_pretrained(stage_dir)
+        if resolved_id2label is not None:
+            model.config.save_pretrained(stage_dir)
+            (stage_dir / "id2label.json").write_text(
+                json.dumps({str(k): v for k, v in resolved_id2label.items()}, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+        model.eval()
+
+        dummy = tokenizer(
+            ["Information Diet Manager ONNX export warmup"],
+            padding="max_length",
+            truncation=True,
+            max_length=min(32, max_length),
+            return_tensors="pt",
+        )
+        input_names = ["input_ids", "attention_mask"]
+        args: Tuple[object, ...] = (dummy["input_ids"], dummy["attention_mask"])
+        dynamic_axes = {
+            "input_ids": {0: "batch", 1: "seq"},
+            "attention_mask": {0: "batch", 1: "seq"},
+        }
+        if "token_type_ids" in dummy:
+            input_names.append("token_type_ids")
+            args = (*args, dummy["token_type_ids"])
+            dynamic_axes["token_type_ids"] = {0: "batch", 1: "seq"}
+
+        output_name = "last_hidden_state" if task == "embedding" else "logits"
+        dynamic_axes[output_name] = {0: "batch", 1: "seq"} if task == "embedding" else {0: "batch"}
+
+        fp32_path = stage_dir / "model.onnx"
+        with torch.no_grad():
+            torch.onnx.export(
+                model,
+                args,
+                str(fp32_path),
+                input_names=input_names,
+                output_names=[output_name],
+                dynamic_axes=dynamic_axes,
+                opset_version=OPSET_VERSION,
+                do_constant_folding=True,
+            )
+
+        staged_final_path = fp32_path
+        int8_path = stage_dir / "model_quantized.onnx"
+        alt_int8_path = stage_dir / "model_int8.onnx"
+        if quantize_int8:
+            from onnxruntime.quantization import QuantType, quantize_dynamic  # type: ignore
+
+            quantize_dynamic(
+                model_input=str(fp32_path),
+                model_output=str(int8_path),
+                weight_type=QuantType.QInt8,
+            )
+            _verify_onnx_file(int8_path)
+            fp32_path.unlink(missing_ok=True)
+            alt_int8_path.unlink(missing_ok=True)
+            _cleanup_orphaned_onnx_data(stage_dir)
+            staged_final_path = int8_path
+        else:
+            _verify_onnx_file(fp32_path)
+            int8_path.unlink(missing_ok=True)
+            alt_int8_path.unlink(missing_ok=True)
+            _cleanup_orphaned_onnx_data(stage_dir)
+
+        digest = hashlib.sha256(staged_final_path.read_bytes()).hexdigest()
+        (stage_dir / "idm_model_meta.json").write_text(
+            json.dumps(
+                {
+                    "task": task,
+                    "model_name": _resolve_model_name(model_id),
+                    "revision": revision,
+                    "quantized_int8": quantize_int8,
+                    "pooling": resolved_pooling,
+                    "id2label": (
+                        {str(k): v for k, v in resolved_id2label.items()}
+                        if resolved_id2label is not None
+                        else None
+                    ),
+                    "num_labels": len(resolved_id2label) if resolved_id2label is not None else None,
+                    "max_length": int(max_length),
+                    "opset_version": OPSET_VERSION,
+                    "sha256": digest,
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
             encoding="utf-8",
         )
-    model.eval()
+        _promote_staged_bundle(stage_dir, output_dir, task=task)
 
-    dummy = tokenizer(
-        ["Information Diet Manager ONNX export warmup"],
-        padding="max_length",
-        truncation=True,
-        max_length=min(32, max_length),
-        return_tensors="pt",
-    )
-    input_names = ["input_ids", "attention_mask"]
-    args: Tuple[object, ...] = (dummy["input_ids"], dummy["attention_mask"])
-    dynamic_axes = {
-        "input_ids": {0: "batch", 1: "seq"},
-        "attention_mask": {0: "batch", 1: "seq"},
-    }
-    if "token_type_ids" in dummy:
-        input_names.append("token_type_ids")
-        args = (*args, dummy["token_type_ids"])
-        dynamic_axes["token_type_ids"] = {0: "batch", 1: "seq"}
-
-    output_name = "last_hidden_state" if task == "embedding" else "logits"
-    dynamic_axes[output_name] = {0: "batch", 1: "seq"} if task == "embedding" else {0: "batch"}
-
-    fp32_path = output_dir / "model.onnx"
-    Path(f"{fp32_path}.data").unlink(missing_ok=True)
-    with torch.no_grad():
-        torch.onnx.export(
-            model,
-            args,
-            str(fp32_path),
-            input_names=input_names,
-            output_names=[output_name],
-            dynamic_axes=dynamic_axes,
-            opset_version=OPSET_VERSION,
-            do_constant_folding=True,
-        )
-
-    final_path = fp32_path
-    int8_path = output_dir / "model_quantized.onnx"
-    alt_int8_path = output_dir / "model_int8.onnx"
-    if quantize_int8:
-        from onnxruntime.quantization import QuantType, quantize_dynamic  # type: ignore
-
-        int8_path.unlink(missing_ok=True)
-        Path(f"{int8_path}.data").unlink(missing_ok=True)
-        quantize_dynamic(
-            model_input=str(fp32_path),
-            model_output=str(int8_path),
-            weight_type=QuantType.QInt8,
-        )
-        _verify_onnx_file(int8_path)
-        fp32_path.unlink(missing_ok=True)
-        alt_int8_path.unlink(missing_ok=True)
-        _cleanup_orphaned_onnx_data(output_dir)
-        final_path = int8_path
-    else:
-        if not fp32_path.is_file() or fp32_path.stat().st_size <= 0:
-            raise RuntimeError(f"Exported FP32 ONNX artifact is missing or empty: {fp32_path}")
-        int8_path.unlink(missing_ok=True)
-        alt_int8_path.unlink(missing_ok=True)
-        _cleanup_orphaned_onnx_data(output_dir)
-
-    digest = hashlib.sha256(final_path.read_bytes()).hexdigest()
-    (output_dir / "idm_model_meta.json").write_text(
-        json.dumps(
-            {
-                "task": task,
-                "model_name": _resolve_model_name(model_id),
-                "revision": revision,
-                "quantized_int8": quantize_int8,
-                "pooling": resolved_pooling,
-                "id2label": (
-                    {str(k): v for k, v in resolved_id2label.items()}
-                    if resolved_id2label is not None
-                    else None
-                ),
-                "num_labels": len(resolved_id2label) if resolved_id2label is not None else None,
-                "max_length": int(max_length),
-                "opset_version": OPSET_VERSION,
-                "sha256": digest,
-            },
-            ensure_ascii=False,
-            indent=2,
-        ),
-        encoding="utf-8",
-    )
-    return final_path
+    return output_dir / final_filename
 
 
 def main() -> None:

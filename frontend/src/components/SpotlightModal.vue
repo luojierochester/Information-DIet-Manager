@@ -19,23 +19,26 @@
         </defs>
       </svg>
 
-      <section
-        ref="dialogRef"
-        class="apple-search-curtain"
-        :class="{ 'is-light': isLightMode }"
-        role="dialog"
-        aria-modal="true"
-        :aria-label="t.spotlightTitle"
-        tabindex="-1"
-        @scroll.passive="updateBottomFade"
-        @keydown="onDialogKeydown"
-        @keydown.esc.stop.prevent="$emit('close')"
-        @keydown.down="onArrowKey($event, 1)"
-        @keydown.up="onArrowKey($event, -1)"
-        data-testid="spotlight-modal"
-      >
+      <div class="curtain-shell" :class="{ 'is-light': isLightMode }">
+        <div class="curtain-glass-bg" aria-hidden="true"></div>
         <div class="curtain-grain-layer" aria-hidden="true"></div>
-        <!-- Centered Raycast / Apple Tahoe / Linear Command Palette Container -->
+
+        <section
+          ref="dialogRef"
+          class="apple-search-curtain"
+          :class="{ 'is-light': isLightMode }"
+          role="dialog"
+          aria-modal="true"
+          :aria-label="t.spotlightTitle"
+          tabindex="-1"
+          @scroll.passive="updateBottomFade"
+          @keydown="onDialogKeydown"
+          @keydown.esc.stop.prevent="$emit('close')"
+          @keydown.down="onArrowKey($event, 1)"
+          @keydown.up="onArrowKey($event, -1)"
+          data-testid="spotlight-modal"
+        >
+          <!-- Centered Raycast / Apple Tahoe / Linear Command Palette Container -->
         <div class="curtain-stage">
           <!-- Layer 1: Calm Single-Line Input (Only magnifier/spinner, input, clear icon, Esc keycap) -->
           <div class="curtain-input-row">
@@ -102,6 +105,7 @@
             <div class="scope-group">
               <select
                 class="sr-select-proxy"
+                tabindex="-1"
                 :value="filterDraft.mode"
                 @change="$emit('update-mode', $event.target.value)"
                 :aria-label="t.searchModeLabel"
@@ -339,7 +343,8 @@
         </div>
 
         <div class="curtain-bottom-fade" :class="{ 'is-visible': hasOverflowBelow }" aria-hidden="true"></div>
-      </section>
+        </section>
+      </div>
     </div>
   </transition>
 </template>
@@ -552,16 +557,25 @@ function escapeRegExp(s) {
 
 function highlightSegments(rawText) {
   const text = String(rawText || '')
-  const rawQuery = String(props.filterDraft?.q || '').trim()
+  const rawQuery = String(props.filterDraft?.q || '').slice(0, 200).trim()
   if (!rawQuery || !text) return [{ text, match: false }]
-  const tokens = rawQuery.split(/\s+/).filter(Boolean).slice(0, 5)
-  if (!tokens.length) return [{ text, match: false }]
-  const re = new RegExp(`(${tokens.map(escapeRegExp).join('|')})`, 'gi')
-  const parts = text.split(re)
-  const lowerSet = new Set(tokens.map(tok => tok.toLowerCase()))
-  return parts
-    .filter(part => part.length > 0)
-    .map(part => ({ text: part, match: lowerSet.has(part.toLowerCase()) }))
+  const seen = new Set()
+  const tokens = []
+  for (const tok of rawQuery.split(/\s+/)) {
+    if (!tok) continue
+    const key = tok.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    tokens.push(tok)
+  }
+  tokens.sort((a, b) => b.length - a.length)
+  const limited = tokens.slice(0, 8)
+  if (!limited.length) return [{ text, match: false }]
+  const re = new RegExp(`(${limited.map(escapeRegExp).join('|')})`, 'gi')
+  return text
+    .split(re)
+    .map((part, idx) => ({ text: part, match: idx % 2 === 1 }))
+    .filter(seg => seg.text.length > 0)
 }
 
 watch(
@@ -627,56 +641,105 @@ watch(
   background: rgba(17, 19, 24, 0.16);
 }
 
-.apple-search-curtain {
+.curtain-shell {
   color-scheme: dark;
   --curtain-bg: rgba(19, 20, 24, 0.78);
   --curtain-ink: #f2f3f5;
   --curtain-secondary: #9ca1ab;
-  --curtain-muted: #787e89;
+  --curtain-muted: #8e94a0;
   --curtain-hover-bg: rgba(255, 255, 255, 0.065);
   --curtain-hairline: rgba(255, 255, 255, 0.075);
   --curtain-track-bg: rgba(0, 0, 0, 0.28);
   --curtain-thumb-bg: rgba(255, 255, 255, 0.11);
-  --curtain-shadow:
+  --curtain-outer-shadow:
     0 36px 96px -20px rgba(0, 0, 0, 0.78),
-    0 8px 24px -6px rgba(0, 0, 0, 0.42),
+    0 8px 24px -6px rgba(0, 0, 0, 0.42);
+  --curtain-inset-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.18),
     inset 0 0 0 0.5px rgba(255, 255, 255, 0.06);
+  --curtain-glass-fill: linear-gradient(180deg, rgba(28, 30, 36, 0.84) 0%, var(--curtain-bg) 32%);
 
   position: relative;
+  display: flex;
+  flex-direction: column;
   width: min(640px, 100%);
   max-height: 74dvh;
-  overflow-y: auto;
-  overscroll-behavior: contain;
-  scrollbar-gutter: stable;
-  scrollbar-width: thin;
-  scrollbar-color: color-mix(in srgb, var(--curtain-muted) 45%, transparent) transparent;
-  background: linear-gradient(180deg, rgba(28, 30, 36, 0.84) 0%, var(--curtain-bg) 32%);
-  backdrop-filter: blur(32px) saturate(190%);
-  -webkit-backdrop-filter: blur(32px) saturate(190%);
+  overflow: hidden;
+  box-sizing: border-box;
   border: 1px solid rgba(255, 255, 255, 0.13);
   border-radius: 18px;
-  box-shadow: var(--curtain-shadow);
+  box-shadow: var(--curtain-outer-shadow);
   color: var(--curtain-ink);
-  outline: none;
+}
+
+.curtain-shell.is-light {
+  color-scheme: light;
+  --curtain-bg: rgba(252, 252, 250, 0.86);
+  --curtain-ink: #14161b;
+  --curtain-secondary: #4e5561;
+  --curtain-muted: #606672;
+  --curtain-hover-bg: rgba(17, 19, 24, 0.05);
+  --curtain-hairline: rgba(17, 19, 24, 0.075);
+  --curtain-track-bg: rgba(17, 19, 24, 0.045);
+  --curtain-thumb-bg: #ffffff;
+  --curtain-outer-shadow:
+    0 32px 84px -20px rgba(17, 19, 24, 0.22),
+    0 6px 20px -6px rgba(17, 19, 24, 0.08);
+  --curtain-inset-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.92),
+    inset 0 0 0 0.5px rgba(255, 255, 255, 0.65);
+  --curtain-glass-fill: linear-gradient(180deg, rgba(255, 255, 255, 0.92) 0%, var(--curtain-bg) 38%);
+  border-color: rgba(17, 19, 24, 0.11);
+}
+
+.curtain-glass-bg {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  background: var(--curtain-glass-fill);
+  box-shadow: var(--curtain-inset-shadow);
+  backdrop-filter: blur(32px) saturate(190%);
+  -webkit-backdrop-filter: blur(32px) saturate(190%);
 }
 
 @supports (corner-shape: squircle) {
-  .apple-search-curtain {
+  .curtain-shell {
     border-radius: 24px;
     corner-shape: squircle;
   }
 }
 
 @supports (backdrop-filter: url(#idm-liquid-lens)) {
-  .apple-search-curtain {
+  .curtain-glass-bg {
     backdrop-filter: blur(26px) saturate(195%) url(#idm-liquid-lens);
   }
+}
+
+.apple-search-curtain {
+  position: relative;
+  z-index: 1;
+  flex: 1 1 auto;
+  min-height: 0;
+  width: 100%;
+  max-height: 74dvh;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--curtain-muted) 45%, transparent) transparent;
+  background: transparent;
+  border: 0;
+  border-radius: inherit;
+  color: var(--curtain-ink);
+  outline: none;
 }
 
 .curtain-grain-layer {
   position: absolute;
   inset: 0;
+  z-index: 0;
   pointer-events: none;
   opacity: 0.028;
   border-radius: inherit;
@@ -701,25 +764,6 @@ watch(
   background: color-mix(in srgb, var(--curtain-secondary) 65%, transparent);
   border: 2px solid transparent;
   background-clip: padding-box;
-}
-
-.apple-search-curtain.is-light {
-  color-scheme: light;
-  --curtain-bg: rgba(252, 252, 250, 0.86);
-  --curtain-ink: #14161b;
-  --curtain-secondary: #4e5561;
-  --curtain-muted: #606672;
-  --curtain-hover-bg: rgba(17, 19, 24, 0.05);
-  --curtain-hairline: rgba(17, 19, 24, 0.075);
-  --curtain-track-bg: rgba(17, 19, 24, 0.045);
-  --curtain-thumb-bg: #ffffff;
-  --curtain-shadow:
-    0 32px 84px -20px rgba(17, 19, 24, 0.22),
-    0 6px 20px -6px rgba(17, 19, 24, 0.08),
-    inset 0 1px 0 rgba(255, 255, 255, 0.92),
-    inset 0 0 0 0.5px rgba(255, 255, 255, 0.65);
-  background: linear-gradient(180deg, rgba(255, 255, 255, 0.92) 0%, var(--curtain-bg) 38%);
-  border-color: rgba(17, 19, 24, 0.11);
 }
 
 .curtain-stage {
@@ -1296,8 +1340,8 @@ watch(
   transition: opacity 0.2s var(--spring-out);
 }
 
-.curtain-reveal-enter-active .apple-search-curtain,
-.curtain-reveal-leave-active .apple-search-curtain {
+.curtain-reveal-enter-active .curtain-shell,
+.curtain-reveal-leave-active .curtain-shell {
   transition: transform 0.22s var(--spring-out), opacity 0.2s var(--spring-out);
 }
 
@@ -1306,20 +1350,32 @@ watch(
   opacity: 0;
 }
 
-.curtain-reveal-enter-from .apple-search-curtain,
-.curtain-reveal-leave-to .apple-search-curtain {
+.curtain-reveal-enter-from .curtain-shell,
+.curtain-reveal-leave-to .curtain-shell {
   transform: scale(0.98) translateY(-10px);
   opacity: 0;
 }
 
 @media (prefers-reduced-transparency: reduce) {
-  .apple-search-curtain {
+  .curtain-backdrop {
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+    background: rgba(6, 7, 9, 0.74) !important;
+  }
+  .curtain-backdrop.is-light {
+    background: rgba(17, 19, 24, 0.44) !important;
+  }
+  .curtain-glass-bg {
     backdrop-filter: none !important;
     -webkit-backdrop-filter: none !important;
     background: #141519 !important;
   }
-  .apple-search-curtain.is-light {
+  .curtain-shell.is-light .curtain-glass-bg {
     background: #ffffff !important;
+  }
+  .apple-search-curtain {
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
   }
   .curtain-grain-layer {
     display: none;
@@ -1327,13 +1383,53 @@ watch(
 }
 
 @media (forced-colors: active) {
-  .apple-search-curtain {
+  .curtain-backdrop,
+  .curtain-backdrop.is-light {
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+    background: Canvas !important;
+  }
+  .curtain-shell {
     background: Canvas !important;
     border: 2px solid CanvasText !important;
-    backdrop-filter: none !important;
+    box-shadow: none !important;
   }
-  .curtain-grain-layer {
+  .curtain-glass-bg,
+  .curtain-grain-layer,
+  .curtain-bottom-fade {
     display: none;
+  }
+  .apple-search-curtain {
+    background: transparent !important;
+    border: 0 !important;
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+  }
+  .arrow-row-link.is-key-selected,
+  .arrow-row-btn.is-key-selected {
+    forced-color-adjust: none;
+    background: SelectedItem !important;
+    color: SelectedItemText !important;
+    border-color: Highlight !important;
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+  .arrow-row-link.is-key-selected *,
+  .arrow-row-btn.is-key-selected * {
+    forced-color-adjust: none;
+    color: SelectedItemText !important;
+  }
+  .arrow-row-link.is-key-selected .row-monogram,
+  .arrow-row-btn.is-key-selected .row-monogram,
+  .arrow-row-link.is-key-selected .meta-badge,
+  .arrow-row-btn.is-key-selected .meta-badge {
+    background: transparent !important;
+    border: 1px solid SelectedItemText;
+  }
+  .arrow-row-link.is-key-selected .match-hl,
+  .arrow-row-btn.is-key-selected .match-hl {
+    background: transparent !important;
+    outline: 1px solid SelectedItemText;
   }
   .match-hl {
     outline: 1px solid Highlight;
@@ -1345,8 +1441,8 @@ watch(
   .curtain-loading-ring {
     animation: none !important;
   }
-  .curtain-reveal-enter-active .apple-search-curtain,
-  .curtain-reveal-leave-active .apple-search-curtain {
+  .curtain-reveal-enter-active .curtain-shell,
+  .curtain-reveal-leave-active .curtain-shell {
     transition: none !important;
   }
 }
@@ -1359,6 +1455,19 @@ watch(
     flex-wrap: wrap;
     gap: 6px;
   }
+  .arrow-row-meta {
+    max-width: 48%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .meta-host {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .meta-badge {
+    flex-shrink: 0;
+  }
   .curtain-utility-bar {
     flex-direction: column;
     align-items: stretch;
@@ -1366,6 +1475,11 @@ watch(
   .ghost-select-chip {
     max-width: none;
     flex: 1;
+  }
+  .curtain-minimal-select {
+    max-width: none;
+    width: 100%;
+    field-sizing: fixed;
   }
   .curtain-footer-keys {
     margin-left: 0;

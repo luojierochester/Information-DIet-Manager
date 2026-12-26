@@ -2,6 +2,7 @@
 setlocal
 pushd "%~dp0"
 if errorlevel 1 goto pushd_failed
+if not defined SystemRoot set "SystemRoot=C:\Windows"
 
 set "IDM_CONSOLE=0"
 :parse_args

@@ -495,7 +495,7 @@ class OnnxTextEmbedder:
                     mask = _np.asarray(encoded["attention_mask"])
                     if mask.shape != primary.shape[:2]:
                         raise RuntimeError("ONNX attention_mask shape does not match embedding output")
-                    active = mask == 1
+                    active = mask > 0
                     seq_len = primary.shape[1]
                     if seq_len == 0:
                         pooled = _np.zeros((primary.shape[0], primary.shape[2]), dtype=_np.float32)
@@ -529,6 +529,7 @@ class OnnxTextEmbedder:
 
 
 _HF_DEFAULT_LABEL_RE = re.compile(r"^LABEL_\d+$", re.IGNORECASE)
+_STRICT_NONNEG_INT_KEY_RE = re.compile(r"^[0-9]+$")
 
 
 def _is_hf_default_label_map(label_map: Dict[int, str]) -> bool:
@@ -543,19 +544,23 @@ def _parse_id2label_dict(raw_map: Any, *, source_name: str) -> Optional[Dict[int
         if isinstance(k, bool):
             logger.warning("Ignoring boolean label id in %s", source_name)
             return None
-        try:
-            idx = int(str(k).strip())
-        except (ValueError, TypeError):
+        if isinstance(k, int):
+            idx = k
+        elif isinstance(k, str) and _STRICT_NONNEG_INT_KEY_RE.fullmatch(k):
+            idx = int(k)
+        else:
             logger.warning("Ignoring non-integer label id in %s", source_name)
             return None
         if idx < 0:
             logger.warning("Ignoring negative label id in %s", source_name)
             return None
-        label = str(v).strip()
-        if not label:
-            logger.warning("Ignoring empty label value in %s", source_name)
+        if idx in parsed:
+            logger.warning("Ignoring duplicate label id in %s", source_name)
             return None
-        parsed[idx] = label
+        if not isinstance(v, str) or not v.strip():
+            logger.warning("Ignoring empty or non-string label value in %s", source_name)
+            return None
+        parsed[idx] = v.strip()
     return parsed
 
 

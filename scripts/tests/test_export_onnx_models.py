@@ -284,7 +284,11 @@ def test_export_id2label_override_writes_sidecar_and_full_metadata(tmp_path, mon
     assert recorded["tok_kwargs"][0]["trust_remote_code"] is False
     assert recorded["model_kwargs"][0]["trust_remote_code"] is False
     assert recorded["export_calls"][0]["opset_version"] == 14
-    assert recorded["ort_sessions"] == [out_dir / "model_quantized.onnx"]
+    assert len(recorded["ort_sessions"]) == 1
+    assert recorded["ort_sessions"][0].name == "model_quantized.onnx"
+    assert recorded["ort_sessions"][0].parent != out_dir
+    assert not list(tmp_path.glob("*.staging-*"))
+    assert not list(tmp_path.glob("*.backup-*"))
 
     expected_labels = {"0": "Negative", "1": "Neutral", "2": "Positive"}
     assert json.loads((out_dir / "id2label.json").read_text(encoding="utf-8")) == expected_labels
@@ -292,7 +296,8 @@ def test_export_id2label_override_writes_sidecar_and_full_metadata(tmp_path, mon
     assert saved_cfg["id2label"] == expected_labels
     assert saved_cfg["label2id"] == {"Negative": 0, "Neutral": 1, "Positive": 2}
     assert mdl.config.num_labels == 3
-    assert tok.saved_dirs == [out_dir]
+    assert len(tok.saved_dirs) == 1 and tok.saved_dirs[0] != out_dir
+    assert (out_dir / "tokenizer_config.json").is_file()
 
     meta = json.loads((out_dir / "idm_model_meta.json").read_text(encoding="utf-8"))
     assert meta["task"] == "sentiment"
@@ -305,21 +310,24 @@ def test_export_id2label_override_writes_sidecar_and_full_metadata(tmp_path, mon
     assert meta["pooling"] is None
 
 
-def test_export_quantization_verification_keeps_fp32_on_failure_and_cleans_data(tmp_path, monkeypatch):
+def test_export_quantization_verification_stages_and_preserves_output_on_failure(tmp_path, monkeypatch):
     out_dir = tmp_path / "quant_guard"
     out_dir.mkdir(parents=True)
-    # Seed stale INT8 + orphaned data files
+    # Seed stale INT8 + metadata + orphaned data files + unrelated file
     (out_dir / "model_quantized.onnx").write_bytes(b"stale-quantized")
     (out_dir / "model_int8.onnx").write_bytes(b"stale-int8")
     (out_dir / "model_int8.onnx.data").write_bytes(b"stale-int8-data")
     (out_dir / "orphan.onnx.data").write_bytes(b"orphan-data")
+    (out_dir / "idm_model_meta.json").write_text('{"marker":"old"}', encoding="utf-8")
+    (out_dir / "README.md").write_text("keep-me", encoding="utf-8")
+    prior_snapshot = {p.name: p.read_bytes() for p in out_dir.iterdir()}
 
     def _export_with_data(_model, _args, out_path, **_kwargs):
         p = Path(out_path)
         p.write_bytes(b"fresh-fp32")
         Path(f"{p}.data").write_bytes(b"fresh-fp32-data")
 
-    # 1. Silent quantizer no-op must NOT pass using stale model_quantized.onnx, and must keep FP32
+    # 1. Silent quantizer no-op must NOT pass using stale model_quantized.onnx, and must leave out_dir untouched
     _install_fake_export_stack(
         monkeypatch,
         export_fn=_export_with_data,
@@ -332,10 +340,11 @@ def test_export_quantization_verification_keeps_fp32_on_failure_and_cleans_data(
             output_dir=out_dir,
             quantize_int8=True,
         )
-    assert (out_dir / "model.onnx").read_bytes() == b"fresh-fp32"
-    assert (out_dir / "model.onnx.data").read_bytes() == b"fresh-fp32-data"
+    assert {p.name: p.read_bytes() for p in out_dir.iterdir()} == prior_snapshot
+    assert not list(tmp_path.glob("*.staging-*"))
+    assert not list(tmp_path.glob("*.backup-*"))
 
-    # 2. Empty (0-byte) model_quantized.onnx must keep FP32 intact
+    # 2. Empty (0-byte) model_quantized.onnx must leave out_dir untouched
     _install_fake_export_stack(
         monkeypatch,
         export_fn=_export_with_data,
@@ -348,10 +357,10 @@ def test_export_quantization_verification_keeps_fp32_on_failure_and_cleans_data(
             output_dir=out_dir,
             quantize_int8=True,
         )
-    assert (out_dir / "model.onnx").is_file()
-    assert (out_dir / "model.onnx.data").is_file()
+    assert {p.name: p.read_bytes() for p in out_dir.iterdir()} == prior_snapshot
+    assert not list(tmp_path.glob("*.staging-*"))
 
-    # 3. Unloadable model_quantized.onnx (ORT raises) must keep FP32 intact
+    # 3. Unloadable model_quantized.onnx (ORT raises) must leave out_dir untouched
     def _boom_ort(_path, **_kw):
         raise RuntimeError("corrupt quantized graph")
 
@@ -368,10 +377,10 @@ def test_export_quantization_verification_keeps_fp32_on_failure_and_cleans_data(
             output_dir=out_dir,
             quantize_int8=True,
         )
-    assert (out_dir / "model.onnx").is_file()
-    assert (out_dir / "model.onnx.data").is_file()
+    assert {p.name: p.read_bytes() for p in out_dir.iterdir()} == prior_snapshot
+    assert not list(tmp_path.glob("*.staging-*"))
 
-    # 4. Valid quantized artifact removes FP32, model.onnx.data, stale model_int8.onnx*, and orphan.onnx.data
+    # 4. Valid quantized artifact promotes cleanly, removing stale .onnx* & orphan data while keeping unrelated files
     def _quant_with_data(*, model_output, **_kw):
         p = Path(model_output)
         p.write_bytes(b"valid-int8")
@@ -395,6 +404,10 @@ def test_export_quantization_verification_keeps_fp32_on_failure_and_cleans_data(
     assert not (out_dir / "model_int8.onnx.data").exists()
     assert not (out_dir / "orphan.onnx.data").exists()
     assert (out_dir / "model_quantized.onnx.data").read_bytes() == b"valid-int8-data"
+    assert (out_dir / "README.md").read_text(encoding="utf-8") == "keep-me"
+    assert json.loads((out_dir / "idm_model_meta.json").read_text(encoding="utf-8"))["quantized_int8"] is True
+    assert not list(tmp_path.glob("*.staging-*"))
+    assert not list(tmp_path.glob("*.backup-*"))
 
 
 def test_export_no_quantize_cleans_stale_int8_and_orphaned_data(tmp_path, monkeypatch):
@@ -502,3 +515,96 @@ def test_export_pad_token_guard_embedding_metadata_and_cli_flags(tmp_path, monke
     # 4. Path("./").name == "" resolves to non-empty name
     assert exporter._resolve_model_name("./") != ""
     assert exporter._resolve_model_name(".") != ""
+
+
+def test_detect_pooling_mode_hf_cache_and_bge_warning(tmp_path, monkeypatch, capsys):
+    # 1. Remote Hub ID hits cached 1_Pooling/config.json with local_files_only=True
+    cached_pool = tmp_path / "cached_pooling.json"
+    cached_pool.write_text(json.dumps({"pooling_mode_cls_token": True}), encoding="utf-8")
+    dl_calls = []
+
+    def fake_hf_hub_download(**kwargs):
+        dl_calls.append(kwargs)
+        return str(cached_pool)
+
+    monkeypatch.setitem(
+        sys.modules,
+        "huggingface_hub",
+        types.SimpleNamespace(hf_hub_download=fake_hf_hub_download),
+    )
+    mode = exporter._detect_pooling_mode("BAAI/bge-small-zh-v1.5", "auto", revision="main")
+    assert mode == "cls"
+    assert dl_calls == [
+        {
+            "repo_id": "BAAI/bge-small-zh-v1.5",
+            "filename": "1_Pooling/config.json",
+            "local_files_only": True,
+            "revision": "main",
+        }
+    ]
+    assert capsys.readouterr().err == ""
+
+    # 2. Missing cache entry for BGE name or model_type emits warning on stderr and falls back to mean
+    def missing_hf_hub_download(**_kwargs):
+        raise FileNotFoundError("not cached")
+
+    monkeypatch.setitem(
+        sys.modules,
+        "huggingface_hub",
+        types.SimpleNamespace(hf_hub_download=missing_hf_hub_download),
+    )
+    assert exporter._detect_pooling_mode("BAAI/bge-small-zh-v1.5", "auto") == "mean"
+    assert "bge" in capsys.readouterr().err.lower()
+
+    assert exporter._detect_pooling_mode("org/custom-embedder", "auto", model_type="bge") == "mean"
+    assert "bge" in capsys.readouterr().err.lower()
+
+    # Non-BGE fallback stays quiet
+    assert exporter._detect_pooling_mode("org/custom-embedder", "auto", model_type="bert") == "mean"
+    assert capsys.readouterr().err == ""
+
+
+def test_promote_staged_bundle_rollback_and_embedding_removes_stale_id2label(tmp_path, monkeypatch):
+    # 1. Mid-promotion error restores original output_dir contents completely
+    out_dir = tmp_path / "rollback_out"
+    stage_dir = tmp_path / "stage_dir"
+    out_dir.mkdir()
+    stage_dir.mkdir()
+    (out_dir / "model.onnx").write_bytes(b"old-onnx")
+    (out_dir / "idm_model_meta.json").write_text('{"v":1}', encoding="utf-8")
+    (out_dir / "id2label.json").write_text('{"0":"Old"}', encoding="utf-8")
+    (out_dir / "keep.txt").write_text("unrelated", encoding="utf-8")
+    (stage_dir / "model_quantized.onnx").write_bytes(b"new-int8")
+    (stage_dir / "idm_model_meta.json").write_text('{"v":2}', encoding="utf-8")
+
+    real_replace = exporter.os.replace
+    calls = {"promote_n": 0}
+
+    def flaky_replace(src, dst):
+        if Path(src).parent == stage_dir:
+            calls["promote_n"] += 1
+            if calls["promote_n"] == 2:
+                raise OSError("simulated disk failure")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(exporter.os, "replace", flaky_replace)
+    with pytest.raises(OSError, match="simulated disk failure"):
+        exporter._promote_staged_bundle(stage_dir, out_dir, task="embedding")
+
+    assert (out_dir / "model.onnx").read_bytes() == b"old-onnx"
+    assert (out_dir / "idm_model_meta.json").read_text(encoding="utf-8") == '{"v":1}'
+    assert (out_dir / "id2label.json").read_text(encoding="utf-8") == '{"0":"Old"}'
+    assert (out_dir / "keep.txt").read_text(encoding="utf-8") == "unrelated"
+    assert not (out_dir / "model_quantized.onnx").exists()
+    assert not list(tmp_path.glob("*.backup-*"))
+
+    # 2. Successful embedding promotion removes stale id2label.json while keeping unrelated files
+    monkeypatch.setattr(exporter.os, "replace", real_replace)
+    (stage_dir / "idm_model_meta.json").write_text('{"v":2}', encoding="utf-8")
+    (stage_dir / "model_quantized.onnx").write_bytes(b"new-int8")
+    exporter._promote_staged_bundle(stage_dir, out_dir, task="embedding")
+    assert not (out_dir / "model.onnx").exists()
+    assert not (out_dir / "id2label.json").exists()
+    assert (out_dir / "model_quantized.onnx").read_bytes() == b"new-int8"
+    assert (out_dir / "idm_model_meta.json").read_text(encoding="utf-8") == '{"v":2}'
+    assert (out_dir / "keep.txt").read_text(encoding="utf-8") == "unrelated"

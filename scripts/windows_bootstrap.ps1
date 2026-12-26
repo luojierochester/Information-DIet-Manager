@@ -17,13 +17,28 @@ try {
 $ProjectRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 Set-Location -LiteralPath $ProjectRoot
 
+$CleanForwardArgs = @($ForwardArgs | Where-Object { -not [string]::IsNullOrEmpty($_) })
+if (($CleanForwardArgs -contains '--help') -or ($CleanForwardArgs -contains '-h')) {
+    Write-Host '用法: scripts\windows_bootstrap.ps1 [-CheckOnly] [-NoLaunch] [-CreateShortcut] [run_desktop 参数]'
+    Write-Host '  -CheckOnly        仅执行环境准备与 --headless-check 自检，不启动桌面窗口'
+    Write-Host '  -NoLaunch         完成依赖与前端构建及自检后不启动桌面窗口'
+    Write-Host '  -CreateShortcut   创建 Windows 桌面快捷方式'
+    Write-Host '  --headless-check  等价于 -CheckOnly（跳过 pythonw.exe GUI 启动）'
+    Write-Host '  --demo            使用独立演示沙盒数据库启动'
+    Write-Host '  --port <N>        指定本机回环监听端口（1-65535）'
+    Write-Host '  --no-open         仅启动托盘服务，不自动打开初始窗口'
+    Write-Host '  --help, -h        显示本帮助并退出'
+    exit 0
+}
+if ($CleanForwardArgs -contains '--headless-check') {
+    $CheckOnly = $true
+}
+
 Write-Host ''
 Write-Host '============================================================' -ForegroundColor Cyan
 Write-Host '  Information Diet Manager · 本地运行环境一键自举向导' -ForegroundColor Cyan
 Write-Host '  Manage the information you take in every day like your diet.' -ForegroundColor DarkCyan
 Write-Host '============================================================' -ForegroundColor Cyan
-
-$CleanForwardArgs = @($ForwardArgs | Where-Object { -not [string]::IsNullOrEmpty($_) })
 
 function Format-ProcessArg([string]$Arg) {
     if ($Arg.Length -eq 0) { return '""' }

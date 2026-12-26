@@ -966,3 +966,97 @@ def test_onnx_embedder_last_token_pooling_and_unknown_pooling_rejection(tmp_path
     with pytest.raises(ValueError, match="Unsupported ONNX pooling mode"):
         local_inference.OnnxTextEmbedder(bad_dir, max_length=16)
 
+
+def test_last_token_float_mask_and_strict_parse_id2label_dict(tmp_path, monkeypatch):
+    class FakeInput:
+        def __init__(self, name: str):
+            self.name = name
+
+    class FakeSessionOptions:
+        graph_optimization_level = None
+        intra_op_num_threads = 1
+        inter_op_num_threads = 1
+
+    class FakeGraphOpt:
+        ORT_ENABLE_ALL = 99
+
+    state = {"hidden": None}
+    hidden = np.zeros((2, 4, 4), dtype=np.float32)
+    for b in range(2):
+        for s in range(4):
+            hidden[b, s, s] = 1.0
+
+    class FakeInferenceSession:
+        def __init__(self, *_a, **_kw):
+            pass
+
+        def get_inputs(self):
+            return [FakeInput("input_ids"), FakeInput("attention_mask")]
+
+        def run(self, _out_names, feed):
+            if state["hidden"] is not None:
+                return [state["hidden"]]
+            bsz, seq = np.asarray(feed["input_ids"]).shape
+            return [np.ones((bsz, seq, 4), dtype=np.float32)]
+
+    monkeypatch.setattr(
+        local_inference,
+        "_ort",
+        types.SimpleNamespace(
+            SessionOptions=FakeSessionOptions,
+            GraphOptimizationLevel=FakeGraphOpt,
+            get_available_providers=lambda: ["CPUExecutionProvider"],
+            InferenceSession=FakeInferenceSession,
+        ),
+    )
+
+    emb_dir = tmp_path / "float_mask_emb"
+    emb_dir.mkdir()
+    (emb_dir / "model.onnx").write_bytes(b"onnx")
+    (emb_dir / "vocab.txt").write_text("[PAD]\n[UNK]\n[CLS]\n[SEP]\ntok\n", encoding="utf-8")
+    (emb_dir / "idm_model_meta.json").write_text(
+        json.dumps({"model_name": "float-mask", "pooling": "last_token"}),
+        encoding="utf-8",
+    )
+    embedder = local_inference.OnnxTextEmbedder(emb_dir, max_length=16)
+    state["hidden"] = hidden
+    monkeypatch.setattr(
+        embedder.tokenizer,
+        "encode_batch",
+        lambda texts: {
+            "input_ids": np.zeros((len(texts), 4), dtype=np.int64),
+            "attention_mask": np.asarray(
+                [
+                    [1.0, 0.5, 0.0, 0.0],
+                    [0.0, -1.0, 0.0, 0.0],
+                ],
+                dtype=np.float32,
+            ),
+        },
+    )
+    assert embedder.encode_batch(["a", "b"]) == [
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 0.0],
+    ]
+
+    # Strict _parse_id2label_dict checks
+    assert local_inference._parse_id2label_dict({0: "A", "1": " B "}, source_name="test") == {0: "A", 1: "B"}
+    bad_maps = [
+        {0: "A", "0": "B"},       # duplicate int/str key
+        {"0": "A", "00": "B"},    # duplicate numeric key
+        {" 0": "A"},              # leading whitespace
+        {"0 ": "A"},              # trailing whitespace
+        {True: "A"},              # bool key
+        {-1: "A"},                # negative int key
+        {"-1": "A"},              # negative str key
+        {"+0": "A"},              # plus-prefixed key
+        {"1.0": "A"},             # float string key
+        {1.0: "A"},               # float key
+        {"abc": "A"},             # non-integer string key
+        {"０": "A"},              # fullwidth Unicode digit
+        {0: "   "},               # whitespace-only label
+        {0: None},                # non-string label
+    ]
+    for bad in bad_maps:
+        assert local_inference._parse_id2label_dict(bad, source_name="test") is None, f"Should reject {bad!r}"
+

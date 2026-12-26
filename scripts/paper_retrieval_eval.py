@@ -340,6 +340,175 @@ def compute_linear_fusion(
     return fused
 
 
+def _require_optional_finite_or_drop(value: Any, name: str) -> Optional[float]:
+    if value is None:
+        return None
+    if hasattr(value, "item") and not isinstance(value, bool):
+        value = value.item()
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a real number (not bool) or None, got {type(value).__name__}")
+    out = float(value)
+    if not math.isfinite(out):
+        return None
+    return out
+
+
+def normalize_tmm(
+    score_map: Mapping[Any, Optional[float]],
+    theoretical_min: float,
+    *,
+    theoretical_max: Optional[float] = None,
+) -> Dict[Any, float]:
+    """Normalize scores using Theoretical Minimum-Maximum scaling (Bruch et al., ACM TOIS 2024).
+
+    Computes ``phi_TMM(s) = (s - m_t) / (M(q) - m_t)``, where ``m_t = theoretical_min``
+    is the scoring function's theoretical lower bound (e.g. ``0.0`` for BM25, ``-1.0``
+    for cosine similarity) and ``M(q)`` is the observed running maximum across finite
+    scored documents (or ``theoretical_max`` if explicitly supplied).
+
+    Strict drop semantics (never invents zeros):
+    - ``None`` and non-finite (``NaN``, ``+Inf``, ``-Inf``) scores are dropped.
+    - Returns ``{}`` when ``score_map`` is empty, has no finite entries, or has a
+      non-positive denominator ``M(q) - m_t <= 0`` (e.g. all scores equal ``m_t``).
+    - Constant scores strictly above ``m_t`` have ``M(q) - m_t > 0`` and cleanly
+      normalize to ``1.0`` (unlike running min-max).
+    - Raises ``ValueError`` if any finite score falls strictly below ``m_t`` or
+      strictly above an explicit ``theoretical_max``.
+    """
+    if not isinstance(score_map, Mapping):
+        raise ValueError("score_map must be a mapping")
+    t_min = _require_real(theoretical_min, "theoretical_min")
+    t_max: Optional[float] = None
+    if theoretical_max is not None:
+        t_max = _require_real(theoretical_max, "theoretical_max")
+        if t_max < t_min:
+            raise ValueError(
+                f"theoretical_max ({t_max}) must be >= theoretical_min ({t_min})"
+            )
+
+    cleaned: Dict[Any, float] = {}
+    for doc_id, raw_score in score_map.items():
+        val = _require_optional_finite_or_drop(raw_score, f"score_map[{doc_id!r}]")
+        if val is None:
+            continue
+        if val < t_min:
+            raise ValueError(
+                f"score_map[{doc_id!r}]={val} is below theoretical_min ({t_min})"
+            )
+        if t_max is not None and val > t_max:
+            raise ValueError(
+                f"score_map[{doc_id!r}]={val} exceeds theoretical_max ({t_max})"
+            )
+        cleaned[doc_id] = val
+
+    if not cleaned:
+        return {}
+
+    hi = max(cleaned.values()) if t_max is None else t_max
+    denom = hi - t_min
+    if denom <= 0.0:
+        return {}
+    return {doc_id: (val - t_min) / denom for doc_id, val in cleaned.items()}
+
+
+def fuse_cc_tmm(
+    score_maps: Sequence[Mapping[Any, Optional[float]]],
+    weights: Sequence[float],
+    theoretical_mins: Sequence[float],
+    *,
+    theoretical_maxs: Optional[Sequence[Optional[float]]] = None,
+    missing_policy: str = "zero",
+) -> List[Tuple[Any, float]]:
+    """Convex Combination (CC) fusion with TMM normalization (Bruch et al., ACM TOIS 2024).
+
+    Applies ``normalize_tmm`` to each retriever's score map, drops any retriever whose
+    normalized map is empty (empty input, all ``None``/non-finite, or ``M(q) <= m_t``),
+    and normalizes the remaining non-negative weights to sum to ``1.0``. Returns ``[]``
+    if no valid retriever with positive weight remains (never invents zero scores).
+
+    For documents present in at least one valid retriever but absent from another valid
+    retriever:
+    - ``missing_policy="zero"`` (default): treats unretrieved score as the theoretical
+      infimum ``m_t`` (normalized ``0.0``), matching Bruch et al. (2024) top-k union
+      fusion and ``compute_linear_fusion``.
+    - ``missing_policy="renormalize"``: drops absent retrievers from that document's
+      convex weight denominator so no floor value is imputed.
+    """
+    if not _is_seq(score_maps) or len(score_maps) == 0:
+        raise ValueError("score_maps must be a non-empty sequence of mappings")
+    n_lists = len(score_maps)
+    if not _is_seq(weights) or len(weights) != n_lists:
+        raise ValueError("weights must be a sequence matching score_maps length")
+    if not _is_seq(theoretical_mins) or len(theoretical_mins) != n_lists:
+        raise ValueError("theoretical_mins must be a sequence matching score_maps length")
+    if theoretical_maxs is not None and (
+        not _is_seq(theoretical_maxs) or len(theoretical_maxs) != n_lists
+    ):
+        raise ValueError("theoretical_maxs must be None or match score_maps length")
+    if missing_policy not in ("zero", "renormalize"):
+        raise ValueError(
+            f"missing_policy must be 'zero' or 'renormalize', got {missing_policy!r}"
+        )
+
+    active: List[Tuple[Dict[Any, float], float]] = []
+    all_docs: Set[Any] = set()
+    for i in range(n_lists):
+        w = _require_real(weights[i], f"weights[{i}]")
+        if w < 0.0:
+            raise ValueError(f"weights[{i}] must be >= 0, got {w}")
+        t_min = _require_real(theoretical_mins[i], f"theoretical_mins[{i}]")
+        t_max = None if theoretical_maxs is None else theoretical_maxs[i]
+        norm_map = normalize_tmm(score_maps[i], t_min, theoretical_max=t_max)
+        if not norm_map or w == 0.0:
+            continue
+        active.append((norm_map, w))
+        all_docs.update(norm_map.keys())
+
+    if not active:
+        return []
+
+    total_w = math.fsum(w for _, w in active)
+    if total_w <= 0.0:
+        return []
+
+    fused: List[Tuple[Any, float]] = []
+    for doc_id in all_docs:
+        w_sum = 0.0
+        obs_w = 0.0
+        for norm_map, w in active:
+            if doc_id in norm_map:
+                w_sum += w * norm_map[doc_id]
+                obs_w += w
+        if obs_w <= 0.0:
+            continue
+        denom = total_w if missing_policy == "zero" else obs_w
+        fused.append((doc_id, w_sum / denom))
+
+    fused.sort(key=lambda item: (-item[1], str(item[0])))
+    return fused
+
+
+def fusion_tax_pct(
+    best_single: Optional[float],
+    fused: Optional[float],
+) -> Optional[float]:
+    """Compute relative Fusion Tax percentage ``(best_single - fused) / best_single * 100``.
+
+    Signed interpretation (aligned with Chauhan & Agarwal, 2026 diagnostic framing):
+    - ``> 0.0``: fusion *degraded* relative to ``best_single`` (positive tax / loss %).
+    - ``== 0.0``: fusion tied ``best_single`` (zero tax).
+    - ``< 0.0``: fusion *improved* over ``best_single`` (negative tax / net gain %).
+
+    Returns ``None`` when either input is ``None``, non-finite (``NaN``/``Inf``), or
+    when ``best_single <= 0.0`` (never fabricates a zero or divides by zero).
+    """
+    best_val = _require_optional_finite_or_drop(best_single, "best_single")
+    fused_val = _require_optional_finite_or_drop(fused, "fused")
+    if best_val is None or fused_val is None or best_val <= 0.0:
+        return None
+    return ((best_val - fused_val) / best_val) * 100.0
+
+
 def ablate_rrf_grid(
     dev_queries: Mapping[Any, Sequence[Sequence[Any]]],
     dev_relevances: Mapping[Any, Collection[Any]],
@@ -795,10 +964,13 @@ __all__ = [
     "compute_temporal_decay_prior",
     "compute_weighted_rrf",
     "evaluate_retrieval_run",
+    "fuse_cc_tmm",
+    "fusion_tax_pct",
     "hit_at_k",
     "map_at_k",
     "mrr_at_k",
     "ndcg_at_k",
+    "normalize_tmm",
     "true_recall_at_k",
     "validate_zero_overlap",
 ]

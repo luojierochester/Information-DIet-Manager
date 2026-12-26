@@ -256,11 +256,18 @@ function buildConstellationSeries(constellation, category, settings, ui, labels,
   const matchedIds = new Set()
   let minX = Infinity
   let maxX = -Infinity
+  let minY = Infinity
+  let maxY = -Infinity
   for (const star of constellation.nodes) {
     const sx = Number(star.x || 0)
     if (Number.isFinite(sx)) {
       if (sx < minX) minX = sx
       if (sx > maxX) maxX = sx
+    }
+    const sy = Number(star.y || 0)
+    if (Number.isFinite(sy)) {
+      if (sy < minY) minY = sy
+      if (sy > maxY) maxY = sy
     }
     const c = resolveStarCategory(star)
     starCatMap.set(star.id, c)
@@ -269,6 +276,25 @@ function buildConstellationSeries(constellation, category, settings, ui, labels,
     }
   }
   const spanX = Number.isFinite(minX) && Number.isFinite(maxX) ? maxX - minX : 0
+  const spanY = Number.isFinite(minY) && Number.isFinite(maxY) ? maxY - minY : 0
+  const scaledSpanX = spanX * 134
+  const scaledSpanY = spanY * 104
+  const midX = Number.isFinite(minX) && Number.isFinite(maxX) ? (minX + maxX) * 67 : 0
+  const midY = Number.isFinite(minY) && Number.isFinite(maxY) ? (minY + maxY) * 52 : 0
+  const hasNonZeroBox = scaledSpanX > 0 && scaledSpanY > 0
+  const isNearDegenerate = hasNonZeroBox && (
+    Math.min(spanX, spanY) / Math.max(spanX, spanY) < 0.15
+    || scaledSpanX / scaledSpanY > 6
+    || scaledSpanX / scaledSpanY < 0.16
+  )
+  const targetRatio = 0.18
+  const expandX = isNearDegenerate && scaledSpanX < scaledSpanY * targetRatio
+    ? (scaledSpanY * targetRatio) / scaledSpanX
+    : 1
+  const expandY = isNearDegenerate && scaledSpanY < scaledSpanX * targetRatio
+    ? (scaledSpanX * targetRatio) / scaledSpanY
+    : 1
+  const preserveAspect = (scaledSpanX === 0 || scaledSpanY === 0) ? undefined : 'contain'
 
   const hasCrossTopicEdge = (constellation.edges || []).some(
     edge => starCatMap.get(edge.source) !== starCatMap.get(edge.target)
@@ -365,6 +391,11 @@ function buildConstellationSeries(constellation, category, settings, ui, labels,
     const normX = spanX > 1e-6 ? (Number(star.x || 0) - minX) / spanX : 0.5
     const labelPos = normX >= 0.62 ? 'left' : 'right'
 
+    const rawPxX = Number(star.x || 0) * 134
+    const rawPxY = Number(star.y || 0) * 104
+    const nodeX = expandX === 1 ? rawPxX : midX + (rawPxX - midX) * expandX
+    const nodeY = expandY === 1 ? rawPxY : midY + (rawPxY - midY) * expandY
+
     return {
       id: `star:${star.id}`,
       itemId: star.id,
@@ -374,8 +405,8 @@ function buildConstellationSeries(constellation, category, settings, ui, labels,
       dwellMs: Number(star.dwell_ms || 0),
       name: star.title || stripWww(star.domain || '') || `#${star.id}`,
       value: [Number(star.x || 0) * 100, Number(star.y || 0) * 100, Number(star.dwell_ms || 0)],
-      x: Number(star.x || 0) * 134,
-      y: Number(star.y || 0) * 104,
+      x: nodeX,
+      y: nodeY,
       symbolSize,
       z,
       itemStyle: {
@@ -500,7 +531,7 @@ function buildConstellationSeries(constellation, category, settings, ui, labels,
   return {
     type: 'graph',
     layout: 'none',
-    preserveAspect: 'contain',
+    ...(preserveAspect ? { preserveAspect } : {}),
     left: '11%',
     right: '11%',
     top: '10%',

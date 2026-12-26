@@ -592,10 +592,20 @@ const shortcutTitleHint = isApplePlatform ? '⌘K' : 'Ctrl+K'
 const toggleTheme = () => {
   const reduced = typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches
   if (typeof document !== 'undefined' && typeof document.startViewTransition === 'function' && !reduced) {
-    document.startViewTransition(() => {
-      settings.isLightMode = !settings.isLightMode
-    })
-    return
+    let toggled = false
+    try {
+      const transition = document.startViewTransition(async () => {
+        toggled = true
+        settings.isLightMode = !settings.isLightMode
+        await nextTick()
+      })
+      transition?.ready?.catch?.(() => {})
+      transition?.finished?.catch?.(() => {})
+      transition?.updateCallbackDone?.catch?.(() => {})
+      return
+    } catch {
+      if (toggled) return
+    }
   }
   settings.isLightMode = !settings.isLightMode
 }

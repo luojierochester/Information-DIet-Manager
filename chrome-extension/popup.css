@@ -750,7 +750,7 @@ textarea {
 
 input:not([type="checkbox"])::placeholder,
 textarea::placeholder {
-  color: var(--ink-faint);
+  color: var(--ink-muted);
   opacity: 1;
 }
 
