@@ -309,7 +309,7 @@ def test_onnx_tokenizer_and_onnx_embedder_classifier_integration(tmp_path, monke
 
     # End-to-end local analysis pipeline running through ONNX embedder + ONNX classifier + ONNX sentiment
     sample_rows = [
-        {"id": i + 1, "ts": BASE_TS + i * 1000, "title": f"Unmatched custom note {i}", "text": "优秀算法研究", "url": f"https://custom.invalid/{i}", "channel": "web"}
+        {"id": i + 1, "ts": BASE_TS + i * 1000, "title": f"Unmatched custom note {i}", "text": "普通中性文本", "url": f"https://custom.invalid/{i}", "channel": "web"}
         for i in range(5)
     ]
     out = api.execute_local_lightweight_pipeline(sample_rows, db_path=tmp_path / "onnx.sqlite3")
@@ -477,8 +477,11 @@ def test_dept3_acl_nameerror_fix_onnx_logits_sep_status_and_lexicon_fixes(
     cur_file = tmp_path / "acl.sqlite3.curation.sqlite3"
     search_engine._ensure_private_sqlite_file(fts_file)
     taste_curation._ensure_private_file(cur_file)
-    assert fts_file in seen_paths and cur_file in seen_paths
     assert fts_file.exists() and cur_file.exists()
+    # NTFS ACL hardening runs in a single batched call after WAL + schema init
+    search_engine._harden_sqlite_sidecars(fts_file)
+    taste_curation._harden_sidecar_files(cur_file)
+    assert fts_file in seen_paths and cur_file in seen_paths
 
     def boom_protect(_paths):
         raise RuntimeError("acl failed")
@@ -486,9 +489,9 @@ def test_dept3_acl_nameerror_fix_onnx_logits_sep_status_and_lexicon_fixes(
     monkeypatch.setattr(search_engine, "protect_private_files", boom_protect)
     monkeypatch.setattr(taste_curation, "protect_private_files", boom_protect)
     with pytest.raises(RuntimeError, match="acl failed"):
-        search_engine._ensure_private_sqlite_file(fts_file)
+        search_engine._harden_sqlite_sidecars(fts_file)
     with pytest.raises(RuntimeError, match="acl failed"):
-        taste_curation._ensure_private_file(cur_file)
+        taste_curation._harden_sidecar_files(cur_file)
 
     # 2. LightweightTokenizer exposes sep_token cleanly and never defaults missing sep to 0 ([PAD])
     no_sep_dir = tmp_path / "no_sep_tok"
@@ -644,3 +647,174 @@ def test_dept3_acl_nameerror_fix_onnx_logits_sep_status_and_lexicon_fixes(
     assert report["sentiment"]["lexicon_zero_hit_count"] == 1
     assert any("Default classifier ONNX inference failed" in rec.message for rec in caplog.records)
     assert any("Default sentiment ONNX inference failed" in rec.message for rec in caplog.records)
+
+
+def test_r3_3_inference_status_fallback_label_guards_fingerprint_cache_and_reindex(tmp_path, monkeypatch, caplog):
+    from src.hyh import taste_curation
+
+    # 1. Corrupt/missing explicit IDM_EMBEDDING_MODEL_PATH returns HTTP 200 with safe fallback + error flag
+    db_file = tmp_path / "r3-3-status.sqlite3"
+    monkeypatch.setattr(db, "DB_PATH", db_file)
+    monkeypatch.setenv("IDM_ADMIN_TOKEN", ADMIN_TOKEN)
+    monkeypatch.setenv("IDM_COLLECTOR_TOKEN", COLLECTOR_TOKEN)
+    monkeypatch.setenv("IDM_EMBEDDING_MODEL_PATH", str(tmp_path / "nonexistent_embedder"))
+
+    with TestClient(api.app, base_url="http://127.0.0.1", client=("127.0.0.1", 50000)) as c:
+        res = c.get("/inference/status", headers=ADMIN_HEADERS)
+        assert res.status_code == 200
+        emb = res.json()["embedding"]
+        assert emb["backend"] == "hybrid-concept"
+        assert emb["model"] == local_inference.DEFAULT_CONCEPT_EMBEDDING_MODEL
+        assert emb["dim"] == local_inference.DEFAULT_CONCEPT_EMBEDDING_DIM
+        assert emb["embedding_config_error"] is True
+
+    # 2. OnnxSequenceClassifier rejects empty and HF LABEL_* maps when default_id2label is None
+    class FakeInput:
+        def __init__(self, name: str):
+            self.name = name
+
+    class FakeSessionOptions:
+        graph_optimization_level = None
+        intra_op_num_threads = 1
+        inter_op_num_threads = 1
+
+    class FakeGraphOpt:
+        ORT_ENABLE_ALL = 99
+
+    class FakeInferenceSession:
+        def __init__(self, *_a, **_kw):
+            pass
+
+        def get_inputs(self):
+            return [FakeInput("input_ids"), FakeInput("attention_mask")]
+
+        def run(self, _out_names, feed):
+            ids = np.asarray(feed["input_ids"], dtype=np.int64)
+            return [np.asarray([[0.1, 2.0]] * ids.shape[0], dtype=np.float32)]
+
+    monkeypatch.setattr(
+        local_inference,
+        "_ort",
+        types.SimpleNamespace(
+            SessionOptions=FakeSessionOptions,
+            GraphOptimizationLevel=FakeGraphOpt,
+            get_available_providers=lambda: ["CPUExecutionProvider"],
+            InferenceSession=FakeInferenceSession,
+        ),
+    )
+
+    label_dir = tmp_path / "cls_hf_default"
+    label_dir.mkdir()
+    (label_dir / "model.onnx").write_bytes(b"onnx")
+    (label_dir / "vocab.txt").write_text("[PAD]\n[UNK]\n[CLS]\n[SEP]\nhello\n", encoding="utf-8")
+
+    # Empty id2label (no config.json or id2label.json)
+    with pytest.raises(RuntimeError, match="non-empty id2label"):
+        local_inference.OnnxSequenceClassifier(label_dir)
+    clf_empty_ok = local_inference.OnnxSequenceClassifier(label_dir, allow_default_labels=True)
+    assert clf_empty_ok.id2label == {}
+
+    # HF default LABEL_* map with no canonical fallback
+    (label_dir / "config.json").write_text(
+        json.dumps({"id2label": {"0": "LABEL_0", "1": "LABEL_1"}}),
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError, match="LABEL_\\*"):
+        local_inference.OnnxSequenceClassifier(label_dir)
+    clf_default_ok = local_inference.OnnxSequenceClassifier(label_dir, allow_default_labels=True)
+    assert clf_default_ok.id2label == {0: "LABEL_0", 1: "LABEL_1"}
+
+    # 3. _onnx_model_fingerprint includes sibling .onnx.data; cache clears when model disappears
+    onnx_file = label_dir / "model.onnx"
+    fp_no_data = local_inference._onnx_model_fingerprint(onnx_file)
+    ext_data = Path(f"{onnx_file}.data")
+    ext_data.write_bytes(b"weights-v1")
+    fp_v1 = local_inference._onnx_model_fingerprint(onnx_file)
+    assert fp_v1 != fp_no_data
+    ext_data.write_bytes(b"weights-v2-longer")
+    fp_v2 = local_inference._onnx_model_fingerprint(onnx_file)
+    assert fp_v2 != fp_v1
+
+    local_inference._CACHED_ONNX_EMBEDDER_KEY = "stale-key"
+    local_inference._CACHED_ONNX_EMBEDDER = object()  # type: ignore[assignment]
+    monkeypatch.delenv("IDM_EMBEDDING_MODEL_PATH", raising=False)
+    assert local_inference.get_active_onnx_embedder(db_file) is None
+    assert local_inference._CACHED_ONNX_EMBEDDER_KEY is None
+    assert local_inference._CACHED_ONNX_EMBEDDER is None
+
+    local_inference._CACHED_ONNX_EMBEDDER_KEY = "stale-key-2"
+    local_inference._CACHED_ONNX_EMBEDDER = object()  # type: ignore[assignment]
+    monkeypatch.setenv("IDM_EMBEDDING_MODEL_PATH", str(tmp_path / "missing_dir"))
+    with pytest.raises(RuntimeError):
+        local_inference.get_active_onnx_embedder(db_file)
+    assert local_inference._CACHED_ONNX_EMBEDDER_KEY is None
+    assert local_inference._CACHED_ONNX_EMBEDDER is None
+    monkeypatch.delenv("IDM_EMBEDDING_MODEL_PATH", raising=False)
+
+    # 4. Unknown ONNX label normalizes to 'Other'; rules-only batch keeps 'rules-domain-v2'
+    default_cls = tmp_path / "models" / "classifier"
+    default_cls.mkdir(parents=True)
+    (default_cls / "model.onnx").write_bytes(b"onnx")
+
+    class _UnknownLabelOnnx:
+        sep_token = "</s>"
+
+        def __init__(self, *_a, **_kw):
+            pass
+
+        def predict_batch(self, texts):
+            return [("WeirdCustomLabel", 0.77, {"WeirdCustomLabel": 0.77}) for _ in texts]
+
+    monkeypatch.setattr(local_analysis_pipeline, "OnnxSequenceClassifier", _UnknownLabelOnnx)
+    caplog.clear()
+    with caplog.at_level("WARNING", logger=local_analysis_pipeline.__name__):
+        out_unk = local_analysis_pipeline.execute_local_lightweight_pipeline(
+            [{"id": 1, "ts": BASE_TS, "title": "unmatched note", "text": "普通中性文本", "url": "https://unmatched.invalid/x", "channel": "web"}],
+            db_path=db_file,
+        )
+    assert out_unk["df3"]["category"].tolist() == ["Other"]
+    assert any("unknown label" in rec.message for rec in caplog.records)
+
+    out_rules_only = local_analysis_pipeline.execute_local_lightweight_pipeline(
+        [{"id": 2, "ts": BASE_TS, "title": "Paper", "text": "研究", "url": "https://arxiv.org/abs/2601.0001", "channel": "edu"}],
+        db_path=db_file,
+    )
+    assert out_rules_only["evaluator"].evaluate(out_rules_only["df3"]).to_dict()["engine"]["classifier"] == "rules-domain-v2"
+
+    # 5. _reindex_embeddings_sync computes outside write lock and skips rows deleted/edited mid-batch
+    db.init_db(api._schema_path())
+    with db.get_conn() as conn:
+        conn.execute(
+            "INSERT INTO items(id, url, title, text, ts, source, channel, url_hash, content_hash, created_at) "
+            "VALUES (1, 'https://a.invalid/1', 'Keep Title', 'Keep Body', ?, 'import', 'edu', 'u1', 'c1', ?)",
+            (BASE_TS, BASE_TS),
+        )
+        conn.execute(
+            "INSERT INTO items(id, url, title, text, ts, source, channel, url_hash, content_hash, created_at) "
+            "VALUES (2, 'https://a.invalid/2', 'Delete Me', 'Old Body', ?, 'import', 'edu', 'u2', 'c2', ?)",
+            (BASE_TS + 1, BASE_TS),
+        )
+        conn.execute(
+            "INSERT INTO items(id, url, title, text, ts, source, channel, url_hash, content_hash, created_at) "
+            "VALUES (3, 'https://a.invalid/3', 'Edit Me', 'Old Text', ?, 'import', 'edu', 'u3', 'c3', ?)",
+            (BASE_TS + 2, BASE_TS),
+        )
+
+    real_embed = api.embed_texts
+
+    def mutating_embed(texts, *, db_path=None):
+        # Verify no SQLite write lock is held while embedding computation runs.
+        with db.get_conn() as side_conn:
+            side_conn.execute("BEGIN IMMEDIATE")
+            side_conn.execute("DELETE FROM items WHERE id = 2")
+            side_conn.execute("UPDATE items SET text = 'New Text' WHERE id = 3")
+        return real_embed(texts, db_path=db_path)
+
+    monkeypatch.setattr(api, "embed_texts", mutating_embed)
+    summary = api._reindex_embeddings_sync(force=False, limit=100)
+    assert summary["reindexed"] == 1
+    assert summary["remaining"] == 1
+    with db.get_conn() as conn:
+        emb_ids = [r[0] for r in conn.execute("SELECT item_id FROM embeddings ORDER BY item_id").fetchall()]
+    assert emb_ids == [1]
+    taste_curation.remove_curation_sidecar(db_file)

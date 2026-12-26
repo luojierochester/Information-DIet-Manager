@@ -77,7 +77,7 @@ class PairingCoordinator:
                 and origin == ticket.origin
                 and secrets.compare_digest(code, ticket.nonce)
             )
-            # Single-use atomic burn on valid match or expiry; invalid guesses burn after 3s/attempt
+            # Single-use atomic burn on first attempt (valid, expired, origin mismatch, or invalid code).
             ticket.used = True
             ticket.nonce = ""
             self._desktop_ticket = None

@@ -114,6 +114,7 @@ from .taste_curation import (
 from .training_export import (
     EXPORT_CSV_COLUMNS,
     TRAINING_CSV_COLUMNS,
+    TRAINING_RESEARCH_CSV_COLUMNS,
     _compress_ws,
     _host_is_private,
     _is_auth_like,
@@ -1879,9 +1880,9 @@ def _reindex_embeddings_sync(*, force: bool, limit: int) -> Dict[str, Any]:
     active_model, active_dim, tier = active_embedding_spec(db.DB_PATH)
     now_ms = _now_ms()
     with get_conn() as conn:
-        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("BEGIN")
         if force:
-            rows = conn.execute(
+            raw_rows = conn.execute(
                 """
                 SELECT id, title, text
                 FROM items
@@ -1891,7 +1892,7 @@ def _reindex_embeddings_sync(*, force: bool, limit: int) -> Dict[str, Any]:
                 (limit,),
             ).fetchall()
         else:
-            rows = conn.execute(
+            raw_rows = conn.execute(
                 """
                 SELECT i.id, i.title, i.text
                 FROM items AS i
@@ -1902,32 +1903,49 @@ def _reindex_embeddings_sync(*, force: bool, limit: int) -> Dict[str, Any]:
                 """,
                 (active_model, active_dim, limit),
             ).fetchall()
+        rows = [(int(r["id"]), r["title"], r["text"]) for r in raw_rows]
 
-        reindexed = 0
-        chunk_size = 128
-        for start in range(0, len(rows), chunk_size):
-            chunk = rows[start : start + chunk_size]
-            inputs = [_embedding_input_text(r["title"], r["text"]) for r in chunk]
-            vecs, model_id, dim = embed_texts(inputs, db_path=db.DB_PATH)
+    reindexed = 0
+    chunk_size = 128
+    for start in range(0, len(rows), chunk_size):
+        chunk = rows[start : start + chunk_size]
+        inputs = [_embedding_input_text(title, text) for _id, title, text in chunk]
+        # Compute embeddings outside any write transaction so reads and ingestion remain unblocked.
+        vecs, model_id, dim = embed_texts(inputs, db_path=db.DB_PATH)
+        chunk_ids = [item_id for item_id, _t, _b in chunk]
+        placeholders = ",".join("?" for _ in chunk_ids)
+        with get_conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            existing_by_id = {
+                int(er["id"]): (er["title"], er["text"])
+                for er in conn.execute(
+                    f"SELECT id, title, text FROM items WHERE id IN ({placeholders})",
+                    tuple(chunk_ids),
+                ).fetchall()
+            }
             params = [
-                (int(r["id"]), _vector_to_blob(vec), None, model_id, dim, now_ms)
-                for r, vec in zip(chunk, vecs)
+                (item_id, _vector_to_blob(vec), None, model_id, dim, now_ms)
+                for (item_id, title, text), vec in zip(chunk, vecs)
+                if existing_by_id.get(item_id) == (title, text)
             ]
-            conn.executemany(
-                """
-                INSERT INTO embeddings (item_id, vector, vector_path, model, dim, created_at)
-                VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT(item_id) DO UPDATE SET
-                    vector=excluded.vector,
-                    vector_path=excluded.vector_path,
-                    model=excluded.model,
-                    dim=excluded.dim,
-                    created_at=excluded.created_at
-                """,
-                params,
-            )
-            reindexed += len(params)
+            if params:
+                conn.executemany(
+                    """
+                    INSERT INTO embeddings (item_id, vector, vector_path, model, dim, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(item_id) DO UPDATE SET
+                        vector=excluded.vector,
+                        vector_path=excluded.vector_path,
+                        model=excluded.model,
+                        dim=excluded.dim,
+                        created_at=excluded.created_at
+                    """,
+                    params,
+                )
+                reindexed += len(params)
 
+    with get_conn() as conn:
+        conn.execute("BEGIN")
         remaining = int(
             conn.execute(
                 """
@@ -2237,6 +2255,9 @@ async def export_lsj_training(
     exclude_search_pages: bool = Query(False, description="过滤搜索结果页"),
     dedup_by_input: bool = Query(True, description="按 input 去重"),
     max_input_len: int = Query(1000, ge=50, le=5000),
+    include_research_meta: bool = Query(
+        False, description="附加研究元数据列（domain_group、哈希、人工标注来源与阅读行为）"
+    ),
 ) -> Any:
     """
     导出为 data_cleaning.py 友好结构:
@@ -2247,17 +2268,81 @@ async def export_lsj_training(
             status_code=400, detail="from_ts cannot be greater than to_ts"
         )
 
-    curated_map = get_all_curated_categories(db.DB_PATH) if label_field == "curated" else None
+    def _transform_training(rows: Iterable[Dict[str, Any]], budget: Any) -> Iterable[Dict[str, Any]]:
+        # Load curation inside the export preparation snapshot (under operation_lock) to avoid skew.
+        curated_map = get_all_curated_categories(db.DB_PATH) if label_field == "curated" else None
+        if not include_research_meta:
+            yield from _prepare_training_rows(
+                rows,
+                budget=budget,
+                label_field=label_field,
+                curated_labels=curated_map,
+                exclude_internal=exclude_internal,
+                exclude_auth_pages=exclude_auth_pages,
+                exclude_search_pages=exclude_search_pages,
+                dedup_by_input=dedup_by_input,
+                max_input_len=max_input_len,
+            )
+            return
+
+        chunk_size = 256
+        chunk: List[Dict[str, Any]] = []
+
+        def _flush(batch: List[Dict[str, Any]]) -> Iterable[Dict[str, Any]]:
+            batch_ids = [int(r["id"]) for r in batch if r.get("id") is not None]
+            curation_meta = enrich_items_with_curation(db.DB_PATH, batch_ids) if batch_ids else {}
+            attention_meta: Dict[int, Dict[str, Any]] = {}
+            hashes_by_id: Dict[int, Tuple[Any, Any]] = {}
+            if batch_ids:
+                with get_conn() as meta_conn:
+                    meta_conn.execute("BEGIN")
+                    att_raw = enrich_items_with_attention(meta_conn, batch_ids)
+                    for item_id, info in att_raw.items():
+                        attention_meta[item_id] = {
+                            "active_dwell_ms": info.get("total_dwell_ms"),
+                            "max_scroll_pct": info.get("max_scroll_pct"),
+                        }
+                    placeholders = ",".join("?" for _ in batch_ids)
+                    for hr in meta_conn.execute(
+                        f"SELECT id, url_hash, content_hash FROM items WHERE id IN ({placeholders})",
+                        tuple(batch_ids),
+                    ).fetchall():
+                        hashes_by_id[int(hr["id"])] = (hr["url_hash"], hr["content_hash"])
+            enriched_batch: List[Dict[str, Any]] = []
+            for r in batch:
+                item_id = r.get("id")
+                if item_id is not None and int(item_id) in hashes_by_id:
+                    url_hash, content_hash = hashes_by_id[int(item_id)]
+                    enriched_batch.append({**r, "url_hash": url_hash, "content_hash": content_hash})
+                else:
+                    enriched_batch.append(r)
+            yield from _prepare_training_rows(
+                enriched_batch,
+                budget=budget,
+                label_field=label_field,
+                curated_labels=curated_map,
+                exclude_internal=exclude_internal,
+                exclude_auth_pages=exclude_auth_pages,
+                exclude_search_pages=exclude_search_pages,
+                dedup_by_input=dedup_by_input,
+                max_input_len=max_input_len,
+                include_research_meta=True,
+                curation_meta=curation_meta,
+                attention_meta=attention_meta,
+            )
+
+        for r in rows:
+            chunk.append(r)
+            if len(chunk) >= chunk_size:
+                yield from _flush(chunk)
+                chunk = []
+        if chunk:
+            yield from _flush(chunk)
 
     return await export_io.prepare_export_response(
-        transform=lambda rows, budget: _prepare_training_rows(
-            rows, budget=budget, label_field=label_field,
-            curated_labels=curated_map,
-            exclude_internal=exclude_internal, exclude_auth_pages=exclude_auth_pages,
-            exclude_search_pages=exclude_search_pages, dedup_by_input=dedup_by_input,
-            max_input_len=max_input_len),
+        transform=_transform_training,
         from_ts=from_ts, to_ts=to_ts, limit_rows=limit_rows, fmt=fmt,
-        columns=TRAINING_CSV_COLUMNS,
+        columns=TRAINING_RESEARCH_CSV_COLUMNS if include_research_meta else TRAINING_CSV_COLUMNS,
         metadata=None if bare else {"label_field": label_field, "from_ts": from_ts, "to_ts": to_ts},
         filename="lsj_training",
     )

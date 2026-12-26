@@ -88,8 +88,26 @@ async function run() {
   }
   assert.equal((await status()).enabled, false);
   const restingHeightDisabled = await popup.evaluate(() => Math.ceil(document.querySelector('.wrap').getBoundingClientRect().height));
+  assert.ok(restingHeightDisabled <= 600, `Expected collapsed popup height <= 600px when disabled, got ${restingHeightDisabled}px`);
   assert.ok(restingHeightDisabled <= 540, `Expected collapsed popup height <= 540px when disabled, got ${restingHeightDisabled}px`);
   assert.equal(await popup.locator('#optInBanner').isVisible(), true, 'First-run opt-in disclosure banner must be visible before enabling');
+  assert.equal(await popup.locator('#privacyLink').getAttribute('href'), 'privacy.html', '#privacyLink must open local privacy.html');
+  const privacyPage = await context.newPage();
+  const privacyErrors = [];
+  privacyPage.on('pageerror', err => privacyErrors.push(err.message));
+  await privacyPage.goto(`chrome-extension://${extensionId}/privacy.html`);
+  const privacyCheck = await privacyPage.evaluate(() => {
+    const text = document.body.innerText;
+    const endpoints = ['/collect', '/collect/visit', '/collect/feed', '/diet/pulse', '/pair/request', '/pair/claim'];
+    const externalRefs = [...document.querySelectorAll('script, link[href^="http"], img[src^="http"]')].length;
+    return { missing: endpoints.filter(ep => !text.includes(ep)), externalRefs };
+  });
+  assert.deepEqual(privacyCheck.missing, [], 'privacy.html must disclose all 6 endpoints');
+  assert.equal(privacyCheck.externalRefs, 0, 'privacy.html must have zero scripts or external assets');
+  assert.deepEqual(privacyErrors, []);
+  await privacyPage.close();
+  await popup.bringToFront();
+  pass('privacy.html opens cleanly with all 6 endpoints and zero scripts or external assets');
   let page = await context.newPage(); await page.goto(`http://fixture.test:${pagePort}/first?token=SECRET_QUERY&topic=tests`);
   await delay(1800); assert.equal((await status()).queueSize, 0);
   pass(`fresh install stays disabled on a static page with compact ${restingHeightDisabled}px opt-in disclosure banner`);
@@ -204,6 +222,19 @@ async function run() {
   const pendingList = (await (await fetch(api + '/pair/pending', { headers: authHeaders })).json()).pending;
   assert.equal(pendingList.length, 1);
   assert.ok((await popup.locator('#pairHint').textContent()).includes(pendingList[0].verification_code));
+  // Reopening popup while pairing is pending displays verification code immediately (no 2s blank delay)
+  const freshPairPopup = await context.newPage();
+  const reopenStart = Date.now();
+  await freshPairPopup.goto(popupUrl);
+  await freshPairPopup.waitForFunction(
+    code => (document.querySelector('#pairHint')?.textContent || '').includes(code),
+    pendingList[0].verification_code,
+    { timeout: 1500 },
+  );
+  const reopenElapsedMs = Date.now() - reopenStart;
+  assert.ok(reopenElapsedMs < 1500, `Expected immediate pending pairing display, got ${reopenElapsedMs}ms`);
+  await freshPairPopup.close();
+  await popup.bringToFront();
   assert.equal((await fetch(`${api}/pair/approve/${pendingList[0].request_id}`, {
     method: 'POST', headers: { ...authHeaders, 'X-IDM-Confirm': 'approve-pairing' },
   })).status, 200);
@@ -257,7 +288,34 @@ async function run() {
   await until(async () => (await status()).localDietMode === 'exploration', 'keyboard ArrowRight switches diet mode');
   pass('popup 1-click site block/restore, pocket recipe switcher, and keyboard radiogroup persist cleanly');
 
+  // Verify delayed GET_SETTINGS keeps toggleSiteBlockBtn and settings controls disabled until loaded
+  const delayedPopup = await context.newPage();
+  await delayedPopup.addInitScript(() => {
+    const origSend = chrome.runtime.sendMessage.bind(chrome.runtime);
+    chrome.runtime.sendMessage = (msg, cb) => {
+      if (msg?.type === 'GET_SETTINGS') {
+        window.__releaseSettings = () => origSend(msg, cb);
+        return;
+      }
+      return origSend(msg, cb);
+    };
+  });
+  await delayedPopup.goto(popupUrl);
+  await delayedPopup.waitForFunction(() => Boolean(window.__releaseSettings) && document.querySelector('#activeSiteHost')?.textContent === 'video.bilibili.com');
+  assert.equal(await delayedPopup.locator('#toggleSiteBlockBtn').isDisabled(), true, 'toggleSiteBlockBtn must stay disabled while GET_SETTINGS is pending');
+  assert.equal(await delayedPopup.locator('#smartFilter').isDisabled(), true, 'smartFilter must stay disabled while GET_SETTINGS is pending');
+  assert.equal(await delayedPopup.locator('#ambientNudge').isDisabled(), true, 'ambientNudge must stay disabled while GET_SETTINGS is pending');
+  assert.equal(await delayedPopup.locator('#pairBtn').isDisabled(), true, 'pairBtn must stay disabled while GET_SETTINGS is pending');
+  assert.equal(await delayedPopup.locator('#dietModeBar [data-mode="deep_work"]').isDisabled(), true, 'mode pills must stay disabled while GET_SETTINGS is pending');
+  await delayedPopup.evaluate(() => window.__releaseSettings());
+  await delayedPopup.waitForFunction(() => !document.querySelector('#toggleSiteBlockBtn').disabled);
+  await delayedPopup.close();
+  pass('delayed GET_SETTINGS keeps toggleSiteBlockBtn and settings controls disabled until loaded');
+
+  await popup.bringToFront();
   await popup.locator('#settingsDetails').evaluate(el => { el.open = false; });
+  await popup.mouse.move(0, 0);
+  await delay(250);
   await popup.screenshot({ path: path.join(artifacts, 'popup.png'), fullPage: true });
   assert.deepEqual(errors, []);
   fs.writeFileSync(path.join(artifacts, 'verification.json'), JSON.stringify({ browser: context.browser()?.version(), checks, temporaryData: true }, null, 2));

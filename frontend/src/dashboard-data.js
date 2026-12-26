@@ -327,11 +327,14 @@ export function inferenceEngineStatus(payload) {
     embeddingBackend: String(emb.backend || 'hybrid-concept'),
     embeddingModel: emb.model,
     embeddingDim: emb.dim,
+    embeddingConfigError: Boolean(payload.embedding_config_error ?? emb.config_error ?? emb.embedding_config_error),
     totalItems: emb.total_items,
     indexedActive: emb.indexed_active_model,
     needsReindex: emb.needs_reindex,
     classifierBackend: String(payload.analysis.classifier_backend || 'rule-hybrid'),
+    classifierConfigError: Boolean(payload.analysis.classifier_config_error),
     sentimentBackend: String(payload.analysis.sentiment_backend || 'lexicon-hybrid'),
+    sentimentConfigError: Boolean(payload.analysis.sentiment_config_error),
   }
 }
 

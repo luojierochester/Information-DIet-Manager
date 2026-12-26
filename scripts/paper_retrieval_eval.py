@@ -71,17 +71,28 @@ def compute_reading_depth_prior(
     active_dwell_ms: Optional[float],
     max_scroll_pct: Optional[float],
     revisit_count: Optional[int] = 0,
+    doc_char_len: Optional[int] = None,
+    lang: Optional[str] = None,
 ) -> float:
     """Compute a bounded nutritional reading-depth prior delta in ``[-1.0, 1.0]``.
 
     Missing-data semantics: if ``active_dwell_ms`` or ``max_scroll_pct`` is ``None``
     (unmeasured), returns exact neutral ``0.0`` without imputing zeros.
 
+    Experimental length normalization: when ``doc_char_len`` is provided, expected
+    reading time is scaled by an experimental reading-speed heuristic (CJK: ~400
+    chars/min; Latin/default: ~1200 chars/min), clamped to ``[15s, 600s]``.
+
     Temporal anti-leakage: pass only telemetry recorded strictly before query time.
     """
     if revisit_count is not None:
         if isinstance(revisit_count, bool) or not isinstance(revisit_count, int) or revisit_count < 0:
             raise ValueError(f"revisit_count must be a non-negative int (not bool) or None, got {revisit_count!r}")
+    if doc_char_len is not None:
+        if isinstance(doc_char_len, bool) or not isinstance(doc_char_len, int) or doc_char_len < 1:
+            raise ValueError(f"doc_char_len must be an int >= 1 (not bool) or None, got {doc_char_len!r}")
+    if lang is not None:
+        _require_clean_str(lang, "lang")
     if active_dwell_ms is None or max_scroll_pct is None:
         # Validate the non-None sibling so corrupt values are still caught.
         if active_dwell_ms is not None:
@@ -101,14 +112,51 @@ def compute_reading_depth_prior(
     if scroll_pct < 0.0 or scroll_pct > 100.0:
         raise ValueError(f"max_scroll_pct must be in [0, 100], got {scroll_pct}")
 
+    if doc_char_len is None:
+        expected_sec = 240.0
+    else:
+        lang_norm = (lang or "").strip().lower()
+        is_cjk = lang_norm.startswith(("zh", "ja", "ko", "cjk"))
+        chars_per_sec = (400.0 / 60.0) if is_cjk else (1200.0 / 60.0)
+        expected_sec = max(15.0, min(600.0, doc_char_len / chars_per_sec))
+
     dwell_sec = dwell_ms / 1000.0
-    dwell_c = 2.0 * min(1.0, math.log1p(dwell_sec) / math.log1p(240.0)) - 1.0
+    dwell_c = 2.0 * min(1.0, math.log1p(dwell_sec) / math.log1p(expected_sec)) - 1.0
     scroll_c = 2.0 * (scroll_pct / 100.0) - 1.0
     revisits = 0 if revisit_count is None else revisit_count
     revisit_bonus = min(0.25, 0.10 * math.log1p(revisits))
 
     score = 0.6 * dwell_c + 0.4 * scroll_c + revisit_bonus
     return max(-1.0, min(1.0, score))
+
+
+def compute_temporal_decay_prior(
+    item_ts_ms: Optional[float],
+    query_ts_ms: float,
+    *,
+    half_life_days: float = 30.0,
+) -> float:
+    """Compute exponential recency decay prior in ``[0.0, 1.0]``.
+
+    Missing-data semantics: returns ``0.0`` if ``item_ts_ms`` is ``None``.
+    Temporal anti-leakage: raises ``ValueError`` if ``item_ts_ms > query_ts_ms``.
+    """
+    q_ts = _require_real(query_ts_ms, "query_ts_ms")
+    hl_days = _require_real(half_life_days, "half_life_days")
+    if hl_days <= 0.0:
+        raise ValueError(f"half_life_days must be > 0, got {hl_days}")
+    if item_ts_ms is None:
+        return 0.0
+    i_ts = _require_real(item_ts_ms, "item_ts_ms")
+    if i_ts > q_ts:
+        raise ValueError(
+            f"Temporal leakage rejected: item_ts_ms ({i_ts}) > query_ts_ms ({q_ts})"
+        )
+    age_days = (q_ts - i_ts) / 86_400_000.0
+    exponent = -math.log(2.0) * (age_days / hl_days)
+    if exponent < -745.0:
+        return 0.0
+    return min(1.0, max(0.0, math.exp(exponent)))
 
 
 def compute_curation_prior(
@@ -140,15 +188,17 @@ def compute_weighted_rrf(
     k: float = 60.0,
     depth_priors: Optional[Mapping[Any, float]] = None,
     curation_priors: Optional[Mapping[Any, float]] = None,
+    recency_priors: Optional[Mapping[Any, float]] = None,
     alpha: float = 0.0,
     beta: float = 0.0,
+    gamma: float = 0.0,
     mode: str = "multiplicative",
 ) -> List[Tuple[Any, float]]:
     """Fuse ranked lists with weighted Reciprocal Rank Fusion and optional priors.
 
-    Temporal anti-leakage: ``depth_priors`` and ``curation_priors`` MUST be derived
-    exclusively from interactions prior to query issuance. Scores are clamped to
-    non-negative values in both ``"multiplicative"`` and ``"additive"`` modes.
+    Temporal anti-leakage: ``depth_priors``, ``curation_priors``, and ``recency_priors``
+    MUST be derived exclusively from interactions prior to query issuance. Scores are
+    clamped to non-negative values in both ``"multiplicative"`` and ``"additive"`` modes.
     """
     if not _is_seq(ranked_lists) or len(ranked_lists) == 0:
         raise ValueError("ranked_lists must be a non-empty sequence of ranked lists")
@@ -162,6 +212,7 @@ def compute_weighted_rrf(
         raise ValueError(f"k must be > 0, got {k_val}")
     alpha_val = _require_real(alpha, "alpha")
     beta_val = _require_real(beta, "beta")
+    gamma_val = _require_real(gamma, "gamma")
 
     w_vals: List[float] = []
     for i in range(len(weights)):
@@ -174,6 +225,8 @@ def compute_weighted_rrf(
         raise ValueError("depth_priors must be a mapping or None")
     if curation_priors is not None and not isinstance(curation_priors, Mapping):
         raise ValueError("curation_priors must be a mapping or None")
+    if recency_priors is not None and not isinstance(recency_priors, Mapping):
+        raise ValueError("recency_priors must be a mapping or None")
 
     rrf_scores: Dict[Any, float] = {}
     for list_idx, (rlist, w) in enumerate(zip(ranked_lists, w_vals)):
@@ -191,14 +244,260 @@ def compute_weighted_rrf(
     for doc_id, base_score in rrf_scores.items():
         dp = _require_real(depth_priors[doc_id], f"depth_priors[{doc_id!r}]") if (depth_priors is not None and doc_id in depth_priors) else 0.0
         cp = _require_real(curation_priors[doc_id], f"curation_priors[{doc_id!r}]") if (curation_priors is not None and doc_id in curation_priors) else 0.0
+        rp = _require_real(recency_priors[doc_id], f"recency_priors[{doc_id!r}]") if (recency_priors is not None and doc_id in recency_priors) else 0.0
+        prior_term = alpha_val * dp + beta_val * cp + gamma_val * rp
         if mode == "multiplicative":
-            score = base_score * max(0.0, 1.0 + alpha_val * dp + beta_val * cp)
+            score = base_score * max(0.0, 1.0 + prior_term)
         else:
-            score = max(0.0, base_score + alpha_val * dp + beta_val * cp)
+            score = max(0.0, base_score + prior_term)
         fused.append((doc_id, score))
 
     fused.sort(key=lambda item: (-item[1], str(item[0])))
     return fused
+
+
+def compute_linear_fusion(
+    score_maps: Sequence[Mapping[Any, float]],
+    weights: Sequence[float],
+    norm: str = "minmax",
+    *,
+    comb_mode: str = "sum",
+) -> List[Tuple[Any, float]]:
+    """Score-based linear fusion (CombSUM, CombMNZ, convex combinations; Bruch et al. 2023).
+
+    Normalizes each retriever's observed scores independently using ``"minmax"``,
+    ``"zscore"``, or ``"l2"`` normalization, then combines across retrievers via
+    ``comb_mode="sum"`` (weighted sum) or ``comb_mode="mnz"`` (weighted sum times
+    the count of retrievers returning the document). Constant-score lists
+    (zero range, zero standard deviation, or zero L2 norm) normalize every entry
+    in that list to ``0.0``. ``comb_mode="mnz"`` rejects ``norm="zscore"`` because
+    multiplying negative z-scores by ``n_hits`` would penalize multi-retriever hits.
+    """
+    if not _is_seq(score_maps) or len(score_maps) == 0:
+        raise ValueError("score_maps must be a non-empty sequence of mappings")
+    if not _is_seq(weights) or len(weights) != len(score_maps):
+        raise ValueError("weights must be a sequence matching score_maps length")
+    if norm not in ("minmax", "zscore", "l2"):
+        raise ValueError(f"norm must be 'minmax', 'zscore', or 'l2'; got {norm!r}")
+    if comb_mode not in ("sum", "mnz"):
+        raise ValueError(f"comb_mode must be 'sum' or 'mnz'; got {comb_mode!r}")
+    if comb_mode == "mnz" and norm == "zscore":
+        raise ValueError("comb_mode='mnz' requires non-negative normalization ('minmax' or 'l2'), not 'zscore'")
+
+    w_vals: List[float] = []
+    for i in range(len(weights)):
+        w = _require_real(weights[i], f"weights[{i}]")
+        if w < 0.0:
+            raise ValueError(f"weights[{i}] must be >= 0, got {w}")
+        w_vals.append(w)
+
+    norm_maps: List[Dict[Any, float]] = []
+    all_docs: Set[Any] = set()
+    for i, smap in enumerate(score_maps):
+        if not isinstance(smap, Mapping):
+            raise ValueError(f"score_maps[{i}] must be a mapping")
+        cleaned: Dict[Any, float] = {
+            doc_id: _require_real(raw_score, f"score_maps[{i}][{doc_id!r}]")
+            for doc_id, raw_score in smap.items()
+        }
+        all_docs.update(cleaned.keys())
+        if not cleaned:
+            norm_maps.append({})
+            continue
+        vals = list(cleaned.values())
+        if norm == "minmax":
+            lo = min(vals)
+            hi = max(vals)
+            span = hi - lo
+            norm_maps.append(
+                {d: ((s - lo) / span if span > 0.0 else 0.0) for d, s in cleaned.items()}
+            )
+        elif norm == "zscore":
+            mean = math.fsum(vals) / len(vals)
+            var = math.fsum((s - mean) * (s - mean) for s in vals) / len(vals)
+            std = math.sqrt(var)
+            norm_maps.append(
+                {d: ((s - mean) / std if std > 0.0 else 0.0) for d, s in cleaned.items()}
+            )
+        else:
+            l2_norm = math.sqrt(math.fsum(s * s for s in vals))
+            norm_maps.append(
+                {d: (s / l2_norm if l2_norm > 0.0 else 0.0) for d, s in cleaned.items()}
+            )
+
+    fused: List[Tuple[Any, float]] = []
+    for doc_id in all_docs:
+        weighted_sum = 0.0
+        n_hits = 0
+        for nmap, w in zip(norm_maps, w_vals):
+            if doc_id in nmap:
+                weighted_sum += w * nmap[doc_id]
+                n_hits += 1
+        score = weighted_sum * n_hits if comb_mode == "mnz" else weighted_sum
+        fused.append((doc_id, score))
+
+    fused.sort(key=lambda item: (-item[1], str(item[0])))
+    return fused
+
+
+def ablate_rrf_grid(
+    dev_queries: Mapping[Any, Sequence[Sequence[Any]]],
+    dev_relevances: Mapping[Any, Collection[Any]],
+    test_queries: Mapping[Any, Sequence[Sequence[Any]]],
+    test_relevances: Mapping[Any, Collection[Any]],
+    *,
+    weights: Sequence[float],
+    dev_depth_priors: Optional[Mapping[Any, Mapping[Any, float]]] = None,
+    dev_curation_priors: Optional[Mapping[Any, Mapping[Any, float]]] = None,
+    dev_recency_priors: Optional[Mapping[Any, Mapping[Any, float]]] = None,
+    test_depth_priors: Optional[Mapping[Any, Mapping[Any, float]]] = None,
+    test_curation_priors: Optional[Mapping[Any, Mapping[Any, float]]] = None,
+    test_recency_priors: Optional[Mapping[Any, Mapping[Any, float]]] = None,
+    k_grid: Sequence[float] = (60.0,),
+    alpha_grid: Sequence[float] = (0.0, 0.25, 0.5, 1.0),
+    beta_grid: Sequence[float] = (0.0, 0.25, 0.5, 1.0),
+    gamma_grid: Sequence[float] = (0.0, 0.25, 0.5),
+    mode: str = "multiplicative",
+    metric_k: int = 10,
+    selection_metric: str = "ndcg",
+    dev_graded_relevances: Optional[Mapping[Any, Mapping[Any, float]]] = None,
+    test_graded_relevances: Optional[Mapping[Any, Mapping[Any, float]]] = None,
+    eval_ks: Sequence[int] = (1, 5, 10),
+) -> Dict[str, Any]:
+    """Tune weighted-RRF hyperparameters on dev, lock best config, evaluate on test.
+
+    Also computes a leave-one-prior-out ablation table on the locked test split
+    (``full``, ``no_depth``, ``no_curation``, ``no_recency``, ``base_rrf``).
+    """
+    if selection_metric not in ("ndcg", "mrr", "map", "recall", "hit"):
+        raise ValueError(
+            f"selection_metric must be one of ndcg/mrr/map/recall/hit, got {selection_metric!r}"
+        )
+    mk = _require_pos_int(metric_k, "metric_k")
+    if not isinstance(dev_queries, Mapping) or not isinstance(test_queries, Mapping):
+        raise ValueError("dev_queries and test_queries must be mappings of qid -> ranked_lists")
+    if not dev_relevances or not test_relevances:
+        raise ValueError("dev_relevances and test_relevances must be non-empty")
+    ks_all = sorted({_require_pos_int(x, "eval_ks[]") for x in eval_ks} | {mk})
+    k_vals = [_require_real(x, "k_grid[]") for x in k_grid]
+    a_vals = [_require_real(x, "alpha_grid[]") for x in alpha_grid]
+    b_vals = [_require_real(x, "beta_grid[]") for x in beta_grid]
+    g_vals = [_require_real(x, "gamma_grid[]") for x in gamma_grid]
+    if not k_vals or not a_vals or not b_vals or not g_vals:
+        raise ValueError("All hyperparameter grids must be non-empty")
+
+    metric_key = f"{selection_metric}@{mk}"
+
+    def _run_split(
+        queries: Mapping[Any, Sequence[Sequence[Any]]],
+        relevances: Mapping[Any, Collection[Any]],
+        d_priors: Optional[Mapping[Any, Mapping[Any, float]]],
+        c_priors: Optional[Mapping[Any, Mapping[Any, float]]],
+        r_priors: Optional[Mapping[Any, Mapping[Any, float]]],
+        graded: Optional[Mapping[Any, Mapping[Any, float]]],
+        k_param: float,
+        alpha_param: float,
+        beta_param: float,
+        gamma_param: float,
+    ) -> Dict[str, Any]:
+        runs: Dict[Any, List[Any]] = {}
+        for qid in relevances:
+            if qid not in queries:
+                raise ValueError(f"Query {qid!r} missing from query ranked lists")
+            fused = compute_weighted_rrf(
+                queries[qid],
+                weights,
+                k=k_param,
+                depth_priors=(d_priors.get(qid) if d_priors is not None else None),
+                curation_priors=(c_priors.get(qid) if c_priors is not None else None),
+                recency_priors=(r_priors.get(qid) if r_priors is not None else None),
+                alpha=alpha_param,
+                beta=beta_param,
+                gamma=gamma_param,
+                mode=mode,
+            )
+            runs[qid] = [doc_id for doc_id, _ in fused]
+        return evaluate_retrieval_run(runs, relevances, ks=ks_all, graded_relevances=graded)
+
+    dev_sweep: List[Dict[str, Any]] = []
+    best_entry: Optional[Dict[str, Any]] = None
+    best_score = -math.inf
+
+    for k_p in k_vals:
+        for a_p in a_vals:
+            for b_p in b_vals:
+                for g_p in g_vals:
+                    ev = _run_split(
+                        dev_queries,
+                        dev_relevances,
+                        dev_depth_priors,
+                        dev_curation_priors,
+                        dev_recency_priors,
+                        dev_graded_relevances,
+                        k_p,
+                        a_p,
+                        b_p,
+                        g_p,
+                    )
+                    score = ev["by_k"][mk][metric_key]
+                    entry = {
+                        "k": k_p,
+                        "alpha": a_p,
+                        "beta": b_p,
+                        "gamma": g_p,
+                        "dev_score": score,
+                        "dev_eval": ev,
+                    }
+                    dev_sweep.append(entry)
+                    if score is not None and score > best_score:
+                        best_score = score
+                        best_entry = entry
+
+    if best_entry is None:
+        raise ValueError(f"Selection metric {metric_key!r} returned None for all grid entries")
+
+    bk = best_entry["k"]
+    ba = best_entry["alpha"]
+    bb = best_entry["beta"]
+    bg = best_entry["gamma"]
+
+    ablation_configs = {
+        "full": (ba, bb, bg),
+        "no_depth": (0.0, bb, bg),
+        "no_curation": (ba, 0.0, bg),
+        "no_recency": (ba, bb, 0.0),
+        "base_rrf": (0.0, 0.0, 0.0),
+    }
+    leave_one_prior_out: Dict[str, Dict[str, Any]] = {}
+    for name, (a_p, b_p, g_p) in ablation_configs.items():
+        leave_one_prior_out[name] = {
+            "k": bk,
+            "alpha": a_p,
+            "beta": b_p,
+            "gamma": g_p,
+            "eval": _run_split(
+                test_queries,
+                test_relevances,
+                test_depth_priors,
+                test_curation_priors,
+                test_recency_priors,
+                test_graded_relevances,
+                bk,
+                a_p,
+                b_p,
+                g_p,
+            ),
+        }
+
+    return {
+        "best_params": {"k": bk, "alpha": ba, "beta": bb, "gamma": bg, "mode": mode},
+        "selection_metric": metric_key,
+        "metric_k": mk,
+        "best_dev_score": best_score,
+        "dev_sweep": dev_sweep,
+        "test_eval": leave_one_prior_out["full"]["eval"],
+        "leave_one_prior_out": leave_one_prior_out,
+    }
 
 
 def _validate_retrieved(retrieved: Sequence[Any], k: int) -> List[Any]:
@@ -488,9 +787,12 @@ def validate_zero_overlap(query: str, doc: Mapping[str, Any]) -> Dict[str, Any]:
 __all__ = [
     "VALID_DIGESTION_OVERRIDES",
     "VALID_RRF_MODES",
+    "ablate_rrf_grid",
     "ap_at_k",
     "compute_curation_prior",
+    "compute_linear_fusion",
     "compute_reading_depth_prior",
+    "compute_temporal_decay_prior",
     "compute_weighted_rrf",
     "evaluate_retrieval_run",
     "hit_at_k",

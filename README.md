@@ -12,7 +12,7 @@
 [![Privacy](https://img.shields.io/badge/隐私-100%25%20本地运行-38BDF8?style=flat-square)](#隐私与统计边界)
 [![Search](https://img.shields.io/badge/检索-SQLite%20FTS5%20%2B%20256D%20向量-818CF8?style=flat-square)](#它能帮你做什么)
 
-[为什么做它](#为什么做它) · [核心功能](#它能帮你做什么) · [界面速览](#界面速览) · [3 分钟上手](#3-分钟装好跑起来) · [隐私与边界](#隐私与统计边界) · [开发者折叠区](#开发者与进阶文档)
+[为什么做它](#为什么做它) · [核心功能](#它能帮你做什么) · [界面速览](#界面速览) · [3 分钟上手](#3-分钟装好跑起来) · [隐私与边界](#隐私与统计边界) · [开发者折叠区](#开发者与进阶文档) · **[English](README.en.md)**
 
 </div>
 
@@ -109,6 +109,17 @@ py -3.12 -m venv .venv
 - **采集克制且权限隔离**：扩展新装默认关闭；开启后只记录可见的顶层 HTTP/HTTPS 页面，自动跳过无痕窗口、本地开发地址、含密码输入框的页面以及你列入黑名单的域名（建议把邮箱、网银和内部后台加进去），正文最多截取前 1,000 字符并剔除表单区域。扩展使用的采集凭证只有“写入”权限，无法读取、导出或删除已有数据库内容。
 - **统计坦诚，不装神弄鬼**：停留时长与滚动深度来自浏览器实测；而主题分类、情绪倾向、相邻同质度与 256 维向量投影均明确标为**实验统计**（支持零重依赖直接运行，也支持通过 `scripts/export_onnx_models.py` 自行挂载本地 INT8 `ONNX` 模型）。样本不足 5 条或某天没有观测数据时直接留白，绝不拿 `0%` 硬凑平滑曲线，也不构成任何心理状态或临床意义上的“健康诊断”。
 
+### 本机回环架构一览
+
+```mermaid
+flowchart LR
+    Browser["网页浏览 (Chrome)\n前台停留 / 滚动 / 净菜提纯"] -->|"仅开启后生效\n跳过无痕与密码页"| Ext["MV3 扩展\n(chrome-extension/)"]
+    Ext -->|"PKCE 配对 · collector_token\n127.0.0.1 回环写入"| API["FastAPI 本机服务\n(src/hyh/, 127.0.0.1)"]
+    API --> DB[("SQLite WAL\nidm.sqlite3")]
+    API --> Sidecars["隔离侧车文件\n.fts5 / .curation / .nutrition / .diet_mode"]
+    UI["Vue 工作台 (Spatial Liquid Glass)\nadmin_token 仅驻留内存"] <-->|"Bearer 鉴权\n127.0.0.1 回环"| API
+```
+
 ---
 
 ## 开发者与进阶文档
@@ -163,8 +174,10 @@ npm --prefix frontend run test:e2e
 如果你对底层实现、数据口径或安全细节感兴趣，可以继续翻阅这些文档：
 
 - [项目概览](docs/PROJECT_OVERVIEW.md) — 产品定位、完整能力清单与当前限制
-- [检索质量与万级规模实测基准](docs/BENCHMARKS.md) — 双语语义召回率、分类 F1 与 10,000 篇归档 P95 延迟实测数据
+- [检索与分类基准（合成回归）](docs/BENCHMARKS.md) — 48 篇合成回归基准（含 2 处跨语言 URL 词段重叠披露）与 10,000 篇规模延迟实测
 - [系统架构](docs/ARCHITECTURE.md) — Chrome 扩展、FastAPI、SQLite 与实验分析管线如何协作
 - [数据与展示契约](docs/display-data-contract.md) — 游标分页快照、缺失值留白与有效样本量披露规则
 - [安全边界与恢复说明](docs/local-security-and-recovery.md) — 双密钥隔离、备份恢复事务与旧版数据迁移方法
-- [API 契约](src/hyh/CONTRACT.md) · [迭代路线图](docs/ROADMAP.md) · [协作规范](AGENTS.md)
+- [最新质量状态](docs/quality-status-2026-12-27.md) · [API 契约](src/hyh/CONTRACT.md) · [工程手册](docs/ENGINEERING_PLAYBOOK.md) · [迭代路线图](docs/ROADMAP.md) · [协作规范](AGENTS.md)
+
+**社区、隐私与商店文档：** [参与贡献 (CONTRIBUTING)](CONTRIBUTING.md) · [安全政策 (SECURITY)](SECURITY.md) · [行为准则 (CODE_OF_CONDUCT)](CODE_OF_CONDUCT.md) · [更新日志 (CHANGELOG)](CHANGELOG.md) · [扩展隐私声明](chrome-extension/PRIVACY.md) · [CWS 上架清单](chrome-extension/STORE_LISTING.md)

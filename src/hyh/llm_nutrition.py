@@ -32,7 +32,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from .security import protect_credential_file, protect_private_directory
+from .security import protect_credential_file, protect_private_directory, protect_private_files
 from .training_export import (
     _host_is_private,
     _is_auth_like,
@@ -482,9 +482,21 @@ def _close_all_nutrition_sidecars() -> None:
 atexit.register(_close_all_nutrition_sidecars)
 
 
+def _normalize_db_key(path: Path | str) -> str:
+    candidate = Path(path)
+    try:
+        return str(candidate.resolve())
+    except OSError:
+        return str(candidate)
+
+
+def _harden_nutrition_sidecar_files(sidecar: Path) -> None:
+    protect_private_files([Path(f"{sidecar}{suffix}") for suffix in ("", "-wal", "-shm", "-journal")])
+
+
 def close_nutrition_sidecar(db_path: Path) -> None:
     with _DB_LOCK:
-        conn = _NUTRITION_CONNS.pop(str(nutrition_sidecar_path(db_path)), None)
+        conn = _NUTRITION_CONNS.pop(_normalize_db_key(nutrition_sidecar_path(db_path)), None)
         if conn is not None:
             try:
                 conn.close()
@@ -494,7 +506,7 @@ def close_nutrition_sidecar(db_path: Path) -> None:
 
 def _get_nutrition_conn(db_path: Path, *, create_if_missing: bool = True) -> Optional[sqlite3.Connection]:
     sidecar = nutrition_sidecar_path(db_path)
-    key = str(sidecar)
+    key = _normalize_db_key(sidecar)
     with _DB_LOCK:
         cached = _NUTRITION_CONNS.get(key)
         if cached is not None and sidecar.is_file():
@@ -534,30 +546,38 @@ def _get_nutrition_conn(db_path: Path, *, create_if_missing: bool = True) -> Opt
             os.close(fd)
         except FileExistsError:
             pass
-        protect_credential_file(sidecar)
+        # Apply NTFS ACL / chmod once in a single batched call after WAL + empty schema init.
         conn = sqlite3.connect(sidecar, timeout=5.0, check_same_thread=False)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode = WAL")
-        conn.execute("PRAGMA synchronous = NORMAL")
-        conn.execute("PRAGMA secure_delete = ON")
-        conn.execute("PRAGMA temp_store = MEMORY")
-        conn.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS item_nutrition (
-                item_id INTEGER PRIMARY KEY,
-                content_hash TEXT NOT NULL,
-                diet_quality TEXT NOT NULL,
-                sodium_level INTEGER NOT NULL,
-                category TEXT NOT NULL,
-                refined_tags TEXT NOT NULL,
-                one_line_essence TEXT NOT NULL,
-                digestion_tip TEXT NOT NULL,
-                provider TEXT NOT NULL,
-                model TEXT NOT NULL,
-                analyzed_at INTEGER NOT NULL
-            );
-            """
-        )
+        try:
+            conn.execute("PRAGMA journal_mode = WAL")
+            conn.execute("PRAGMA synchronous = NORMAL")
+            conn.execute("PRAGMA secure_delete = ON")
+            conn.execute("PRAGMA temp_store = MEMORY")
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS item_nutrition (
+                    item_id INTEGER PRIMARY KEY,
+                    content_hash TEXT NOT NULL,
+                    diet_quality TEXT NOT NULL,
+                    sodium_level INTEGER NOT NULL,
+                    category TEXT NOT NULL,
+                    refined_tags TEXT NOT NULL,
+                    one_line_essence TEXT NOT NULL,
+                    digestion_tip TEXT NOT NULL,
+                    provider TEXT NOT NULL,
+                    model TEXT NOT NULL,
+                    analyzed_at INTEGER NOT NULL
+                );
+                """
+            )
+            _harden_nutrition_sidecar_files(sidecar)
+        except BaseException:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            raise
         _NUTRITION_CONNS[key] = conn
         return conn
 

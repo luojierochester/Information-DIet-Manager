@@ -136,10 +136,13 @@ async function run() {
   await page.getByTestId('spotlight-toggle').click();
   await spotlightModal.waitFor({ state: 'visible' });
   await delay(360);
+  assert.equal(await page.locator('main.bento-grid').evaluate(el => el.hasAttribute('inert')), true, 'Spotlight sets inert on background Bento grid');
   await page.screenshot({ path: path.join(artifacts, 'spotlight-light-curtain.png') });
   await page.keyboard.press('Escape');
   await spotlightModal.waitFor({ state: 'hidden' });
+  assert.equal(await page.getByTestId('spotlight-toggle').evaluate(el => document.activeElement === el), true, 'Closing Spotlight restores focus to spotlight-toggle');
   await showSettings('appearance');
+  assert.equal(await page.locator('main.bento-grid').evaluate(el => el.hasAttribute('inert')), true, 'Preferences sets inert on background Bento grid');
   await settingsPanel.getByTestId('theme-toggle').click();
   await until(async () => await page.locator('.dashboard-container.light-mode').count() === 0, 'dark mode');
   await color.evaluate(input => { input.value = '#38bdf8'; input.dispatchEvent(new Event('input', { bubbles: true })); });
@@ -266,6 +269,8 @@ async function run() {
   assert.equal(await page.locator('.dashboard-grid h2').count(), 4);
   await delay(600);
   await page.screenshot({ path: path.join(artifacts, 'fixture-ready-charts.png'), fullPage: true });
+  // Verify tied-category neutrality & zero-active-dwell peak honesty on synthetic visualization fixture
+  assert.equal((await page.getByTestId('narrative-top-topic').textContent()).includes('各主题均衡'), true, 'Tied 7-way category fixture renders balanced neutral copy instead of picking one winner');
   await page.getByTestId('provenance-toggle').click();
   await page.unroute(api + '/dashboard/visualization?**');
   pass('synthetic analysis fixture renders all four Bento charts and progressive-disclosure metric coverage; this does not verify model inference');
@@ -719,8 +724,12 @@ async function run() {
   await page.getByTestId('find-similar').click();
   await until(async () => (await page.getByTestId('similar-records').textContent()).includes('Quantum Rust'), 'Spotlight similar records discovery');
   await page.screenshot({ path: path.join(artifacts, 'spotlight-palette.png'), fullPage: true });
+  await page.getByTestId('spotlight-close').focus();
+  await page.keyboard.press('Shift+Tab');
+  assert.equal(await spotlightModal.evaluate(el => el.contains(document.activeElement) && document.activeElement !== el), true, 'Spotlight traps Shift+Tab inside modal');
   await page.keyboard.press('Escape');
   await spotlightModal.waitFor({ state: 'hidden' });
+  assert.equal(await page.getByTestId('spotlight-toggle').evaluate(el => document.activeElement === el), true, 'Escape restores focus to Spotlight trigger button');
   pass('Ctrl+K Spotlight command palette executes snapshot filter, RRF hybrid search and 256-d similar discovery');
 
   assert.equal((await fetch(api + '/analyze/run', { method: 'POST', headers })).status, 200);
@@ -806,7 +815,17 @@ async function run() {
     await until(async () => await drawer.getByTestId('curated-cat-badge').count() === 1, 'Priority-0 curated category badge rendered');
     await page.getByTestId('drawer-close').focus();
     await page.keyboard.press('Shift+Tab');
-    assert.equal(await drawer.getByTestId('record-row').locator('a').last().evaluate(el => document.activeElement === el), true, 'Inline curation controls preserve Shift+Tab focus-trap contract');
+    assert.equal(
+      await drawer.evaluate(el => el.contains(document.activeElement) && document.activeElement !== el),
+      true,
+      'Expanded inline curation controls keep Shift+Tab focus trapped inside open drawer'
+    );
+    await page.keyboard.press('Tab');
+    assert.equal(
+      await page.getByTestId('drawer-close').evaluate(el => document.activeElement === el),
+      true,
+      'Tab from last focusable drawer control wraps back to drawer-close'
+    );
     await drawer.getByTestId('drawer-close').click();
     await drawer.waitFor({ state: 'hidden' });
     pass('Optional local Ollama AI Nutritionist and Taste Curation closed-loop (star + category override + focus trap) succeed');
@@ -862,6 +881,42 @@ async function run() {
   await page.getByTestId('delete-all').click();
   await until(async () => await savedTotal.textContent() === '0' && !(await page.getByTestId('refresh-records').isDisabled()), 'cleanup after console E2E');
   pass('Engine telemetry, PKCE pairing approval, incremental import and dataset export succeed across segmented tabs');
+
+  // Verify Preferences Tab trap, clear_api_key wiring, visible 502/503 error alert, forcedColors & reducedMotion
+  await showSettings('connection');
+  await page.getByTestId('pref-close').focus();
+  await page.keyboard.press('Shift+Tab');
+  assert.equal(await settingsPanel.evaluate(el => el.contains(document.activeElement) && document.activeElement !== el), true, 'PreferencesModal traps Shift+Tab inside dialog');
+  await showSettings('engine');
+  await page.locator('[data-testid="llm-provider-switch"] button').nth(2).click();
+  await page.getByTestId('llm-base-url').fill('https://api.deepseek.com/v1');
+  await page.getByTestId('llm-model').fill('deepseek-chat');
+  await page.getByTestId('llm-api-key').fill('sk-synthetic-e2e-test-key-123456');
+  await page.getByTestId('llm-remote-consent').check();
+  await page.getByTestId('save-llm-config').click();
+  await until(async () => await page.getByTestId('clear-llm-api-key').isVisible(), 'clear-llm-api-key button appears when API key is saved');
+  await page.getByTestId('clear-llm-api-key').click();
+  await until(async () => (await page.getByTestId('llm-status-msg').textContent()).includes('已清除')
+    && await page.getByTestId('clear-llm-api-key').count() === 0, 'clear_api_key removes stored key and updates UI');
+  await page.route(api + '/nutrition/config', route => route.fulfill({ status: 502, json: { detail: 'Bad gateway' } }));
+  await page.getByTestId('save-llm-config').click();
+  await until(async () => await page.getByTestId('llm-status-msg').getAttribute('role') === 'alert'
+    && (await page.getByTestId('llm-status-msg').textContent()).includes('502'), '502 config error surfaces visibly via role=alert');
+  await page.unroute(api + '/nutrition/config');
+  await page.locator('[data-testid="llm-provider-switch"] button').nth(0).click();
+  await page.getByTestId('save-llm-config').click();
+  await until(async () => (await page.getByTestId('llm-status-msg').textContent()).includes('已保存'), 'LLM config reset to disabled cleanly');
+  await hideSettings();
+
+  // Verify forcedColors: active & reducedMotion: reduce media queries do not throw or break layout
+  await page.emulateMedia({ forcedColors: 'active', reducedMotion: 'reduce' });
+  await delay(120);
+  assert.equal(await page.evaluate(() => matchMedia('(forced-colors: active)').matches), true);
+  assert.equal(await page.evaluate(() => matchMedia('(prefers-reduced-motion: reduce)').matches), true);
+  assert.equal(await page.locator('.spatial-stage').evaluate(el => getComputedStyle(el).filter), 'none');
+  await page.emulateMedia({ forcedColors: 'none', reducedMotion: 'no-preference' });
+  await showSettings('vault');
+  pass('Preferences Tab trap, clear_api_key, visible 502 alert, forcedColors and reducedMotion checks succeed');
 
   // Component unmount aborts pending request
   let releaseUnmountResponse, unmountResponseFinished = false;

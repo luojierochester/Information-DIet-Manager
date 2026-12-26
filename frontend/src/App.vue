@@ -28,11 +28,13 @@
 
         <div class="topbar-actions">
           <button
+            ref="spotlightButton"
             type="button"
             class="apple-nav-search-btn"
             @click="showSpotlight = true"
-            :title="`${t.spotlightTitle} (Ctrl+K)`"
+            :title="`${t.spotlightTitle} (${shortcutTitleHint})`"
             :aria-label="t.spotlightTitle"
+            aria-keyshortcuts="Control+K Meta+K"
             data-testid="spotlight-toggle"
           >
             <svg viewBox="0 0 24 24" width="16" height="16" stroke="currentColor" stroke-width="1.9" fill="none">
@@ -41,7 +43,7 @@
             </svg>
             <span class="nav-search-text">{{ t.spotlightTrigger }}</span>
             <span v-if="hasActiveFilters" class="filter-dot"></span>
-            <span class="nav-search-shortcut">Ctrl K</span>
+            <span class="nav-search-shortcut">{{ shortcutLabel }}</span>
           </button>
 
           <div
@@ -81,7 +83,7 @@
       <!-- Unified Observatory Hero Stage -->
       <section
         class="hero-bento summary-card liquid-glass spotlight-card"
-        :inert="drawerOpen"
+        :inert="drawerOpen || showSpotlight || showSettings"
         @mousemove="onCardPointerMove"
       >
         <div class="hero-top-row">
@@ -151,6 +153,7 @@
         </div>
 
         <p v-if="recordsError" class="inline-error" role="alert">{{ t.recordsError }}</p>
+        <p v-if="syncStatusError" class="inline-error" role="alert" data-testid="sync-status-error">{{ syncStatusError }}</p>
 
         <div v-if="recordsUpdatedAt || hasActiveFilters || analysis.status === 'ready'" class="telemetry-strip" data-testid="analysis-telemetry">
           <span v-if="hasActiveFilters" class="telemetry-chip accent-chip" data-testid="active-filter-strip">
@@ -195,7 +198,7 @@
 
       <!-- Narrative Information Diet Receipt & Cold-Start Onboarding Strip -->
       <DietNarrativeReceipt
-        :inert="drawerOpen"
+        :inert="drawerOpen || showSpotlight || showSettings"
         :connected="connected"
         :records-total="records.total"
         :analysis="analysis"
@@ -218,7 +221,7 @@
       />
 
       <!-- Asymmetric 12-Column Analytics Grid -->
-      <main class="bento-grid dashboard-grid" :inert="drawerOpen" :aria-label="t.charts">
+      <main class="bento-grid dashboard-grid" :inert="drawerOpen || showSpotlight || showSettings" :aria-label="t.charts">
         <article class="bento-card tech-card liquid-glass spotlight-card interactive-card bento-span-5" @mousemove="onCardPointerMove">
           <div class="bento-card-head card-header">
             <div>
@@ -336,16 +339,16 @@
                   {{ t.sentModeLine }}
                 </button>
               </div>
-              <div v-if="sentimentSpectrumBar" class="sentiment-mini-spectrum" :title="sentimentFooterText || ''" data-testid="sentiment-spectrum-bar">
-                <span class="sent-seg pos" :style="{ width: `${sentimentSpectrumBar.pos}%` }"></span>
-                <span class="sent-seg neu" :style="{ width: `${sentimentSpectrumBar.neu}%` }"></span>
-                <span class="sent-seg neg" :style="{ width: `${sentimentSpectrumBar.neg}%` }"></span>
-              </div>
             </div>
           </div>
           <div ref="sentimentRef" class="chart-container" :class="{ 'chart-with-footer': Boolean(sentimentFooterText) }" role="img" :aria-label="t.sentimentHint"></div>
-          <div v-if="sentimentFooterText" class="card-micro-footer">
+          <div v-if="sentimentFooterText" class="card-micro-footer sentiment-footer-row">
             <span class="micro-stat">{{ sentimentFooterText }}</span>
+            <div v-if="sentimentSpectrumBar" class="sentiment-mini-spectrum" :title="sentimentFooterText || ''" data-testid="sentiment-spectrum-bar">
+              <span class="sent-seg pos" :style="{ width: `${sentimentSpectrumBar.pos}%` }"></span>
+              <span class="sent-seg neu" :style="{ width: `${sentimentSpectrumBar.neu}%` }"></span>
+              <span class="sent-seg neg" :style="{ width: `${sentimentSpectrumBar.neg}%` }"></span>
+            </div>
           </div>
         </article>
       </main>
@@ -368,7 +371,7 @@
       :items="records.items"
       :selected-record-id="similarRecordId"
       :t="t"
-      @close="showSpotlight = false"
+      @close="closeSpotlight"
       @update-query="val => { filterDraft.q = val }"
       @update-mode="val => { filterDraft.mode = val }"
       @update-source="val => { filterDraft.source = val }"
@@ -418,6 +421,7 @@
       :nutrition-saving="nutritionSaving"
       :nutrition-batch-loading="nutritionBatchLoading"
       :nutrition-message="nutritionMessage"
+      :nutrition-error="nutritionIsError"
       @close="closeSettings"
       @connect="connect"
       @disconnect="disconnect"
@@ -431,6 +435,7 @@
       @check-inference="loadInferenceStatus"
       @reindex-embeddings="reindexEmbeddings"
       @save-nutrition-config="saveNutritionConfig"
+      @clear-nutrition-api-key="clearNutritionApiKey"
       @probe-ollama="probeOllamaModels"
       @run-batch-nutrition="runBatchNutrition"
       @select-import="selectImportFile"
@@ -451,6 +456,7 @@
       :records="records"
       :records-loading="recordsLoading"
       :records-error="recordsError"
+      :action-error="drawerActionError"
       :has-active-filters="hasActiveFilters"
       :tags="recordTags"
       :theme-color="settings.themeColor"
@@ -467,6 +473,7 @@
       @find-resonance="loadDrawerItemResonance"
       @analyze-nutrition="analyzeItemNutrition"
       @curate-item="updateItemCuration"
+      @dismiss-error="drawerActionError = ''"
     />
   </div>
 </template>
@@ -565,10 +572,21 @@ const customStyles = computed(() => ({
   '--font-family': resolvedFontStack.value,
 }))
 
+const isApplePlatform = typeof navigator !== 'undefined'
+  && /Mac|iPhone|iPad|iPod/i.test(navigator.userAgentData?.platform || navigator.platform || navigator.userAgent || '')
+const shortcutLabel = isApplePlatform ? '⌘ K' : 'Ctrl K'
+const shortcutTitleHint = isApplePlatform ? '⌘K' : 'Ctrl+K'
+
 const toggleTheme = () => { settings.isLightMode = !settings.isLightMode }
-function closeSettings() {
+async function closeSettings() {
   showSettings.value = false
+  await nextTick()
   settingsButton.value?.focus()
+}
+async function closeSpotlight() {
+  showSpotlight.value = false
+  await nextTick()
+  spotlightButton.value?.focus()
 }
 
 function onCardPointerMove(event) {
@@ -633,14 +651,29 @@ const nutritionDraft = reactive({
 const nutritionSaving = ref(false)
 const nutritionBatchLoading = ref(false)
 const nutritionMessage = ref('')
+const nutritionIsError = ref(false)
 const drawerNutritionLoadingId = ref(null)
+const drawerActionError = ref('')
+const syncStatusError = ref('')
+
+function formatRequestError(error) {
+  const msg = String(error?.message || '')
+  if (msg === 'HTTP_400') return t.value.errorHttp400
+  if (msg === 'HTTP_409') return t.value.errorHttp409
+  if (msg === 'HTTP_502') return t.value.errorHttp502
+  if (msg === 'HTTP_503') return t.value.errorHttp503
+  if (error?.name === 'TimeoutError' || (error?.name === 'TypeError' && /fetch|network/i.test(msg))) {
+    return t.value.errorOffline
+  }
+  return t.value.failedOperation
+}
 
 let dataGeneration = 0
 const emptyRecords = () => ({ items: [], total: null, page: 0, pageSize: 50, hasMore: false, nextCursor: null, snapshotAt: null })
 const records = reactive(emptyRecords())
 const recordsLoading = ref(false), recordsError = ref(false), recordsUpdatedAt = ref(null), recordsRefreshed = ref(false)
 const analysis = ref(emptyAnalysis()), category = ref('global'), drawerOpen = ref(false)
-const recordsDialog = ref(null), recordsButton = ref(null), settingsButton = ref(null)
+const recordsDialog = ref(null), recordsButton = ref(null), settingsButton = ref(null), spotlightButton = ref(null)
 const deleteRecordId = ref('')
 const pieRef = ref(null), graphRef = ref(null), repeatRef = ref(null), sentimentRef = ref(null)
 let recordController, analysisController, metabolismController, searchController, liveSearchTimer, timer, charts
@@ -864,6 +897,8 @@ function clearSecondaryCaches() {
   for (const k of Object.keys(drawerResonanceMap)) delete drawerResonanceMap[k]
   drawerResonanceLoadingId.value = null
   drawerNutritionLoadingId.value = null
+  drawerActionError.value = ''
+  syncStatusError.value = ''
   metabolismData.value = null
   constellationBridgeOnly.value = false
   highlightedRecordId.value = null
@@ -882,6 +917,7 @@ function resetData({ preserveFilters = false } = {}) {
   clearSecondaryCaches()
   nutritionConfig.value = null
   nutritionMessage.value = ''
+  nutritionIsError.value = false
   nutritionDraft.apiKey = ''
   if (!preserveFilters) {
     filterDraft.q = ''; filterDraft.source = ''; filterDraft.mode = 'snapshot'
@@ -904,9 +940,17 @@ async function refreshMetabolism() {
     const { data } = await api.get('/dashboard/metabolism', { params, signal: controller.signal })
     if (!disposed && epoch === dataGeneration && metabolismController === controller) {
       metabolismData.value = cognitiveMetabolismSnapshot(data)
+      syncStatusError.value = ''
     }
-  } catch {
-    /* Non-blocking ambient metabolism refresh */
+  } catch (error) {
+    if (!disposed && epoch === dataGeneration && metabolismController === controller) {
+      if (error.message === 'HTTP_401') {
+        disconnect()
+        connectionMessage.value = t.value.keyError
+      } else if (error.name !== 'AbortError') {
+        syncStatusError.value = `${t.value.metabolismSyncError} ${formatRequestError(error)}`
+      }
+    }
   } finally {
     if (metabolismController === controller) metabolismController = undefined
   }
@@ -919,7 +963,19 @@ async function selectDietMode(modeId) {
   const epoch = dataGeneration
   try {
     await api.post('/diet/mode', { mode: modeId })
-  } catch { /* Keep local UI preset even if offline */ }
+    if (!disposed && epoch === dataGeneration) syncStatusError.value = ''
+  } catch (error) {
+    if (!disposed && epoch === dataGeneration) {
+      if (error.message === 'HTTP_401') {
+        disconnect()
+        connectionMessage.value = t.value.keyError
+        return
+      }
+      if (error.name !== 'AbortError') {
+        syncStatusError.value = `${t.value.dietModeSyncError} ${formatRequestError(error)}`
+      }
+    }
+  }
   if (!disposed && epoch === dataGeneration && connected.value) {
     await refreshMetabolism()
   }
@@ -1087,7 +1143,7 @@ async function runLibrarySummary() {
     if (!disposed && epoch === dataGeneration) summaryData.value = librarySummary(data)
   } catch (error) {
     if (!disposed && epoch === dataGeneration && error.message === 'HTTP_401') { disconnect(); connectionMessage.value = t.value.keyError }
-    else if (!disposed && epoch === dataGeneration && error.name !== 'AbortError') summaryError.value = t.value.failedOperation
+    else if (!disposed && epoch === dataGeneration && error.name !== 'AbortError') summaryError.value = formatRequestError(error)
   } finally {
     if (!disposed && epoch === dataGeneration) summaryLoading.value = false
   }
@@ -1102,7 +1158,7 @@ async function loadAnalysisHistory() {
     if (!disposed && epoch === dataGeneration) historyData.value = analysisHistory(data)
   } catch (error) {
     if (!disposed && epoch === dataGeneration && error.message === 'HTTP_401') { disconnect(); connectionMessage.value = t.value.keyError }
-    else if (!disposed && epoch === dataGeneration && error.name !== 'AbortError') summaryError.value = t.value.failedOperation
+    else if (!disposed && epoch === dataGeneration && error.name !== 'AbortError') summaryError.value = formatRequestError(error)
   } finally {
     if (!disposed && epoch === dataGeneration) historyLoading.value = false
   }
@@ -1119,7 +1175,7 @@ async function runAttentionSummary() {
     if (!disposed && epoch === dataGeneration) attentionData.value = attentionSummary(data)
   } catch (error) {
     if (!disposed && epoch === dataGeneration && error.message === 'HTTP_401') { disconnect(); connectionMessage.value = t.value.keyError }
-    else if (!disposed && epoch === dataGeneration && error.name !== 'AbortError') summaryError.value = t.value.failedOperation
+    else if (!disposed && epoch === dataGeneration && error.name !== 'AbortError') summaryError.value = formatRequestError(error)
   } finally {
     if (!disposed && epoch === dataGeneration) attentionLoading.value = false
   }
@@ -1134,7 +1190,7 @@ async function loadInferenceStatus() {
     if (!disposed && epoch === dataGeneration) inferenceData.value = inferenceEngineStatus(data)
   } catch (error) {
     if (!disposed && epoch === dataGeneration && error.message === 'HTTP_401') { disconnect(); connectionMessage.value = t.value.keyError }
-    else if (!disposed && epoch === dataGeneration && error.name !== 'AbortError') summaryError.value = t.value.failedOperation
+    else if (!disposed && epoch === dataGeneration && error.name !== 'AbortError') summaryError.value = formatRequestError(error)
   } finally {
     if (!disposed && epoch === dataGeneration) inferenceLoading.value = false
   }
@@ -1166,22 +1222,31 @@ function syncNutritionDraftFromConfig(cfg) {
   nutritionDraft.apiKey = ''
 }
 
-async function loadNutritionConfig(probe = false) {
+async function loadNutritionConfig(probe = false, { surfaceErrors = false } = {}) {
   if (disposed || !connected.value || !api) return
   const epoch = dataGeneration
   try {
     const { data } = await api.get('/nutrition/config', { params: probe ? { probe_ollama: true } : undefined })
     if (!disposed && epoch === dataGeneration) syncNutritionDraftFromConfig(data)
-  } catch { /* Optional sidecar endpoint: ignore silently when unavailable */ }
+  } catch (error) {
+    if (!disposed && epoch === dataGeneration && error.message === 'HTTP_401') {
+      disconnect()
+      connectionMessage.value = t.value.keyError
+    } else if (surfaceErrors && !disposed && epoch === dataGeneration && error.name !== 'AbortError') {
+      nutritionIsError.value = true
+      nutritionMessage.value = formatRequestError(error)
+    }
+  }
 }
 
 async function probeOllamaModels() {
   if (disposed || !connected.value || !api || nutritionSaving.value) return
   nutritionSaving.value = true
   nutritionMessage.value = ''
+  nutritionIsError.value = false
   const epoch = dataGeneration
   try {
-    await loadNutritionConfig(true)
+    await loadNutritionConfig(true, { surfaceErrors: true })
     if (!disposed && epoch === dataGeneration && nutritionConfig.value?.ollama_models?.length && !nutritionDraft.model) {
       nutritionDraft.model = nutritionConfig.value.ollama_models[0]
     }
@@ -1194,6 +1259,7 @@ async function saveNutritionConfig() {
   if (disposed || !connected.value || !api || maintenance.value || nutritionSaving.value) return
   nutritionSaving.value = true
   nutritionMessage.value = ''
+  nutritionIsError.value = false
   const epoch = dataGeneration
   try {
     const payload = {
@@ -1208,6 +1274,7 @@ async function saveNutritionConfig() {
     })
     if (!disposed && epoch === dataGeneration) {
       syncNutritionDraftFromConfig(data)
+      nutritionIsError.value = false
       nutritionMessage.value = t.value.llmSavedMsg
     }
   } catch (error) {
@@ -1215,7 +1282,43 @@ async function saveNutritionConfig() {
       disconnect()
       connectionMessage.value = t.value.keyError
     } else if (!disposed && epoch === dataGeneration) {
-      nutritionMessage.value = t.value.failedOperation
+      nutritionIsError.value = true
+      nutritionMessage.value = formatRequestError(error)
+    }
+  } finally {
+    if (!disposed && epoch === dataGeneration) nutritionSaving.value = false
+  }
+}
+
+async function clearNutritionApiKey() {
+  if (disposed || !connected.value || !api || maintenance.value || nutritionSaving.value) return
+  nutritionSaving.value = true
+  nutritionMessage.value = ''
+  nutritionIsError.value = false
+  const epoch = dataGeneration
+  try {
+    const payload = {
+      provider: nutritionDraft.provider,
+      base_url: nutritionDraft.baseUrl.trim() || undefined,
+      model: nutritionDraft.model.trim() || undefined,
+      allow_remote_api: Boolean(nutritionDraft.allowRemoteApi),
+      clear_api_key: true,
+    }
+    const { data } = await api.post('/nutrition/config', payload, {
+      headers: { 'X-IDM-Confirm': 'update-llm-config' },
+    })
+    if (!disposed && epoch === dataGeneration) {
+      syncNutritionDraftFromConfig(data)
+      nutritionIsError.value = false
+      nutritionMessage.value = t.value.llmKeyClearedMsg
+    }
+  } catch (error) {
+    if (!disposed && epoch === dataGeneration && error.message === 'HTTP_401') {
+      disconnect()
+      connectionMessage.value = t.value.keyError
+    } else if (!disposed && epoch === dataGeneration) {
+      nutritionIsError.value = true
+      nutritionMessage.value = formatRequestError(error)
     }
   } finally {
     if (!disposed && epoch === dataGeneration) nutritionSaving.value = false
@@ -1226,6 +1329,7 @@ async function runBatchNutrition() {
   if (disposed || !connected.value || !api || maintenance.value || nutritionBatchLoading.value) return
   nutritionBatchLoading.value = true
   nutritionMessage.value = ''
+  nutritionIsError.value = false
   const epoch = dataGeneration
   try {
     const { data } = await api.post('/nutrition/analyze_batch', { limit: 8, scope: 'priority', force: false })
@@ -1253,10 +1357,12 @@ async function runBatchNutrition() {
         if (failedCount > 0) details.push(settings.lang === 'zh' ? `失败 ${failedCount} 篇` : `${failedCount} failed`)
         if (skippedPrivacyCount > 0) details.push(settings.lang === 'zh' ? `隐私跳过 ${skippedPrivacyCount} 篇` : `${skippedPrivacyCount} skipped (privacy)`)
         if (lastError) details.push(settings.lang === 'zh' ? `最近错误：${lastError}` : `last error: ${lastError}`)
+        nutritionIsError.value = failedCount > 0
         nutritionMessage.value = settings.lang === 'zh'
           ? `营养精析部分完成：新生成 ${analyzedCount} 篇，复用缓存 ${cachedCount} 篇（全库累计 ${totalCount} 篇）；${details.join('，')}。`
           : `Nutrition pass completed with issues: ${analyzedCount} enriched, ${cachedCount} cached (${totalCount} total); ${details.join(', ')}.`
       } else {
+        nutritionIsError.value = false
         nutritionMessage.value = t.value.llmBatchDone
           .replace('{analyzed}', analyzedCount)
           .replace('{cached}', cachedCount)
@@ -1268,7 +1374,8 @@ async function runBatchNutrition() {
       disconnect()
       connectionMessage.value = t.value.keyError
     } else if (!disposed && epoch === dataGeneration) {
-      nutritionMessage.value = t.value.failedOperation
+      nutritionIsError.value = true
+      nutritionMessage.value = formatRequestError(error)
     }
   } finally {
     if (!disposed && epoch === dataGeneration) nutritionBatchLoading.value = false
@@ -1278,6 +1385,7 @@ async function runBatchNutrition() {
 async function analyzeItemNutrition(itemId, force = false) {
   if (disposed || !connected.value || !api || !itemId || drawerNutritionLoadingId.value) return
   drawerNutritionLoadingId.value = itemId
+  drawerActionError.value = ''
   const epoch = dataGeneration
   try {
     const { data } = await api.post(`/nutrition/analyze/${encodeURIComponent(itemId)}`, null, {
@@ -1294,6 +1402,8 @@ async function analyzeItemNutrition(itemId, force = false) {
     if (!disposed && epoch === dataGeneration && error.message === 'HTTP_401') {
       disconnect()
       connectionMessage.value = t.value.keyError
+    } else if (!disposed && epoch === dataGeneration && error.name !== 'AbortError') {
+      drawerActionError.value = formatRequestError(error)
     }
   } finally {
     if (!disposed && epoch === dataGeneration && drawerNutritionLoadingId.value === itemId) drawerNutritionLoadingId.value = null
@@ -1302,6 +1412,7 @@ async function analyzeItemNutrition(itemId, force = false) {
 
 async function updateItemCuration(patch) {
   if (disposed || !connected.value || !api || maintenance.value || !patch?.item_id) return
+  drawerActionError.value = ''
   const epoch = dataGeneration
   try {
     const { data } = await api.post('/curation/item', patch, {
@@ -1322,6 +1433,8 @@ async function updateItemCuration(patch) {
     if (!disposed && epoch === dataGeneration && error.message === 'HTTP_401') {
       disconnect()
       connectionMessage.value = t.value.keyError
+    } else if (!disposed && epoch === dataGeneration && error.name !== 'AbortError') {
+      drawerActionError.value = formatRequestError(error)
     }
   }
 }
@@ -1401,7 +1514,7 @@ async function loadSimilarRecords(id) {
     if (!disposed && epoch === dataGeneration) similarData.value = similarItemsList(data)
   } catch (error) {
     if (!disposed && epoch === dataGeneration && error.message === 'HTTP_401') { disconnect(); connectionMessage.value = t.value.keyError }
-    else if (!disposed && epoch === dataGeneration && error.name !== 'AbortError') maintenanceMessage.value = t.value.failedOperation
+    else if (!disposed && epoch === dataGeneration && error.name !== 'AbortError') maintenanceMessage.value = formatRequestError(error)
   } finally {
     if (!disposed && epoch === dataGeneration) similarLoading.value = false
   }
@@ -1646,15 +1759,19 @@ async function closeRecords() {
 function onWindowKeydown(event) {
   if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
     event.preventDefault()
-    if (drawerOpen.value) drawerOpen.value = false
-    showSettings.value = false
-    showSpotlight.value = !showSpotlight.value
+    if (showSpotlight.value) {
+      closeSpotlight()
+    } else {
+      if (drawerOpen.value) drawerOpen.value = false
+      showSettings.value = false
+      showSpotlight.value = true
+    }
     return
   }
   if (event.key === 'Escape') {
     if (showSpotlight.value) {
       event.preventDefault()
-      showSpotlight.value = false
+      closeSpotlight()
     } else if (showSettings.value) {
       event.preventDefault()
       closeSettings()
@@ -1893,14 +2010,9 @@ onUnmounted(() => {
   border-radius: 999px;
   font-size: 0.74rem;
   font-weight: 600;
-  color: #f59e0b;
+  color: var(--ink-amber);
   background: rgba(245, 158, 11, 0.11);
   border: 1px solid rgba(245, 158, 11, 0.3);
-}
-.light-mode .demo-sandbox-capsule {
-  color: #b45309;
-  background: rgba(245, 158, 11, 0.12);
-  border-color: rgba(217, 119, 6, 0.28);
 }
 .demo-sandbox-dot {
   width: 6px;
@@ -1946,19 +2058,26 @@ onUnmounted(() => {
   flex-wrap: wrap;
 }
 .exp-pill {
-  font-size: 0.73rem;
-  font-weight: 580;
-  padding: 2px 9px;
-  border-radius: 999px;
-  color: var(--primary-color);
-  background: color-mix(in srgb, var(--primary-color) 12%, transparent);
-  border: 1px solid color-mix(in srgb, var(--primary-color) 30%, transparent);
+  font-size: 0.74rem;
+  font-weight: 620;
+  color: var(--accent-ink);
+  padding: 0;
+  border: none;
+  background: transparent;
 }
 .eyebrow-label {
   font-size: 0.96rem;
   font-weight: 650;
   letter-spacing: -0.015em;
   color: var(--text-primary);
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+.eyebrow-label::before {
+  content: '·';
+  color: var(--text-tertiary);
+  font-weight: 400;
 }
 .archive-count-inline {
   display: inline-flex;
@@ -1981,7 +2100,7 @@ onUnmounted(() => {
   border-radius: 999px;
   border: 1px solid color-mix(in srgb, var(--primary-color) 42%, transparent);
   background: color-mix(in srgb, var(--primary-color) 12%, transparent);
-  color: var(--primary-color);
+  color: var(--accent-ink);
   cursor: pointer;
 }
 
@@ -2018,27 +2137,31 @@ onUnmounted(() => {
 .inline-error {
   margin: 0;
   font-size: 0.82rem;
-  color: #f43f5e;
+  color: var(--ink-rose);
 }
 
 .telemetry-strip {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: 6px 0;
 }
 .telemetry-chip {
   font-size: 0.76rem;
-  font-weight: 530;
-  padding: 3px 10px;
-  border-radius: 999px;
-  background: var(--glass-bg-subtle);
-  border: 1px solid var(--hairline);
-  color: var(--text-secondary);
+  font-weight: 520;
+  padding: 0;
+  color: var(--text-tertiary);
+  display: inline-flex;
+  align-items: center;
+}
+.telemetry-chip + .telemetry-chip::before {
+  content: '·';
+  margin: 0 9px;
+  color: var(--hairline-strong);
 }
 .accent-chip {
-  color: var(--primary-color);
-  border-color: color-mix(in srgb, var(--primary-color) 35%, var(--hairline));
+  color: var(--accent-ink);
+  font-weight: 580;
 }
 
 .provenance-drawer {
@@ -2074,6 +2197,7 @@ onUnmounted(() => {
 }
 
 .bento-card {
+  height: 100%;
   padding: 20px 24px;
   display: flex;
   flex-direction: column;
@@ -2104,19 +2228,20 @@ onUnmounted(() => {
 }
 .card-pill {
   font-size: 0.72rem;
-  padding: 2px 9px;
-  border-radius: 999px;
-  background: var(--glass-bg-subtle);
-  border: 1px solid var(--hairline);
+  font-weight: 520;
+  padding: 2px 0;
   color: var(--text-tertiary);
   white-space: nowrap;
 }
 .accent-pill {
-  color: var(--primary-color);
-  border-color: color-mix(in srgb, var(--primary-color) 36%, transparent);
+  color: var(--accent-ink);
 }
 .clickable-card-pill {
   font-family: inherit;
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: var(--glass-bg-subtle);
+  border: 1px solid var(--hairline);
   cursor: pointer;
   transition: background-color 0.18s ease, border-color 0.18s ease;
 }
@@ -2125,30 +2250,36 @@ onUnmounted(() => {
   border-color: var(--primary-color);
 }
 .card-pill.tone-emerald {
-  color: #10b981;
-  border-color: rgba(16, 185, 129, 0.34);
-  background: rgba(16, 185, 129, 0.08);
+  color: var(--ink-emerald);
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: rgba(16, 185, 129, 0.1);
 }
 .card-pill.tone-cyan {
-  color: #38bdf8;
-  border-color: rgba(56, 189, 248, 0.34);
-  background: rgba(56, 189, 248, 0.08);
+  color: var(--ink-sky);
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: rgba(56, 189, 248, 0.1);
 }
 .card-pill.tone-amber {
-  color: #f59e0b;
-  border-color: rgba(245, 158, 11, 0.36);
-  background: rgba(245, 158, 11, 0.08);
+  color: var(--ink-amber);
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: rgba(245, 158, 11, 0.11);
+}
+.sentiment-footer-row {
+  flex-wrap: nowrap;
 }
 .sentiment-mini-spectrum {
-  width: 96px;
+  width: 112px;
   height: 6px;
-  margin-top: 4px;
   border-radius: 999px;
   overflow: hidden;
   display: flex;
   gap: 1.5px;
   background: var(--glass-bg-subtle);
   flex-shrink: 0;
+  margin-left: auto;
 }
 .sent-seg {
   height: 100%;
@@ -2190,7 +2321,7 @@ onUnmounted(() => {
   opacity: 0.72;
 }
 .bridge-lens-btn.is-active {
-  color: var(--primary-color);
+  color: var(--accent-ink);
   border-color: var(--primary-color);
   background: color-mix(in srgb, var(--primary-color) 14%, transparent);
 }
@@ -2208,7 +2339,7 @@ onUnmounted(() => {
 }
 .mini-seg-btn {
   font: inherit;
-  font-size: 0.7rem;
+  font-size: 0.72rem;
   font-weight: 560;
   padding: 2px 8px;
   border: none;
@@ -2270,13 +2401,13 @@ onUnmounted(() => {
   color: var(--text-primary);
 }
 .topic-dwell {
-  font-size: 0.68rem;
+  font-size: 0.72rem;
   padding-left: 4px;
   border-left: 1px solid var(--hairline);
   color: var(--text-tertiary);
 }
 .topic-dwell.is-heavy {
-  color: #10b981;
+  color: var(--ink-emerald);
   font-weight: 600;
 }
 
@@ -2317,14 +2448,19 @@ onUnmounted(() => {
   color: var(--text-secondary);
 }
 .emerald-stat {
-  color: #10b981;
+  color: var(--ink-emerald);
 }
 .micro-key-hint {
   margin-left: auto;
   color: var(--text-tertiary);
 }
 
-@media (max-width: 960px) {
+@media (max-width: 1080px) {
+  .spatial-stage {
+    padding: 8px 20px 38px;
+  }
+}
+@media (max-width: 840px) {
   .spatial-stage {
     padding: 8px 16px 32px;
   }
@@ -2335,6 +2471,17 @@ onUnmounted(() => {
   .bento-span-7,
   .bento-span-6 {
     grid-column: span 12;
+  }
+}
+@media (max-width: 600px) {
+  .hero-bento {
+    padding: 20px 18px 22px;
+  }
+  .bento-card {
+    padding: 18px 16px;
+  }
+  .sentiment-footer-row {
+    flex-wrap: wrap;
   }
 }
 </style>

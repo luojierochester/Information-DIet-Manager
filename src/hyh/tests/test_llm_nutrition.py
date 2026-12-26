@@ -685,3 +685,48 @@ def test_security_and_io_boundary_hardening(tmp_path: Path, monkeypatch: pytest.
             },
         )
         assert res.status_code == 422
+
+
+def test_r3_3_nutrition_sidecar_key_normalization_single_acl_and_static_csp(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from src.hyh import llm_nutrition, static_ui
+
+    # 1. _NUTRITION_CONNS normalizes keys with resolve() & calls protect_private_files once post-WAL
+    protect_calls = []
+
+    def spy_protect(paths):
+        protect_calls.append([Path(p).name for p in paths])
+
+    monkeypatch.setattr(llm_nutrition, "protect_private_files", spy_protect)
+    monkeypatch.setattr(
+        llm_nutrition,
+        "protect_credential_file",
+        lambda _p: pytest.fail("pre-connect protect_credential_file should not be called for SQLite sidecar"),
+    )
+    db_file = tmp_path / "sub" / ".." / "norm.sqlite3"
+    resolved_db = db_file.resolve()
+    try:
+        conn1 = llm_nutrition._get_nutrition_conn(db_file, create_if_missing=True)
+        conn2 = llm_nutrition._get_nutrition_conn(resolved_db, create_if_missing=True)
+        assert conn1 is conn2
+        assert len(protect_calls) == 1
+        assert "norm.sqlite3.nutrition.sqlite3" in protect_calls[0]
+        assert len(llm_nutrition._NUTRITION_CONNS) == 1
+        llm_nutrition.close_nutrition_sidecar(resolved_db)
+        assert len(llm_nutrition._NUTRITION_CONNS) == 0
+    finally:
+        llm_nutrition.remove_nutrition_sidecar(resolved_db)
+
+    # 2. static_ui serves conservative same-origin CSP on index.html
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    (dist / "index.html").write_text("<!doctype html><html><head><title>IDM</title></head><body></body></html>", encoding="utf-8")
+    monkeypatch.setenv("IDM_SERVE_FRONTEND", "1")
+    monkeypatch.setenv("IDM_FRONTEND_DIST", str(dist))
+    resp = static_ui.serve_ui_asset("/")
+    assert resp is not None
+    csp = resp.headers.get("content-security-policy", "")
+    assert "default-src 'self'" in csp
+    assert "script-src 'self'" in csp
+    assert "object-src 'none'" in csp
+    assert "frame-ancestors 'none'" in csp
+    assert "connect-src 'self'" in csp

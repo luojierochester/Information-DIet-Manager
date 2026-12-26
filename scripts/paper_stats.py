@@ -463,11 +463,449 @@ def holm_bonferroni(p_values: Any) -> List[float]:
     return adjusted
 
 
+def benjamini_hochberg(p_values: Any) -> List[float]:
+    """Apply Benjamini-Hochberg step-up FDR correction returning q-values."""
+    raw = _require_float_list(p_values, "p_values")
+    m = len(raw)
+    for i, p in enumerate(raw):
+        if p < 0.0 or p > 1.0:
+            raise ValueError(f"p_values[{i}] must be in [0.0, 1.0], got {p}")
+
+    order = sorted(range(m), key=lambda idx: (raw[idx], idx))
+    adjusted = [0.0] * m
+    running_min = 1.0
+    for rank_idx in range(m - 1, -1, -1):
+        orig_idx = order[rank_idx]
+        rank_1 = rank_idx + 1
+        scaled = (m / rank_1) * raw[orig_idx]
+        if scaled < running_min:
+            running_min = scaled
+        adjusted[orig_idx] = min(1.0, max(0.0, running_min))
+    return adjusted
+
+
+def _average_ranks(values: Sequence[float]) -> Tuple[List[float], List[int]]:
+    """Return 1-based average ranks (handling ties) and tie-group sizes."""
+    n = len(values)
+    order = sorted(range(n), key=lambda i: (values[i], i))
+    ranks = [0.0] * n
+    tie_counts: List[int] = []
+    pos = 0
+    while pos < n:
+        end = pos + 1
+        val = values[order[pos]]
+        while end < n and values[order[end]] == val:
+            end += 1
+        count = end - pos
+        avg_rank = 0.5 * ((pos + 1) + end)
+        for j in range(pos, end):
+            ranks[order[j]] = avg_rank
+        if count > 1:
+            tie_counts.append(count)
+        pos = end
+    return ranks, tie_counts
+
+
+def wilcoxon_signed_rank(
+    scores_a: Any,
+    scores_b: Any,
+    *,
+    zero_method: str = "wilcox",
+) -> Dict[str, Any]:
+    """Two-sided Wilcoxon signed-rank test (exact DP or tie-corrected normal approx).
+
+    Uses exact dynamic programming over the null distribution of ``W+`` when
+    ``zero_method == "wilcox"``, ``n_nonzero <= 25``, and there are no ties in
+    ``|d_i|``. Otherwise uses the tie-corrected normal approximation with
+    continuity correction.
+    """
+    if zero_method not in ("wilcox", "pratt"):
+        raise ValueError(f"zero_method must be 'wilcox' or 'pratt', got {zero_method!r}")
+    a = _require_float_list(scores_a, "scores_a")
+    b = _require_float_list(scores_b, "scores_b")
+    if len(a) != len(b):
+        raise ValueError(f"scores_a length ({len(a)}) != scores_b length ({len(b)})")
+
+    n_total = len(a)
+    diffs = [xa - xb for xa, xb in zip(a, b)]
+    n_zero = sum(1 for d in diffs if d == 0.0)
+    n_nonzero = n_total - n_zero
+
+    if n_nonzero == 0:
+        return {
+            "statistic": 0.0,
+            "w_plus": 0.0,
+            "w_minus": 0.0,
+            "p_value": 1.0,
+            "exact": True,
+            "z_score": 0.0,
+            "n_samples": n_total,
+            "n_nonzero": 0,
+            "n_zero": n_zero,
+            "has_ties": False,
+            "zero_method": zero_method,
+        }
+
+    if zero_method == "wilcox":
+        active_diffs = [d for d in diffs if d != 0.0]
+        abs_active = [abs(d) for d in active_diffs]
+        ranks, tie_counts_nz = _average_ranks(abs_active)
+        w_plus = math.fsum(r for d, r in zip(active_diffs, ranks) if d > 0.0)
+        w_minus = math.fsum(r for d, r in zip(active_diffs, ranks) if d < 0.0)
+        has_ties = len(tie_counts_nz) > 0
+    else:
+        abs_all = [abs(d) for d in diffs]
+        all_ranks, _ = _average_ranks(abs_all)
+        nz_abs: List[float] = []
+        w_plus_terms: List[float] = []
+        w_minus_terms: List[float] = []
+        for d, r in zip(diffs, all_ranks):
+            if d == 0.0:
+                continue
+            nz_abs.append(abs(d))
+            if d > 0.0:
+                w_plus_terms.append(r)
+            else:
+                w_minus_terms.append(r)
+        _, tie_counts_nz = _average_ranks(nz_abs)
+        w_plus = math.fsum(w_plus_terms)
+        w_minus = math.fsum(w_minus_terms)
+        has_ties = len(tie_counts_nz) > 0
+
+    stat = min(w_plus, w_minus)
+
+    if zero_method == "wilcox" and n_nonzero <= 25 and not has_ties:
+        max_sum = n_nonzero * (n_nonzero + 1) // 2
+        dp = [0] * (max_sum + 1)
+        dp[0] = 1
+        cur_max = 0
+        for r in range(1, n_nonzero + 1):
+            for s in range(cur_max, -1, -1):
+                dp[s + r] += dp[s]
+            cur_max += r
+        k_tail = int(round(stat))
+        total_outcomes = 1 << n_nonzero
+        tail = sum(dp[: k_tail + 1]) / total_outcomes
+        p_val = min(1.0, 2.0 * tail)
+        mean_w = max_sum / 2.0
+        var_w = n_nonzero * (n_nonzero + 1) * (2 * n_nonzero + 1) / 24.0
+        z_score = (w_plus - mean_w) / math.sqrt(var_w) if var_w > 0.0 else 0.0
+        return {
+            "statistic": stat,
+            "w_plus": w_plus,
+            "w_minus": w_minus,
+            "p_value": p_val,
+            "exact": True,
+            "z_score": z_score,
+            "n_samples": n_total,
+            "n_nonzero": n_nonzero,
+            "n_zero": n_zero,
+            "has_ties": False,
+            "zero_method": zero_method,
+        }
+
+    tie_corr = math.fsum((t * t * t - t) for t in tie_counts_nz) / 48.0
+    if zero_method == "wilcox":
+        mean_w = n_nonzero * (n_nonzero + 1) / 4.0
+        var_w = n_nonzero * (n_nonzero + 1) * (2 * n_nonzero + 1) / 24.0 - tie_corr
+    else:
+        mean_w = (n_total * (n_total + 1) - n_zero * (n_zero + 1)) / 4.0
+        var_w = (
+            n_total * (n_total + 1) * (2 * n_total + 1)
+            - n_zero * (n_zero + 1) * (2 * n_zero + 1)
+        ) / 24.0 - tie_corr
+
+    if var_w <= 0.0:
+        z_score = 0.0
+        p_val = 1.0
+    else:
+        diff_w = w_plus - mean_w
+        if diff_w > 0.0:
+            cc = 0.5
+        elif diff_w < 0.0:
+            cc = -0.5
+        else:
+            cc = 0.0
+        # Do not overshoot zero when applying continuity correction.
+        adj = diff_w - cc
+        if (diff_w > 0.0 and adj < 0.0) or (diff_w < 0.0 and adj > 0.0):
+            adj = 0.0
+        z_score = adj / math.sqrt(var_w)
+        p_val = min(1.0, max(0.0, math.erfc(abs(z_score) / math.sqrt(2.0))))
+
+    return {
+        "statistic": stat,
+        "w_plus": w_plus,
+        "w_minus": w_minus,
+        "p_value": p_val,
+        "exact": False,
+        "z_score": z_score,
+        "n_samples": n_total,
+        "n_nonzero": n_nonzero,
+        "n_zero": n_zero,
+        "has_ties": has_ties,
+        "zero_method": zero_method,
+    }
+
+
+def _log_binom_cdf(k: int, n: int, p: float) -> float:
+    """Compute ``log P(Bin(n, p) <= k)`` safely in log-space for ``0 < p < 1``."""
+    if k < 0:
+        return -math.inf
+    if k >= n:
+        return 0.0
+    log_p = math.log(p)
+    log_q = math.log1p(-p)
+    lg_n1 = math.lgamma(n + 1)
+    log_terms = [
+        lg_n1 - math.lgamma(j + 1) - math.lgamma(n - j + 1) + j * log_p + (n - j) * log_q
+        for j in range(k + 1)
+    ]
+    max_lt = max(log_terms)
+    return max_lt + math.log(math.fsum(math.exp(lt - max_lt) for lt in log_terms))
+
+
+def _binom_cdf_upper_complement(k: int, n: int, p: float) -> float:
+    """Compute ``P(Bin(n, p) <= k)`` using the shorter tail for precision and speed."""
+    if k <= n // 2:
+        return min(1.0, math.exp(_log_binom_cdf(k, n, p)))
+    log_p = math.log(p)
+    log_q = math.log1p(-p)
+    lg_n1 = math.lgamma(n + 1)
+    log_terms = [
+        lg_n1 - math.lgamma(j + 1) - math.lgamma(n - j + 1) + j * log_p + (n - j) * log_q
+        for j in range(k + 1, n + 1)
+    ]
+    max_lt = max(log_terms)
+    sf = min(1.0, math.exp(max_lt + math.log(math.fsum(math.exp(lt - max_lt) for lt in log_terms))))
+    return max(0.0, 1.0 - sf)
+
+
+def clopper_pearson_upper(k: int, n: int, delta: float) -> float:
+    """Exact one-sided Clopper-Pearson upper confidence bound for ``Binomial(n, p)``.
+
+    Returns ``p_upper`` such that ``P(Bin(n, p_upper) <= k) == delta``, with exact
+    closed-form edge handling for ``k == 0`` and ``k == n``.
+    """
+    n_i = _require_int(n, "n", min_value=1)
+    k_i = _require_int(k, "k", min_value=0)
+    if k_i > n_i:
+        raise ValueError(f"k ({k_i}) must be <= n ({n_i})")
+    delta_f = _require_real(delta, "delta")
+    if delta_f <= 0.0 or delta_f >= 1.0:
+        raise ValueError(f"delta must be strictly in (0, 1), got {delta_f}")
+
+    if k_i == n_i:
+        return 1.0
+    if k_i == 0:
+        # 1 - delta^(1/n) computed accurately via expm1.
+        return min(1.0, max(0.0, -math.expm1(math.log(delta_f) / n_i)))
+
+    lo = 0.0
+    hi = 1.0
+    log_delta = math.log(delta_f)
+    use_log_lower = k_i <= n_i // 2
+    for _ in range(90):
+        mid = 0.5 * (lo + hi)
+        if mid <= lo or mid >= hi:
+            break
+        if use_log_lower:
+            is_too_small = _log_binom_cdf(k_i, n_i, mid) > log_delta
+        else:
+            is_too_small = _binom_cdf_upper_complement(k_i, n_i, mid) > delta_f
+        if is_too_small:
+            lo = mid
+        else:
+            hi = mid
+    return hi
+
+
+def stratified_bootstrap_ci(
+    metric_fn: Callable[[Sequence[Any]], float],
+    y_a: Sequence[Any],
+    strata: Sequence[Any],
+    y_b: Optional[Sequence[Any]] = None,
+    *,
+    n_resamples: int = 10_000,
+    alpha: float = 0.05,
+    seed: int = 42,
+) -> Dict[str, Any]:
+    """Compute deterministic stratified percentile bootstrap CI (and paired p-value).
+
+    Resamples with replacement independently within each stratum, preserving exact
+    stratum sample counts on every draw.
+    """
+    if not callable(metric_fn):
+        raise ValueError("metric_fn must be callable")
+    if not _is_seq(y_a) or len(y_a) == 0:
+        raise ValueError("y_a must be a non-empty sequence")
+    n = len(y_a)
+    if not _is_seq(strata) or len(strata) != n:
+        raise ValueError("strata must be a sequence with the same length as y_a")
+    list_a = [y_a[i] for i in range(n)]
+    strata_list = [strata[i] for i in range(n)]
+
+    list_b: Optional[List[Any]] = None
+    if y_b is not None:
+        if not _is_seq(y_b) or len(y_b) != n:
+            raise ValueError("y_b must be a sequence with the same length as y_a")
+        list_b = [y_b[i] for i in range(n)]
+
+    r = _require_int(n_resamples, "n_resamples", min_value=1)
+    alpha_f = _require_real(alpha, "alpha")
+    if alpha_f <= 0.0 or alpha_f >= 1.0:
+        raise ValueError(f"alpha must be strictly in (0, 1), got {alpha_f}")
+    seed_i = _require_int(seed, "seed", min_value=0)
+
+    groups_map: Dict[Any, List[int]] = {}
+    for idx, st in enumerate(strata_list):
+        groups_map.setdefault(st, []).append(idx)
+    ordered_keys = sorted(groups_map.keys(), key=lambda x: (type(x).__name__, str(x)))
+    groups = [groups_map[k] for k in ordered_keys]
+    strata_counts = {k: len(groups_map[k]) for k in ordered_keys}
+
+    rng = random.Random(seed_i)
+
+    if list_b is None:
+        estimate = _require_real(metric_fn(list_a), "metric_fn(y_a)")
+        samples: List[float] = []
+        for _ in range(r):
+            idxs: List[int] = []
+            for grp in groups:
+                idxs.extend(rng.choices(grp, k=len(grp)))
+            sample_a = [list_a[i] for i in idxs]
+            samples.append(_require_real(metric_fn(sample_a), "metric_fn(sample_a)"))
+        samples.sort()
+        return {
+            "estimate": estimate,
+            "ci_low": _percentile_linear(samples, alpha_f / 2.0),
+            "ci_high": _percentile_linear(samples, 1.0 - alpha_f / 2.0),
+            "alpha": alpha_f,
+            "n_resamples": r,
+            "std_error": statistics.pstdev(samples) if r > 1 else 0.0,
+            "seed": seed_i,
+            "strata_counts": strata_counts,
+        }
+
+    est_a = _require_real(metric_fn(list_a), "metric_fn(y_a)")
+    est_b = _require_real(metric_fn(list_b), "metric_fn(y_b)")
+    delta = est_a - est_b
+
+    deltas: List[float] = []
+    count_le_zero = 0
+    count_ge_zero = 0
+    for _ in range(r):
+        idxs = []
+        for grp in groups:
+            idxs.extend(rng.choices(grp, k=len(grp)))
+        sample_a = [list_a[i] for i in idxs]
+        sample_b = [list_b[i] for i in idxs]
+        d = _require_real(metric_fn(sample_a), "metric_fn(sample_a)") - _require_real(
+            metric_fn(sample_b), "metric_fn(sample_b)"
+        )
+        deltas.append(d)
+        if d <= 0.0:
+            count_le_zero += 1
+        if d >= 0.0:
+            count_ge_zero += 1
+
+    deltas.sort()
+    p_two = min(1.0, 2.0 * min((count_le_zero + 1) / (r + 1), (count_ge_zero + 1) / (r + 1)))
+    return {
+        "estimate_a": est_a,
+        "estimate_b": est_b,
+        "delta": delta,
+        "ci_low": _percentile_linear(deltas, alpha_f / 2.0),
+        "ci_high": _percentile_linear(deltas, 1.0 - alpha_f / 2.0),
+        "p_value": p_two,
+        "alpha": alpha_f,
+        "n_resamples": r,
+        "std_error": statistics.pstdev(deltas) if r > 1 else 0.0,
+        "seed": seed_i,
+        "strata_counts": strata_counts,
+    }
+
+
+def kappa_bootstrap_ci(
+    labels_a: Any,
+    labels_b: Any,
+    *,
+    weights: Optional[str] = None,
+    n_resamples: int = 2000,
+    alpha: float = 0.05,
+    seed: int = 42,
+) -> Dict[str, Any]:
+    """Compute percentile bootstrap CI for Cohen's kappa, skipping degenerate draws.
+
+    Degenerate bootstrap resamples where ``p_e == 1.0`` (``cohens_kappa`` returns
+    ``None``) are explicitly excluded and counted in ``n_skipped_degenerate`` rather
+    than imputed with ``0.0`` or ``1.0``.
+    """
+    base = cohens_kappa(labels_a, labels_b, weights=weights)
+    n = base["n_samples"]
+    list_a = [labels_a[i] for i in range(n)]
+    list_b = [labels_b[i] for i in range(n)]
+    r = _require_int(n_resamples, "n_resamples", min_value=1)
+    alpha_f = _require_real(alpha, "alpha")
+    if alpha_f <= 0.0 or alpha_f >= 1.0:
+        raise ValueError(f"alpha must be strictly in (0, 1), got {alpha_f}")
+    seed_i = _require_int(seed, "seed", min_value=0)
+
+    rng = random.Random(seed_i)
+    population = list(range(n))
+    valid_samples: List[float] = []
+    n_skipped_degenerate = 0
+
+    for _ in range(r):
+        idxs = rng.choices(population, k=n)
+        sa = [list_a[i] for i in idxs]
+        sb = [list_b[i] for i in idxs]
+        res = cohens_kappa(sa, sb, weights=weights)
+        k_val = res["kappa"]
+        if k_val is None:
+            n_skipped_degenerate += 1
+        else:
+            valid_samples.append(k_val)
+
+    if not valid_samples:
+        return {
+            "kappa": base["kappa"],
+            "ci_low": None,
+            "ci_high": None,
+            "std_error": None,
+            "alpha": alpha_f,
+            "n_resamples": r,
+            "n_valid": 0,
+            "n_skipped_degenerate": n_skipped_degenerate,
+            "weights": weights,
+            "seed": seed_i,
+        }
+
+    valid_samples.sort()
+    return {
+        "kappa": base["kappa"],
+        "ci_low": _percentile_linear(valid_samples, alpha_f / 2.0),
+        "ci_high": _percentile_linear(valid_samples, 1.0 - alpha_f / 2.0),
+        "std_error": statistics.pstdev(valid_samples) if len(valid_samples) > 1 else 0.0,
+        "alpha": alpha_f,
+        "n_resamples": r,
+        "n_valid": len(valid_samples),
+        "n_skipped_degenerate": n_skipped_degenerate,
+        "weights": weights,
+        "seed": seed_i,
+    }
+
+
 __all__ = [
+    "benjamini_hochberg",
+    "clopper_pearson_upper",
     "cohens_kappa",
     "fleiss_kappa",
     "holm_bonferroni",
+    "kappa_bootstrap_ci",
     "mcnemar_test",
     "paired_bootstrap_ci",
     "paired_permutation_test",
+    "stratified_bootstrap_ci",
+    "wilcoxon_signed_rank",
 ]

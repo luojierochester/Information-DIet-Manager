@@ -31,7 +31,7 @@ CANONICAL_LABEL2ID: Dict[str, int] = {
     label: idx for idx, label in enumerate(CANONICAL_LABELS)
 }
 
-VALID_UNCERTAINTY_METHODS: Tuple[str, ...] = ("msp", "margin", "entropy")
+VALID_UNCERTAINTY_METHODS: Tuple[str, ...] = ("msp", "margin", "entropy", "energy")
 VALID_INPUT_MODES: Tuple[str, ...] = (
     "title_url_text",
     "title_url",
@@ -50,6 +50,11 @@ _CONFIG_FIELDS = frozenset(
         "tier0_conflict_escalate",
         "experimental",
         "version",
+        "vector_scales",
+        "vector_biases",
+        "conformal_alpha",
+        "conformal_delta",
+        "energy_threshold",
     }
 )
 
@@ -69,6 +74,8 @@ def _require_int(value: Any, name: str, *, min_value: Optional[int] = None) -> i
 
 
 def _require_finite_float(value: Any, name: str) -> float:
+    if hasattr(value, "item") and not isinstance(value, bool):
+        value = value.item()
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(
             f"{name} must be a finite real number (not bool), got {type(value).__name__}"
@@ -94,7 +101,11 @@ def _require_positive_finite(value: Any, name: str) -> float:
 
 
 def _is_sequence_not_text(value: Any) -> bool:
-    return isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray))
+    if isinstance(value, (str, bytes, bytearray, Mapping)):
+        return False
+    return isinstance(value, Sequence) or (
+        hasattr(value, "__len__") and hasattr(value, "__getitem__")
+    )
 
 
 def _validate_clean_text(value: str, name: str, *, allow_newlines: bool = True) -> str:
@@ -173,7 +184,7 @@ def softmax_temperature(logits: Sequence[float], temperature: float = 1.0) -> Tu
     """Compute float64-safe temperature-scaled softmax via max-shifted log-sum-exp."""
     if not _is_sequence_not_text(logits):
         raise ValueError(f"logits must be a sequence of numbers, got {type(logits).__name__}")
-    vals = [_require_finite_float(x, f"logits[{i}]") for i, x in enumerate(logits)]
+    vals = [_require_finite_float(logits[i], f"logits[{i}]") for i in range(len(logits))]
     if not vals:
         raise ValueError("logits must be non-empty")
     temp = _require_positive_finite(temperature, "temperature")
@@ -196,6 +207,36 @@ def softmax_temperature(logits: Sequence[float], temperature: float = 1.0) -> Tu
     return probs
 
 
+def energy_score(logits: Sequence[float], temperature: float = 1.0) -> float:
+    """Compute negated free energy ``-E(x; T) = T * logsumexp(logits / T)``.
+
+    Uses a shift-safe formulation equivalent to
+    ``T * (max_z + log(fsum(exp(z - max_z))))`` where ``z_i = logits[i] / T``:
+    ``max_logit + T * log(fsum(exp((logits[i] - max_logit) / T)))`` so large
+    magnitudes or small temperatures do not overflow intermediate divisions.
+    Higher values indicate higher certainty / more in-distribution samples.
+    """
+    if not _is_sequence_not_text(logits):
+        raise ValueError(f"logits must be a sequence of numbers, got {type(logits).__name__}")
+    vals = [_require_finite_float(logits[i], f"logits[{i}]") for i in range(len(logits))]
+    if not vals:
+        raise ValueError("logits must be non-empty")
+    temp = _require_positive_finite(temperature, "temperature")
+
+    max_logit = max(vals)
+    exps: list[float] = []
+    for x in vals:
+        diff = (x - max_logit) / temp
+        exps.append(0.0 if diff < -745.0 else math.exp(diff))
+    denom = math.fsum(exps)
+    if denom <= 0.0 or not math.isfinite(denom):
+        raise ValueError("energy log-sum-exp denominator became non-finite")
+    out = max_logit + temp * math.log(denom)
+    if not math.isfinite(out):
+        raise ValueError("energy score overflowed to non-finite float")
+    return float(out)
+
+
 def uncertainty_score(probs: Sequence[float], method: str = "msp") -> float:
     """Return calibrated certainty in ``[0.0, 1.0]`` (higher means more confident).
 
@@ -203,12 +244,15 @@ def uncertainty_score(probs: Sequence[float], method: str = "msp") -> float:
     - ``"msp"``: maximum softmax probability.
     - ``"margin"``: difference between top-1 and top-2 probabilities.
     - ``"entropy"``: normalized certainty ``1 - H(p) / log(K)``.
+    - ``"energy"``: rejected here; requires raw logits via ``energy_score``.
     """
+    if method == "energy":
+        raise ValueError("energy requires raw logits; use energy_score")
     if method not in VALID_UNCERTAINTY_METHODS:
         raise ValueError(f"method must be one of {VALID_UNCERTAINTY_METHODS}, got {method!r}")
     if not _is_sequence_not_text(probs):
         raise ValueError(f"probs must be a sequence of numbers, got {type(probs).__name__}")
-    vals = [_require_unit_interval(p, f"probs[{i}]") for i, p in enumerate(probs)]
+    vals = [_require_unit_interval(probs[i], f"probs[{i}]") for i in range(len(probs))]
     if not vals:
         raise ValueError("probs must be non-empty")
 
@@ -239,6 +283,24 @@ def uncertainty_score(probs: Sequence[float], method: str = "msp") -> float:
     return float(score)
 
 
+def _validate_vector_param(
+    values: Optional[Sequence[float]],
+    name: str,
+    *,
+    strictly_positive: bool = False,
+) -> Optional[Tuple[float, ...]]:
+    if values is None:
+        return None
+    if not _is_sequence_not_text(values):
+        raise ValueError(f"{name} must be a sequence of numbers or None, got {type(values).__name__}")
+    if len(values) != len(CANONICAL_LABELS):
+        raise ValueError(
+            f"{name} length must equal {len(CANONICAL_LABELS)}, got {len(values)}"
+        )
+    checker = _require_positive_finite if strictly_positive else _require_finite_float
+    return tuple(checker(values[i], f"{name}[{i}]") for i in range(len(values)))
+
+
 @dataclass
 class RoutingCalibrationConfig:
     """Validated, JSON-serializable adaptive routing calibration parameters."""
@@ -250,7 +312,12 @@ class RoutingCalibrationConfig:
     domain_rule_priors: Dict[str, float] = field(default_factory=dict)
     tier0_conflict_escalate: bool = True
     experimental: bool = True
-    version: int = 1
+    version: int = 2
+    vector_scales: Optional[Tuple[float, ...]] = None
+    vector_biases: Optional[Tuple[float, ...]] = None
+    conformal_alpha: Optional[float] = None
+    conformal_delta: Optional[float] = None
+    energy_threshold: Optional[float] = None
 
     def __post_init__(self) -> None:
         self.temperature_t1 = _require_positive_finite(self.temperature_t1, "temperature_t1")
@@ -278,6 +345,21 @@ class RoutingCalibrationConfig:
         )
         self.experimental = _require_bool(self.experimental, "experimental")
         self.version = _require_int(self.version, "version", min_value=1)
+        self.vector_scales = _validate_vector_param(
+            self.vector_scales, "vector_scales", strictly_positive=True
+        )
+        self.vector_biases = _validate_vector_param(
+            self.vector_biases, "vector_biases", strictly_positive=False
+        )
+        if self.conformal_alpha is not None:
+            self.conformal_alpha = _require_unit_interval(self.conformal_alpha, "conformal_alpha")
+        if self.conformal_delta is not None:
+            delta = _require_finite_float(self.conformal_delta, "conformal_delta")
+            if delta <= 0.0 or delta >= 1.0:
+                raise ValueError(f"conformal_delta must be strictly in (0.0, 1.0), got {delta}")
+            self.conformal_delta = delta
+        if self.energy_threshold is not None:
+            self.energy_threshold = _require_finite_float(self.energy_threshold, "energy_threshold")
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -289,6 +371,11 @@ class RoutingCalibrationConfig:
             "tier0_conflict_escalate": self.tier0_conflict_escalate,
             "experimental": self.experimental,
             "version": self.version,
+            "vector_scales": list(self.vector_scales) if self.vector_scales is not None else None,
+            "vector_biases": list(self.vector_biases) if self.vector_biases is not None else None,
+            "conformal_alpha": self.conformal_alpha,
+            "conformal_delta": self.conformal_delta,
+            "energy_threshold": self.energy_threshold,
         }
 
     @classmethod
@@ -397,7 +484,7 @@ def _validate_t1_logits(t1_logits: Optional[Sequence[float]]) -> Optional[Tuple[
         return None
     if not _is_sequence_not_text(t1_logits):
         raise ValueError(f"t1_logits must be a sequence of numbers or None, got {type(t1_logits).__name__}")
-    vals = tuple(_require_finite_float(x, f"t1_logits[{i}]") for i, x in enumerate(t1_logits))
+    vals = tuple(_require_finite_float(t1_logits[i], f"t1_logits[{i}]") for i in range(len(t1_logits)))
     if len(vals) != len(CANONICAL_LABELS):
         raise ValueError(
             f"t1_logits length must equal {len(CANONICAL_LABELS)}, got {len(vals)}"
@@ -500,6 +587,8 @@ def route_sample(
         raise ValueError(
             f"config must be a RoutingCalibrationConfig, got {type(config).__name__}"
         )
+    if config.uncertainty_fn == "energy" and config.energy_threshold is None:
+        raise ValueError("energy_threshold must be set when uncertainty_fn == 'energy'")
     if t2_fn is not None and not callable(t2_fn):
         raise ValueError("t2_fn must be callable or None")
 
@@ -547,12 +636,26 @@ def route_sample(
             abstain_reason=reason,
         )
 
-    probs = softmax_temperature(raw_logits, temperature=config.temperature_t1)
-    conf = uncertainty_score(probs, method=config.uncertainty_fn)
+    if config.vector_scales is not None or config.vector_biases is not None:
+        scales = config.vector_scales if config.vector_scales is not None else (1.0,) * len(raw_logits)
+        biases = config.vector_biases if config.vector_biases is not None else (0.0,) * len(raw_logits)
+        scaled_logits = tuple(scales[i] * raw_logits[i] + biases[i] for i in range(len(raw_logits)))
+    else:
+        scaled_logits = raw_logits
+
+    probs = softmax_temperature(scaled_logits, temperature=config.temperature_t1)
+    if config.uncertainty_fn == "energy":
+        assert config.energy_threshold is not None
+        conf = energy_score(scaled_logits, temperature=config.temperature_t1)
+        accept_t1 = conf >= config.energy_threshold
+    else:
+        conf = uncertainty_score(probs, method=config.uncertainty_fn)
+        accept_t1 = conf >= config.tau_t1_accept
+
     best_idx = max(range(len(probs)), key=lambda idx: (probs[idx], -idx))
     pred_label = CANONICAL_LABELS[best_idx]
 
-    if conf >= config.tau_t1_accept:
+    if accept_t1:
         return RoutingDecision(
             label=pred_label,
             probs=probs,
@@ -591,6 +694,7 @@ __all__ = [
     "RoutingDecision",
     "VALID_INPUT_MODES",
     "VALID_UNCERTAINTY_METHODS",
+    "energy_score",
     "format_classifier_input",
     "route_sample",
     "softmax_temperature",

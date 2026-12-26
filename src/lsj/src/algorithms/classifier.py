@@ -95,6 +95,39 @@ def _parse_id2label_json(raw_obj: object, *, source_name: str) -> Optional[Dict[
     return parsed
 
 
+def _parse_label2id_json(raw_obj: object, *, source_name: str) -> Optional[Dict[str, int]]:
+    if not isinstance(raw_obj, dict) or not raw_obj:
+        logger.warning("Ignoring invalid %s payload (expected non-empty dict)", source_name)
+        return None
+    parsed: Dict[str, int] = {}
+    seen_ids = set()
+    for k, v in raw_obj.items():
+        if not isinstance(k, str):
+            logger.warning("Ignoring non-string label in %s", source_name)
+            return None
+        label = k.strip()
+        if not label:
+            logger.warning("Ignoring empty label in %s", source_name)
+            return None
+        if isinstance(v, bool):
+            logger.warning("Ignoring boolean label id in %s", source_name)
+            return None
+        try:
+            idx = int(str(v).strip()) if isinstance(v, str) else v
+        except (ValueError, TypeError):
+            logger.warning("Ignoring non-integer label id in %s", source_name)
+            return None
+        if not isinstance(idx, int) or isinstance(idx, bool) or idx < 0:
+            logger.warning("Ignoring invalid label id in %s", source_name)
+            return None
+        if idx in seen_ids:
+            logger.warning("Ignoring duplicate label id in %s", source_name)
+            return None
+        seen_ids.add(idx)
+        parsed[label] = idx
+    return parsed
+
+
 def _is_hf_default_label_map(label_map: Dict[int, str]) -> bool:
     return bool(label_map) and all(_HF_DEFAULT_LABEL_RE.fullmatch(v.strip()) for v in label_map.values())
 
@@ -815,24 +848,52 @@ class ContentClassifier:
             new_model.to(self.device)
             new_model.eval()
 
+            new_label2id: Optional[Dict[str, int]] = None
+            new_id2label: Optional[Dict[int, str]] = None
+
             if label2id_path.exists():
                 with open(label2id_path, 'r', encoding='utf-8') as f:
                     loaded_label2id = json.load(f)
-                new_label2id = {str(k): int(v) for k, v in loaded_label2id.items()}
-            else:
-                new_label2id = {str(k): int(v) for k, v in dict(new_model.config.label2id).items()}
+                new_label2id = _parse_label2id_json(loaded_label2id, source_name="label2id.json")
+                if new_label2id is None:
+                    raise ValueError("Invalid label2id.json mapping")
+            elif getattr(new_model.config, "label2id", None):
+                new_label2id = _parse_label2id_json(
+                    dict(new_model.config.label2id), source_name="config.label2id"
+                )
+                if new_label2id is None:
+                    raise ValueError("Invalid config.label2id mapping")
 
             if id2label_path.exists():
                 with open(id2label_path, 'r', encoding='utf-8') as f:
                     raw_id2label = json.load(f)
-                new_id2label = {int(k): str(v) for k, v in raw_id2label.items()}
-            else:
-                new_id2label = {int(k): str(v) for k, v in dict(new_model.config.id2label).items()}
+                new_id2label = _parse_id2label_json(raw_id2label, source_name="id2label.json")
+                if new_id2label is None:
+                    raise ValueError("Invalid id2label.json mapping")
+            elif getattr(new_model.config, "id2label", None):
+                new_id2label = _parse_id2label_json(
+                    dict(new_model.config.id2label), source_name="config.id2label"
+                )
+                if new_id2label is None:
+                    raise ValueError("Invalid config.id2label mapping")
 
             if not new_id2label and new_label2id:
                 new_id2label = {idx: label for label, idx in new_label2id.items()}
             if not new_label2id and new_id2label:
                 new_label2id = {label: idx for idx, label in new_id2label.items()}
+
+            if not new_id2label or not new_label2id:
+                raise ValueError("Missing valid id2label/label2id mapping")
+            if _is_hf_default_label_map(new_id2label):
+                raise ValueError("Default HF LABEL_* label map is not allowed")
+            if len(set(new_id2label.values())) != len(new_id2label):
+                raise ValueError("Duplicate label names in id2label mapping")
+            if {lbl: idx for idx, lbl in new_id2label.items()} != new_label2id:
+                raise ValueError("id2label and label2id mappings do not match")
+            num_labels = getattr(new_model.config, "num_labels", None)
+            if isinstance(num_labels, int) and not isinstance(num_labels, bool) and num_labels > 0:
+                if len(new_id2label) != num_labels or set(new_id2label.keys()) != set(range(num_labels)):
+                    raise ValueError("Label map does not match model num_labels")
 
             self._reset_model_state()
             self.tokenizer = new_tokenizer

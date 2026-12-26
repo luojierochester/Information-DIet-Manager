@@ -698,12 +698,19 @@ def execute_local_lightweight_pipeline(
         )
         if preds is not None:
             active_cls_engine = "onnxruntime"
+            unknown_count = 0
             for row_idx, (pred_label, pred_conf, _dist) in zip(unmatched_indices, preds):
-                norm_cat = canonical_map.get(str(pred_label or "").strip().lower(), str(pred_label or "Other"))
+                norm_cat = canonical_map.get(str(pred_label or "").strip().lower())
+                if norm_cat is None:
+                    norm_cat = "Other"
+                    unknown_count += 1
                 prepared[row_idx]["category"] = norm_cat
                 prepared[row_idx]["confidence"] = float(pred_conf)
-    elif cls_onnx is not None:
-        active_cls_engine = "onnxruntime"
+            if unknown_count:
+                logger.warning(
+                    "ONNX classifier returned %d unknown label(s); normalized to 'Other'",
+                    unknown_count,
+                )
 
     active_sent_engine = "bilingual-lexicon-v2"
     sent_preds: Optional[List[Tuple[str, float, Dict[str, float]]]] = None

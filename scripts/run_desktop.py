@@ -397,7 +397,6 @@ def _run_windows_tray_loop(port: int, server) -> None:
     kernel32 = ctypes.windll.kernel32
 
     WM_DESTROY = 0x0002
-    WM_COMMAND = 0x0111
     WM_TIMER = 0x0113
     WM_USER = 0x0400
     WM_TRAYICON = WM_USER + 20
@@ -642,15 +641,6 @@ def _run_windows_tray_loop(port: int, server) -> None:
         elif msg == WM_TIMER and wparam == TIMER_PAIRING:
             check_native_pairing_prompt()
             return 0
-        elif msg == WM_COMMAND:
-            cmd = wparam & 0xFFFF
-            if cmd == CMD_OPEN_UI:
-                open_desktop_console(port)
-            elif cmd == CMD_OPEN_DATA:
-                open_data_directory()
-            elif cmd == CMD_QUIT:
-                user32.DestroyWindow(hwnd)
-            return 0
         elif msg == WM_DESTROY:
             window_destroyed = True
             server.should_exit = True
@@ -743,8 +733,6 @@ def main() -> int:
         return _run_headless_self_check(0 if args.port == 8000 else args.port)
 
     if args.demo:
-        demo_db = (Path(tempfile.gettempdir()) / "InformationDietManager-Demo" / "idm_demo_showcase.sqlite3").resolve()
-        os.environ["IDM_DB_PATH"] = str(demo_db)
         os.environ["IDM_DEMO_MODE"] = "1"
         from scripts.seed_demo_showcase import default_demo_db_path, seed_isolated_demo_database
         from src.hyh import db

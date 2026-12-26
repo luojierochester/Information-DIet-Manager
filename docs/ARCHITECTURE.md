@@ -9,7 +9,7 @@ Information Diet Manager 采用严格的**本机回环优先（Loopback-First）
 │ Chrome Manifest V3 随身信息饮食表扩展 (chrome-extension/)         │
 │ - 净菜噪音门禁 (smartFilter) + Readability 正文与多信号标签提纯   │
 │ - 可见停留时长与滚动完读率 30s 增量心跳遥测                       │
-│ - 当前站点一键免录 + 五档随身食谱 + Shadow DOM 右上角节律胶囊     │
+│ - 当前站点一键免录 + 四档随身食谱 + Shadow DOM 右上角节律胶囊     │
 └───────────────┬──────────────────────────────┬───────────────────┘
                 │ POST /collect(/visit)        │ GET /diet/pulse
                 ▼ (collector_token 只写隔离)    ▼

@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerability (Private Reporting)
+    url: https://github.com/luojierochester/Information-DIet-Manager/security/advisories/new
+    about: Please do NOT open public issues for security bugs. Never attach credentials or .sqlite3 databases.
+  - name: Local Privacy & Recovery Docs
+    url: https://github.com/luojierochester/Information-DIet-Manager/blob/main/docs/local-security-and-recovery.md
+    about: Loopback dual-key isolation, backup/restore transactions, and troubleshooting.

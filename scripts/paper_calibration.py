@@ -5,23 +5,26 @@ as numpy arrays seamlessly without requiring numpy or scipy).
 """
 from __future__ import annotations
 
+from bisect import bisect_right
 from collections.abc import Iterable, Mapping, Sequence
 import math
 from pathlib import Path
 import random
 import statistics
 import sys
-from typing import Any, Dict, List, NamedTuple, Optional, Tuple
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+from scripts.paper_stats import clopper_pearson_upper  # noqa: E402
 from src.hyh.adaptive_routing import (  # noqa: E402
     CANONICAL_LABEL2ID,
     CANONICAL_LABELS,
     RoutingCalibrationConfig,
     VALID_UNCERTAINTY_METHODS,
+    energy_score,
     softmax_temperature,
     uncertainty_score,
 )
@@ -312,6 +315,1031 @@ def fit_temperature_scaling(
     )
 
 
+def _safe_sigmoid(x: float) -> float:
+    if x >= 0.0:
+        if x > 709.0:
+            return 1.0
+        z = math.exp(-x)
+        return 1.0 / (1.0 + z)
+    if x < -709.0:
+        return 0.0
+    z = math.exp(x)
+    return z / (1.0 + z)
+
+
+def _safe_row_renorm(row: Sequence[float]) -> Tuple[List[float], bool]:
+    """Renormalize non-negative row onto simplex; flag all-zero rows and return uniform."""
+    k = len(row)
+    clipped = [0.0 if v < 0.0 else float(v) for v in row]
+    total = math.fsum(clipped)
+    if total <= 0.0 or not math.isfinite(total):
+        return [1.0 / k] * k, True
+    return [v / total for v in clipped], False
+
+
+def _solve_linear_system(
+    a_mat: Sequence[Sequence[float]],
+    b_vec: Sequence[float],
+) -> Optional[List[float]]:
+    """Solve ``A x = b`` via Gaussian elimination with partial pivoting (pure stdlib)."""
+    n = len(b_vec)
+    aug = [[float(a_mat[i][j]) for j in range(n)] + [float(b_vec[i])] for i in range(n)]
+    for col in range(n):
+        pivot_row = max(range(col, n), key=lambda r: abs(aug[r][col]))
+        pivot_val = aug[pivot_row][col]
+        if abs(pivot_val) < 1e-14 or not math.isfinite(pivot_val):
+            return None
+        if pivot_row != col:
+            aug[col], aug[pivot_row] = aug[pivot_row], aug[col]
+        inv_pivot = 1.0 / aug[col][col]
+        for j in range(col, n + 1):
+            aug[col][j] *= inv_pivot
+        for r in range(n):
+            if r == col:
+                continue
+            factor = aug[r][col]
+            if factor == 0.0:
+                continue
+            for j in range(col, n + 1):
+                aug[r][j] -= factor * aug[col][j]
+    sol = [aug[i][n] for i in range(n)]
+    if not all(math.isfinite(v) for v in sol):
+        return None
+    return sol
+
+
+def _vec_dot(u: Sequence[float], v: Sequence[float]) -> float:
+    return math.fsum(a * b for a, b in zip(u, v))
+
+
+def _vec_norm(u: Sequence[float]) -> float:
+    return math.sqrt(math.fsum(a * a for a in u))
+
+
+def _lbfgs_minimize(
+    obj_and_grad: Callable[[Sequence[float]], Tuple[float, List[float]]],
+    x0: Sequence[float],
+    *,
+    m: int = 7,
+    max_iter: int = 200,
+    gtol: float = 1e-7,
+) -> Tuple[List[float], float, List[float], bool, int]:
+    """Pure-stdlib L-BFGS optimizer with two-loop recursion and Armijo line search."""
+    x = [float(v) for v in x0]
+    d = len(x)
+    f, g = obj_and_grad(x)
+    s_hist: List[List[float]] = []
+    y_hist: List[List[float]] = []
+    rho_hist: List[float] = []
+    converged = False
+    iters = 0
+
+    for it in range(1, max_iter + 1):
+        iters = it
+        g_inf = max(abs(v) for v in g) if g else 0.0
+        if g_inf <= gtol:
+            converged = True
+            break
+
+        # Two-loop recursion for H_k * g_k.
+        q = list(g)
+        hist_len = len(s_hist)
+        alphas = [0.0] * hist_len
+        for i in range(hist_len - 1, -1, -1):
+            a_i = rho_hist[i] * _vec_dot(s_hist[i], q)
+            alphas[i] = a_i
+            y_i = y_hist[i]
+            for j in range(d):
+                q[j] -= a_i * y_i[j]
+
+        if hist_len > 0:
+            yy = _vec_dot(y_hist[-1], y_hist[-1])
+            sy = _vec_dot(s_hist[-1], y_hist[-1])
+            gamma_k = (sy / yy) if yy > 1e-18 else 1.0
+        else:
+            gamma_k = 1.0
+
+        r_vec = [gamma_k * q[j] for j in range(d)]
+        for i in range(hist_len):
+            beta_i = rho_hist[i] * _vec_dot(y_hist[i], r_vec)
+            s_i = s_hist[i]
+            diff_ab = alphas[i] - beta_i
+            for j in range(d):
+                r_vec[j] += s_i[j] * diff_ab
+
+        direction = [-v for v in r_vec]
+        dir_deriv = _vec_dot(g, direction)
+        if not math.isfinite(dir_deriv) or dir_deriv >= 0.0:
+            # Non-descent direction: clear curvature history and use steepest descent.
+            s_hist.clear()
+            y_hist.clear()
+            rho_hist.clear()
+            direction = [-v for v in g]
+            dir_deriv = _vec_dot(g, direction)
+            if dir_deriv >= 0.0:
+                break
+
+        step = 1.0
+        accepted = False
+        x_new = x
+        f_new = f
+        g_new = g
+        for _ in range(40):
+            cand = [x[j] + step * direction[j] for j in range(d)]
+            if all(math.isfinite(v) for v in cand):
+                fc, gc = obj_and_grad(cand)
+                if math.isfinite(fc) and all(math.isfinite(v) for v in gc):
+                    if fc <= f + 1e-4 * step * dir_deriv:
+                        x_new, f_new, g_new = cand, fc, gc
+                        accepted = True
+                        break
+            step *= 0.5
+
+        if not accepted:
+            break
+
+        s_k = [x_new[j] - x[j] for j in range(d)]
+        y_k = [g_new[j] - g[j] for j in range(d)]
+        x, f, g = x_new, f_new, g_new
+
+        sy = _vec_dot(s_k, y_k)
+        s_norm = _vec_norm(s_k)
+        y_norm = _vec_norm(y_k)
+        if s_norm <= 1e-14:
+            converged = True
+            break
+        if sy > 1e-12 * s_norm * y_norm:
+            if len(s_hist) == m:
+                s_hist.pop(0)
+                y_hist.pop(0)
+                rho_hist.pop(0)
+            s_hist.append(s_k)
+            y_hist.append(y_k)
+            rho_hist.append(1.0 / sy)
+
+    if not converged and max(abs(v) for v in g) <= gtol:
+        converged = True
+    return x, f, g, converged, iters
+
+
+def _vector_scaling_obj_grad_hess(
+    params: Sequence[float],
+    logits: Sequence[Sequence[float]],
+    labels: Sequence[int],
+    n_classes: int,
+    l2_reg: float,
+    *,
+    need_hess: bool = False,
+) -> Tuple[float, List[float], Optional[List[List[float]]]]:
+    k = n_classes
+    scales = params[:k]
+    biases = params[k:]
+    n = len(logits)
+    inv_n = 1.0 / n
+    dim = 2 * k
+
+    total_nll = 0.0
+    grad = [0.0] * dim
+    hess: Optional[List[List[float]]] = (
+        [[0.0] * dim for _ in range(dim)] if need_hess else None
+    )
+
+    for row, y in zip(logits, labels):
+        u = [scales[j] * row[j] + biases[j] for j in range(k)]
+        probs = softmax_temperature(u, 1.0)
+        p_y = probs[y]
+        total_nll += -math.log(max(p_y, 1e-15))
+        for j in range(k):
+            r_j = probs[j] - (1.0 if j == y else 0.0)
+            grad[j] += r_j * row[j]
+            grad[k + j] += r_j
+        if hess is not None:
+            for j in range(k):
+                p_j = probs[j]
+                z_j = row[j]
+                for c in range(j, k):
+                    cov = p_j * ((1.0 if j == c else 0.0) - probs[c])
+                    z_c = row[c]
+                    h_aa = cov * z_j * z_c
+                    h_ab = cov * z_j
+                    h_ba = cov * z_c
+                    hess[j][c] += h_aa
+                    hess[j][k + c] += h_ab
+                    hess[k + j][k + c] += cov
+                    if c != j:
+                        hess[c][j] += h_aa
+                        hess[c][k + j] += h_ba
+                        hess[k + c][k + j] += cov
+            for j in range(k):
+                for c in range(k):
+                    # Ensure cross block [k+j][c] matches symmetric entry [c][k+j].
+                    hess[k + j][c] = hess[c][k + j]
+
+    reg = 0.0
+    for j in range(k):
+        da = scales[j] - 1.0
+        bj = biases[j]
+        reg += 0.5 * l2_reg * (da * da + bj * bj)
+        grad[j] = grad[j] * inv_n + l2_reg * da
+        grad[k + j] = grad[k + j] * inv_n + l2_reg * bj
+
+    if hess is not None:
+        for j in range(dim):
+            for c in range(dim):
+                hess[j][c] *= inv_n
+            hess[j][j] += l2_reg
+
+    return total_nll * inv_n + reg, grad, hess
+
+
+def fit_vector_scaling(
+    val_logits: Any,
+    val_labels: Any,
+    l2_reg: float = 1e-2,
+    *,
+    max_iter: int = 100,
+    tol: float = 1e-9,
+) -> Dict[str, Any]:
+    """Fit positive vector scaling ``u_k = a_k * z_k + b_k`` via damped Newton.
+
+    Regularizes ``0.5 * l2_reg * sum_k ((a_k - 1)^2 + b_k^2)`` and solves the exact
+    ``2K x 2K`` Newton system with pure-stdlib Gaussian elimination. Enforces
+    ``a_k >= 1e-4`` so fitted scales remain compatible with ``RoutingCalibrationConfig``.
+    """
+    logits = _to_matrix(val_logits, "val_logits")
+    n_classes = len(logits[0])
+    if n_classes < 2:
+        raise ValueError("val_logits must have at least 2 classes for vector scaling")
+    labels = _to_class_indices(val_labels, n_classes, "val_labels")
+    if len(logits) != len(labels):
+        raise ValueError(f"val_logits length ({len(logits)}) != val_labels length ({len(labels)})")
+    reg = _require_nonneg_float(l2_reg, "l2_reg")
+    max_it = _require_int(max_iter, "max_iter", min_value=1)
+    grad_tol = _require_pos_float(tol, "tol")
+
+    nll_before = _nll_grad_hess_beta(logits, labels, 1.0)[0]
+    dim = 2 * n_classes
+    params = [1.0] * n_classes + [0.0] * n_classes
+    converged = False
+    iters = 0
+    min_scale = 1e-4
+
+    f_cur, g_cur, h_cur = _vector_scaling_obj_grad_hess(
+        params, logits, labels, n_classes, reg, need_hess=True
+    )
+    assert h_cur is not None
+    for it in range(1, max_it + 1):
+        iters = it
+        if max(abs(v) for v in g_cur) <= grad_tol:
+            converged = True
+            break
+
+        rhs = [-v for v in g_cur]
+        direction: Optional[List[float]] = None
+        for ridge in (0.0, 1e-9, 1e-7, 1e-5, 1e-3, 1e-1, 1.0):
+            if ridge == 0.0:
+                mat = h_cur
+            else:
+                mat = [
+                    [h_cur[r][c] + (ridge if r == c else 0.0) for c in range(dim)]
+                    for r in range(dim)
+                ]
+            cand_dir = _solve_linear_system(mat, rhs)
+            if cand_dir is not None and _vec_dot(g_cur, cand_dir) < 0.0:
+                direction = cand_dir
+                break
+
+        if direction is None:
+            direction = rhs
+
+        dir_deriv = _vec_dot(g_cur, direction)
+        if dir_deriv >= 0.0:
+            break
+
+        step = 1.0
+        accepted = False
+        while step >= 1e-10:
+            cand = list(params)
+            for j in range(n_classes):
+                cand[j] = max(min_scale, params[j] + step * direction[j])
+            for j in range(n_classes, dim):
+                cand[j] = params[j] + step * direction[j]
+            delta = [cand[j] - params[j] for j in range(dim)]
+            f_cand, g_cand, h_cand = _vector_scaling_obj_grad_hess(
+                cand, logits, labels, n_classes, reg, need_hess=True
+            )
+            if math.isfinite(f_cand) and f_cand <= f_cur + 1e-4 * _vec_dot(g_cur, delta):
+                params = cand
+                f_cur = f_cand
+                g_cur = g_cand
+                assert h_cand is not None
+                h_cur = h_cand
+                accepted = True
+                if max(abs(d_j) for d_j in delta) <= grad_tol:
+                    converged = True
+                break
+            step *= 0.5
+
+        if converged or not accepted:
+            break
+
+    scales = params[:n_classes]
+    biases = params[n_classes:]
+    scaled_logits = [[scales[j] * row[j] + biases[j] for j in range(n_classes)] for row in logits]
+    nll_after = _nll_grad_hess_beta(scaled_logits, labels, 1.0)[0]
+    if nll_after > nll_before:
+        scales = [1.0] * n_classes
+        biases = [0.0] * n_classes
+        nll_after = nll_before
+
+    return {
+        "calibrator_type": "vector_scaling",
+        "scales": scales,
+        "biases": biases,
+        "l2_reg": reg,
+        "n_classes": n_classes,
+        "val_nll_before": nll_before,
+        "val_nll_after": nll_after,
+        "converged": converged,
+        "iterations": iters,
+    }
+
+
+def _odir_linear_softmax_obj_grad(
+    params: Sequence[float],
+    features: Sequence[Sequence[float]],
+    labels: Sequence[int],
+    n_classes: int,
+    l2_offdiag: float,
+    l2_bias: float,
+    l2_diag: float = 0.0,
+) -> Tuple[float, List[float]]:
+    k = n_classes
+    kk = k * k
+    n = len(features)
+    inv_n = 1.0 / n
+    grad = [0.0] * (kk + k)
+    total_nll = 0.0
+
+    for feat, y in zip(features, labels):
+        u = [
+            math.fsum(params[i * k + j] * feat[j] for j in range(k)) + params[kk + i]
+            for i in range(k)
+        ]
+        probs = softmax_temperature(u, 1.0)
+        total_nll += -math.log(max(probs[y], 1e-15))
+        for i in range(k):
+            r_i = probs[i] - (1.0 if i == y else 0.0)
+            row_off = i * k
+            for j in range(k):
+                grad[row_off + j] += r_i * feat[j]
+            grad[kk + i] += r_i
+
+    reg = 0.0
+    for i in range(k):
+        row_off = i * k
+        for j in range(k):
+            idx = row_off + j
+            w_ij = params[idx]
+            if i == j:
+                dw = w_ij - 1.0
+                reg += 0.5 * l2_diag * dw * dw
+                grad[idx] = grad[idx] * inv_n + l2_diag * dw
+            else:
+                reg += 0.5 * l2_offdiag * w_ij * w_ij
+                grad[idx] = grad[idx] * inv_n + l2_offdiag * w_ij
+        b_i = params[kk + i]
+        reg += 0.5 * l2_bias * b_i * b_i
+        grad[kk + i] = grad[kk + i] * inv_n + l2_bias * b_i
+
+    return total_nll * inv_n + reg, grad
+
+
+def _unpack_matrix_bias(params: Sequence[float], k: int) -> Tuple[List[List[float]], List[float]]:
+    kk = k * k
+    weights = [[params[i * k + j] for j in range(k)] for i in range(k)]
+    biases = [params[kk + i] for i in range(k)]
+    return weights, biases
+
+
+def _apply_matrix_bias_softmax(
+    features: Sequence[Sequence[float]],
+    weights: Sequence[Sequence[float]],
+    biases: Sequence[float],
+) -> List[List[float]]:
+    k = len(biases)
+    out: List[List[float]] = []
+    for feat in features:
+        u = [
+            math.fsum(weights[i][j] * feat[j] for j in range(k)) + biases[i]
+            for i in range(k)
+        ]
+        out.append(list(softmax_temperature(u, 1.0)))
+    return out
+
+
+def fit_matrix_scaling(
+    val_logits: Any,
+    val_labels: Any,
+    l2_offdiag: float = 1e-1,
+    l2_bias: float = 1e-2,
+    *,
+    l2_diag: float = 0.0,
+    max_iter: int = 200,
+    tol: float = 1e-7,
+) -> Dict[str, Any]:
+    """Fit ODIR-regularized matrix scaling ``softmax(W z + b)`` via L-BFGS (m=7)."""
+    logits = _to_matrix(val_logits, "val_logits")
+    n_classes = len(logits[0])
+    if n_classes < 2:
+        raise ValueError("val_logits must have at least 2 classes for matrix scaling")
+    labels = _to_class_indices(val_labels, n_classes, "val_labels")
+    if len(logits) != len(labels):
+        raise ValueError(f"val_logits length ({len(logits)}) != val_labels length ({len(labels)})")
+    off_reg = _require_nonneg_float(l2_offdiag, "l2_offdiag")
+    b_reg = _require_nonneg_float(l2_bias, "l2_bias")
+    d_reg = _require_nonneg_float(l2_diag, "l2_diag")
+    max_it = _require_int(max_iter, "max_iter", min_value=1)
+    grad_tol = _require_pos_float(tol, "tol")
+
+    nll_before = _nll_grad_hess_beta(logits, labels, 1.0)[0]
+    x0 = [1.0 if i == j else 0.0 for i in range(n_classes) for j in range(n_classes)] + [
+        0.0
+    ] * n_classes
+
+    def _obj(p: Sequence[float]) -> Tuple[float, List[float]]:
+        return _odir_linear_softmax_obj_grad(
+            p, logits, labels, n_classes, off_reg, b_reg, l2_diag=d_reg
+        )
+
+    opt_params, _, _, converged, iters = _lbfgs_minimize(
+        _obj, x0, m=7, max_iter=max_it, gtol=grad_tol
+    )
+    weights, biases = _unpack_matrix_bias(opt_params, n_classes)
+    cal_probs = _apply_matrix_bias_softmax(logits, weights, biases)
+    nll_after = nll(cal_probs, labels)
+    if nll_after > nll_before:
+        weights = [[1.0 if i == j else 0.0 for j in range(n_classes)] for i in range(n_classes)]
+        biases = [0.0] * n_classes
+        nll_after = nll_before
+
+    return {
+        "calibrator_type": "matrix_scaling",
+        "weights": weights,
+        "biases": biases,
+        "l2_offdiag": off_reg,
+        "l2_bias": b_reg,
+        "l2_diag": d_reg,
+        "n_classes": n_classes,
+        "val_nll_before": nll_before,
+        "val_nll_after": nll_after,
+        "converged": converged,
+        "iterations": iters,
+    }
+
+
+def _log_clip_probs(probs: Sequence[Sequence[float]], clip_eps: float = 1e-12) -> List[List[float]]:
+    return [[math.log(min(max(p, clip_eps), 1.0)) for p in row] for row in probs]
+
+
+def fit_dirichlet_calibration(
+    val_probs: Any,
+    val_labels: Any,
+    l2_offdiag: float = 1e-2,
+    l2_bias: float = 1e-2,
+    *,
+    l2_diag: float = 0.0,
+    clip_eps: float = 1e-12,
+    max_iter: int = 200,
+    tol: float = 1e-7,
+) -> Dict[str, Any]:
+    """Fit ODIR-regularized Dirichlet calibration (Kull et al., NeurIPS 2019).
+
+    Applies ``softmax(W * log(clip(p, clip_eps, 1.0)) + b)`` fit via pure-stdlib
+    L-BFGS (``m=7``) with off-diagonal penalty ``l2_offdiag`` and bias penalty ``l2_bias``.
+    """
+    probs = _to_prob_matrix(val_probs, "val_probs")
+    n_classes = len(probs[0])
+    if n_classes < 2:
+        raise ValueError("val_probs must have at least 2 classes for Dirichlet calibration")
+    labels = _to_class_indices(val_labels, n_classes, "val_labels")
+    if len(probs) != len(labels):
+        raise ValueError(f"val_probs length ({len(probs)}) != val_labels length ({len(labels)})")
+    off_reg = _require_nonneg_float(l2_offdiag, "l2_offdiag")
+    b_reg = _require_nonneg_float(l2_bias, "l2_bias")
+    d_reg = _require_nonneg_float(l2_diag, "l2_diag")
+    eps = _require_pos_float(clip_eps, "clip_eps")
+    if eps >= 1.0:
+        raise ValueError(f"clip_eps must be < 1.0, got {eps}")
+    max_it = _require_int(max_iter, "max_iter", min_value=1)
+    grad_tol = _require_pos_float(tol, "tol")
+
+    nll_before = nll(probs, labels)
+    log_feats = _log_clip_probs(probs, clip_eps=eps)
+    x0 = [1.0 if i == j else 0.0 for i in range(n_classes) for j in range(n_classes)] + [
+        0.0
+    ] * n_classes
+
+    def _obj(p: Sequence[float]) -> Tuple[float, List[float]]:
+        return _odir_linear_softmax_obj_grad(
+            p, log_feats, labels, n_classes, off_reg, b_reg, l2_diag=d_reg
+        )
+
+    opt_params, _, _, converged, iters = _lbfgs_minimize(
+        _obj, x0, m=7, max_iter=max_it, gtol=grad_tol
+    )
+    weights, biases = _unpack_matrix_bias(opt_params, n_classes)
+    cal_probs = _apply_matrix_bias_softmax(log_feats, weights, biases)
+    nll_after = nll(cal_probs, labels)
+    if nll_after > nll_before:
+        weights = [[1.0 if i == j else 0.0 for j in range(n_classes)] for i in range(n_classes)]
+        biases = [0.0] * n_classes
+        nll_after = nll_before
+
+    out: Dict[str, Any] = {
+        "calibrator_type": "dirichlet_calibration",
+        "weights": weights,
+        "biases": biases,
+        "l2_offdiag": off_reg,
+        "l2_bias": b_reg,
+        "l2_diag": d_reg,
+        "clip_eps": eps,
+        "n_classes": n_classes,
+        "val_nll_before": nll_before,
+        "val_nll_after": nll_after,
+        "converged": converged,
+        "iterations": iters,
+    }
+    if len(labels) < 5 * n_classes * n_classes:
+        out["small_sample_warning"] = True
+        out["small_sample_note"] = (
+            f"n_cal={len(labels)} < 5 * n_classes^2 ({5 * n_classes * n_classes}); "
+            "with unregularized diagonal (l2_diag=0.0 by default), Dirichlet "
+            "calibration may overfit or reach max_iter before convergence."
+        )
+    return out
+
+
+def _fit_binary_platt(
+    scores: Sequence[float],
+    binary_targets: Sequence[int],
+    *,
+    max_iter: int = 100,
+    tol: float = 1e-9,
+) -> Tuple[float, float, bool, int]:
+    """Fit Platt (1999) sigmoid ``sigma(a * x + b)`` with Bayesian target smoothing."""
+    n = len(scores)
+    n_pos = sum(binary_targets)
+    n_neg = n - n_pos
+    t_pos = (n_pos + 1.0) / (n_pos + 2.0)
+    t_neg = 1.0 / (n_neg + 2.0)
+    targets = [t_pos if y == 1 else t_neg for y in binary_targets]
+
+    if n_pos == 0 or n_neg == 0:
+        prior = (n_pos + 1.0) / (n + 2.0)
+        return 0.0, math.log(prior / (1.0 - prior)), True, 1
+
+    a = 1.0
+    b = math.log((n_pos + 1.0) / (n_neg + 1.0))
+
+    def _loss_grad_hess(a_val: float, b_val: float) -> Tuple[float, float, float, float, float, float]:
+        loss = 0.0
+        ga = 0.0
+        gb = 0.0
+        haa = 0.0
+        hab = 0.0
+        hbb = 0.0
+        for x, t in zip(scores, targets):
+            s = a_val * x + b_val
+            # Numerically stable binary cross-entropy: log(1 + exp(s)) - t * s
+            if s >= 0.0:
+                bce = s + math.log1p(math.exp(-s)) - t * s if s < 709.0 else s - t * s
+            else:
+                bce = math.log1p(math.exp(s)) - t * s if s > -709.0 else -t * s
+            p = _safe_sigmoid(s)
+            diff = p - t
+            w = p * (1.0 - p)
+            loss += bce
+            ga += diff * x
+            gb += diff
+            haa += w * x * x
+            hab += w * x
+            hbb += w
+        inv_n = 1.0 / n
+        return loss * inv_n, ga * inv_n, gb * inv_n, haa * inv_n, hab * inv_n, hbb * inv_n
+
+    f_cur, ga, gb, haa, hab, hbb = _loss_grad_hess(a, b)
+    converged = False
+    iters = 0
+    for it in range(1, max_iter + 1):
+        iters = it
+        if max(abs(ga), abs(gb)) <= tol:
+            converged = True
+            break
+        direction: Optional[List[float]] = None
+        for ridge in (1e-9, 1e-7, 1e-5, 1e-3, 1e-1):
+            sol = _solve_linear_system([[haa + ridge, hab], [hab, hbb + ridge]], [-ga, -gb])
+            if sol is not None and (ga * sol[0] + gb * sol[1]) < 0.0:
+                direction = sol
+                break
+        if direction is None:
+            direction = [-ga, -gb]
+        dd = ga * direction[0] + gb * direction[1]
+        if dd >= 0.0:
+            break
+        step = 1.0
+        accepted = False
+        while step >= 1e-10:
+            a_cand = a + step * direction[0]
+            b_cand = b + step * direction[1]
+            fc, gac, gbc, haac, habc, hbbc = _loss_grad_hess(a_cand, b_cand)
+            if math.isfinite(fc) and fc <= f_cur + 1e-4 * step * dd:
+                a, b = a_cand, b_cand
+                f_cur, ga, gb, haa, hab, hbb = fc, gac, gbc, haac, habc, hbbc
+                accepted = True
+                if max(abs(step * direction[0]), abs(step * direction[1])) <= tol:
+                    converged = True
+                break
+            step *= 0.5
+        if converged or not accepted:
+            break
+
+    return a, b, converged, iters
+
+
+def fit_platt_ovr(
+    val_logits: Any,
+    val_labels: Any,
+    *,
+    max_iter: int = 100,
+    tol: float = 1e-9,
+) -> Dict[str, Any]:
+    """Fit one-vs-rest 2-parameter Platt scaling per class with safe row renormalization."""
+    logits = _to_matrix(val_logits, "val_logits")
+    n_classes = len(logits[0])
+    if n_classes < 2:
+        raise ValueError("val_logits must have at least 2 classes for Platt OvR")
+    labels = _to_class_indices(val_labels, n_classes, "val_labels")
+    if len(logits) != len(labels):
+        raise ValueError(f"val_logits length ({len(logits)}) != val_labels length ({len(labels)})")
+    max_it = _require_int(max_iter, "max_iter", min_value=1)
+    grad_tol = _require_pos_float(tol, "tol")
+
+    nll_before = _nll_grad_hess_beta(logits, labels, 1.0)[0]
+    params: List[Tuple[float, float]] = []
+    all_conv = True
+    total_iters = 0
+    for c in range(n_classes):
+        col = [row[c] for row in logits]
+        bin_y = [1 if y == c else 0 for y in labels]
+        a_c, b_c, conv_c, it_c = _fit_binary_platt(col, bin_y, max_iter=max_it, tol=grad_tol)
+        params.append((a_c, b_c))
+        all_conv = all_conv and conv_c
+        total_iters += it_c
+
+    cal_probs: List[List[float]] = []
+    zero_row_indices: List[int] = []
+    for i, row in enumerate(logits):
+        raw_p = [_safe_sigmoid(params[c][0] * row[c] + params[c][1]) for c in range(n_classes)]
+        norm_p, is_zero = _safe_row_renorm(raw_p)
+        if is_zero:
+            zero_row_indices.append(i)
+        cal_probs.append(norm_p)
+
+    return {
+        "calibrator_type": "platt_ovr",
+        "params": params,
+        "n_classes": n_classes,
+        "n_zero_rows": len(zero_row_indices),
+        "zero_row_indices": zero_row_indices,
+        "val_nll_before": nll_before,
+        "val_nll_after": nll(cal_probs, labels),
+        "converged": all_conv,
+        "iterations": total_iters,
+    }
+
+
+def _fit_pav_isotonic(scores: Sequence[float], binary_targets: Sequence[int]) -> Dict[str, List[float]]:
+    """Tie-invariant O(n log n) Pool Adjacent Violators (PAV) isotonic regression."""
+    pairs = sorted(zip(scores, binary_targets), key=lambda item: item[0])
+    # Pre-aggregate duplicate score values so identical scores share one block.
+    blocks: List[List[float]] = []  # [sum_y, count, x_min, x_max]
+    for x, y in pairs:
+        if blocks and blocks[-1][3] == x:
+            blocks[-1][0] += float(y)
+            blocks[-1][1] += 1.0
+        else:
+            blocks.append([float(y), 1.0, float(x), float(x)])
+        while len(blocks) >= 2:
+            prev_mean = blocks[-2][0] / blocks[-2][1]
+            cur_mean = blocks[-1][0] / blocks[-1][1]
+            if prev_mean > cur_mean:
+                merged = blocks.pop()
+                blocks[-1][0] += merged[0]
+                blocks[-1][1] += merged[1]
+                blocks[-1][3] = merged[3]
+            else:
+                break
+
+    return {
+        "x_min": [b[2] for b in blocks],
+        "x_max": [b[3] for b in blocks],
+        "values": [min(1.0, max(0.0, b[0] / b[1])) for b in blocks],
+    }
+
+
+def _eval_pav_isotonic(model: Mapping[str, Sequence[float]], x: float) -> float:
+    x_min = model["x_min"]
+    x_max = model["x_max"]
+    values = model["values"]
+    if not values:
+        raise ValueError("Empty isotonic model")
+    if x <= x_max[0]:
+        return float(values[0])
+    if x >= x_min[-1]:
+        return float(values[-1])
+    # Find rightmost block with x_max <= x via bisect_right.
+    idx = bisect_right(x_max, x) - 1
+    if idx < 0:
+        return float(values[0])
+    if idx + 1 >= len(values):
+        return float(values[-1])
+    if x <= x_max[idx]:
+        return float(values[idx])
+    nxt_min = x_min[idx + 1]
+    if x >= nxt_min:
+        return float(values[idx + 1])
+    span = nxt_min - x_max[idx]
+    if span <= 0.0:
+        return float(values[idx + 1])
+    frac = (x - x_max[idx]) / span
+    return float(values[idx] + frac * (values[idx + 1] - values[idx]))
+
+
+def _looks_like_prob_matrix(matrix: Sequence[Sequence[float]]) -> bool:
+    for row in matrix:
+        for p in row:
+            if p < 0.0 or p > 1.0:
+                return False
+        if abs(math.fsum(row) - 1.0) > 1e-5:
+            return False
+    return True
+
+
+def fit_isotonic_ovr(
+    val_scores_or_probs: Any,
+    val_labels: Any,
+) -> Dict[str, Any]:
+    """Fit one-vs-rest O(n log n) PAV isotonic regression per class with safe renorm.
+
+    Accepts probability matrices (rows summing to 1) or arbitrary finite score/logit
+    matrices. Flags any validation rows where all K isotonic estimates equal zero
+    (``n_zero_rows`` / ``zero_row_indices``), substituting uniform ``1 / K`` safely.
+    """
+    matrix = _to_matrix(val_scores_or_probs, "val_scores_or_probs")
+    n_classes = len(matrix[0])
+    if n_classes < 2:
+        raise ValueError("val_scores_or_probs must have at least 2 classes for isotonic OvR")
+    labels = _to_class_indices(val_labels, n_classes, "val_labels")
+    if len(matrix) != len(labels):
+        raise ValueError(
+            f"val_scores_or_probs length ({len(matrix)}) != val_labels length ({len(labels)})"
+        )
+
+    is_probs = _looks_like_prob_matrix(matrix)
+    nll_before = nll(matrix, labels, from_logits=not is_probs)
+
+    models: List[Dict[str, List[float]]] = []
+    for c in range(n_classes):
+        col = [row[c] for row in matrix]
+        bin_y = [1 if y == c else 0 for y in labels]
+        models.append(_fit_pav_isotonic(col, bin_y))
+
+    cal_probs: List[List[float]] = []
+    zero_row_indices: List[int] = []
+    for i, row in enumerate(matrix):
+        raw_p = [_eval_pav_isotonic(models[c], row[c]) for c in range(n_classes)]
+        norm_p, is_zero = _safe_row_renorm(raw_p)
+        if is_zero:
+            zero_row_indices.append(i)
+        cal_probs.append(norm_p)
+
+    return {
+        "calibrator_type": "isotonic_ovr",
+        "models": models,
+        "input_kind": "probs" if is_probs else "scores",
+        "n_classes": n_classes,
+        "n_zero_rows": len(zero_row_indices),
+        "zero_row_indices": zero_row_indices,
+        "val_nll_before": nll_before,
+        "val_nll_after": nll(cal_probs, labels),
+        "converged": True,
+        "iterations": n_classes,
+    }
+
+
+def _apply_scaling_binning_row(
+    row_logits: Sequence[float],
+    temperature: float,
+    bin_edges: Sequence[float],
+    bin_values: Sequence[float],
+    *,
+    prob_eps: float = 1e-6,
+) -> List[float]:
+    probs = list(softmax_temperature(row_logits, temperature))
+    k = len(probs)
+    top_idx = max(range(k), key=lambda c: (probs[c], -c))
+    top_p = probs[top_idx]
+    b_idx = bisect_right(bin_edges, top_p)
+    if b_idx >= len(bin_values):
+        b_idx = len(bin_values) - 1
+    target_top = min(1.0 - prob_eps, max(prob_eps, float(bin_values[b_idx])))
+    rest_sum = math.fsum(probs[c] for c in range(k) if c != top_idx)
+    rem_mass = 1.0 - target_top
+    out = [0.0] * k
+    out[top_idx] = target_top
+    if rest_sum <= 1e-15:
+        share = rem_mass / (k - 1)
+        for c in range(k):
+            if c != top_idx:
+                out[c] = share
+    else:
+        scale = rem_mass / rest_sum
+        for c in range(k):
+            if c != top_idx:
+                out[c] = probs[c] * scale
+    return out
+
+
+def fit_scaling_binning(
+    val_logits: Any,
+    val_labels: Any,
+    n_bins: int = 15,
+) -> Dict[str, Any]:
+    """Fit Kumar et al. (NeurIPS 2019) scaling-binning calibrator on logits.
+
+    First applies convex temperature scaling, then groups top-1 confidences into
+    uniform-mass (quantile) bins (merging tied bin boundaries for tie invariance)
+    and replaces top-1 confidence with each bin's empirical accuracy while
+    proportionally re-normalizing the remaining ``K - 1`` class probabilities.
+    """
+    logits = _to_matrix(val_logits, "val_logits")
+    n_classes = len(logits[0])
+    if n_classes < 2:
+        raise ValueError("val_logits must have at least 2 classes for scaling-binning")
+    labels = _to_class_indices(val_labels, n_classes, "val_labels")
+    if len(logits) != len(labels):
+        raise ValueError(f"val_logits length ({len(logits)}) != val_labels length ({len(labels)})")
+    m = _require_int(n_bins, "n_bins", min_value=1)
+
+    ts = fit_temperature_scaling(logits, labels)
+    cal_probs = [softmax_temperature(row, ts.temperature) for row in logits]
+    confs, correct = _confidences_and_correct(cal_probs, labels)
+
+    n = len(confs)
+    k_bins = min(m, n)
+    order = sorted(range(n), key=lambda i: (confs[i], i))
+    base, rem = divmod(n, k_bins)
+    raw_chunks: List[Tuple[float, float, int, int, float]] = []
+    start = 0
+    for b in range(k_bins):
+        size = base + (1 if b < rem else 0)
+        chunk = order[start : start + size]
+        start += size
+        c_min = confs[chunk[0]]
+        c_max = confs[chunk[-1]]
+        hits = sum(1 for i in chunk if correct[i])
+        conf_sum = math.fsum(confs[i] for i in chunk)
+        raw_chunks.append((c_min, c_max, size, hits, conf_sum))
+
+    # Merge adjacent chunks whose confidence boundaries tie for strict tie invariance.
+    merged: List[List[float]] = []  # [c_min, c_max, count, hits, conf_sum]
+    for c_min, c_max, size, hits, conf_sum in raw_chunks:
+        if merged and c_min <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], c_max)
+            merged[-1][2] += size
+            merged[-1][3] += hits
+            merged[-1][4] += conf_sum
+        else:
+            merged.append([c_min, c_max, float(size), float(hits), conf_sum])
+
+    bin_edges = [0.5 * (merged[i][1] + merged[i + 1][0]) for i in range(len(merged) - 1)]
+    bin_values = [b[3] / b[2] for b in merged]
+    bin_counts = [int(b[2]) for b in merged]
+    bin_mean_confs = [b[4] / b[2] for b in merged]
+
+    sb_probs = [
+        _apply_scaling_binning_row(row, ts.temperature, bin_edges, bin_values)
+        for row in logits
+    ]
+    return {
+        "calibrator_type": "scaling_binning",
+        "temperature": ts.temperature,
+        "n_bins": m,
+        "n_bins_effective": len(bin_values),
+        "bin_edges": bin_edges,
+        "bin_values": bin_values,
+        "bin_counts": bin_counts,
+        "bin_mean_confs": bin_mean_confs,
+        "n_classes": n_classes,
+        "val_nll_before": ts.val_nll_before,
+        "val_nll_after": nll(sb_probs, labels),
+        "converged": ts.converged,
+        "iterations": ts.iterations,
+    }
+
+
+def apply_calibrator(calibrator: Any, logits_or_probs: Any) -> List[List[float]]:
+    """Apply a fitted calibrator (dict or ``TemperatureScalingResult``) to new inputs."""
+    if isinstance(calibrator, TemperatureScalingResult):
+        logits = _to_matrix(logits_or_probs, "logits")
+        return [list(softmax_temperature(row, calibrator.temperature)) for row in logits]
+
+    if not isinstance(calibrator, Mapping) or "calibrator_type" not in calibrator:
+        raise ValueError(
+            "calibrator must be a TemperatureScalingResult or a dict with 'calibrator_type'"
+        )
+    ctype = calibrator["calibrator_type"]
+    expected_k = calibrator.get("n_classes")
+
+    if ctype == "temperature_scaling":
+        logits = _to_matrix(logits_or_probs, "logits")
+        if expected_k is not None and len(logits[0]) != expected_k:
+            raise ValueError(f"Expected {expected_k} classes, got {len(logits[0])}")
+        temp = _require_pos_float(calibrator["temperature"], "temperature")
+        return [list(softmax_temperature(row, temp)) for row in logits]
+
+    if ctype == "vector_scaling":
+        logits = _to_matrix(logits_or_probs, "logits")
+        scales = _to_float_list(calibrator["scales"], "scales")
+        biases = _to_float_list(calibrator["biases"], "biases")
+        k = len(scales)
+        if len(biases) != k or len(logits[0]) != k:
+            raise ValueError(f"vector_scaling dimension mismatch: expected {k}, got {len(logits[0])}")
+        return [
+            list(softmax_temperature([scales[j] * row[j] + biases[j] for j in range(k)], 1.0))
+            for row in logits
+        ]
+
+    if ctype == "matrix_scaling":
+        logits = _to_matrix(logits_or_probs, "logits")
+        weights = _to_matrix(calibrator["weights"], "weights")
+        biases = _to_float_list(calibrator["biases"], "biases")
+        k = len(biases)
+        if len(weights) != k or len(weights[0]) != k or len(logits[0]) != k:
+            raise ValueError(f"matrix_scaling dimension mismatch: expected {k}, got {len(logits[0])}")
+        return _apply_matrix_bias_softmax(logits, weights, biases)
+
+    if ctype == "dirichlet_calibration":
+        probs = _to_prob_matrix(logits_or_probs, "probs")
+        weights = _to_matrix(calibrator["weights"], "weights")
+        biases = _to_float_list(calibrator["biases"], "biases")
+        eps = _require_pos_float(calibrator.get("clip_eps", 1e-12), "clip_eps")
+        k = len(biases)
+        if len(weights) != k or len(weights[0]) != k or len(probs[0]) != k:
+            raise ValueError(
+                f"dirichlet_calibration dimension mismatch: expected {k}, got {len(probs[0])}"
+            )
+        return _apply_matrix_bias_softmax(_log_clip_probs(probs, clip_eps=eps), weights, biases)
+
+    if ctype == "platt_ovr":
+        logits = _to_matrix(logits_or_probs, "logits")
+        params = calibrator["params"]
+        k = len(params)
+        if len(logits[0]) != k:
+            raise ValueError(f"platt_ovr dimension mismatch: expected {k}, got {len(logits[0])}")
+        out: List[List[float]] = []
+        for row in logits:
+            raw_p = [_safe_sigmoid(float(params[c][0]) * row[c] + float(params[c][1])) for c in range(k)]
+            norm_p, _ = _safe_row_renorm(raw_p)
+            out.append(norm_p)
+        return out
+
+    if ctype == "isotonic_ovr":
+        matrix = _to_matrix(logits_or_probs, "scores_or_probs")
+        models = calibrator["models"]
+        k = len(models)
+        if len(matrix[0]) != k:
+            raise ValueError(f"isotonic_ovr dimension mismatch: expected {k}, got {len(matrix[0])}")
+        out = []
+        for row in matrix:
+            raw_p = [_eval_pav_isotonic(models[c], row[c]) for c in range(k)]
+            norm_p, _ = _safe_row_renorm(raw_p)
+            out.append(norm_p)
+        return out
+
+    if ctype == "scaling_binning":
+        logits = _to_matrix(logits_or_probs, "logits")
+        if expected_k is not None and len(logits[0]) != expected_k:
+            raise ValueError(f"scaling_binning dimension mismatch: expected {expected_k}, got {len(logits[0])}")
+        temp = _require_pos_float(calibrator["temperature"], "temperature")
+        edges = calibrator["bin_edges"]
+        vals = calibrator["bin_values"]
+        return [_apply_scaling_binning_row(row, temp, edges, vals) for row in logits]
+
+    raise ValueError(f"Unknown calibrator_type: {ctype!r}")
+
+
 def fit_tier0_rule_priors(
     val_rule_hits: Sequence[Optional[str]],
     val_correct: Sequence[bool],
@@ -430,7 +1458,12 @@ def ece(probs: Any, labels: Any, n_bins: int = 15) -> float:
 
 
 def adaptive_ece(probs: Any, labels: Any, n_bins: int = 15) -> float:
-    """Compute equal-mass (quantile) Adaptive ECE."""
+    """Compute top-1 equal-mass (quantile) Adaptive ECE.
+
+    Bins only the top-1 predicted class confidence. For all-class equal-mass
+    Adaptive Calibration Error (ACE, Nixon et al. 2019), use
+    ``classwise_ece(probs, labels, n_bins=n_bins, adaptive=True)``.
+    """
     m = _require_int(n_bins, "n_bins", min_value=1)
     confs, correct = _confidences_and_correct(probs, labels)
     n = len(confs)
@@ -447,6 +1480,425 @@ def adaptive_ece(probs: Any, labels: Any, n_bins: int = 15) -> float:
         conf_b = math.fsum(confs[i] for i in chunk) / size
         err += (size / n) * abs(acc_b - conf_b)
     return err
+
+
+def _assign_equal_width_bins(values: Sequence[float], n_bins: int) -> List[List[int]]:
+    bins: List[List[int]] = [[] for _ in range(n_bins)]
+    for idx, val in enumerate(values):
+        if val <= 0.0:
+            b = 0
+        elif val >= 1.0:
+            b = n_bins - 1
+        else:
+            b = min(n_bins - 1, int(math.ceil(val * n_bins)) - 1)
+            if b < 0:
+                b = 0
+        bins[b].append(idx)
+    return bins
+
+
+def _assign_equal_mass_bins(values: Sequence[float], n_bins: int) -> List[List[int]]:
+    n = len(values)
+    k_bins = min(n_bins, n)
+    order = sorted(range(n), key=lambda i: (values[i], i))
+    base, rem = divmod(n, k_bins)
+    bins: List[List[int]] = []
+    start = 0
+    for b in range(k_bins):
+        size = base + (1 if b < rem else 0)
+        bins.append(order[start : start + size])
+        start += size
+    return bins
+
+
+def classwise_ece(
+    probs: Any,
+    labels: Any,
+    n_bins: int = 15,
+    adaptive: bool = False,
+) -> float:
+    """Compute classwise Static/Adaptive Calibration Error (Nixon et al., 2019).
+
+    Averages the marginal binary ECE over all ``K`` classes:
+    - ``adaptive=False``: equal-width binning (Static Calibration Error, SCE).
+    - ``adaptive=True``: equal-mass quantile binning (Adaptive Calibration Error, ACE).
+    """
+    if not isinstance(adaptive, bool):
+        raise ValueError("adaptive must be a bool")
+    m = _require_int(n_bins, "n_bins", min_value=1)
+    matrix = _to_prob_matrix(probs, "probs")
+    n_classes = len(matrix[0])
+    idx_labels = _to_class_indices(labels, n_classes, "labels")
+    if len(matrix) != len(idx_labels):
+        raise ValueError("probs and labels lengths must match")
+    n = len(matrix)
+
+    per_class_err = 0.0
+    for c in range(n_classes):
+        col_p = [row[c] for row in matrix]
+        col_y = [1.0 if y == c else 0.0 for y in idx_labels]
+        bins = _assign_equal_mass_bins(col_p, m) if adaptive else _assign_equal_width_bins(col_p, m)
+        ece_c = 0.0
+        for idxs in bins:
+            if not idxs:
+                continue
+            acc_b = math.fsum(col_y[i] for i in idxs) / len(idxs)
+            conf_b = math.fsum(col_p[i] for i in idxs) / len(idxs)
+            ece_c += (len(idxs) / n) * abs(acc_b - conf_b)
+        per_class_err += ece_c
+    return per_class_err / n_classes
+
+
+def debiased_ece_l2(
+    probs: Any,
+    labels: Any,
+    n_bins: int = 15,
+) -> float:
+    """Compute debiased L2 calibration error (Kumar et al., NeurIPS 2019).
+
+    Computes ``sqrt(max(0.0, sum_b (n_b / N) * [(acc_b - conf_b)^2 - acc_b*(1-acc_b)/(n_b-1)]))``
+    across equal-width top-1 confidence bins (omitting the variance bias term for
+    singleton bins where ``n_b < 2``).
+    """
+    m = _require_int(n_bins, "n_bins", min_value=1)
+    confs, correct = _confidences_and_correct(probs, labels)
+    n = len(confs)
+    bins = _assign_equal_width_bins(confs, m)
+    debiased_sq = 0.0
+    for idxs in bins:
+        nb = len(idxs)
+        if nb == 0:
+            continue
+        acc_b = math.fsum(1.0 for i in idxs if correct[i]) / nb
+        conf_b = math.fsum(confs[i] for i in idxs) / nb
+        plugin = (acc_b - conf_b) * (acc_b - conf_b)
+        bias = (acc_b * (1.0 - acc_b) / (nb - 1)) if nb >= 2 else 0.0
+        debiased_sq += (nb / n) * (plugin - bias)
+    return math.sqrt(max(0.0, debiased_sq))
+
+
+def reliability_diagram_bins(
+    probs: Any,
+    labels: Any,
+    n_bins: int = 15,
+    adaptive: bool = False,
+) -> List[Dict[str, Any]]:
+    """Return top-1 reliability diagram bin summaries preserving empty bins as ``None``."""
+    if not isinstance(adaptive, bool):
+        raise ValueError("adaptive must be a bool")
+    m = _require_int(n_bins, "n_bins", min_value=1)
+    confs, correct = _confidences_and_correct(probs, labels)
+    if adaptive:
+        bins = _assign_equal_mass_bins(confs, m)
+    else:
+        bins = _assign_equal_width_bins(confs, m)
+
+    out: List[Dict[str, Any]] = []
+    for b_idx, idxs in enumerate(bins):
+        if adaptive:
+            bin_lo = min(confs[i] for i in idxs)
+            bin_hi = max(confs[i] for i in idxs)
+        else:
+            bin_lo = b_idx / m
+            bin_hi = (b_idx + 1) / m
+        if not idxs:
+            out.append(
+                {
+                    "bin_lo": bin_lo,
+                    "bin_hi": bin_hi,
+                    "count": 0,
+                    "mean_conf": None,
+                    "mean_acc": None,
+                    "gap": None,
+                }
+            )
+            continue
+        mean_conf = math.fsum(confs[i] for i in idxs) / len(idxs)
+        mean_acc = math.fsum(1.0 for i in idxs if correct[i]) / len(idxs)
+        out.append(
+            {
+                "bin_lo": bin_lo,
+                "bin_hi": bin_hi,
+                "count": len(idxs),
+                "mean_conf": mean_conf,
+                "mean_acc": mean_acc,
+                "gap": mean_acc - mean_conf,
+            }
+        )
+    return out
+
+
+def stratified_calibration_report(
+    probs: Any,
+    labels: Any,
+    strata: Any,
+    n_bins: int = 15,
+) -> Dict[Any, Dict[str, Any]]:
+    """Compute calibration and selective-risk metrics broken down by stratum."""
+    m = _require_int(n_bins, "n_bins", min_value=1)
+    matrix = _to_prob_matrix(probs, "probs")
+    n_classes = len(matrix[0])
+    idx_labels = _to_class_indices(labels, n_classes, "labels")
+    n = len(matrix)
+    if len(idx_labels) != n:
+        raise ValueError("probs and labels lengths must match")
+    if not _is_seq(strata) or len(strata) != n:
+        raise ValueError("strata must be a sequence matching probs length")
+
+    groups: Dict[Any, List[int]] = {}
+    for i in range(n):
+        groups.setdefault(strata[i], []).append(i)
+
+    report: Dict[Any, Dict[str, Any]] = {}
+    for key in sorted(groups.keys(), key=lambda x: (type(x).__name__, str(x))):
+        idxs = groups[key]
+        sub_p = [matrix[i] for i in idxs]
+        sub_y = [idx_labels[i] for i in idxs]
+        confs_s, corr_s = _confidences_and_correct(sub_p, sub_y)
+        rc = risk_coverage_curve(confs_s, corr_s)
+        report[key] = {
+            "n": len(idxs),
+            "nll": nll(sub_p, sub_y),
+            "brier": brier_score(sub_p, sub_y),
+            "ece": ece(sub_p, sub_y, n_bins=m),
+            "adaptive_ece": adaptive_ece(sub_p, sub_y, n_bins=m),
+            "classwise_ece": classwise_ece(sub_p, sub_y, n_bins=m, adaptive=False),
+            "mce": mce(sub_p, sub_y, n_bins=m),
+            "aurc": rc["aurc"],
+            "excess_aurc": rc["excess_aurc"],
+        }
+    return report
+
+
+def _to_bounded_loss_list(errors: Any, loss_bound: float, name: str = "errors") -> List[float]:
+    if not _is_seq(errors) or len(errors) == 0:
+        raise ValueError(f"{name} must be a non-empty sequence")
+    out: List[float] = []
+    for i in range(len(errors)):
+        raw = errors[i]
+        if hasattr(raw, "item"):
+            raw = raw.item()
+        if isinstance(raw, bool):
+            val = 1.0 if raw else 0.0
+        elif isinstance(raw, (int, float)):
+            val = float(raw)
+        else:
+            raise ValueError(f"{name}[{i}] must be a bool or finite real in [0, {loss_bound}]")
+        if not math.isfinite(val) or val < 0.0 or val > loss_bound:
+            raise ValueError(f"{name}[{i}]={val!r} must be finite in [0.0, {loss_bound}]")
+        out.append(val)
+    return out
+
+
+def _to_binary_error_list(errors: Any, name: str = "errors") -> List[int]:
+    if not _is_seq(errors) or len(errors) == 0:
+        raise ValueError(f"{name} must be a non-empty sequence")
+    out: List[int] = []
+    for i in range(len(errors)):
+        raw = errors[i]
+        if hasattr(raw, "item"):
+            raw = raw.item()
+        if isinstance(raw, bool):
+            out.append(1 if raw else 0)
+        elif isinstance(raw, int) and raw in (0, 1):
+            out.append(raw)
+        else:
+            raise ValueError(f"{name}[{i}] must be binary (bool or 0/1), got {raw!r}")
+    return out
+
+
+def fit_crc_threshold(
+    scores: Any,
+    errors: Any,
+    alpha: float,
+    loss_bound: float = 1.0,
+) -> Dict[str, Any]:
+    """Fit Angelopoulos et al. (ICLR 2024) Conformal Risk Control threshold.
+
+    Applies strictly to the **monotone marginal abstention error**
+    ``L_i(tau) = e_i * 1[score_i >= tau]``, selecting the smallest threshold ``tau``
+    satisfying the exact finite-sample rule::
+
+        (n / (n + 1)) * R_n(tau) + B / (n + 1) <= alpha
+
+    where ``R_n(tau) = (1 / n) * sum_i e_i * 1[score_i >= tau]`` and ``B = loss_bound``.
+    This does NOT control conditional risk ``P(error | score >= tau)``; use
+    ``fit_ltt_conditional_risk_threshold`` for high-probability conditional control.
+    """
+    score_vals = _to_float_list(scores, "scores")
+    bound = _require_pos_float(loss_bound, "loss_bound")
+    err_vals = _to_bounded_loss_list(errors, bound, "errors")
+    if len(score_vals) != len(err_vals):
+        raise ValueError(f"scores length ({len(score_vals)}) != errors length ({len(err_vals)})")
+    if isinstance(alpha, bool) or not isinstance(alpha, (int, float)):
+        raise ValueError("alpha must be a finite real in [0.0, loss_bound]")
+    alpha_f = float(alpha)
+    if not math.isfinite(alpha_f) or alpha_f < 0.0 or alpha_f > bound:
+        raise ValueError(f"alpha must be in [0.0, {bound}], got {alpha!r}")
+
+    n = len(score_vals)
+    # Sort descending so prefix sums give accepted set {score >= tau}.
+    grouped: Dict[float, List[float]] = {}
+    for s, e in zip(score_vals, err_vals):
+        entry = grouped.get(s)
+        if entry is None:
+            grouped[s] = [1.0, e]
+        else:
+            entry[0] += 1.0
+            entry[1] += e
+
+    unique_desc = sorted(grouped.keys(), reverse=True)
+    # Empty accept set (threshold = +inf) has CRC risk B / (n + 1).
+    candidates: List[Tuple[float, int, float]] = [(math.inf, 0, 0.0)]
+    cum_cnt = 0
+    cum_err = 0.0
+    for tau in unique_desc:
+        cnt, err_sum = grouped[tau]
+        cum_cnt += int(cnt)
+        cum_err += err_sum
+        candidates.append((tau, cum_cnt, cum_err))
+
+    # Find smallest threshold where every tau' >= tau satisfies CRC inequality.
+    # Monotonicity guarantees scanning from +inf downward and stopping at first failure works.
+    best: Optional[Tuple[float, int, float, float]] = None
+    for tau, n_acc, err_sum in candidates:
+        emp_marginal = err_sum / n
+        crc_risk = (n / (n + 1.0)) * emp_marginal + bound / (n + 1.0)
+        if crc_risk <= alpha_f:
+            best = (tau, n_acc, err_sum, crc_risk)
+        else:
+            break
+
+    if best is None:
+        return {
+            "method": "crc_marginal_abstention",
+            "threshold": math.inf,
+            "feasible": False,
+            "target_alpha": alpha_f,
+            "loss_bound": bound,
+            "empirical_marginal_risk": 0.0,
+            "crc_upper_risk": bound / (n + 1.0),
+            "empirical_conditional_risk": None,
+            "coverage": 0.0,
+            "n_cal": n,
+            "n_accepted": 0,
+            "note": (
+                "Even abstaining on all samples yields B/(n+1) > alpha; "
+                "marginal CRC is infeasible at this sample size."
+            ),
+        }
+
+    tau_star, n_acc, err_sum, crc_risk = best
+    return {
+        "method": "crc_marginal_abstention",
+        "threshold": tau_star,
+        "feasible": True,
+        "target_alpha": alpha_f,
+        "loss_bound": bound,
+        "empirical_marginal_risk": err_sum / n,
+        "crc_upper_risk": crc_risk,
+        "empirical_conditional_risk": (err_sum / n_acc) if n_acc > 0 else None,
+        "coverage": n_acc / n,
+        "n_cal": n,
+        "n_accepted": n_acc,
+        "note": (
+            "Exact finite-sample guarantee for monotone marginal abstention error "
+            "(n/(n+1))*R_n + B/(n+1) <= alpha, not conditional risk P(error | score >= tau)."
+        ),
+    }
+
+
+def fit_ltt_conditional_risk_threshold(
+    scores: Any,
+    errors: Any,
+    alpha: float,
+    delta: float = 0.05,
+) -> Dict[str, Any]:
+    """Fit conditional selective-risk threshold via Learn-Then-Test fixed-sequence testing.
+
+    Scans candidate thresholds downward (from strictest to loosest) using exact
+    one-sided Clopper-Pearson upper bounds ``clopper_pearson_upper(k, n_acc, delta)``
+    (Geifman & El-Yaniv 2017; Angelopoulos et al. 2025). Begins testing at the
+    data-independent minimum sample size ``n_min = ceil(log(delta) / log(1 - alpha))``
+    (since no threshold with ``n_acc < n_min`` can reject even at ``k = 0``), and
+    stops at the first failure to preserve family-wise error control ``<= delta``
+    without Bonferroni loss.
+    """
+    score_vals = _to_float_list(scores, "scores")
+    err_vals = _to_binary_error_list(errors, "errors")
+    if len(score_vals) != len(err_vals):
+        raise ValueError(f"scores length ({len(score_vals)}) != errors length ({len(err_vals)})")
+    if isinstance(alpha, bool) or not isinstance(alpha, (int, float)):
+        raise ValueError("alpha must be a finite real in [0.0, 1.0]")
+    alpha_f = float(alpha)
+    if not math.isfinite(alpha_f) or alpha_f < 0.0 or alpha_f > 1.0:
+        raise ValueError(f"alpha must be in [0.0, 1.0], got {alpha!r}")
+    if isinstance(delta, bool) or not isinstance(delta, (int, float)):
+        raise ValueError("delta must be a finite real strictly in (0.0, 1.0)")
+    delta_f = float(delta)
+    if not math.isfinite(delta_f) or delta_f <= 0.0 or delta_f >= 1.0:
+        raise ValueError(f"delta must be strictly in (0.0, 1.0), got {delta!r}")
+
+    n = len(score_vals)
+    if alpha_f == 0.0:
+        n_min = n + 1  # No finite sample size can prove p <= 0 with delta < 1.
+    elif alpha_f == 1.0:
+        n_min = 1
+    else:
+        n_min = max(1, int(math.ceil(math.log(delta_f) / math.log1p(-alpha_f))))
+
+    grouped: Dict[float, List[int]] = {}
+    for s, e in zip(score_vals, err_vals):
+        entry = grouped.get(s)
+        if entry is None:
+            grouped[s] = [1, e]
+        else:
+            entry[0] += 1
+            entry[1] += e
+
+    unique_desc = sorted(grouped.keys(), reverse=True)
+    cum_n = 0
+    cum_k = 0
+    best_tau = math.inf
+    best_n = 0
+    best_k = 0
+    best_ucb: Optional[float] = None
+    n_tested = 0
+    stopped_tau: Optional[float] = None
+
+    for tau in unique_desc:
+        cnt, k_sum = grouped[tau]
+        cum_n += cnt
+        cum_k += k_sum
+        if cum_n < n_min:
+            continue
+        n_tested += 1
+        ucb = clopper_pearson_upper(cum_k, cum_n, delta_f)
+        if ucb <= alpha_f:
+            best_tau = tau
+            best_n = cum_n
+            best_k = cum_k
+            best_ucb = ucb
+        else:
+            stopped_tau = tau
+            break
+
+    feasible = best_n > 0
+    return {
+        "method": "ltt_fst_conditional_risk",
+        "threshold": best_tau,
+        "feasible": feasible,
+        "target_alpha": alpha_f,
+        "delta": delta_f,
+        "ucb_risk": best_ucb,
+        "empirical_conditional_risk": (best_k / best_n) if best_n > 0 else None,
+        "coverage": best_n / n,
+        "n_cal": n,
+        "n_accepted": best_n,
+        "n_min": n_min,
+        "n_tested": n_tested,
+        "stopped_at_threshold": stopped_tau,
+    }
 
 
 def mce(probs: Any, labels: Any, n_bins: int = 15) -> float:
@@ -651,6 +2103,8 @@ def _policy_summary(
     latencies: Sequence[float],
     label_ids: Sequence[int],
     budget_frac: float,
+    *,
+    return_per_item: bool = False,
 ) -> Dict[str, Any]:
     n = len(true_labels)
     t0_cnt = sum(1 for t in tiers if t == "tier0")
@@ -667,7 +2121,7 @@ def _policy_summary(
     # Use sentinel -1 for abstained predictions so macro_f1 counts them as misses truthfully.
     f1_preds = [p if p is not None else -1 for p in preds]
     mf1 = macro_f1(true_labels, f1_preds, labels=label_ids)
-    return {
+    out: Dict[str, Any] = {
         "policy": name,
         "accuracy": overall_acc,
         "conditional_accuracy": cond_acc,
@@ -681,6 +2135,17 @@ def _policy_summary(
         "n_samples": n,
         "budget_frac": budget_frac,
     }
+    if return_per_item:
+        out["per_item"] = [
+            {
+                "correct": (p is not None and p == t),
+                "tier": tier,
+                "latency_ms": lat,
+                "pred": p,
+            }
+            for t, p, tier, lat in zip(true_labels, preds, tiers, latencies)
+        ]
+    return out
 
 
 def _extract_t0_info_for_eval(
@@ -743,15 +2208,21 @@ def evaluate_routing_policies(
     uncertainty_methods: Sequence[str] = VALID_UNCERTAINTY_METHODS,
     random_seeds: int = 200,
     base_seed: int = 42,
+    return_per_item: bool = False,
 ) -> Dict[str, Dict[str, Any]]:
     """Evaluate budget-matched routing policies on a held-out evaluation split.
 
     Policies reported: ``rule_only``, ``tier1_only``, ``tier2_only``, ``random``
     (mean and IQR over ``random_seeds`` draws), ``naive_confidence`` (raw T=1.0 MSP
-    plus uncalibrated rule hard gate), ``calibrated_<method>`` for each method in
-    ``uncertainty_methods``, ``calibrated_confidence`` (matching ``config.uncertainty_fn``),
-    and budget-matched ``oracle``.
+    plus uncalibrated rule hard gate), ``raw_energy`` (when ``"energy"`` is in
+    ``uncertainty_methods``), ``calibrated_<method>`` for each method in
+    ``uncertainty_methods`` (using T-scaled ``energy_score`` for ``"energy"``),
+    ``calibrated_confidence`` (matching ``config.uncertainty_fn``), and
+    budget-matched ``oracle``. Set ``return_per_item=True`` to include per-item
+    ``correct``, ``tier``, ``latency_ms``, and ``pred`` entries on deterministic policies.
     """
+    if not isinstance(return_per_item, bool):
+        raise ValueError("return_per_item must be a bool")
     logits = _to_matrix(t1_logits, "t1_logits")
     n = len(logits)
     n_classes = len(logits[0])
@@ -809,16 +2280,32 @@ def evaluate_routing_policies(
             r_preds.append(None)
             r_tiers.append("abstain")
         r_lats.append(lat0[i])
-    results["rule_only"] = _policy_summary("rule_only", true_y, r_preds, r_tiers, r_lats, label_ids, 0.0)
+    results["rule_only"] = _policy_summary(
+        "rule_only", true_y, r_preds, r_tiers, r_lats, label_ids, 0.0, return_per_item=return_per_item
+    )
 
     # 2. tier1_only
     results["tier1_only"] = _policy_summary(
-        "tier1_only", true_y, list(t1_preds), ["tier1"] * n, lat1, label_ids, 0.0
+        "tier1_only",
+        true_y,
+        list(t1_preds),
+        ["tier1"] * n,
+        lat1,
+        label_ids,
+        0.0,
+        return_per_item=return_per_item,
     )
 
     # 3. tier2_only
     results["tier2_only"] = _policy_summary(
-        "tier2_only", true_y, list(t2_y), ["tier2"] * n, lat2, label_ids, 1.0
+        "tier2_only",
+        true_y,
+        list(t2_y),
+        ["tier2"] * n,
+        lat2,
+        label_ids,
+        1.0,
+        return_per_item=return_per_item,
     )
 
     # 4. random (multi-seed mean + IQR)
@@ -854,7 +2341,7 @@ def evaluate_routing_policies(
     acc_stats = _iqr_stats(rand_accs)
     f1_stats = _iqr_stats(rand_f1s)
     lat_stats = _iqr_stats(rand_lats)
-    results["random"] = {
+    rand_entry: Dict[str, Any] = {
         "policy": "random",
         "accuracy": acc_stats["mean"],
         "conditional_accuracy": acc_stats["mean"],
@@ -872,6 +2359,9 @@ def evaluate_routing_policies(
         "macro_f1_stats": f1_stats,
         "latency_stats": lat_stats,
     }
+    if return_per_item:
+        rand_entry["per_item"] = None
+    results["random"] = rand_entry
 
     # 5. naive_confidence (T=1.0 raw MSP + uncalibrated rule hard gate)
     naive_preds: List[int] = []
@@ -895,12 +2385,18 @@ def evaluate_routing_policies(
         naive_tiers[i] = "tier2"
         naive_lats[i] += lat2[i]
     results["naive_confidence"] = _policy_summary(
-        "naive_confidence", true_y, naive_preds, naive_tiers, naive_lats, label_ids, budget_f
+        "naive_confidence",
+        true_y,
+        naive_preds,
+        naive_tiers,
+        naive_lats,
+        label_ids,
+        budget_f,
+        return_per_item=return_per_item,
     )
 
-    # 6. calibrated_confidence (for each uncertainty method)
-    def _run_calibrated(method: str) -> Dict[str, Any]:
-        cal_scores = [uncertainty_score(p, method) for p in cal_probs]
+    # 6. calibrated_confidence (for each uncertainty method) and raw_energy
+    def _run_scored(policy_name: str, cal_scores: Sequence[float]) -> Dict[str, Any]:
         preds_c: List[int] = []
         tiers_c: List[str] = []
         lats_c: List[float] = []
@@ -928,8 +2424,26 @@ def evaluate_routing_policies(
             tiers_c[i] = "tier2"
             lats_c[i] += lat2[i]
         return _policy_summary(
-            f"calibrated_{method}", true_y, preds_c, tiers_c, lats_c, label_ids, budget_f
+            policy_name,
+            true_y,
+            preds_c,
+            tiers_c,
+            lats_c,
+            label_ids,
+            budget_f,
+            return_per_item=return_per_item,
         )
+
+    def _run_calibrated(method: str) -> Dict[str, Any]:
+        if method == "energy":
+            scores = [energy_score(row, temperature=cfg.temperature_t1) for row in logits]
+        else:
+            scores = [uncertainty_score(p, method) for p in cal_probs]
+        return _run_scored(f"calibrated_{method}", scores)
+
+    if "energy" in methods:
+        raw_energy_scores = [energy_score(row, temperature=1.0) for row in logits]
+        results["raw_energy"] = _run_scored("raw_energy", raw_energy_scores)
 
     for method in methods:
         results[f"calibrated_{method}"] = _run_calibrated(method)
@@ -970,10 +2484,236 @@ def evaluate_routing_policies(
         oracle_tiers[i] = "tier2"
         oracle_lats[i] += lat2[i]
     results["oracle"] = _policy_summary(
-        "oracle", true_y, oracle_preds, oracle_tiers, oracle_lats, label_ids, budget_f
+        "oracle",
+        true_y,
+        oracle_preds,
+        oracle_tiers,
+        oracle_lats,
+        label_ids,
+        budget_f,
+        return_per_item=return_per_item,
     )
 
     return results
+
+
+def fit_cascade_router_gain(
+    cal_t1_scores: Any,
+    cal_t1_correct: Any,
+    cal_t2_correct: Any,
+    n_bins: int = 10,
+) -> Dict[str, Any]:
+    """Fit monotone/binned expected cascade deferral gain (Dekoninck et al., 2025 style).
+
+    Estimates net expected accuracy gain ``g(s) = E[1(t2_ok) - 1(t1_ok) | s]``
+    and gross fix probability ``P(not t1_ok and t2_ok | s)`` across equal-mass
+    bins ordered by Tier-1 certainty score ``s``. Antitonic Pool Adjacent
+    Violators (PAV) guarantees non-increasing monotonicity of ``bin_gains``
+    (``net_gain``) with increasing certainty — it does NOT separately enforce
+    monotonicity of ``bin_p_fix``, which is averaged over the resulting PAV blocks.
+    """
+    scores = _to_float_list(cal_t1_scores, "cal_t1_scores")
+    t1_ok = _require_bool_list(cal_t1_correct, "cal_t1_correct")
+    t2_ok = _require_bool_list(cal_t2_correct, "cal_t2_correct")
+    n = len(scores)
+    if len(t1_ok) != n or len(t2_ok) != n:
+        raise ValueError("cal_t1_scores, cal_t1_correct, and cal_t2_correct must share length")
+    m = _require_int(n_bins, "n_bins", min_value=1)
+
+    k_bins = min(m, n)
+    order = sorted(range(n), key=lambda i: (scores[i], i))
+    base, rem = divmod(n, k_bins)
+    raw_chunks: List[Tuple[float, float, int, float, float, float]] = []
+    start = 0
+    for b in range(k_bins):
+        size = base + (1 if b < rem else 0)
+        chunk = order[start : start + size]
+        start += size
+        s_min = scores[chunk[0]]
+        s_max = scores[chunk[-1]]
+        fix_sum = math.fsum(1.0 for i in chunk if (not t1_ok[i]) and t2_ok[i])
+        harm_sum = math.fsum(1.0 for i in chunk if t1_ok[i] and (not t2_ok[i]))
+        net_sum = fix_sum - harm_sum
+        raw_chunks.append((s_min, s_max, size, net_sum, fix_sum, harm_sum))
+
+    # Merge chunks sharing a tied boundary score for strict tie invariance.
+    merged: List[List[float]] = []  # [s_min, s_max, count, net_sum, fix_sum, harm_sum]
+    for s_min, s_max, size, net_sum, fix_sum, harm_sum in raw_chunks:
+        if merged and s_min <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], s_max)
+            merged[-1][2] += size
+            merged[-1][3] += net_sum
+            merged[-1][4] += fix_sum
+            merged[-1][5] += harm_sum
+        else:
+            merged.append([s_min, s_max, float(size), net_sum, fix_sum, harm_sum])
+
+    raw_bin_net = [b[3] / b[2] for b in merged]
+    raw_bin_p_fix = [b[4] / b[2] for b in merged]
+
+    # Antitonic PAV guarantees non-increasing net_gain (bin_gains) as score increases;
+    # bin_p_fix and bin_p_harm are pooled across those same blocks (not separately constrained).
+    blocks: List[List[float]] = []  # [s_min, s_max, count, net_sum, fix_sum, harm_sum]
+    for blk in merged:
+        blocks.append(list(blk))
+        while len(blocks) >= 2:
+            prev_gain = blocks[-2][3] / blocks[-2][2]
+            cur_gain = blocks[-1][3] / blocks[-1][2]
+            if prev_gain < cur_gain:
+                tail = blocks.pop()
+                blocks[-1][1] = tail[1]
+                blocks[-1][2] += tail[2]
+                blocks[-1][3] += tail[3]
+                blocks[-1][4] += tail[4]
+                blocks[-1][5] += tail[5]
+            else:
+                break
+
+    bin_edges = [0.5 * (blocks[i][1] + blocks[i + 1][0]) for i in range(len(blocks) - 1)]
+    bin_gains = [b[3] / b[2] for b in blocks]
+    bin_p_fix = [b[4] / b[2] for b in blocks]
+    bin_p_harm = [b[5] / b[2] for b in blocks]
+    bin_counts = [int(b[2]) for b in blocks]
+
+    return {
+        "method": "cascade_router_gain_pav",
+        "n_bins_requested": m,
+        "n_bins_effective": len(blocks),
+        "bin_edges": bin_edges,
+        "bin_gains": bin_gains,
+        "bin_p_fix": bin_p_fix,
+        "bin_p_harm": bin_p_harm,
+        "bin_counts": bin_counts,
+        "raw_bin_edges": [0.5 * (merged[i][1] + merged[i + 1][0]) for i in range(len(merged) - 1)],
+        "raw_bin_net_gain": raw_bin_net,
+        "raw_bin_p_fix": raw_bin_p_fix,
+        "n_cal": n,
+    }
+
+
+def predict_cascade_gain(
+    router_model: Mapping[str, Any],
+    score: float,
+    *,
+    metric: str = "net_gain",
+) -> float:
+    """Predict calibrated cascade deferral gain for a single Tier-1 certainty score."""
+    if not isinstance(router_model, Mapping) or "bin_edges" not in router_model:
+        raise ValueError("router_model must be a dict returned by fit_cascade_router_gain")
+    if metric not in ("net_gain", "p_fix"):
+        raise ValueError("metric must be 'net_gain' or 'p_fix'")
+    if isinstance(score, bool) or not isinstance(score, (int, float)):
+        raise ValueError("score must be a finite real number (not bool)")
+    s_val = float(score)
+    if not math.isfinite(s_val):
+        raise ValueError(f"score must be finite, got {score!r}")
+    edges = router_model["bin_edges"]
+    values = router_model["bin_gains"] if metric == "net_gain" else router_model["bin_p_fix"]
+    idx = bisect_right(edges, s_val)
+    if idx >= len(values):
+        idx = len(values) - 1
+    return float(values[idx])
+
+
+def should_defer_cascade(
+    router_model: Mapping[str, Any],
+    score: float,
+    gamma: float,
+    c2: float,
+    *,
+    metric: str = "net_gain",
+) -> bool:
+    """Return ``True`` when predicted cascade gain exceeds ``gamma * c2``."""
+    gamma_f = _require_nonneg_float(gamma, "gamma")
+    c2_f = _require_nonneg_float(c2, "c2")
+    gain = predict_cascade_gain(router_model, score, metric=metric)
+    return gain > (gamma_f * c2_f)
+
+
+def sweep_routing_budgets(
+    labels: Any,
+    t1_logits: Any,
+    t2_preds: Any,
+    *,
+    tier0_signals: Optional[Sequence[Optional[Mapping[str, Any]]]] = None,
+    config: Optional[RoutingCalibrationConfig] = None,
+    budgets: Sequence[float] = (0.0, 0.05, 0.1, 0.15, 0.2, 0.3, 0.4, 0.5, 0.7, 1.0),
+    t0_latency_ms: float | Sequence[float] = 0.05,
+    t1_latency_ms: float | Sequence[float] = 5.0,
+    t2_latency_ms: float | Sequence[float] = 100.0,
+    uncertainty_methods: Sequence[str] = VALID_UNCERTAINTY_METHODS,
+    random_seeds: int = 200,
+    base_seed: int = 42,
+    ref_point: Optional[Tuple[float, float]] = None,
+    quality_key: str = "macro_f1",
+) -> Dict[str, Any]:
+    """Sweep routing policies across T2 budgets and compute Pareto frontiers + hypervolume."""
+    if not _is_seq(budgets) or len(budgets) == 0:
+        raise ValueError("budgets must be a non-empty sequence")
+    budget_list = [float(b) for b in budgets]
+    for i, b in enumerate(budget_list):
+        raw = budgets[i]
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(b) or b < 0.0 or b > 1.0:
+            raise ValueError(f"budgets[{i}] must be a finite float in [0.0, 1.0], got {raw!r}")
+
+    by_budget: Dict[float, Dict[str, Dict[str, Any]]] = {}
+    curves_by_policy: Dict[str, List[Dict[str, Any]]] = {}
+    all_points: List[Dict[str, Any]] = []
+    max_lat = 0.0
+
+    for b in budget_list:
+        res = evaluate_routing_policies(
+            labels,
+            t1_logits,
+            t2_preds,
+            tier0_signals=tier0_signals,
+            config=config,
+            t2_budget_frac=b,
+            t0_latency_ms=t0_latency_ms,
+            t1_latency_ms=t1_latency_ms,
+            t2_latency_ms=t2_latency_ms,
+            uncertainty_methods=uncertainty_methods,
+            random_seeds=random_seeds,
+            base_seed=base_seed,
+        )
+        by_budget[b] = res
+        for pol, summary in res.items():
+            pt = dict(summary)
+            pt["target_budget"] = b
+            curves_by_policy.setdefault(pol, []).append(pt)
+            all_points.append(pt)
+            if pt["mean_latency_ms"] > max_lat:
+                max_lat = pt["mean_latency_ms"]
+
+    effective_ref = ref_point if ref_point is not None else (max_lat * 1.05 if max_lat > 0.0 else 1.0, 0.0)
+    frontiers_by_policy: Dict[str, List[Dict[str, Any]]] = {}
+    hypervolume_by_policy: Dict[str, float] = {}
+    for pol, pts in curves_by_policy.items():
+        frontiers_by_policy[pol] = extract_pareto_frontier(
+            pts, latency_key="mean_latency_ms", quality_key=quality_key
+        )
+        hypervolume_by_policy[pol] = pareto_hypervolume_2d(
+            pts, effective_ref, latency_key="mean_latency_ms", quality_key=quality_key
+        )
+
+    global_frontier = extract_pareto_frontier(
+        all_points, latency_key="mean_latency_ms", quality_key=quality_key
+    )
+    global_hv = pareto_hypervolume_2d(
+        all_points, effective_ref, latency_key="mean_latency_ms", quality_key=quality_key
+    )
+
+    return {
+        "budgets": budget_list,
+        "quality_key": quality_key,
+        "ref_point": effective_ref,
+        "by_budget": by_budget,
+        "curves_by_policy": curves_by_policy,
+        "pareto_frontiers_by_policy": frontiers_by_policy,
+        "hypervolume_by_policy": hypervolume_by_policy,
+        "global_pareto_frontier": global_frontier,
+        "global_hypervolume": global_hv,
+    }
 
 
 def _validate_pareto_points(
@@ -1103,17 +2843,34 @@ __all__ = [
     "TemperatureScalingResult",
     "adaptive_ece",
     "accuracy",
+    "apply_calibrator",
     "brier_score",
+    "classwise_ece",
+    "debiased_ece_l2",
     "ece",
     "evaluate_routing_policies",
     "extract_pareto_frontier",
+    "fit_cascade_router_gain",
+    "fit_crc_threshold",
+    "fit_dirichlet_calibration",
+    "fit_isotonic_ovr",
+    "fit_ltt_conditional_risk_threshold",
+    "fit_matrix_scaling",
+    "fit_platt_ovr",
+    "fit_scaling_binning",
     "fit_temperature_scaling",
     "fit_tier0_rule_priors",
+    "fit_vector_scaling",
     "interpolate_at_budget",
     "macro_f1",
     "mce",
     "nll",
     "pareto_hypervolume_2d",
     "per_class_metrics",
+    "predict_cascade_gain",
+    "reliability_diagram_bins",
     "risk_coverage_curve",
+    "should_defer_cascade",
+    "stratified_calibration_report",
+    "sweep_routing_budgets",
 ]

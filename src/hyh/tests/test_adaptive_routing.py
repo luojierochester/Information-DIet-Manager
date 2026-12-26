@@ -6,6 +6,7 @@ import json
 import math
 from pathlib import Path
 import sys
+import numpy as np
 import pytest
 
 from src.hyh.adaptive_routing import (
@@ -13,6 +14,8 @@ from src.hyh.adaptive_routing import (
     CANONICAL_LABELS,
     RoutingCalibrationConfig,
     RoutingDecision,
+    VALID_UNCERTAINTY_METHODS,
+    energy_score,
     format_classifier_input,
     route_sample,
     softmax_temperature,
@@ -290,3 +293,144 @@ def test_route_sample_cascade_paths_and_lazy_t2() -> None:
     # 7. Wrong logit count rejected.
     with pytest.raises(ValueError):
         route_sample(None, [1.0, 2.0], cfg)
+
+
+def test_energy_score_stability_and_validation() -> None:
+    assert "energy" in VALID_UNCERTAINTY_METHODS
+    base = [0.0, 1.0, 2.0, -1.5]
+    shifted = [x + 1000.0 for x in base]
+    for temp in (0.5, 1.0, 2.5):
+        e_base = energy_score(base, temperature=temp)
+        e_shift = energy_score(shifted, temperature=temp)
+        assert math.isclose(e_shift - e_base, 1000.0, rel_tol=1e-12, abs_tol=1e-9)
+
+    # Exact uniform formula: c + T * log(K).
+    assert math.isclose(energy_score([3.0, 3.0, 3.0, 3.0], temperature=2.0), 3.0 + 2.0 * math.log(4.0), abs_tol=1e-12)
+
+    # Extreme magnitudes and small temperature stay finite.
+    assert math.isfinite(energy_score([1e308, -1e308, 0.0], temperature=0.05))
+    assert math.isclose(energy_score([1e308, -1e308, 0.0], temperature=0.05), 1e308, rel_tol=1e-12)
+
+    # Higher peak logit -> higher negated free energy (more confident / ID).
+    assert energy_score([5.0, 0.0, 0.0]) > energy_score([1.0, 0.0, 0.0])
+
+    # Accepts numpy arrays seamlessly.
+    arr = np.array([0.5, 1.5, -0.5], dtype=np.float64)
+    assert math.isclose(energy_score(arr), energy_score(arr.tolist()), abs_tol=1e-12)
+
+    # uncertainty_score rejects energy explicitly.
+    with pytest.raises(ValueError, match="energy requires raw logits; use energy_score"):
+        uncertainty_score([0.5, 0.5], "energy")
+
+    for bad_logits, bad_temp in [
+        ([], 1.0),
+        ([1.0, True], 1.0),
+        ([1.0, float("nan")], 1.0),
+        ([1.0, float("inf")], 1.0),
+        ([1.0, 2.0], 0.0),
+        ([1.0, 2.0], -2.0),
+        ([1.0, 2.0], False),
+        (np.array([1.0, np.nan]), 1.0),
+        (np.array([True, False]), 1.0),
+    ]:
+        with pytest.raises(ValueError):
+            energy_score(bad_logits, temperature=bad_temp)  # type: ignore[arg-type]
+
+
+def test_config_v2_backward_compat_and_new_fields() -> None:
+    default_cfg = RoutingCalibrationConfig()
+    assert default_cfg.version == 2
+    assert default_cfg.vector_scales is None
+    assert default_cfg.vector_biases is None
+    assert default_cfg.conformal_alpha is None
+    assert default_cfg.conformal_delta is None
+    assert default_cfg.energy_threshold is None
+
+    # Version 1 dict without new fields still loads cleanly.
+    v1_dict = {
+        "temperature_t1": 1.3,
+        "tau_rule_accept": 0.85,
+        "tau_t1_accept": 0.7,
+        "uncertainty_fn": "msp",
+        "domain_rule_priors": {"a.org": 0.9},
+        "tier0_conflict_escalate": True,
+        "experimental": True,
+        "version": 1,
+    }
+    v1_cfg = RoutingCalibrationConfig.from_dict(v1_dict)
+    assert v1_cfg.version == 1
+    assert v1_cfg.vector_scales is None
+
+    v2_cfg = RoutingCalibrationConfig(
+        temperature_t1=1.2,
+        uncertainty_fn="energy",
+        vector_scales=[1.0, 1.1, 0.9, 1.0, 1.2, 0.8, 1.0],
+        vector_biases=[0.1, -0.1, 0.0, 0.0, 0.2, -0.2, 0.0],
+        conformal_alpha=0.1,
+        conformal_delta=0.05,
+        energy_threshold=2.5,
+    )
+    reloaded = RoutingCalibrationConfig.from_json(v2_cfg.to_json())
+    assert reloaded == v2_cfg
+    assert isinstance(reloaded.vector_scales, tuple)
+    assert len(reloaded.vector_scales) == 7
+
+    for bad in [
+        {"vector_scales": [1.0, 1.0]},
+        {"vector_scales": [1.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0]},
+        {"vector_scales": [1.0, -1.0, 1.0, 1.0, 1.0, 1.0, 1.0]},
+        {"vector_scales": [True, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]},
+        {"vector_biases": [0.0, float("nan"), 0.0, 0.0, 0.0, 0.0, 0.0]},
+        {"vector_biases": [0.0, 0.0]},
+        {"conformal_alpha": -0.1},
+        {"conformal_alpha": 1.1},
+        {"conformal_alpha": True},
+        {"conformal_delta": 0.0},
+        {"conformal_delta": 1.0},
+        {"conformal_delta": float("inf")},
+        {"energy_threshold": float("nan")},
+        {"energy_threshold": True},
+    ]:
+        with pytest.raises(ValueError):
+            RoutingCalibrationConfig.from_dict(bad)
+
+
+def test_route_sample_energy_and_vector_scaling() -> None:
+    cfg_no_thr = RoutingCalibrationConfig(uncertainty_fn="energy", energy_threshold=None)
+    with pytest.raises(ValueError, match="energy_threshold"):
+        route_sample(None, [1.0] * 7, cfg_no_thr)
+
+    cfg = RoutingCalibrationConfig(
+        uncertainty_fn="energy",
+        temperature_t1=1.0,
+        energy_threshold=3.5,
+        tau_rule_accept=0.9,
+        domain_rule_priors={"arxiv.org": 0.96},
+    )
+    # Tier-0 hit still leaves probs and raw_logits empty.
+    d0 = route_sample({"label": "Learning", "rule_key": "arxiv.org"}, None, cfg)
+    assert d0.tier_used == "tier0"
+    assert d0.probs == ()
+    assert d0.raw_logits == ()
+
+    strong = [0.0, 5.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    weak = [0.1, 0.2, 0.0, 0.0, 0.0, 0.0, 0.0]
+    d_accept = route_sample(None, strong, cfg)
+    assert d_accept.tier_used == "tier1"
+    assert d_accept.label == "Learning"
+    assert math.isclose(d_accept.calibrated_conf or 0.0, energy_score(strong), abs_tol=1e-12)
+
+    d_esc = route_sample(None, weak, cfg, t2_fn=lambda: "Tools")
+    assert d_esc.tier_used == "tier2"
+    assert d_esc.label == "Tools"
+
+    # Vector scaling shifts predicted class without mutating raw_logits.
+    cfg_vs = RoutingCalibrationConfig(
+        vector_scales=(1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0),
+        vector_biases=(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 10.0),
+        tau_t1_accept=0.5,
+    )
+    d_vs = route_sample(None, strong, cfg_vs)
+    assert d_vs.tier_used == "tier1"
+    assert d_vs.label == "Tools"
+    assert d_vs.raw_logits == tuple(strong)

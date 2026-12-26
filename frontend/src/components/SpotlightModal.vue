@@ -17,6 +17,7 @@
         :aria-label="t.spotlightTitle"
         tabindex="-1"
         @scroll.passive="updateBottomFade"
+        @keydown="onDialogKeydown"
         @keydown.esc.stop.prevent="$emit('close')"
         @keydown.down="onArrowKey($event, 1)"
         @keydown.up="onArrowKey($event, -1)"
@@ -382,6 +383,28 @@ const navigableItems = computed(() => {
   return []
 })
 
+function onDialogKeydown(event) {
+  if (event.key !== 'Tab' || !dialogRef.value) return
+  const selector = 'button:not(:disabled):not([tabindex="-1"]), a[href]:not([tabindex="-1"]), input:not(:disabled):not([tabindex="-1"]), select:not(:disabled):not([tabindex="-1"]), [tabindex="0"]'
+  const focusable = [...dialogRef.value.querySelectorAll(selector)].filter(el => (
+    !el.classList.contains('sr-select-proxy') && el.getClientRects().length > 0
+  ))
+  const first = focusable[0]
+  const last = focusable.at(-1)
+  if (!first) {
+    event.preventDefault()
+    dialogRef.value.focus()
+    return
+  }
+  if (event.shiftKey && (document.activeElement === first || document.activeElement === dialogRef.value)) {
+    event.preventDefault()
+    last.focus()
+  } else if (!event.shiftKey && (document.activeElement === last || document.activeElement === dialogRef.value)) {
+    event.preventDefault()
+    first.focus()
+  }
+}
+
 function onArrowKey(event, delta) {
   if (event.isComposing || event.keyCode === 229) return
   const tag = event.target?.tagName
@@ -710,7 +733,7 @@ watch(
 }
 .curtain-submit-link:hover:not(:disabled) {
   background: color-mix(in srgb, var(--primary-color) 16%, transparent);
-  color: var(--primary-color);
+  color: var(--accent-ink);
 }
 .curtain-submit-link:disabled {
   opacity: 0.36;
@@ -745,7 +768,7 @@ watch(
 }
 
 .scope-group-label {
-  font-size: 0.67rem;
+  font-size: 0.72rem;
   font-weight: 580;
   letter-spacing: 0.02em;
   color: var(--curtain-muted);
@@ -811,12 +834,8 @@ watch(
 .curtain-error-note {
   margin: 0;
   font-size: 0.82rem;
-  color: #f43f5e;
+  color: var(--ink-rose);
   line-height: 1.5;
-}
-.apple-search-curtain.is-light .curtain-error-note,
-.light-mode .curtain-error-note {
-  color: #be123c;
 }
 
 .curtain-dual-columns {
@@ -901,14 +920,14 @@ watch(
 .arrow-row-btn.is-key-selected .arrow-glyph,
 .arrow-row-link.is-key-selected .arrow-glyph {
   transform: translateX(3px);
-  color: var(--primary-color);
+  color: var(--accent-ink);
 }
 
 .arrow-row-btn:hover:not(:disabled) .arrow-row-title,
 .arrow-row-link:hover:not(.is-static) .arrow-row-title,
 .arrow-row-btn.is-key-selected .arrow-row-title,
 .arrow-row-link.is-key-selected .arrow-row-title {
-  color: var(--primary-color);
+  color: var(--accent-ink);
 }
 
 .arrow-row-btn.is-key-selected::after,
@@ -916,7 +935,7 @@ watch(
   content: '↵';
   font-size: 0.74rem;
   line-height: 1;
-  color: var(--primary-color);
+  color: var(--accent-ink);
   opacity: 0.8;
   margin-left: 2px;
   flex-shrink: 0;
@@ -924,7 +943,7 @@ watch(
 
 .arrow-row-btn.is-accent .arrow-row-title,
 .arrow-row-btn.is-accent .arrow-glyph {
-  color: var(--primary-color);
+  color: var(--accent-ink);
   font-weight: 600;
 }
 
@@ -975,14 +994,19 @@ watch(
 .curtain-minimal-select {
   flex: 1;
   min-width: 180px;
-  padding: 6px 10px;
-  border-radius: 8px;
-  border: 1px solid var(--curtain-hairline);
+  padding: 7px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid transparent;
   background: var(--curtain-hover-bg);
   color: var(--curtain-ink);
   font: inherit;
-  font-size: 0.81rem;
-  outline: none;
+  font-size: 0.82rem;
+  font-weight: 500;
+  transition: background-color 0.16s ease, border-color 0.16s ease;
+}
+.curtain-minimal-select:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--curtain-ink) 7%, transparent);
+  border-color: var(--curtain-hairline);
 }
 .curtain-minimal-select option {
   background: var(--curtain-bg);
@@ -996,7 +1020,7 @@ watch(
 .arrow-row-link:focus-visible,
 .curtain-inline-action:focus-visible,
 .curtain-minimal-select:focus-visible {
-  outline: 2px solid var(--primary-color);
+  outline: 2px solid var(--focus-ring, #38bdf8);
   outline-offset: 2px;
 }
 
@@ -1015,7 +1039,7 @@ watch(
 }
 
 .curtain-inline-action:hover:not(:disabled) {
-  color: var(--primary-color);
+  color: var(--accent-ink);
   background: var(--curtain-hover-bg);
 }
 
@@ -1029,11 +1053,11 @@ watch(
   margin: 22px 0 0;
   padding: 12px 0 0 37px;
   border-top: 1px solid var(--curtain-hairline);
-  font-size: 0.71rem;
+  font-size: 0.72rem;
   font-weight: 480;
   letter-spacing: 0.015em;
   color: var(--curtain-muted);
-  opacity: 0.82;
+  opacity: 0.88;
   user-select: none;
 }
 
@@ -1086,7 +1110,12 @@ watch(
   }
 }
 
-@media (max-width: 720px) {
+@media (max-width: 840px) {
+  .curtain-stage {
+    padding: 18px 24px 22px;
+  }
+}
+@media (max-width: 600px) {
   .curtain-stage {
     padding: 18px 20px 22px;
   }

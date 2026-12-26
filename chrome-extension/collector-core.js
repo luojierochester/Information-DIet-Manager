@@ -174,6 +174,19 @@ globalThis.IDMCollector = (() => {
     let recentVisits = [], snoozedUntil = 0, cachedPulse = { mode: null, restrictedChannels: [], fetchedAt: 0 };
     let visitQueue = [], feedQueue = [];
     let sessionHydrated = false, sessionMutatedSnooze = false, sessionMutatedPulse = false;
+    function isQuotaError(error) {
+      if (error?.name === 'QuotaExceededError') return true;
+      const msg = String(error?.message || error || '');
+      return /QUOTA_BYTES|QuotaExceededError|quota exceeded|storage quota/i.test(msg);
+    }
+    async function storageSet(payload) {
+      try {
+        await storage.set(payload);
+      } catch (error) {
+        if (isQuotaError(error)) throw failure('storage_quota_exceeded');
+        throw error;
+      }
+    }
     function isTransientError(reason) {
       return reason === 'network_error' || reason === 'http_401' || reason === 'http_403'
         || reason === 'http_408' || reason === 'http_429' || /^http_5\d\d$/.test(reason || '');
@@ -342,19 +355,19 @@ globalThis.IDMCollector = (() => {
         state.queue.push({ id: uuid(), item, fp: blocked ? null : fingerprint(item), createdAt: clock(),
           attempts: Number.isSafeInteger(old?._retry) ? Math.max(0, old._retry) : 0, nextAttemptAt: 0, blocked, error: blocked });
       }
-      await storage.set({ [STATE_KEY]: state });
+      await storageSet({ [STATE_KEY]: state });
       // Migration must be durable before removing old keys. A removal failure leaves a safe duplicate backup.
       if (storage.remove) await storage.remove(LEGACY_KEYS);
       return state;
     }
     function mutate(action) {
-      return exclusive(async () => { const state = await load(); const result = action(state); await storage.set({ [STATE_KEY]: state }); return clone(result); });
+      return exclusive(async () => { const state = await load(); const result = action(state); await storageSet({ [STATE_KEY]: state }); return clone(result); });
     }
     function mutateIf(action) {
       return exclusive(async () => {
         const state = await load();
         const outcome = action(state);
-        if (outcome.persist) await storage.set({ [STATE_KEY]: state });
+        if (outcome.persist) await storageSet({ [STATE_KEY]: state });
         return clone(outcome.value);
       });
     }
@@ -377,7 +390,7 @@ globalThis.IDMCollector = (() => {
         }
         cancel(); state.settings = next;
         if (['invalid_settings', 'migrated_settings_reset'].includes(state.stats.lastError)) state.stats.lastError = null;
-        await storage.set({ [STATE_KEY]: state });
+        await storageSet({ [STATE_KEY]: state });
         if (endpointOrTokenChanged) {
           await persistSessionState();
           if (pairingEpoch === clearEpoch) {

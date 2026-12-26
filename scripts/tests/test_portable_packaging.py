@@ -48,6 +48,10 @@ def test_portable_layout_bundles_clean_app_and_strips_dev_tests_and_secrets(tmp_
     assert (staging / "chrome-extension" / "manifest.json").is_file()
     assert (staging / "chrome-extension" / "collector-core.js").is_file()
     assert (staging / "chrome-extension" / "popup.html").is_file()
+    assert (staging / "chrome-extension" / "NOTICE").is_file()
+    assert (staging / "chrome-extension" / "THIRD_PARTY_LICENSES" / "Readability-Apache-2.0.txt").is_file()
+    assert (staging / "chrome-extension" / "PRIVACY.md").is_file()
+    assert (staging / "chrome-extension" / "privacy.html").is_file()
     assert (staging / "chrome-extension" / "icons" / "icon-16.png").is_file()
     assert (staging / "chrome-extension" / "icons" / "icon-128.png").read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
     assert (staging / "scripts" / "run_desktop.py").is_file()

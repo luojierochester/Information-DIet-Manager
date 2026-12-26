@@ -292,3 +292,126 @@ def test_prepare_training_rows_opt_in_research_meta_preserves_legacy_default():
     assert enriched[1]["active_dwell_ms"] is None
     assert enriched[2]["domain_group"] == "8.8.8.8"
     assert enriched[2]["is_title_only"] is True
+
+
+def test_search_and_cjk_auth_filters_avoid_technical_article_false_positives():
+    from src.hyh.training_export import _is_auth_like, _is_search_like
+
+    # Technical articles containing "search" inside slugs must survive
+    assert _is_search_like("https://example.com/blog/binary-search-tree", "Binary Search Tree") is False
+    assert _is_search_like("https://example.com/posts/full-text-search", "Full Text Search Guide") is False
+    # Actual search endpoints remain excluded
+    assert _is_search_like("https://example.com/search?q=trees", "Results") is True
+    assert _is_search_like("https://example.com/search/", "Search") is True
+    assert _is_search_like("https://example.com/search/results", "Search") is True
+    assert _is_search_like("https://example.com/search.html", "Search") is True
+    assert _is_search_like("https://example.com/search.php", "Search") is True
+    assert _is_search_like("https://example.com/app#/search", "SPA") is True
+
+    # Engineering titles/paths mentioning 订单, search, order, or cart must survive; checkout/order pages must be dropped
+    assert _is_auth_like("https://example.com/posts/order-arch", "订单系统架构设计") is False
+    assert _is_auth_like("https://example.com/blog/binary-search-tree", "Binary Search Tree") is False
+    assert _is_auth_like("https://example.com/blog/order-of-growth", "Asymptotic Order of Growth") is False
+    assert _is_auth_like("https://example.com/blog/cartography", "Modern Cartography") is False
+    for checkout_title in (
+        "我的订单 - 商城", "订单详情", "确认订单", "订单结算", "提交订单",
+        "订单中心", "订单列表", "订单支付", "支付订单", "订单确认",
+        "待付款订单", "取消订单", "历史订单", "全部订单", "去结算", "确认收货",
+    ):
+        assert _is_auth_like("https://example.com/shop/page", checkout_title) is True
+    for checkout_url in (
+        "https://example.com/checkout",
+        "https://example.com/orders/12345",
+        "https://example.com/payment",
+        "https://example.com/cart",
+    ):
+        assert _is_auth_like(checkout_url, "Example Store") is True
+
+
+def test_http_training_export_include_research_meta_and_snapshot_curation(client, monkeypatch):
+    from src.hyh import taste_curation
+    from src.hyh.training_export import TRAINING_RESEARCH_CSV_COLUMNS
+
+    collect(
+        client,
+        0,
+        url="https://blog.example.co.uk/posts/binary-search-tree",
+        title="订单系统架构设计",
+        text="Detailed architectural notes on distributed order state machines.",
+        channel="edu",
+    )
+    collect(
+        client,
+        1,
+        url="https://example.com/plain-page",
+        title="Plain Title Only",
+        text=None,
+        channel="news",
+    )
+
+    # Record visit telemetry for item 1 only so item 2 retains null attention fields
+    assert client.post(
+        "/collect/visit",
+        json={
+            "url": "https://blog.example.co.uk/posts/binary-search-tree",
+            "visited_at": BASE_TS + 500,
+            "active_dwell_ms": 145000,
+            "max_scroll_pct": 87,
+        },
+    ).status_code == 200
+
+    # Curate item 1 with custom category & digestion_override
+    c_res = client.post(
+        "/curation/item",
+        headers={"X-IDM-Confirm": "update-curation"},
+        json={"item_id": 1, "custom_category": "Learning", "digestion_override": "deep"},
+    )
+    assert c_res.status_code == 200
+
+    # Verify curated_map is fetched inside export worker (not pre-fetched before prepare_export_response)
+    order = []
+    real_get_curated = api.get_all_curated_categories
+    real_prepare = api.export_io.prepare_export_response
+
+    async def spy_prepare(**kwargs):
+        order.append("prepare_enter")
+        return await real_prepare(**kwargs)
+
+    def spy_curated(path):
+        order.append("curated_load")
+        return real_get_curated(path)
+
+    monkeypatch.setattr(api.export_io, "prepare_export_response", spy_prepare)
+    monkeypatch.setattr(api, "get_all_curated_categories", spy_curated)
+
+    res = client.get(
+        "/export/lsj/training",
+        params={"label_field": "curated", "fmt": "csv", "include_research_meta": "true", "exclude_search_pages": "true"},
+    )
+    assert res.status_code == 200
+    assert order == ["prepare_enter", "curated_load"]
+    rows = list(csv.DictReader(io.StringIO(res.text)))
+    assert list(rows[0].keys()) == list(TRAINING_RESEARCH_CSV_COLUMNS)
+    assert len(rows) == 1
+    assert rows[0]["item_id"] == "1"
+    assert rows[0]["domain_group"] == "example.co.uk"
+    assert rows[0]["url_hash"]
+    assert rows[0]["content_hash"]
+    assert rows[0]["is_title_only"] == "False"
+    assert rows[0]["label_provenance"] == "curated"
+    assert rows[0]["digestion_override"] == "deep"
+    assert rows[0]["active_dwell_ms"] == "145000"
+    assert rows[0]["max_scroll_pct"] == "87"
+
+    res_all = client.get(
+        "/export/lsj/training",
+        params={"fmt": "json", "include_research_meta": "true"},
+    )
+    assert res_all.status_code == 200
+    data = res_all.json()
+    by_id = {r["item_id"]: r for r in data}
+    assert by_id[2]["is_title_only"] is True
+    assert by_id[2]["digestion_override"] is None
+    assert by_id[2]["active_dwell_ms"] is None
+    assert by_id[2]["max_scroll_pct"] is None
+    taste_curation.remove_curation_sidecar(db.DB_PATH)

@@ -194,6 +194,54 @@ jobs:
           PYTHONPATH: ''
         run: npm run test:e2e
 
+      - name: Build and verify CWS extension archive determinism
+        shell: pwsh
+        run: |
+          $cwsTmp1 = Join-Path $env:RUNNER_TEMP 'idm-cws-build-1'
+          $cwsTmp2 = Join-Path $env:RUNNER_TEMP 'idm-cws-build-2'
+          python scripts/build_extension_cws.py --normalize-readability-lf --output-dir $cwsTmp1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/build_extension_cws.py --normalize-readability-lf --output-dir $cwsTmp2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $zips1 = @(Get-ChildItem -LiteralPath $cwsTmp1 -Filter '*.zip')
+          $zips2 = @(Get-ChildItem -LiteralPath $cwsTmp2 -Filter '*.zip')
+          if ($zips1.Count -ne 1 -or $zips2.Count -ne 1) {
+            throw 'Expected exactly one CWS zip archive in each temporary output directory.'
+          }
+          $hash1 = (Get-FileHash -LiteralPath $zips1[0].FullName -Algorithm SHA256).Hash
+          $hash2 = (Get-FileHash -LiteralPath $zips2[0].FullName -Algorithm SHA256).Hash
+          if ($hash1 -ne $hash2) {
+            throw "CWS extension archive is not deterministic: $hash1 vs $hash2"
+          }
+          Write-Output "CWS archive SHA256: $hash1"
+
+      - name: Verify desktop headless self-check and portable app layout
+        shell: pwsh
+        run: |
+          python scripts/run_desktop.py --headless-check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $portableTmp = Join-Path $env:RUNNER_TEMP 'idm-portable-layout'
+          python scripts/build_portable_windows.py --layout-only --output-dir $portableTmp
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Smoke-test Route B paper experiment CLI
+        shell: pwsh
+        run: |
+          $paperTmp = Join-Path $env:RUNNER_TEMP 'idm-paper-smoke'
+          python scripts/run_paper_experiments.py --smoke-synthetic --out-dir $paperTmp
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $provPath = Join-Path $paperTmp 'provenance.json'
+          $resPath = Join-Path $paperTmp 'results.json'
+          if (-not (Test-Path -LiteralPath $provPath) -or -not (Test-Path -LiteralPath $resPath)) {
+            throw 'Paper smoke test did not emit provenance.json and results.json.'
+          }
+          $provText = Get-Content -LiteralPath $provPath -Raw -Encoding UTF8
+          $resText = Get-Content -LiteralPath $resPath -Raw -Encoding UTF8
+          if ($provText -notmatch 'SYNTHETIC_SMOKE_ONLY' -or $resText -notmatch 'SYNTHETIC_SMOKE_ONLY') {
+            throw 'Paper smoke test outputs are missing the required SYNTHETIC_SMOKE_ONLY marker.'
+          }
+          Write-Output 'Route B synthetic smoke test passed with SYNTHETIC_SMOKE_ONLY marker verified.'
+
       - name: Generate and reproduce the scoped dependency inventory
         shell: pwsh
         run: |

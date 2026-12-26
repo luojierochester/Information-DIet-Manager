@@ -20,6 +20,7 @@ import struct
 import sys
 from typing import Dict, List, Sequence
 import zipfile
+import zlib
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_SOURCE_DIR = PROJECT_ROOT / "chrome-extension"
@@ -41,6 +42,7 @@ CWS_ALLOWLIST: tuple[str, ...] = tuple(sorted((
     "NOTICE",
     "THIRD_PARTY_LICENSES/Readability-Apache-2.0.txt",
     "PRIVACY.md",
+    "privacy.html",
     "icons/icon-16.png",
     "icons/icon-32.png",
     "icons/icon-48.png",
@@ -94,6 +96,7 @@ FIRST_PARTY_CODE_FILES = (
     "popup.js",
     "popup.html",
     "popup.css",
+    "privacy.html",
 )
 REMOTE_EVAL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("eval_call", re.compile(r"\beval\s*\(")),
@@ -132,6 +135,7 @@ class BuildResult:
     file_count: int
     size_bytes: int
     normalized_readability_lf: bool
+    warnings: tuple[str, ...] = ()
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -163,6 +167,105 @@ def _validate_png_bytes(rel_path: str, data: bytes, expected_size: int | None, e
         errors.append(f"{rel_path}: invalid PNG dimensions {width}x{height}")
     elif expected_size is not None and (width != expected_size or height != expected_size):
         errors.append(f"{rel_path}: PNG dimensions {width}x{height} != declared {expected_size}x{expected_size}")
+
+
+def _measure_png_transparent_margin(data: bytes) -> tuple[int, int, int, int] | None:
+    """Return (left, right, top, bottom) transparent margins for 8-bit alpha PNGs."""
+    if len(data) < 33 or data[:8] != PNG_SIGNATURE:
+        return None
+    pos = 8
+    width = height = bit_depth = color_type = 0
+    idat_chunks: List[bytes] = []
+    while pos + 8 <= len(data):
+        length, chunk_type = struct.unpack(">I4s", data[pos:pos + 8])
+        chunk_start = pos + 8
+        chunk_end = chunk_start + length
+        if chunk_end + 4 > len(data):
+            return None
+        chunk = data[chunk_start:chunk_end]
+        pos = chunk_end + 4
+        if chunk_type == b"IHDR" and length >= 13:
+            width, height, bit_depth, color_type = struct.unpack(">IIBB", chunk[:10])
+        elif chunk_type == b"IDAT":
+            idat_chunks.append(chunk)
+        elif chunk_type == b"IEND":
+            break
+    if width <= 0 or height <= 0 or bit_depth != 8 or color_type not in (4, 6) or not idat_chunks:
+        return None
+    try:
+        raw = zlib.decompress(b"".join(idat_chunks))
+    except zlib.error:
+        return None
+    bpp = 4 if color_type == 6 else 2
+    stride = width * bpp
+    if len(raw) < height * (stride + 1):
+        return None
+
+    def paeth(a: int, b: int, c: int) -> int:
+        p = a + b - c
+        pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+        if pa <= pb and pa <= pc:
+            return a
+        return b if pb <= pc else c
+
+    rows: List[bytearray] = []
+    offset = 0
+    for _ in range(height):
+        filt = raw[offset]
+        offset += 1
+        row = bytearray(raw[offset:offset + stride])
+        offset += stride
+        prev = rows[-1] if rows else bytearray(stride)
+        if filt == 1:
+            for x in range(bpp, stride):
+                row[x] = (row[x] + row[x - bpp]) & 0xFF
+        elif filt == 2:
+            for x in range(stride):
+                row[x] = (row[x] + prev[x]) & 0xFF
+        elif filt == 3:
+            for x in range(stride):
+                left = row[x - bpp] if x >= bpp else 0
+                row[x] = (row[x] + ((left + prev[x]) >> 1)) & 0xFF
+        elif filt == 4:
+            for x in range(stride):
+                left = row[x - bpp] if x >= bpp else 0
+                up_left = prev[x - bpp] if x >= bpp else 0
+                row[x] = (row[x] + paeth(left, prev[x], up_left)) & 0xFF
+        rows.append(row)
+
+    alpha_offset = bpp - 1
+    min_x, max_x = width, -1
+    min_y, max_y = height, -1
+    for y in range(height):
+        row = rows[y]
+        for x in range(width):
+            if row[x * bpp + alpha_offset] > 8:
+                if x < min_x:
+                    min_x = x
+                if x > max_x:
+                    max_x = x
+                if y < min_y:
+                    min_y = y
+                if y > max_y:
+                    max_y = y
+    if max_x < min_x or max_y < min_y:
+        return None
+    return (min_x, width - 1 - max_x, min_y, height - 1 - max_y)
+
+
+def _check_store_icon_margin_warning(payloads: Dict[str, bytes], warnings: List[str]) -> None:
+    data = payloads.get("icons/icon-128.png")
+    if not data:
+        return
+    margins = _measure_png_transparent_margin(data)
+    if margins is None:
+        return
+    min_margin = min(margins)
+    if min_margin < 16:
+        warnings.append(
+            f"icons/icon-128.png transparent margin is {min_margin}px (L/R/T/B={margins}); "
+            "CWS Dashboard store uploads recommend a 16px margin (upload store-assets/store-icon-128.png separately on the Dashboard)."
+        )
 
 
 def _validate_manifest_and_csp(
@@ -321,6 +424,15 @@ def _validate_readability_and_licenses(
     if "Limited Use" not in privacy_text or "loopback" not in privacy_text.casefold():
         errors.append("PRIVACY.md: must include CWS Limited Use and loopback-only disclosures")
 
+    privacy_html = payloads["privacy.html"].decode("utf-8", errors="replace")
+    if "<script" in privacy_html.casefold():
+        errors.append("privacy.html: inline or external <script> tags are forbidden")
+    if "Limited Use" not in privacy_html or "loopback" not in privacy_html.casefold():
+        errors.append("privacy.html: must include CWS Limited Use and loopback-only disclosures")
+    for ep in ("/collect", "/collect/visit", "/collect/feed", "/diet/pulse", "/pair/request", "/pair/claim"):
+        if ep not in privacy_html:
+            errors.append(f"privacy.html: missing endpoint disclosure {ep}")
+
 
 def _scan_secrets_and_eval(payloads: Dict[str, bytes], errors: List[str]) -> None:
     text_skip = {"THIRD_PARTY_LICENSES/Readability-Apache-2.0.txt"}
@@ -391,6 +503,7 @@ def build_cws_package(
         ])
 
     errors: List[str] = []
+    warnings: List[str] = []
     payloads = _collect_payloads(
         resolved_source,
         normalize_readability_lf=normalize_readability_lf,
@@ -408,6 +521,7 @@ def build_cws_package(
     _scan_secrets_and_eval(payloads, errors)
     if errors:
         raise BuildGateError(errors)
+    _check_store_icon_margin_warning(payloads, warnings)
 
     resolved_output.mkdir(parents=True, exist_ok=True)
     zip_name = f"information-diet-manager-{version}.zip"
@@ -447,6 +561,7 @@ def build_cws_package(
         file_count=len(CWS_ALLOWLIST),
         size_bytes=len(archive_bytes),
         normalized_readability_lf=normalize_readability_lf,
+        warnings=tuple(warnings),
     )
 
 
@@ -475,6 +590,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         f"({result.file_count} files, {result.size_bytes} bytes, sha256={result.sha256})"
     )
     print(f"Checksum sidecar : {result.sha256_path}")
+    for note in result.warnings:
+        print(f"NOTE: {note}")
     return 0
 
 

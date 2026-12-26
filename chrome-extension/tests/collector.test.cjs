@@ -1,6 +1,12 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { createCollector, STATE_KEY, normalizeItem, normalizeUrl, validateSettings, allowedUrl, isNoiseUrl, isPortalFeedUrl, isFeedTrackingAllowed } = require('../collector-core.js');
+const vm = require('node:vm');
+const fs = require('node:fs');
+const path = require('node:path');
+const core = require('../collector-core.js');
+const { createCollector, STATE_KEY, normalizeItem, normalizeUrl, validateSettings, allowedUrl, isNoiseUrl, isPortalFeedUrl, isFeedTrackingAllowed } = core;
+const extSource = file => fs.readFileSync(path.join(__dirname, '..', file), 'utf8');
+const flushTick = () => new Promise(setImmediate);
 
 function memory(initial = {}) {
   let data = structuredClone(initial);
@@ -480,4 +486,165 @@ test('serverDietMode defaults to null; visit/feed queues coalesce, persist in se
   await f3.collector.clear();
   assert.equal((await f3.collector.status()).visitQueueSize, 0);
   assert.equal((await f3.collector.status()).feedQueueSize, 0);
+});
+
+test('hasSensitiveInput finds shadowRoot password input after 2500 filler nodes, at depth 5, and fails closed past caps', async () => {
+  async function runWithDoc(document) {
+    let now = 800000, nextId = 0;
+    const timers = new Map(), requests = [];
+    const chrome = {
+      runtime: {
+        id: 'id',
+        onMessage: { addListener() {} },
+        sendMessage: (msg, cb) => {
+          requests.push(msg);
+          cb(msg.type === 'CAN_COLLECT'
+            ? { ok: true, enabled: true, allowed: true, minTextLength: 40 }
+            : { ok: true, reason: 'queued' });
+        },
+      },
+    };
+    class Clock extends Date { static now() { return now; } }
+    vm.runInNewContext(extSource('content.js'), {
+      chrome, location: { href: 'https://example.test/shadow' }, document,
+      navigator: { language: 'en' }, Date: Clock, URL,
+      window: { addEventListener() {} },
+      MutationObserver: class { observe() {} },
+      setTimeout: (fn, delay) => { const id = ++nextId; timers.set(id, { fn, due: now + delay }); return id; },
+      clearTimeout: id => timers.delete(id), setInterval() {},
+    });
+    now += 301;
+    for (const [id, timer] of [...timers]) if (timer.due <= now) { timers.delete(id); timer.fn(); }
+    await flushTick();
+    return requests.some(r => r.type === 'INGEST_ITEM');
+  }
+
+  // Case 1: 2,500 filler nodes followed by shadowRoot containing password input
+  const fillerPlusShadow = Array.from({ length: 2500 }, () => ({}));
+  fillerPlusShadow.push({
+    shadowRoot: {
+      querySelector: sel => sel.includes('type="password"') ? {} : null,
+      querySelectorAll: () => [],
+    },
+  });
+  const doc2500 = {
+    visibilityState: 'visible', title: 'After 2500 nodes',
+    documentElement: { lang: 'en' },
+    querySelector: () => null,
+    querySelectorAll: () => fillerPlusShadow,
+    cloneNode: () => ({ querySelectorAll: () => [], querySelector: () => ({ textContent: 'x'.repeat(120) }) }),
+    addEventListener() {},
+  };
+  assert.equal(await runWithDoc(doc2500), false, 'must inspect beyond 2000 nodes into shadowRoot');
+
+  // Case 2: depth-5 nested open shadowRoot chain containing password input
+  let leaf = {
+    querySelector: sel => sel.includes('type="password"') ? {} : null,
+    querySelectorAll: () => [],
+  };
+  for (let d = 5; d >= 1; d--) {
+    const child = leaf;
+    leaf = {
+      querySelector: () => null,
+      querySelectorAll: () => [{ shadowRoot: child }],
+    };
+  }
+  const docDepth5 = {
+    visibilityState: 'visible', title: 'Depth 5 shadow',
+    documentElement: { lang: 'en' },
+    querySelector: () => null,
+    querySelectorAll: () => [{ shadowRoot: leaf }],
+    cloneNode: () => ({ querySelectorAll: () => [], querySelector: () => ({ textContent: 'x'.repeat(120) }) }),
+    addEventListener() {},
+  };
+  assert.equal(await runWithDoc(docDepth5), false, 'must inspect open shadowRoot at depth 5');
+
+  // Case 3: fail closed when node count exceeds 25,000 cap
+  const tooManyNodes = new Array(25001).fill({});
+  const docCapped = {
+    visibilityState: 'visible', title: 'Huge DOM',
+    documentElement: { lang: 'en' },
+    querySelector: () => null,
+    querySelectorAll: () => tooManyNodes,
+    cloneNode: () => ({ querySelectorAll: () => [], querySelector: () => ({ textContent: 'x'.repeat(120) }) }),
+    addEventListener() {},
+  };
+  assert.equal(await runWithDoc(docCapped), false, 'must fail closed when node cap exceeded');
+
+  // Case 4: fail closed when DOM query throws unexpected security/DOM exception
+  const docThrowQuery = {
+    visibilityState: 'visible', title: 'Throwing querySelector',
+    documentElement: { lang: 'en' },
+    querySelector: () => { throw new Error('SecurityError'); },
+    querySelectorAll: () => [],
+    cloneNode: () => ({ querySelectorAll: () => [], querySelector: () => ({ textContent: 'x'.repeat(120) }) }),
+    addEventListener() {},
+  };
+  assert.equal(await runWithDoc(docThrowQuery), false, 'must fail closed when querySelector throws');
+
+  // Case 5: fail closed when shadowRoot getter throws unexpected exception
+  const docThrowShadow = {
+    visibilityState: 'visible', title: 'Throwing shadowRoot',
+    documentElement: { lang: 'en' },
+    querySelector: () => null,
+    querySelectorAll: () => [{ get shadowRoot() { throw new Error('Access denied'); } }],
+    cloneNode: () => ({ querySelectorAll: () => [], querySelector: () => ({ textContent: 'x'.repeat(120) }) }),
+    addEventListener() {},
+  };
+  assert.equal(await runWithDoc(docThrowShadow), false, 'must fail closed when shadowRoot getter throws');
+});
+
+test('QUOTA_BYTES storage error maps to storage_quota_exceeded in collector-core and worker', async () => {
+  const quotaStorage = {
+    get: async () => ({}),
+    set: async () => { throw new Error('QUOTA_BYTES quota exceeded'); },
+    remove: async () => {},
+  };
+  const f = fixture({ storage: quotaStorage });
+  await assert.rejects(() => f.collector.initialize(), err => err.code === 'storage_quota_exceeded');
+
+  const stored = {};
+  let failQuota = false;
+  let listener;
+  const chrome = {
+    runtime: {
+      id: 'id',
+      getURL: name => `chrome-extension://id/${name}`,
+      getManifest: () => ({ version: 'test' }),
+      onMessage: { addListener: fn => { listener = fn; } },
+      onInstalled: { addListener() {} },
+      onStartup: { addListener() {} },
+    },
+    alarms: { get: async () => null, create: async () => {}, onAlarm: { addListener() {} } },
+    storage: {
+      local: {
+        get: async keys => structuredClone(Object.fromEntries(keys.map(key => [key, stored[key]]))),
+        set: async value => {
+          if (failQuota) throw new Error('QUOTA_BYTES quota exceeded');
+          Object.assign(stored, structuredClone(value));
+        },
+        remove: async keys => keys.forEach(key => delete stored[key]),
+        setAccessLevel: async () => {},
+      },
+      session: {
+        get: async () => ({}),
+        set: async () => {},
+        remove: async () => {},
+        setAccessLevel: async () => {},
+      },
+    },
+    tabs: { get: async () => ({ url: 'https://example.test/article', incognito: false }), query: async () => [], sendMessage: async () => {} },
+  };
+  vm.runInNewContext(extSource('background.js'), { chrome, IDMCollector: core, importScripts() {}, fetch, URL });
+  const send = (message, sender) => new Promise(resolve => listener(message, sender, resolve));
+  const popup = { id: 'id', url: chrome.runtime.getURL('popup.html') };
+  const content = { id: 'id', tab: { id: 1, incognito: false }, frameId: 0, url: 'https://example.test/article' };
+  await send({ type: 'UPDATE_SETTINGS', payload: { enabled: true } }, popup);
+  failQuota = true;
+  const res = await send({
+    type: 'INGEST_ITEM',
+    payload: { url: 'https://example.test/article', title: 'Quota test', text: 'Synthetic text '.repeat(12), ts: 1790208000000 },
+  }, content);
+  assert.equal(res.ok, false);
+  assert.equal(res.reason, 'storage_quota_exceeded');
 });

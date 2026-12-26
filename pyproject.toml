@@ -1,0 +1,26 @@
+# Minimal tool configuration for Information Diet Manager.
+# No [build-system] is declared because the app runs directly from source
+# with hash-locked Windows CPython 3.12 environments under requirements/locks/.
+
+[tool.ruff]
+target-version = "py312"
+line-length = 120
+exclude = [
+    ".venv",
+    "venv",
+    "node_modules",
+    "build",
+    "output",
+    "frontend",
+    "chrome-extension",
+    "docs/audit-2026-09-24",
+]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W"]
+ignore = ["E501"]
+
+[tool.ruff.lint.per-file-ignores]
+"src/hyh/tests/*" = ["F401"]
+"src/lsj/tests/*" = ["F401"]
+"scripts/tests/*" = ["F401"]

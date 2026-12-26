@@ -1,0 +1,65 @@
+name: Bug report
+description: Report a reproducible bug using synthetic data only.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        > **Privacy Warning:** NEVER paste capability keys (`admin_token` / `collector_token`), `*.credentials.json`, `*.llm_config.json`, API keys, or personal `*.sqlite3` / backup files into GitHub issues. Use **synthetic data and a temporary database** to reproduce.
+        > For security vulnerabilities, use **GitHub Private Vulnerability Reporting** instead (see `SECURITY.md`).
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Affected component
+      options:
+        - Desktop launcher / Tray (`scripts/run_desktop.py`)
+        - Backend API & SQLite (`src/hyh/`)
+        - ML / Rules / Reports (`src/lsj/`)
+        - Chrome MV3 Extension (`chrome-extension/`)
+        - Frontend Workbench (`frontend/`)
+        - Research / Benchmark CLI (`scripts/`)
+        - Documentation / CI
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      placeholder: Windows 11 24H2 / Python 3.12.5 / Node 24 / Chrome 131 / commit SHA
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce (synthetic data only)
+      description: Provide minimal steps using a temporary database or demo sandbox (`Start-IDM-Demo.bat`).
+      placeholder: |
+        1. Start with a fresh temp IDM_DB_PATH
+        2. Run ...
+        3. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs. actual behavior
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Sanitized logs / screenshots (optional)
+      description: Redact any local usernames, URLs, tokens, or personal browsing titles before pasting.
+
+  - type: checkboxes
+    id: privacy_ack
+    attributes:
+      label: Privacy checklist
+      options:
+        - label: I confirm this report contains NO capability keys, API keys, `.sqlite3` files, or personal browsing history.
+          required: true

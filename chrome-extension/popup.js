@@ -7,6 +7,7 @@ const reasons = {
   invalid_record: '记录格式不合格', invalid_url: '页面地址不合格', invalid_ack: '服务响应不符合入库确认契约，记录仍保留',
   invalid_settings: '配置不合格，请检查数值和域名', invalid_endpoint: '仅允许本机 HTTP/HTTPS 地址，路径须为 /collect',
   invalid_storage: '本地队列格式异常，未覆盖已有数据', storage_error: '本地存储或扩展操作失败，请重试',
+  storage_quota_exceeded: '扩展本地存储空间已满，请先「立即同步」或「清空队列」后重试',
   unauthorized: '此页面无权执行该操作', network_error: '连接失败或超时，记录保留并等待重试',
   migrated_settings_reset: '旧配置部分无效，已暂停并恢复默认值；请检查配置再开启',
   pairing_rejected: '本机已拒绝本次配对请求', pairing_expired: '配对请求已过期，请重新点击一键配对',
@@ -51,12 +52,12 @@ const operations = new Set();
 
 function updateButtons() {
   const busySettings = operations.has('settings');
-  for (const id of ['toggleBtn', 'pairBtn', 'smartFilter', 'ambientNudge', 'toggleSiteBlockBtn', 'disconnectBtn']) {
-    if ($(id)) $(id).disabled = busySettings;
+  const readySettings = settingsLoaded && !busySettings;
+  for (const id of ['toggleBtn', 'pairBtn', 'smartFilter', 'ambientNudge', 'toggleSiteBlockBtn', 'disconnectBtn', 'saveBtn']) {
+    if ($(id)) $(id).disabled = !readySettings;
   }
-  if ($('saveBtn')) $('saveBtn').disabled = !settingsLoaded || busySettings;
   for (const btn of document.querySelectorAll('#dietModeBar .mode-pill')) {
-    btn.disabled = busySettings;
+    btn.disabled = !readySettings;
   }
   for (const id of ['flushBtn', 'retryBtn']) $(id).disabled = operations.has('sync');
   $('clearBtn').disabled = operations.has('clear');
@@ -310,21 +311,24 @@ $('toggleBtn').addEventListener('click', () => action(async () => {
   $('result').textContent = nextEnabled ? '已开启。新浏览页面将按净菜规则收录。' : '已暂停采集与同步，队列保留。';
 }));
 
-$('toggleSiteBlockBtn').addEventListener('click', () => action(async () => {
-  if (!activeTabInfo.isHttp || activeTabInfo.isLoopback || !activeTabInfo.host) return;
-  const host = activeTabInfo.host;
-  const matched = findMatchingBlockedRule(host, currentSettings.blockedDomains);
-  let nextBlocked;
-  if (matched) {
-    nextBlocked = currentSettings.blockedDomains.filter(d => d !== matched && d !== host);
-    await update({ blockedDomains: nextBlocked });
-    $('result').textContent = `已恢复记录 ${matched}。`;
-  } else {
-    nextBlocked = [...new Set([...currentSettings.blockedDomains, host])];
-    await update({ blockedDomains: nextBlocked });
-    $('result').textContent = `已将 ${host} 加入不记录名单。`;
-  }
-}));
+$('toggleSiteBlockBtn').addEventListener('click', () => {
+  if (!settingsLoaded) return;
+  return action(async () => {
+    if (!activeTabInfo.isHttp || activeTabInfo.isLoopback || !activeTabInfo.host) return;
+    const host = activeTabInfo.host;
+    const matched = findMatchingBlockedRule(host, currentSettings.blockedDomains);
+    let nextBlocked;
+    if (matched) {
+      nextBlocked = currentSettings.blockedDomains.filter(d => d !== matched && d !== host);
+      await update({ blockedDomains: nextBlocked });
+      $('result').textContent = `已恢复记录 ${matched}。`;
+    } else {
+      nextBlocked = [...new Set([...currentSettings.blockedDomains, host])];
+      await update({ blockedDomains: nextBlocked });
+      $('result').textContent = `已将 ${host} 加入不记录名单。`;
+    }
+  });
+});
 
 const dietModeButtons = [...document.querySelectorAll('#dietModeBar .mode-pill')];
 for (const btn of dietModeButtons) {
@@ -366,16 +370,19 @@ $('ambientNudge').addEventListener('change', () => action(async () => {
 }));
 
 $('saveBtn').addEventListener('click', () => action(async () => {
-  pairingEpoch++;
+  const nextEndpoint = $('endpoint').value.trim();
+  const tokenInput = $('apiToken').value.trim();
+  if (nextEndpoint !== currentSettings.endpoint || Boolean(tokenInput)) {
+    pairingEpoch++;
+  }
   const patch = {
-    endpoint: $('endpoint').value.trim(),
+    endpoint: nextEndpoint,
     flushIntervalMinutes: Number($('flushIntervalMinutes').value),
     minTextLength: Number($('minTextLength').value),
     smartFilter: Boolean($('smartFilter').checked),
     ambientNudge: Boolean($('ambientNudge').checked),
     blockedDomains: $('blockedDomains').value.split(/\r?\n/).map(value => value.trim()).filter(Boolean),
   };
-  const tokenInput = $('apiToken').value.trim();
   if (tokenInput) patch.apiToken = tokenInput;
   await update(patch);
   $('result').textContent = '配置已保存。';
@@ -444,6 +451,7 @@ $('clearBtn').addEventListener('click', () => action(async () => {
 }, 'clear'));
 
 (async () => {
+  checkPendingPairing().catch(() => {});
   try {
     const response = await request('GET_SETTINGS');
     if (!response.ok) throw new Error(explain(response.reason));
@@ -455,7 +463,8 @@ $('clearBtn').addEventListener('click', () => action(async () => {
   }
 })();
 
-setInterval(() => {
+const pollTimerId = setInterval(() => {
   checkPendingPairing().catch(() => {});
   if (!refreshInFlight) refresh().catch(error => { $('result').textContent = error.message; });
 }, 2000);
+window.addEventListener('pagehide', () => clearInterval(pollTimerId));

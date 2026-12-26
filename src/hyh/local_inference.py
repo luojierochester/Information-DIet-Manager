@@ -539,6 +539,7 @@ class OnnxSequenceClassifier:
         *,
         default_id2label: Optional[Dict[int, str]] = None,
         max_length: int = 128,
+        allow_default_labels: bool = False,
     ):
         onnx_file = resolve_onnx_file(model_path)
         if onnx_file is None:
@@ -598,6 +599,11 @@ class OnnxSequenceClassifier:
                     "Failed to parse id2label.json in ONNX classifier (%s)",
                     type(exc).__name__,
                 )
+        if not allow_default_labels:
+            if not id2label:
+                raise RuntimeError("ONNX classifier requires a non-empty id2label mapping")
+            if _is_hf_default_label_map(id2label):
+                raise RuntimeError("ONNX classifier rejected default HF LABEL_* label map")
         self.id2label = id2label
 
     def predict_batch(
@@ -763,6 +769,10 @@ def configured_embedding_onnx_path(db_path: Optional[Path] = None) -> Optional[P
 def _onnx_model_fingerprint(onnx_file: Path, *, include_pooling: bool = False) -> str:
     st = onnx_file.stat()
     parts = [f"{onnx_file.name}:{st.st_size}:{st.st_mtime_ns}"]
+    ext_data = Path(f"{onnx_file}.data")
+    if ext_data.is_file():
+        dst = ext_data.stat()
+        parts.append(f"{ext_data.name}:{dst.st_size}:{dst.st_mtime_ns}")
     model_dir = onnx_file.parent
     pooling = "mean"
     meta_path = model_dir / "idm_model_meta.json"
@@ -794,9 +804,15 @@ def get_active_onnx_embedder(db_path: Optional[Path] = None) -> Optional[OnnxTex
     explicit = (os.environ.get("IDM_EMBEDDING_MODEL_PATH") or "").strip()
     target = configured_embedding_onnx_path(db_path)
     if target is None:
+        with _MODEL_LOCK:
+            _CACHED_ONNX_EMBEDDER_KEY = None
+            _CACHED_ONNX_EMBEDDER = None
         return None
     resolved_file = resolve_onnx_file(target)
     if resolved_file is None:
+        with _MODEL_LOCK:
+            _CACHED_ONNX_EMBEDDER_KEY = None
+            _CACHED_ONNX_EMBEDDER = None
         if explicit:
             raise RuntimeError("Configured ONNX embedding model could not be loaded")
         return None
@@ -859,7 +875,20 @@ def get_inference_status(conn: Any, db_path: Path) -> Dict[str, Any]:
     """Summarize local inference capabilities and embedding index freshness without leaking paths."""
     onnx_available = _ort is not None and _np is not None
     ort_providers = list(_ort.get_available_providers()) if _ort is not None else []
-    model_id, dim, embed_tier = active_embedding_spec(db_path)
+    embedding_config_error = False
+    try:
+        model_id, dim, embed_tier = active_embedding_spec(db_path)
+    except (RuntimeError, OSError, ValueError) as exc:
+        logger.warning(
+            "Active embedding configuration could not be loaded (%s); reporting safe fallback",
+            type(exc).__name__,
+        )
+        model_id, dim, embed_tier = (
+            DEFAULT_CONCEPT_EMBEDDING_MODEL,
+            DEFAULT_CONCEPT_EMBEDDING_DIM,
+            "hybrid-concept",
+        )
+        embedding_config_error = True
 
     cls_env = (os.environ.get("IDM_CLASSIFIER_MODEL_PATH") or "").strip()
     cls_default = _default_models_root(db_path) / "classifier"
@@ -898,6 +927,7 @@ def get_inference_status(conn: Any, db_path: Path) -> Dict[str, Any]:
             "backend": embed_tier,
             "model": model_id,
             "dim": dim,
+            "embedding_config_error": embedding_config_error,
             "total_items": total_items,
             "indexed_active_model": active_embeddings,
             "needs_reindex": stale_or_missing,

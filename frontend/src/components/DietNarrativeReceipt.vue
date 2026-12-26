@@ -162,22 +162,34 @@
         type="button"
         class="receipt-stub interactive-stub"
         data-testid="narrative-top-topic"
-        @click="topTopic && $emit('select-category', activeCategory === topTopic.id ? 'global' : topTopic.id)"
+        @click="topTopicTie ? $emit('select-category', 'global') : (topTopic && $emit('select-category', activeCategory === topTopic.id ? 'global' : topTopic.id))"
       >
         <div class="stub-kicker">
-          <span>{{ lang === 'zh' ? '头号阅读主题' : 'Primary topic' }}</span>
+          <span>{{ lang === 'zh' ? '占比最高主题' : 'Top share topic' }}</span>
           <span class="stub-arrow">↗</span>
         </div>
         <div class="stub-primary-row">
-          <strong class="stub-metric" :style="{ color: topicInk(topTopic?.color) }">
-            {{ topTopic ? topTopic.label : '—' }}
+          <strong class="stub-metric" :style="topTopicTie ? null : { color: topicInk(topTopic?.color) }" :class="{ 'accent-ink': Boolean(topTopicTie) }">
+            {{ topTopicTie
+              ? (topTopicTie.isAllBalanced
+                ? (lang === 'zh' ? '各主题均衡' : 'Balanced')
+                : (lang === 'zh' ? `${topTopicTie.count} 项并列` : `${topTopicTie.count} tied`))
+              : (topTopic ? topTopic.label : '—') }}
           </strong>
-          <span v-if="topTopic" class="stub-sub-pill">{{ topTopic.countPct }}%</span>
+          <span v-if="topTopicTie" class="stub-sub-pill">{{ topTopicTie.pct }}%</span>
+          <span v-else-if="topTopic" class="stub-sub-pill">{{ topTopic.countPct }}%</span>
         </div>
         <span class="stub-caption">
-          {{ topTopic?.dwellPct != null
-            ? (lang === 'zh' ? `占据 ${topTopic.dwellPct}% 实测阅读时长` : `${topTopic.dwellPct}% of active reading time`)
-            : (lang === 'zh' ? '点击联动下方四张统计视图' : 'Click to filter charts below') }}
+          <template v-if="topTopicTie">
+            {{ topTopicTie.isAllBalanced
+              ? (lang === 'zh' ? `全部分类篇数相等（各 ${topTopicTie.pct}%）` : `Equal share across all topics (${topTopicTie.pct}% each)`)
+              : (lang === 'zh' ? `${topTopicTie.count} 个主题并列居首（各 ${topTopicTie.pct}%）` : `${topTopicTie.count} topics tied at ${topTopicTie.pct}%`) }}
+          </template>
+          <template v-else>
+            {{ topTopic?.dwellPct != null
+              ? (lang === 'zh' ? `占据 ${topTopic.dwellPct}% 实测阅读时长` : `${topTopic.dwellPct}% of active reading time`)
+              : (lang === 'zh' ? '点击联动下方四张统计视图' : 'Click to filter charts below') }}
+          </template>
         </span>
       </button>
 
@@ -325,14 +337,26 @@ const processedCount = computed(() => (
 ))
 
 const safeUrlColorMap = {
-  '#10b981': 'var(--ink-emerald, #10b981)',
-  '#38bdf8': 'var(--ink-sky, #38bdf8)',
-  '#f59e0b': 'var(--ink-amber, #f59e0b)',
-  '#a78bfa': 'var(--ink-violet, #a78bfa)',
+  '#10b981': 'var(--ink-emerald)',
+  '#38bdf8': 'var(--ink-sky)',
+  '#f59e0b': 'var(--ink-amber)',
+  '#a78bfa': 'var(--ink-violet)',
 }
-const topicInk = color => safeUrlColorMap[String(color || '').toLowerCase()] || color || 'var(--primary-color)'
+const topicInk = color => safeUrlColorMap[String(color || '').toLowerCase()] || 'var(--accent-ink)'
 
 const topTopic = computed(() => (props.topicBreakdown.length ? props.topicBreakdown[0] : null))
+const topTopicTie = computed(() => {
+  const list = props.topicBreakdown
+  if (list.length < 2) return null
+  const maxCount = list[0].count
+  const tied = list.filter(item => item.count === maxCount)
+  if (tied.length < 2) return null
+  return {
+    count: tied.length,
+    pct: list[0].countPct,
+    isAllBalanced: tied.length === list.length,
+  }
+})
 const activeTopicObj = computed(() => (
   props.topicBreakdown.find(item => item.id === props.activeCategory) || null
 ))
@@ -378,16 +402,19 @@ const digestionStats = computed(() => {
         }
       }
     }
-    const windowMs = scopedStars.value.reduce((s, n) => s + Math.max(0, Number(n?.dwell_ms || 0)), 0)
-    const effectiveMs = Math.max(totalMs, windowMs)
+    const isPartialDrawerPage = Number(props.recordsTotal) > props.recordsItems.length
+    const scopeText = isPartialDrawerPage
+      ? (props.lang === 'zh' ? `当前页 ${props.recordsItems.length} 篇` : `page (${props.recordsItems.length})`)
+      : ''
     const topRawPct = topContinue?.attention?.max_scroll_pct
     const topPct = topRawPct != null ? Number(topRawPct) : NaN
     return {
       hasDwell: totalMs > 0,
       deepCount,
       continueCount,
-      totalMs: effectiveMs,
-      totalDwellText: totalMs > 0 ? formatDwellDuration(effectiveMs) : '',
+      totalMs,
+      totalDwellText: totalMs > 0 ? formatDwellDuration(totalMs) : '',
+      scopeText,
       topContinue,
       topContinueTitle: topContinue?.title || '',
       topContinuePct: topContinue && Number.isFinite(topPct) ? Math.round(topPct) : 0,
@@ -423,6 +450,9 @@ const digestionStats = computed(() => {
     continueCount,
     totalMs,
     totalDwellText: totalMs > 0 ? formatDwellDuration(totalMs) : '',
+    scopeText: props.activeCategory === 'global'
+      ? (props.lang === 'zh' ? `近 ${props.windowDays} 天窗口` : `${props.windowDays}d window`)
+      : '',
     topContinue,
     topContinueTitle: topContinue?.title || '',
     topContinuePct: topContinue && Number.isFinite(topPct) ? Math.round(topPct) : 0,
@@ -433,20 +463,22 @@ const bestCircadianHour = computed(() => {
   const hours = props.metabolism?.circadian_hours
   if (!Array.isArray(hours) || hours.length !== 24) return null
   let best = null
-  let bestScore = 0
+  let bestDwell = 0
+  let bestItems = 0
   for (const h of hours) {
     if (!h || typeof h !== 'object' || !Number.isInteger(h.hour) || h.hour < 0 || h.hour > 23) continue
     const dwell = Number(h.dwell_ms || 0)
     const items = Number(h.item_count || 0)
-    const score = (Number.isFinite(dwell) && dwell > 0 ? dwell / 1000 : 0)
-      + (Number.isFinite(items) && items > 0 ? items * 25 : 0)
-    if (Number.isFinite(score) && score > bestScore) {
-      bestScore = score
+    const validDwell = Number.isFinite(dwell) && dwell > 0 ? dwell : 0
+    const validItems = Number.isFinite(items) && items > 0 ? items : 0
+    if (validDwell > bestDwell || (validDwell > 0 && validDwell === bestDwell && validItems > bestItems)) {
+      bestDwell = validDwell
+      bestItems = validItems
       best = h
     }
   }
   const hr = best ? Number(best.hour) : null
-  return bestScore > 0 && Number.isFinite(hr) ? hr : null
+  return bestDwell > 0 && Number.isFinite(hr) ? hr : null
 })
 
 const peakHourTag = computed(() => {
@@ -460,13 +492,19 @@ const deepStubCaption = computed(() => {
   if (!digestionStats.value.hasDwell) {
     return props.lang === 'zh' ? '等待扩展采集阅读停留时长' : 'Awaiting active dwell telemetry'
   }
+  const scopePrefix = digestionStats.value.scopeText ? `${digestionStats.value.scopeText} · ` : ''
+  if (props.activeCategory === 'global' && topTopicTie.value) {
+    return props.lang === 'zh'
+      ? `${scopePrefix}${topTopicTie.value.isAllBalanced ? `各主题均衡（各 ${topTopicTie.value.pct}%）` : `${topTopicTie.value.count} 项并列居首（各 ${topTopicTie.value.pct}%）`}`
+      : `${scopePrefix}${topTopicTie.value.isAllBalanced ? `Balanced (${topTopicTie.value.pct}% each)` : `${topTopicTie.value.count} tied at ${topTopicTie.value.pct}%`}`
+  }
   if (props.activeCategory === 'global' && topTopic.value) {
     return props.lang === 'zh'
-      ? `「${topTopic.value.label}」占 ${topTopic.value.countPct}% 篇数${topTopic.value.dwellPct !== null ? ` · ${topTopic.value.dwellPct}% 时长` : ''}`
-      : `${topTopic.value.label}: ${topTopic.value.countPct}% pages`
+      ? `${scopePrefix}「${topTopic.value.label}」占 ${topTopic.value.countPct}% 篇数${topTopic.value.dwellPct !== null ? ` · ${topTopic.value.dwellPct}% 时长` : ''}`
+      : `${scopePrefix}${topTopic.value.label}: ${topTopic.value.countPct}% pages`
   }
-  if (props.echoMeta?.cleanLabel) return props.echoMeta.cleanLabel
-  return props.lang === 'zh' ? '点击在右侧抽屉浏览深读归档' : 'Inspect deep reads in trace'
+  if (props.echoMeta?.cleanLabel) return `${scopePrefix}${props.echoMeta.cleanLabel}`
+  return props.lang === 'zh' ? `${scopePrefix}点击在右侧抽屉浏览深读归档` : `${scopePrefix}Inspect deep reads in trace`
 })
 
 const topBridgePairText = computed(() => {
@@ -581,7 +619,9 @@ const archetype = computed(() => {
   }
 
   if (deepScore !== null && deepScore >= 70) {
-    const topStr = topTopic.value ? `「${topTopic.value.label}」风味摄入最丰盛，` : ''
+    const topStr = topTopicTie.value
+      ? (topTopicTie.value.isAllBalanced ? '各主题分布均衡，' : `${topTopicTie.value.count} 个主题并列居首，`)
+      : (topTopic.value ? `「${topTopic.value.label}」占比最高，` : '')
     const echoStr = props.echoMeta?.cleanLabel ? `${props.echoMeta.cleanLabel}。` : '跨领域口味均衡。'
     return props.lang === 'zh'
       ? {
@@ -600,12 +640,12 @@ const archetype = computed(() => {
     ? {
       tone: 'cyan',
       badge: `近 ${props.windowDays} 天信息食谱`,
-      headline: `共纳入 ${processedCount.value} 篇归档页面${topTopic.value ? `，「${topTopic.value.label}」占比最高（${topTopic.value.countPct}%）` : ''}，可点击下方磁贴直达待续读清单或跨界星图。`,
+      headline: `共纳入 ${processedCount.value} 篇归档页面${topTopicTie.value ? (topTopicTie.value.isAllBalanced ? `，各主题均衡（各 ${topTopicTie.value.pct}%）` : `，${topTopicTie.value.count} 个主题并列居首（各 ${topTopicTie.value.pct}%）`) : (topTopic.value ? `，「${topTopic.value.label}」占比最高（${topTopic.value.countPct}%）` : '')}，可点击下方磁贴直达待续读清单或跨界星图。`,
     }
     : {
       tone: 'cyan',
       badge: `${props.windowDays}-Day Reading Brief`,
-      headline: `${processedCount.value} archived pages analyzed${topTopic.value ? `, led by ${topTopic.value.label} (${topTopic.value.countPct}%)` : ''}.`,
+      headline: `${processedCount.value} archived pages analyzed${topTopicTie.value ? (topTopicTie.value.isAllBalanced ? `, balanced across all topics (${topTopicTie.value.pct}% each)` : `, ${topTopicTie.value.count} topics tied at ${topTopicTie.value.pct}%`) : (topTopic.value ? `, led by ${topTopic.value.label} (${topTopic.value.countPct}%)` : '')}.`,
     }
 })
 
@@ -779,10 +819,14 @@ function exportShareCardPng() {
         c: '#38bdf8',
       },
       {
-        k: props.lang === 'zh' ? '头号主题' : 'Top Topic',
-        v: topTopic.value ? topTopic.value.label : '—',
-        s: topTopic.value ? `${topTopic.value.countPct}%` : '',
-        c: topTopic.value?.color || '#818cf8',
+        k: props.lang === 'zh' ? '占比最高主题' : 'Top Share',
+        v: topTopicTie.value
+          ? (topTopicTie.value.isAllBalanced
+            ? (props.lang === 'zh' ? '各主题均衡' : 'Balanced')
+            : (props.lang === 'zh' ? `${topTopicTie.value.count} 项并列` : `${topTopicTie.value.count} tied`))
+          : (topTopic.value ? topTopic.value.label : '—'),
+        s: topTopicTie.value ? `${topTopicTie.value.pct}%` : (topTopic.value ? `${topTopic.value.countPct}%` : ''),
+        c: topTopicTie.value ? '#38bdf8' : (topTopic.value?.color || '#818cf8'),
       },
       {
         k: props.lang === 'zh' ? '跨界共鸣桥' : 'Bridges',
@@ -876,17 +920,17 @@ function exportShareCardPng() {
   background: currentColor;
 }
 .archetype-badge.tone-emerald {
-  color: var(--ink-emerald, #10b981);
+  color: var(--ink-emerald);
   border-color: rgba(16, 185, 129, 0.34);
   background: rgba(16, 185, 129, 0.09);
 }
 .archetype-badge.tone-cyan {
-  color: var(--primary-color);
+  color: var(--accent-ink);
   border-color: color-mix(in srgb, var(--primary-color) 36%, var(--hairline));
   background: color-mix(in srgb, var(--primary-color) 10%, transparent);
 }
 .archetype-badge.tone-amber {
-  color: var(--ink-amber, #f59e0b);
+  color: var(--ink-amber);
   border-color: rgba(245, 158, 11, 0.36);
   background: rgba(245, 158, 11, 0.09);
 }
@@ -941,14 +985,14 @@ function exportShareCardPng() {
   color: var(--text-primary);
 }
 .receipt-tool-btn.done {
-  color: var(--ink-emerald, #10b981);
+  color: var(--ink-emerald);
   border-color: rgba(16, 185, 129, 0.42);
   background: rgba(16, 185, 129, 0.09);
 }
 
 .receipt-stubs-grid {
   padding-top: 2px;
-  border-top: 1px dashed var(--hairline-strong, var(--hairline));
+  border-top: 2px solid var(--hairline-strong);
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 0;
@@ -997,17 +1041,17 @@ function exportShareCardPng() {
   transition: transform 0.16s ease, color 0.16s ease;
 }
 .interactive-stub:hover .stub-arrow {
-  color: var(--primary-color);
+  color: var(--accent-ink);
   transform: translate(1px, -1px);
 }
 
 .stub-progress-tag,
 .stub-hour-tag {
-  font-size: 0.68rem;
+  font-size: 0.72rem;
   font-weight: 600;
   padding: 1px 6px;
   border-radius: 999px;
-  color: var(--ink-sky, #38bdf8);
+  color: var(--ink-sky);
   background: rgba(56, 189, 248, 0.10);
 }
 .stub-hour-tag {
@@ -1027,9 +1071,9 @@ function exportShareCardPng() {
   letter-spacing: -0.02em;
   line-height: 1.2;
 }
-.emerald-ink { color: var(--ink-emerald, #10b981); }
-.sky-ink { color: var(--ink-sky, #38bdf8); }
-.accent-ink { color: var(--primary-color); }
+.emerald-ink { color: var(--ink-emerald); }
+.sky-ink { color: var(--ink-sky); }
+.accent-ink { color: var(--accent-ink); }
 
 .stub-unit {
   font-size: 0.74rem;
@@ -1037,12 +1081,12 @@ function exportShareCardPng() {
 }
 .stub-sub-pill {
   margin-left: auto;
-  font-size: 0.7rem;
+  font-size: 0.72rem;
   font-weight: 600;
   padding: 1px 6.5px;
   border-radius: 999px;
   background: rgba(16, 185, 129, 0.10);
-  color: var(--ink-emerald, #10b981);
+  color: var(--ink-emerald);
 }
 
 .stub-caption {
@@ -1088,9 +1132,9 @@ function exportShareCardPng() {
   color: var(--text-primary);
 }
 .dom-skim {
-  font-size: 0.7rem;
+  font-size: 0.72rem;
   font-weight: 580;
-  color: var(--ink-amber, #f59e0b);
+  color: var(--ink-amber);
 }
 
 .onboarding-body {
@@ -1162,7 +1206,7 @@ function exportShareCardPng() {
     border-top: 1px solid var(--hairline);
   }
 }
-@media (max-width: 640px) {
+@media (max-width: 600px) {
   .receipt-stubs-grid {
     grid-template-columns: 1fr;
   }

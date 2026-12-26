@@ -15,6 +15,7 @@
         aria-modal="true"
         :aria-label="t.prefTitle"
         tabindex="-1"
+        @keydown="onModalKeydown"
         @keydown.esc.stop.prevent="$emit('close')"
       >
         <aside class="pref-sidebar">
@@ -23,13 +24,16 @@
             <span class="pref-brand-title">{{ t.prefTitle }}</span>
           </div>
 
-          <nav class="pref-nav" role="tablist" aria-orientation="vertical">
+          <nav class="pref-nav" role="tablist" aria-orientation="vertical" @keydown="onTablistKeydown">
             <button
+              id="pref-tab-btn-connection"
               type="button"
               role="tab"
               class="pref-tab-btn"
               :class="{ active: activeTab === 'connection' }"
               :aria-selected="activeTab === 'connection'"
+              aria-controls="pref-pane-connection"
+              :tabindex="activeTab === 'connection' ? 0 : -1"
               data-testid="pref-tab-connection"
               @click="$emit('update:activeTab', 'connection')"
             >
@@ -41,11 +45,14 @@
             </button>
 
             <button
+              id="pref-tab-btn-appearance"
               type="button"
               role="tab"
               class="pref-tab-btn"
               :class="{ active: activeTab === 'appearance' }"
               :aria-selected="activeTab === 'appearance'"
+              aria-controls="pref-pane-appearance"
+              :tabindex="activeTab === 'appearance' ? 0 : -1"
               data-testid="pref-tab-appearance"
               @click="$emit('update:activeTab', 'appearance')"
             >
@@ -57,11 +64,14 @@
             </button>
 
             <button
+              id="pref-tab-btn-engine"
               type="button"
               role="tab"
               class="pref-tab-btn"
               :class="{ active: activeTab === 'engine' }"
               :aria-selected="activeTab === 'engine'"
+              aria-controls="pref-pane-engine"
+              :tabindex="activeTab === 'engine' ? 0 : -1"
               data-testid="pref-tab-engine"
               @click="$emit('update:activeTab', 'engine')"
             >
@@ -73,11 +83,14 @@
             </button>
 
             <button
+              id="pref-tab-btn-vault"
               type="button"
               role="tab"
               class="pref-tab-btn"
               :class="{ active: activeTab === 'vault' }"
               :aria-selected="activeTab === 'vault'"
+              aria-controls="pref-pane-vault"
+              :tabindex="activeTab === 'vault' ? 0 : -1"
               data-testid="pref-tab-vault"
               @click="$emit('update:activeTab', 'vault')"
             >
@@ -110,9 +123,23 @@
             </button>
           </header>
 
-          <div ref="scrollAreaRef" class="pref-scroll-area" data-testid="pref-scroll-area">
+          <div class="pref-scroll-shell">
+            <div class="pref-scroll-fade top" :class="{ 'is-visible': scrollFadeTop }" aria-hidden="true"></div>
+            <div
+              ref="scrollAreaRef"
+              class="pref-scroll-area"
+              data-testid="pref-scroll-area"
+              @scroll.passive="updateScrollFades"
+            >
             <!-- TAB 1: CONNECTION & PKCE PAIRING -->
-            <section v-show="activeTab === 'connection'" class="pref-pane" :aria-label="t.connection">
+            <section
+              id="pref-pane-connection"
+              v-show="activeTab === 'connection'"
+              role="tabpanel"
+              aria-labelledby="pref-tab-btn-connection"
+              class="pref-pane"
+              :aria-label="t.connection"
+            >
               <div class="pane-section">
                 <p class="hint-copy">{{ t.keyHint }}</p>
                 <form class="stack-form" @submit.prevent="$emit('connect')">
@@ -200,7 +227,14 @@
             </section>
 
             <!-- TAB 2: APPEARANCE & OPTICS -->
-            <section v-show="activeTab === 'appearance'" class="pref-pane" :aria-label="t.sysUi">
+            <section
+              id="pref-pane-appearance"
+              v-show="activeTab === 'appearance'"
+              role="tabpanel"
+              aria-labelledby="pref-tab-btn-appearance"
+              class="pref-pane"
+              :aria-label="t.sysUi"
+            >
               <div class="pane-section">
                 <div class="grid-2">
                   <div class="field-block">
@@ -261,23 +295,36 @@
                     </select>
                   </div>
                   <div class="field-block">
-                    <label>{{ t.ambientLabel }}</label>
-                    <button
-                      type="button"
-                      class="glass-pill-btn"
-                      :class="{ 'primary-btn': settings.ambientMotion }"
-                      @click="settings.ambientMotion = !settings.ambientMotion"
+                    <label id="ui-ambient-label">{{ t.ambientLabel }}</label>
+                    <div
+                      class="segmented-switch"
+                      role="switch"
+                      tabindex="0"
+                      aria-labelledby="ui-ambient-label"
+                      :aria-checked="settings.ambientMotion"
+                      :title="settings.ambientMotion ? t.ambientOn : t.ambientOff"
                       data-testid="ambient-toggle"
+                      @click="settings.ambientMotion = !settings.ambientMotion"
+                      @keydown.space.prevent="settings.ambientMotion = !settings.ambientMotion"
+                      @keydown.enter.prevent="settings.ambientMotion = !settings.ambientMotion"
                     >
-                      {{ settings.ambientMotion ? t.ambientOn : t.ambientOff }}
-                    </button>
+                      <span class="seg-option" :class="{ active: settings.ambientMotion }">{{ t.ambientShortOn }}</span>
+                      <span class="seg-option" :class="{ active: !settings.ambientMotion }">{{ t.ambientShortOff }}</span>
+                    </div>
                   </div>
                 </div>
               </div>
             </section>
 
             <!-- TAB 3: ENGINE & LOCAL AI TELEMETRY -->
-            <section v-show="activeTab === 'engine'" class="pref-pane" :aria-label="t.analysisConsole">
+            <section
+              id="pref-pane-engine"
+              v-show="activeTab === 'engine'"
+              role="tabpanel"
+              aria-labelledby="pref-tab-btn-engine"
+              class="pref-pane"
+              :aria-label="t.analysisConsole"
+            >
               <p v-if="!connected" class="hint-copy">{{ t.connectHint }}</p>
               <template v-else>
                 <div class="pane-section">
@@ -338,6 +385,11 @@
                       <span>{{ t.infSyncedLabel }}: <strong>{{ inferenceData.indexedActive }}/{{ inferenceData.totalItems }}</strong></span>
                       <span>{{ t.infClsLabel }}: <strong>{{ inferenceData.classifierBackend }}</strong></span>
                     </div>
+                    <div v-if="inferenceConfigWarnings.length" class="config-warn-stack" role="alert" data-testid="inference-config-error">
+                      <p v-for="warn in inferenceConfigWarnings" :key="warn" class="status-micro warn-micro warn-line">
+                        {{ warn }}
+                      </p>
+                    </div>
                   </div>
 
                   <div v-if="summaryData" class="telemetry-card" data-testid="library-summary">
@@ -383,11 +435,12 @@
                   </div>
                   <p class="hint-copy">{{ t.llmSectionHint }}</p>
 
-                  <div class="llm-mode-tabs" role="radiogroup" data-testid="llm-provider-switch">
+                  <div class="llm-mode-tabs" role="radiogroup" data-testid="llm-provider-switch" @keydown="onLlmRadioKeydown">
                     <button
                       type="button"
                       role="radio"
                       :aria-checked="nutritionDraft.provider === 'disabled'"
+                      :tabindex="nutritionDraft.provider === 'disabled' ? 0 : -1"
                       class="llm-mode-tab"
                       :class="{ active: nutritionDraft.provider === 'disabled' }"
                       :disabled="maintenance || nutritionSaving"
@@ -397,6 +450,7 @@
                       type="button"
                       role="radio"
                       :aria-checked="nutritionDraft.provider === 'ollama'"
+                      :tabindex="nutritionDraft.provider === 'ollama' ? 0 : -1"
                       class="llm-mode-tab"
                       :class="{ active: nutritionDraft.provider === 'ollama' }"
                       :disabled="maintenance || nutritionSaving"
@@ -406,6 +460,7 @@
                       type="button"
                       role="radio"
                       :aria-checked="nutritionDraft.provider === 'openai_compatible'"
+                      :tabindex="nutritionDraft.provider === 'openai_compatible' ? 0 : -1"
                       class="llm-mode-tab"
                       :class="{ active: nutritionDraft.provider === 'openai_compatible' }"
                       :disabled="maintenance || nutritionSaving"
@@ -491,7 +546,17 @@
                       </div>
                     </div>
                     <div class="field-block">
-                      <label for="llm-api-key">{{ t.llmApiKey }}</label>
+                      <div class="label-inline-row">
+                        <label for="llm-api-key">{{ t.llmApiKey }}</label>
+                        <button
+                          v-if="nutritionConfig?.has_api_key"
+                          type="button"
+                          class="clear-key-link"
+                          :disabled="maintenance || nutritionSaving"
+                          data-testid="clear-llm-api-key"
+                          @click="$emit('clear-nutrition-api-key')"
+                        >{{ t.llmClearKeyBtn }}</button>
+                      </div>
                       <input
                         id="llm-api-key"
                         class="glass-input"
@@ -534,13 +599,26 @@
                       data-testid="batch-nutrition"
                     >{{ nutritionBatchLoading ? t.running : t.llmBatchBtn }}</button>
                   </div>
-                  <p v-if="nutritionMessage" class="callout-banner" role="status" data-testid="llm-status-msg">{{ nutritionMessage }}</p>
+                  <p
+                    v-if="nutritionMessage"
+                    class="callout-banner"
+                    :class="{ 'is-error': nutritionError }"
+                    :role="nutritionError ? 'alert' : 'status'"
+                    data-testid="llm-status-msg"
+                  >{{ nutritionMessage }}</p>
                 </div>
               </template>
             </section>
 
             <!-- TAB 4: DATA VAULT -->
-            <section v-show="activeTab === 'vault'" class="pref-pane" :aria-label="t.dataManagement">
+            <section
+              id="pref-pane-vault"
+              v-show="activeTab === 'vault'"
+              role="tabpanel"
+              aria-labelledby="pref-tab-btn-vault"
+              class="pref-pane"
+              :aria-label="t.dataManagement"
+            >
               <p v-if="!connected" class="hint-copy">{{ t.connectHint }}</p>
               <template v-else>
                 <div class="pane-section">
@@ -688,6 +766,8 @@
             <p v-if="maintenanceMessage" class="callout-banner" role="status" data-testid="data-result">
               {{ maintenanceMessage }}
             </p>
+            </div>
+            <div class="pref-scroll-fade bottom" :class="{ 'is-visible': scrollFadeBottom }" aria-hidden="true"></div>
           </div>
         </div>
       </div>
@@ -748,9 +828,10 @@ const props = defineProps({
   nutritionSaving: { type: Boolean, default: false },
   nutritionBatchLoading: { type: Boolean, default: false },
   nutritionMessage: { type: String, default: '' },
+  nutritionError: { type: Boolean, default: false },
 })
 
-defineEmits([
+const emit = defineEmits([
   'close',
   'update:activeTab',
   'update:keyDraft',
@@ -767,6 +848,7 @@ defineEmits([
   'check-inference',
   'reindex-embeddings',
   'save-nutrition-config',
+  'clear-nutrition-api-key',
   'probe-ollama',
   'run-batch-nutrition',
   'select-import',
@@ -783,9 +865,91 @@ defineEmits([
 const modalRef = ref(null)
 const scrollAreaRef = ref(null)
 const restoreInputRef = ref(null)
+const scrollFadeTop = ref(false)
+const scrollFadeBottom = ref(false)
+const PREF_TABS = ['connection', 'appearance', 'engine', 'vault']
+const LLM_MODES = ['disabled', 'ollama', 'openai_compatible']
 const accentPresets = ACCENT_PRESETS
 const defaultFont = DEFAULT_FONT
 const formatDwell = ms => formatDwellDuration(ms)
+
+const inferenceConfigWarnings = computed(() => {
+  const data = props.inferenceData
+  if (!data) return []
+  const list = []
+  if (data.embeddingConfigError) list.push(props.t.infEmbedConfigErr)
+  if (data.classifierConfigError) list.push(props.t.infClsConfigErr)
+  if (data.sentimentConfigError) list.push(props.t.infSentConfigErr)
+  return list
+})
+
+function updateScrollFades() {
+  const el = scrollAreaRef.value
+  if (!el) {
+    scrollFadeTop.value = false
+    scrollFadeBottom.value = false
+    return
+  }
+  scrollFadeTop.value = el.scrollTop > 4
+  scrollFadeBottom.value = el.scrollHeight - el.scrollTop - el.clientHeight > 4
+}
+
+function onModalKeydown(event) {
+  if (event.key !== 'Tab' || !modalRef.value) return
+  const selector = 'button:not(:disabled):not([tabindex="-1"]), a[href]:not([tabindex="-1"]), input:not(:disabled):not([tabindex="-1"]), select:not(:disabled):not([tabindex="-1"]), textarea:not(:disabled):not([tabindex="-1"]), [tabindex="0"]'
+  const focusable = [...modalRef.value.querySelectorAll(selector)].filter(el => (
+    !el.classList.contains('sr-color-input') && el.getClientRects().length > 0
+  ))
+  const first = focusable[0]
+  const last = focusable.at(-1)
+  if (!first) {
+    event.preventDefault()
+    modalRef.value.focus()
+    return
+  }
+  if (event.shiftKey && (document.activeElement === first || document.activeElement === modalRef.value)) {
+    event.preventDefault()
+    last.focus()
+  } else if (!event.shiftKey && (document.activeElement === last || document.activeElement === modalRef.value)) {
+    event.preventDefault()
+    first.focus()
+  }
+}
+
+function onTablistKeydown(event) {
+  const keys = ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Home', 'End']
+  if (!keys.includes(event.key)) return
+  event.preventDefault()
+  const idx = Math.max(0, PREF_TABS.indexOf(props.activeTab))
+  let nextIdx = idx
+  if (event.key === 'Home') nextIdx = 0
+  else if (event.key === 'End') nextIdx = PREF_TABS.length - 1
+  else if (event.key === 'ArrowDown' || event.key === 'ArrowRight') nextIdx = (idx + 1) % PREF_TABS.length
+  else nextIdx = (idx - 1 + PREF_TABS.length) % PREF_TABS.length
+  const nextTab = PREF_TABS[nextIdx]
+  emit('update:activeTab', nextTab)
+  nextTick(() => {
+    modalRef.value?.querySelector(`[data-testid="pref-tab-${nextTab}"]`)?.focus()
+  })
+}
+
+function onLlmRadioKeydown(event) {
+  const keys = ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Home', 'End']
+  if (!keys.includes(event.key) || props.maintenance || props.nutritionSaving) return
+  event.preventDefault()
+  const idx = Math.max(0, LLM_MODES.indexOf(props.nutritionDraft?.provider || 'disabled'))
+  let nextIdx = idx
+  if (event.key === 'Home') nextIdx = 0
+  else if (event.key === 'End') nextIdx = LLM_MODES.length - 1
+  else if (event.key === 'ArrowDown' || event.key === 'ArrowRight') nextIdx = (idx + 1) % LLM_MODES.length
+  else nextIdx = (idx - 1 + LLM_MODES.length) % LLM_MODES.length
+  const nextMode = LLM_MODES[nextIdx]
+  selectLlmProvider(nextMode)
+  nextTick(() => {
+    const radios = modalRef.value?.querySelectorAll('[data-testid="llm-provider-switch"] [role="radio"]')
+    radios?.[nextIdx]?.focus()
+  })
+}
 
 const llmPresets = [
   { id: 'deepseek', label: 'DeepSeek', url: 'https://api.deepseek.com/v1', model: 'deepseek-chat', remote: true },
@@ -879,8 +1043,10 @@ const currentHeading = computed(() => {
 
 watch(
   () => props.activeTab,
-  () => {
+  async () => {
     if (scrollAreaRef.value) scrollAreaRef.value.scrollTop = 0
+    await nextTick()
+    updateScrollFades()
   }
 )
 
@@ -890,7 +1056,11 @@ watch(
     if (isOpen) {
       await nextTick()
       if (scrollAreaRef.value) scrollAreaRef.value.scrollTop = 0
+      updateScrollFades()
       modalRef.value?.focus()
+    } else {
+      scrollFadeTop.value = false
+      scrollFadeBottom.value = false
     }
   }
 )
@@ -964,25 +1134,24 @@ watch(
   align-items: center;
   gap: 10px;
   width: 100%;
-  padding: 9px 12px;
-  border-radius: 10px;
-  border: 1px solid transparent;
+  padding: 8px 11px;
+  border-radius: 9px;
+  border: none;
   background: transparent;
   color: var(--text-secondary);
   font: inherit;
   font-size: 0.84rem;
-  font-weight: 520;
+  font-weight: 510;
   cursor: pointer;
   text-align: left;
-  transition: background-color 0.18s ease, color 0.18s ease;
+  transition: background-color 0.16s ease, color 0.16s ease;
 }
 .pref-tab-btn:hover {
   background: var(--glass-bg-subtle);
   color: var(--text-primary);
 }
 .pref-tab-btn.active {
-  background: color-mix(in srgb, var(--primary-color) 14%, transparent);
-  border-color: color-mix(in srgb, var(--primary-color) 34%, transparent);
+  background: color-mix(in srgb, var(--primary-color) 14%, var(--glass-bg-hover));
   color: var(--text-primary);
   font-weight: 600;
 }
@@ -991,7 +1160,7 @@ watch(
   opacity: 0.82;
 }
 .pref-tab-btn.active svg {
-  color: var(--primary-color);
+  color: var(--accent-ink);
   opacity: 1;
 }
 
@@ -1017,12 +1186,12 @@ watch(
   background: currentColor;
 }
 .service-pill.is-online {
-  color: #10b981;
+  color: var(--ink-emerald);
   border-color: rgba(16, 185, 129, 0.34);
   background: rgba(16, 185, 129, 0.08);
 }
 .service-pill.is-offline {
-  color: #f43f5e;
+  color: var(--ink-rose);
   border-color: rgba(244, 63, 94, 0.34);
   background: rgba(244, 63, 94, 0.08);
 }
@@ -1054,6 +1223,35 @@ watch(
   width: 30px;
   height: 30px;
   padding: 0;
+}
+
+.pref-scroll-shell {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.pref-scroll-fade {
+  position: absolute;
+  left: 0;
+  right: 8px;
+  height: 22px;
+  pointer-events: none;
+  z-index: 2;
+  opacity: 0;
+  transition: opacity 0.18s ease;
+}
+.pref-scroll-fade.top {
+  top: 0;
+  background: linear-gradient(to bottom, var(--glass-bg-elevated), transparent);
+}
+.pref-scroll-fade.bottom {
+  bottom: 0;
+  background: linear-gradient(to top, var(--glass-bg-elevated), transparent);
+}
+.pref-scroll-fade.is-visible {
+  opacity: 1;
 }
 
 .pref-scroll-area {
@@ -1157,11 +1355,46 @@ watch(
 .callout-banner {
   margin: 0;
   padding: 8px 12px;
-  border-radius: 10px;
+  border-radius: var(--radius-md);
   font-size: 0.81rem;
   background: color-mix(in srgb, var(--primary-color) 10%, var(--glass-bg-subtle));
   border-left: 2px solid var(--primary-color);
   color: var(--text-primary);
+}
+.callout-banner.is-error {
+  background: color-mix(in srgb, var(--ink-rose) 10%, var(--glass-bg-subtle));
+  border-left-color: var(--ink-rose);
+  color: var(--ink-rose);
+}
+.label-inline-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.clear-key-link {
+  border: none;
+  background: transparent;
+  padding: 0;
+  font: inherit;
+  font-size: 0.74rem;
+  font-weight: 560;
+  color: var(--ink-rose);
+  cursor: pointer;
+}
+.clear-key-link:hover:not(:disabled) {
+  text-decoration: underline;
+}
+.config-warn-stack {
+  margin-top: 4px;
+  padding-top: 6px;
+  border-top: 1px solid var(--hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.warn-line {
+  margin: 0;
 }
 
 .segmented-switch {
@@ -1289,7 +1522,7 @@ watch(
   font-size: 0.79rem;
 }
 .code-chip {
-  color: var(--primary-color);
+  color: var(--accent-ink);
 }
 .inline-actions {
   display: inline-flex;
@@ -1358,25 +1591,40 @@ watch(
 }
 .accent-micro-pill {
   border-color: color-mix(in srgb, var(--primary-color) 42%, transparent);
-  color: var(--primary-color);
+  color: var(--accent-ink);
 }
 .ok-micro {
-  color: #10b981;
+  color: var(--ink-emerald);
 }
 .warn-micro {
-  color: #f59e0b;
+  color: var(--ink-amber);
 }
 
 .pref-fade-enter-active,
 .pref-fade-leave-active {
   transition: opacity 0.22s var(--spring-out);
 }
+.pref-fade-enter-active .preferences-modal,
+.pref-fade-leave-active .preferences-modal {
+  transition: transform 0.28s var(--spring-sheet), opacity 0.22s var(--spring-out);
+}
 .pref-fade-enter-from,
 .pref-fade-leave-to {
   opacity: 0;
 }
+.pref-fade-enter-from .preferences-modal,
+.pref-fade-leave-to .preferences-modal {
+  opacity: 0;
+  transform: scale(0.975) translateY(8px);
+}
 
-@media (max-width: 720px) {
+@media (max-width: 840px) {
+  .preferences-modal {
+    width: min(740px, 95vw);
+    grid-template-columns: 176px minmax(0, 1fr);
+  }
+}
+@media (max-width: 600px) {
   .preferences-modal {
     grid-template-columns: minmax(0, 1fr);
     grid-template-rows: auto minmax(0, 1fr);

@@ -31,6 +31,17 @@ _SECURITY_HEADERS = {
     "X-Frame-Options": "DENY",
     "Referrer-Policy": "no-referrer",
 }
+_INDEX_CSP = (
+    "default-src 'self'; "
+    "script-src 'self'; "
+    "img-src 'self' data: blob:; "
+    "style-src 'self' 'unsafe-inline'; "
+    "font-src 'self' data:; "
+    "connect-src 'self' http://127.0.0.1:* http://localhost:* http://[::1]:* https://127.0.0.1:* https://localhost:* https://[::1]:*; "
+    "object-src 'none'; "
+    "base-uri 'self'; "
+    "frame-ancestors 'none'"
+)
 
 
 def ui_serving_enabled() -> bool:
@@ -82,7 +93,7 @@ def serve_ui_asset(path: str) -> Optional[Response]:
         return Response(
             content=html.encode("utf-8"),
             media_type="text/html; charset=utf-8",
-            headers=_SECURITY_HEADERS,
+            headers={**_SECURITY_HEADERS, "Content-Security-Policy": _INDEX_CSP},
         )
     headers = dict(_SECURITY_HEADERS)
     if suffix == ".svg":

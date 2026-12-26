@@ -1,0 +1,40 @@
+name: Feature request
+description: Suggest an improvement aligned with the information nutrition & digestion principle.
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        > **Founding Principle:** *"Manage the information you take in every day just like you manage your diet."*
+        > Features should support information nutrition, digestion rhythm, privacy, and honest statistics — not rigid productivity policing or domain-blocking jails.
+        >
+        > **Privacy Warning:** NEVER paste capability keys, credentials files, API keys, or personal `*.sqlite3` browsing databases.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: What everyday information-diet need does this address?
+      description: Describe the friction or insight gap without inventing unmeasured claims.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed design or behavior
+      description: Mention privacy boundaries, experimental labels (if analytical), and any cross-layer impact (extension / API / UI).
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered (optional)
+
+  - type: checkboxes
+    id: privacy_ack
+    attributes:
+      label: Privacy checklist
+      options:
+        - label: I confirm this request contains NO capability keys, credentials, or personal browsing data.
+          required: true

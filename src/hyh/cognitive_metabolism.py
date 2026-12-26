@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import sqlite3
 import threading
 import time
@@ -17,6 +18,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from .local_analysis_pipeline import classify_items_categories
+from .security import protect_private_files
 from .taste_curation import enrich_items_with_curation, summarize_feed_snacking
 
 try:
@@ -108,15 +110,19 @@ def set_active_diet_mode(db_path: str | Path, mode: str) -> dict[str, Any]:
         raise ValueError(f"Unsupported diet mode: {mode!r}")
     now_ms = int(time.time() * 1000)
     key = str(db_path)
+    protect_target: Path | None = None
     with _MODE_LOCK:
         sidecar = _mode_sidecar_path(db_path)
         if sidecar is not None and sidecar.parent.is_dir():
+            is_new = not sidecar.exists()
             tmp = sidecar.with_suffix(".tmp")
             try:
                 tmp.write_text(
                     json.dumps({"mode": clean, "updated_at": now_ms}, ensure_ascii=False),
                     encoding="utf-8",
                 )
+                if os.name != "nt":
+                    os.chmod(tmp, 0o600)
                 tmp.replace(sidecar)
             except Exception:
                 try:
@@ -124,7 +130,13 @@ def set_active_diet_mode(db_path: str | Path, mode: str) -> dict[str, Any]:
                 except Exception:
                     pass
                 raise
+            # Harden Windows NTFS ACL once on initial creation outside _MODE_LOCK to avoid
+            # PowerShell subprocess overhead on every tray/UI mode toggle.
+            if is_new and os.name == "nt":
+                protect_target = sidecar
         _MEMORY_MODES[key] = (clean, now_ms)
+    if protect_target is not None:
+        protect_private_files([protect_target])
     return _format_diet_mode(clean, now_ms)
 
 
@@ -290,6 +302,8 @@ def compute_cognitive_metabolism(
         f_sessions: int,
         f_dwell: int,
     ) -> tuple[float | None, float | None, float | None]:
+        # Feed-only windows (zero measured article page_visits) intentionally return None rings
+        # rather than inventing 0% deep-signal or 0% focus-calm reading ratios without article dwell data.
         if v_measured <= 0 or v_dwell <= 0:
             return None, None, None
         combined_sessions = v_measured + f_sessions

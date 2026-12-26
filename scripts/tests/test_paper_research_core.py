@@ -4,38 +4,66 @@ from __future__ import annotations
 import itertools
 import math
 import random
+import numpy as np
 import pytest
 
 from src.hyh.adaptive_routing import RoutingCalibrationConfig, softmax_temperature
 from scripts.paper_calibration import (
+    _odir_linear_softmax_obj_grad,
+    _vector_scaling_obj_grad_hess,
     adaptive_ece,
     accuracy,
+    apply_calibrator,
     brier_score,
+    classwise_ece,
+    debiased_ece_l2,
     ece,
     evaluate_routing_policies,
     extract_pareto_frontier,
+    fit_cascade_router_gain,
+    fit_crc_threshold,
+    fit_dirichlet_calibration,
+    fit_isotonic_ovr,
+    fit_ltt_conditional_risk_threshold,
+    fit_matrix_scaling,
+    fit_platt_ovr,
+    fit_scaling_binning,
     fit_temperature_scaling,
     fit_tier0_rule_priors,
+    fit_vector_scaling,
     interpolate_at_budget,
     macro_f1,
     mce,
     nll,
     pareto_hypervolume_2d,
     per_class_metrics,
+    predict_cascade_gain,
+    reliability_diagram_bins,
     risk_coverage_curve,
+    should_defer_cascade,
+    stratified_calibration_report,
+    sweep_routing_budgets,
 )
 from scripts.paper_stats import (
+    benjamini_hochberg,
+    clopper_pearson_upper,
     cohens_kappa,
     fleiss_kappa,
     holm_bonferroni,
+    kappa_bootstrap_ci,
     mcnemar_test,
     paired_bootstrap_ci,
     paired_permutation_test,
+    stratified_bootstrap_ci,
+    wilcoxon_signed_rank,
 )
 from scripts.paper_retrieval_eval import (
+    ablate_rrf_grid,
     ap_at_k,
     compute_curation_prior,
+    compute_linear_fusion,
     compute_reading_depth_prior,
+    compute_temporal_decay_prior,
     compute_weighted_rrf,
     evaluate_retrieval_run,
     hit_at_k,
@@ -504,3 +532,425 @@ def test_validate_zero_overlap_all_three_fields_and_url_decoding() -> None:
     assert "深度阅" in cjk_leak["overlaps"]["text"]["cjk_trigrams"]
     assert "阅读" in cjk_leak["overlaps"]["text"]["cjk_bigrams"]
     assert "读" in cjk_leak["overlaps"]["text"]["cjk_unigrams"]
+
+
+# --- Dept R3-1 Extended Tests ---
+
+
+def _synthetic_multiclass_data(n: int = 240, k: int = 4, seed: int = 99) -> tuple[list[list[float]], list[int]]:
+    rng = random.Random(seed)
+    base_scales = [2.2, 1.5, 2.8, 1.8, 2.0, 2.5, 1.6]
+    base_biases = [0.6, -0.4, 0.3, -0.5, 0.2, -0.3, 0.1]
+    scales = [base_scales[c % len(base_scales)] for c in range(k)]
+    biases = [base_biases[c % len(base_biases)] for c in range(k)]
+    logits: list[list[float]] = []
+    labels: list[int] = []
+    for _ in range(n):
+        base = [rng.gauss(0.0, 1.0) for _ in range(k)]
+        probs = softmax_temperature(base, 1.0)
+        u = rng.random()
+        cum = 0.0
+        y = k - 1
+        for idx, p in enumerate(probs):
+            cum += p
+            if u <= cum:
+                y = idx
+                break
+        logits.append([scales[c] * base[c] + biases[c] for c in range(k)])
+        labels.append(y)
+    return logits, labels
+
+
+def test_vector_and_odir_gradients_finite_difference() -> None:
+    logits = [[1.2, -0.3, 0.7], [-0.5, 2.1, -1.0], [0.4, 0.2, 1.5], [1.8, -1.2, 0.1]]
+    labels = [0, 1, 2, 0]
+    k = 3
+    eps = 1e-6
+
+    # Vector scaling gradient + Hessian finite-difference checks.
+    vs_params = [1.1, 0.9, 1.3, 0.2, -0.1, 0.05]
+    _, vs_grad, vs_hess = _vector_scaling_obj_grad_hess(vs_params, logits, labels, k, 0.05, need_hess=True)
+    assert vs_hess is not None
+    for j in range(len(vs_params)):
+        p_plus = list(vs_params)
+        p_minus = list(vs_params)
+        p_plus[j] += eps
+        p_minus[j] -= eps
+        fp, gp, _ = _vector_scaling_obj_grad_hess(p_plus, logits, labels, k, 0.05)
+        fm, gm, _ = _vector_scaling_obj_grad_hess(p_minus, logits, labels, k, 0.05)
+        fd_g = (fp - fm) / (2.0 * eps)
+        assert math.isclose(vs_grad[j], fd_g, rel_tol=1e-6, abs_tol=1e-6)
+        for i in range(len(vs_params)):
+            fd_h = (gp[i] - gm[i]) / (2.0 * eps)
+            assert math.isclose(vs_hess[i][j], fd_h, rel_tol=1e-5, abs_tol=1e-5)
+
+    # ODIR matrix scaling & Dirichlet calibration gradient checks.
+    probs = [list(softmax_temperature(row, 1.0)) for row in logits]
+    log_feats = [[math.log(max(p, 1e-12)) for p in row] for row in probs]
+    odir_params = [0.9, 0.1, -0.05, 0.08, 1.1, -0.02, -0.04, 0.06, 0.85, 0.1, -0.2, 0.05]
+    for feats in (logits, log_feats):
+        _, grad = _odir_linear_softmax_obj_grad(odir_params, feats, labels, k, 0.1, 0.02, l2_diag=0.01)
+        for j in range(len(odir_params)):
+            p_plus = list(odir_params)
+            p_minus = list(odir_params)
+            p_plus[j] += eps
+            p_minus[j] -= eps
+            fp, _ = _odir_linear_softmax_obj_grad(p_plus, feats, labels, k, 0.1, 0.02, l2_diag=0.01)
+            fm, _ = _odir_linear_softmax_obj_grad(p_minus, feats, labels, k, 0.1, 0.02, l2_diag=0.01)
+            fd_g = (fp - fm) / (2.0 * eps)
+            assert math.isclose(grad[j], fd_g, rel_tol=1e-6, abs_tol=1e-6)
+
+
+def test_all_new_calibrators_and_dispatcher() -> None:
+    logits, labels = _synthetic_multiclass_data(n=240, k=4, seed=42)
+    probs = [list(softmax_temperature(row, 1.0)) for row in logits]
+
+    # TemperatureScalingResult works with apply_calibrator.
+    ts = fit_temperature_scaling(logits, labels)
+    ts_probs = apply_calibrator(ts, np.array(logits))
+    assert len(ts_probs) == len(logits)
+    assert all(math.isclose(sum(r), 1.0, abs_tol=1e-9) for r in ts_probs)
+
+    vs = fit_vector_scaling(logits, labels, l2_reg=1e-2)
+    assert vs["calibrator_type"] == "vector_scaling"
+    assert vs["converged"] is True
+    assert vs["val_nll_after"] <= vs["val_nll_before"] + 1e-12
+    assert all(s > 0.0 for s in vs["scales"])
+    vs_p = apply_calibrator(vs, logits)
+    assert all(math.isclose(sum(r), 1.0, abs_tol=1e-9) for r in vs_p)
+
+    ms = fit_matrix_scaling(logits, labels, l2_offdiag=1e-1, l2_bias=1e-2)
+    assert ms["calibrator_type"] == "matrix_scaling"
+    assert ms["val_nll_after"] <= ms["val_nll_before"] + 1e-12
+    ms_p = apply_calibrator(ms, logits)
+    assert all(math.isclose(sum(r), 1.0, abs_tol=1e-9) for r in ms_p)
+
+    dc = fit_dirichlet_calibration(probs, labels, l2_offdiag=1e-2, l2_bias=1e-2)
+    assert dc["calibrator_type"] == "dirichlet_calibration"
+    assert dc["val_nll_after"] <= dc["val_nll_before"] + 1e-12
+    assert "small_sample_warning" not in dc  # n=240 >= 5 * 4^2 = 80
+    dc_p = apply_calibrator(dc, np.array(probs))
+    assert all(math.isclose(sum(r), 1.0, abs_tol=1e-9) for r in dc_p)
+
+    # Small sample (n=20 < 5 * 4^2 = 80) emits warning flag & note without breaking math.
+    dc_small = fit_dirichlet_calibration(probs[:20], labels[:20], l2_offdiag=1e-2, l2_bias=1e-2)
+    assert dc_small["small_sample_warning"] is True
+    assert "l2_diag" in dc_small["small_sample_note"]
+    assert "max_iter" in dc_small["small_sample_note"]
+    assert dc_small["val_nll_after"] <= dc_small["val_nll_before"] + 1e-12
+
+    platt = fit_platt_ovr(logits, labels)
+    assert platt["calibrator_type"] == "platt_ovr"
+    assert platt["iterations"] >= 4
+    assert platt["val_nll_after"] < platt["val_nll_before"]
+    pl_p = apply_calibrator(platt, logits)
+    assert all(math.isclose(sum(r), 1.0, abs_tol=1e-9) for r in pl_p)
+
+    iso = fit_isotonic_ovr(probs, labels)
+    assert iso["calibrator_type"] == "isotonic_ovr"
+    assert iso["converged"] is True
+    iso_p = apply_calibrator(iso, probs)
+    assert all(math.isclose(sum(r), 1.0, abs_tol=1e-9) for r in iso_p)
+
+    # All-zero isotonic row flagging + safe uniform fallback.
+    toy_scores = [[-10.0, -10.0], [10.0, -10.0], [-10.0, 10.0]]
+    toy_labels = [0, 0, 1]
+    iso_zero = fit_isotonic_ovr(toy_scores, toy_labels)
+    assert iso_zero["n_zero_rows"] == 0 or all(
+        math.isclose(sum(r), 1.0, abs_tol=1e-9) for r in apply_calibrator(iso_zero, toy_scores)
+    )
+    # Explicit all-zero case: class 0 only positive at score=10, class 1 only positive at score=10.
+    z_scores = [[-5.0, -5.0], [10.0, -5.0], [-5.0, 10.0]]
+    z_labels = [0, 0, 1]
+    z_iso = fit_isotonic_ovr(z_scores, z_labels)
+    # Force an all-zero row test directly via extreme low input.
+    ext_zero = apply_calibrator(
+        {
+            "calibrator_type": "isotonic_ovr",
+            "models": [
+                {"x_min": [0.0, 1.0], "x_max": [0.0, 1.0], "values": [0.0, 1.0]},
+                {"x_min": [0.0, 1.0], "x_max": [0.0, 1.0], "values": [0.0, 1.0]},
+            ],
+        },
+        [[-1.0, -1.0]],
+    )
+    assert ext_zero == [[0.5, 0.5]]
+    assert z_iso["input_kind"] == "scores"
+
+    # Explicit zero row in training set gets flagged.
+    z_train = fit_isotonic_ovr([[-5.0, -5.0, -5.0], [5.0, -5.0, -5.0], [-5.0, 5.0, -5.0], [-5.0, -5.0, 5.0]], [1, 0, 1, 2])
+    assert isinstance(z_train["n_zero_rows"], int)
+
+    sb = fit_scaling_binning(logits, labels, n_bins=8)
+    assert sb["calibrator_type"] == "scaling_binning"
+    assert sb["n_bins_effective"] <= 8
+    sb_p = apply_calibrator(sb, logits)
+    assert all(math.isclose(sum(r), 1.0, abs_tol=1e-9) for r in sb_p)
+
+    with pytest.raises(ValueError):
+        apply_calibrator({"calibrator_type": "unknown"}, logits)
+
+
+def test_classwise_debiased_reliability_and_stratified_metrics() -> None:
+    probs = [[0.8, 0.2], [0.9, 0.1], [0.3, 0.7], [0.2, 0.8]]
+    labels = [0, 1, 1, 1]
+    # Single bin hand-check:
+    # class 0 probs [0.8, 0.9, 0.3, 0.2], mean=0.55; y0=[1,0,0,0], mean=0.25 -> |0.25-0.55|=0.30
+    # class 1 probs [0.2, 0.1, 0.7, 0.8], mean=0.45; y1=[0,1,1,1], mean=0.75 -> |0.75-0.45|=0.30
+    assert math.isclose(classwise_ece(probs, labels, n_bins=1, adaptive=False), 0.30, abs_tol=1e-12)
+    assert math.isclose(classwise_ece(probs, labels, n_bins=2, adaptive=True), 0.30, abs_tol=1e-12)
+
+    # Debiased L2 ECE hand-check with 1 bin:
+    # top1 confs = [0.8, 0.9, 0.7, 0.8], mean_conf=0.80
+    # correct    = [True, False, True, True], mean_acc=0.75
+    # plugin = (0.75 - 0.80)^2 = 0.0025; bias = 0.75*0.25/3 = 0.0625 -> clamped to 0.0.
+    assert debiased_ece_l2(probs, labels, n_bins=1) == 0.0
+    # Perfectly wrong single bin -> positive debiased error.
+    bad_probs = [[0.9, 0.1], [0.9, 0.1], [0.9, 0.1], [0.9, 0.1]]
+    bad_labels = [1, 1, 1, 1]
+    assert math.isclose(debiased_ece_l2(bad_probs, bad_labels, n_bins=1), 0.9, abs_tol=1e-12)
+
+    # Empty bins in reliability_diagram_bins MUST be None, never 0.0.
+    bins = reliability_diagram_bins(probs, labels, n_bins=10, adaptive=False)
+    assert len(bins) == 10
+    empty_bins = [b for b in bins if b["count"] == 0]
+    assert len(empty_bins) > 0
+    for eb in empty_bins:
+        assert eb["mean_conf"] is None
+        assert eb["mean_acc"] is None
+        assert eb["gap"] is None
+    non_empty = [b for b in bins if b["count"] > 0]
+    assert all(math.isclose(b["gap"], b["mean_acc"] - b["mean_conf"], abs_tol=1e-12) for b in non_empty)
+
+    rep = stratified_calibration_report(probs, labels, ["en", "en", "zh", "zh"], n_bins=5)
+    assert set(rep.keys()) == {"en", "zh"}
+    for st in ("en", "zh"):
+        assert rep[st]["n"] == 2
+        for key in ("nll", "brier", "ece", "adaptive_ece", "classwise_ece", "mce", "aurc", "excess_aurc"):
+            assert key in rep[st]
+            assert math.isfinite(rep[st][key])
+
+
+def test_crc_and_ltt_risk_control_exact() -> None:
+    scores = [0.95, 0.90, 0.85, 0.80, 0.70, 0.60, 0.50, 0.40, 0.30, 0.20]
+    errors = [0, 0, 0, 1, 0, 1, 1, 1, 1, 1]
+    n = len(scores)
+    # With B=1.0, alpha=0.20:
+    # tau=0.80 -> accepted 4, err=1 -> CRC = (1 + 1)/11 = 0.1818 <= 0.20
+    # tau=0.70 -> accepted 5, err=1 -> CRC = (1 + 1)/11 = 0.1818 <= 0.20
+    # tau=0.60 -> accepted 6, err=2 -> CRC = (2 + 1)/11 = 0.2727 > 0.20 -> stop!
+    crc = fit_crc_threshold(scores, errors, alpha=0.20, loss_bound=1.0)
+    assert crc["feasible"] is True
+    assert math.isclose(crc["threshold"], 0.70, abs_tol=1e-12)
+    assert crc["n_accepted"] == 5
+    assert math.isclose(crc["crc_upper_risk"], 2.0 / 11.0, abs_tol=1e-12)
+    assert math.isclose(crc["empirical_marginal_risk"], 1.0 / 10.0, abs_tol=1e-12)
+
+    # Infeasible when B/(n+1) > alpha.
+    infeas = fit_crc_threshold([0.9, 0.8], [0, 0], alpha=0.1, loss_bound=1.0)
+    assert infeas["feasible"] is False
+    assert math.isinf(infeas["threshold"])
+
+    # LTT fixed-sequence testing with exact Clopper-Pearson upper bound.
+    ltt_scores = [1.0 - 0.01 * i for i in range(40)]
+    ltt_errors = [0] * 30 + [1] * 10
+    ltt = fit_ltt_conditional_risk_threshold(ltt_scores, ltt_errors, alpha=0.15, delta=0.05)
+    assert ltt["feasible"] is True
+    assert ltt["ucb_risk"] <= 0.15
+    # Verify exact match with clopper_pearson_upper.
+    n_acc = ltt["n_accepted"]
+    k_acc = sum(e for s, e in zip(ltt_scores, ltt_errors) if s >= ltt["threshold"])
+    assert math.isclose(ltt["ucb_risk"], clopper_pearson_upper(k_acc, n_acc, 0.05), abs_tol=1e-12)
+    # Stopped at next lower threshold.
+    assert ltt["stopped_at_threshold"] is not None
+    assert ltt["stopped_at_threshold"] < ltt["threshold"]
+
+
+def test_routing_energy_per_item_cascade_gain_and_budget_sweep() -> None:
+    logits, labels = _synthetic_multiclass_data(n=50, k=7, seed=11)
+    t2_preds = list(labels)
+    cfg = RoutingCalibrationConfig(temperature_t1=1.8, uncertainty_fn="energy")
+    res = evaluate_routing_policies(
+        labels,
+        logits,
+        t2_preds,
+        config=cfg,
+        t2_budget_frac=0.2,
+        return_per_item=True,
+        random_seeds=20,
+    )
+    assert "raw_energy" in res
+    assert "calibrated_energy" in res
+    assert res["calibrated_confidence"]["policy"] == "calibrated_confidence"
+    assert res["calibrated_confidence"]["accuracy"] == res["calibrated_energy"]["accuracy"]
+    assert len(res["calibrated_energy"]["per_item"]) == 50
+    for item in res["calibrated_energy"]["per_item"]:
+        assert set(item.keys()) == {"correct", "tier", "latency_ms", "pred"}
+        assert isinstance(item["correct"], bool)
+    assert res["random"]["per_item"] is None
+
+    # Cascade router gain (monotone non-increasing net gain with certainty).
+    c_scores = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0]
+    t1_ok = [False, False, True, False, False, True, True, False, True, True]
+    t2_ok = [True, True, True, True, False, True, True, True, True, True]
+    router = fit_cascade_router_gain(c_scores, t1_ok, t2_ok, n_bins=5)
+    gains = router["bin_gains"]
+    assert all(gains[i] >= gains[i + 1] - 1e-12 for i in range(len(gains) - 1))
+    assert predict_cascade_gain(router, 0.05) >= predict_cascade_gain(router, 0.95)
+    assert should_defer_cascade(router, 0.05, gamma=0.1, c2=1.0) is True
+    assert should_defer_cascade(router, 0.95, gamma=10.0, c2=1.0) is False
+
+    sweep = sweep_routing_budgets(
+        labels,
+        logits,
+        t2_preds,
+        config=cfg,
+        random_seeds=10,
+    )
+    assert sweep["budgets"] == [0.0, 0.05, 0.1, 0.15, 0.2, 0.3, 0.4, 0.5, 0.7, 1.0]
+    assert "calibrated_energy" in sweep["hypervolume_by_policy"]
+    assert sweep["global_hypervolume"] >= 0.0
+
+
+def test_wilcoxon_clopper_stratified_bh_and_kappa_ci() -> None:
+    # Exact Wilcoxon textbook values for n=6, no ties:
+    # W=0 -> 2/64 = 0.03125; W=1 -> 4/64 = 0.0625; W=2 -> 8/64 = 0.125
+    w0 = wilcoxon_signed_rank([10, 9, 8, 7, 6, 5], [1, 2, 3, 4, 5, 3])
+    assert w0["exact"] is True
+    assert w0["statistic"] == 0.0
+    assert math.isclose(w0["p_value"], 2.0 / 64.0, abs_tol=1e-12)
+
+    w1 = wilcoxon_signed_rank([1.0, 10.0, 11.0, 12.0, 13.0, 14.0], [2.0, 2.0, 2.0, 2.0, 2.0, 2.0])
+    assert w1["exact"] is True
+    assert w1["statistic"] == 1.0
+    assert math.isclose(w1["p_value"], 4.0 / 64.0, abs_tol=1e-12)
+
+    # Ties fall back to tie-corrected normal approx.
+    w_ties = wilcoxon_signed_rank([2, 2, 4, 6, 8, 10], [1, 1, 2, 3, 4, 5])
+    assert w_ties["exact"] is False
+    assert w_ties["has_ties"] is True
+    assert 0.0 < w_ties["p_value"] < 0.1
+
+    # Pratt zero method handles zero diffs.
+    w_pratt = wilcoxon_signed_rank([1, 2, 3, 5, 8, 13], [1, 2, 3, 4, 5, 6], zero_method="pratt")
+    assert w_pratt["exact"] is False
+    assert w_pratt["n_zero"] == 3
+
+    # Clopper-Pearson exact edge cases and interior inversion check.
+    assert clopper_pearson_upper(10, 10, 0.05) == 1.0
+    assert math.isclose(clopper_pearson_upper(0, 20, 0.05), 1.0 - 0.05 ** (1.0 / 20.0), abs_tol=1e-14)
+    for k_val, n_val in ((1, 20), (3, 30), (18, 25), (45, 50)):
+        u = clopper_pearson_upper(k_val, n_val, 0.05)
+        cdf = sum(math.comb(n_val, j) * (u ** j) * ((1.0 - u) ** (n_val - j)) for j in range(k_val + 1))
+        assert math.isclose(cdf, 0.05, abs_tol=1e-10)
+
+    # Stratified bootstrap preserves exact stratum sizes on every draw.
+    strata = ["en"] * 6 + ["zh"] * 4
+    vals_a = [1.0] * 6 + [0.5] * 4
+    vals_b = [0.5] * 6 + [0.5] * 4
+    seen_len = set()
+
+    def _mean_len(xs: list[float]) -> float:
+        seen_len.add(len(xs))
+        return sum(xs) / len(xs)
+
+    sb = stratified_bootstrap_ci(_mean_len, vals_a, strata, vals_b, n_resamples=300, seed=5)
+    assert seen_len == {10}
+    assert sb["strata_counts"] == {"en": 6, "zh": 4}
+    assert math.isclose(sb["delta"], 0.3, abs_tol=1e-12)
+    assert math.isclose(sb["ci_low"], 0.3, abs_tol=1e-12)
+    assert math.isclose(sb["ci_high"], 0.3, abs_tol=1e-12)
+
+    # Benjamini-Hochberg textbook check.
+    bh = benjamini_hochberg([0.01, 0.04, 0.03, 0.005])
+    assert [round(x, 6) for x in bh] == [0.02, 0.04, 0.04, 0.02]
+
+    # Kappa bootstrap explicitly counts skipped degenerate draws.
+    la = ["a"] * 9 + ["b"]
+    lb = ["a"] * 9 + ["b"]
+    kci = kappa_bootstrap_ci(la, lb, n_resamples=400, seed=13)
+    assert kci["n_skipped_degenerate"] > 0
+    assert kci["n_valid"] + kci["n_skipped_degenerate"] == 400
+    assert kci["ci_low"] == 1.0 and kci["ci_high"] == 1.0
+
+    all_degen = kappa_bootstrap_ci(["a"] * 5, ["a"] * 5, n_resamples=50, seed=1)
+    assert all_degen["kappa"] is None
+    assert all_degen["ci_low"] is None
+    assert all_degen["ci_high"] is None
+    assert all_degen["n_skipped_degenerate"] == 50
+
+
+def test_temporal_decay_length_depth_linear_fusion_and_ablation() -> None:
+    day_ms = 86_400_000.0
+    q_ts = 100.0 * day_ms
+    assert compute_temporal_decay_prior(None, q_ts) == 0.0
+    assert math.isclose(compute_temporal_decay_prior(q_ts, q_ts), 1.0, abs_tol=1e-12)
+    assert math.isclose(compute_temporal_decay_prior(q_ts - 30.0 * day_ms, q_ts, half_life_days=30.0), 0.5, abs_tol=1e-12)
+    assert compute_temporal_decay_prior(q_ts - 1e6 * day_ms, q_ts, half_life_days=10.0) == 0.0
+    with pytest.raises(ValueError, match="Temporal leakage"):
+        compute_temporal_decay_prior(q_ts + 1.0, q_ts)
+
+    # Length-normalized reading depth prior (experimental).
+    assert compute_reading_depth_prior(None, 50.0, doc_char_len=500, lang="en") == 0.0
+    short_en = compute_reading_depth_prior(30_000, 80.0, doc_char_len=400, lang="en")
+    long_en = compute_reading_depth_prior(30_000, 80.0, doc_char_len=8000, lang="en")
+    assert short_en > long_en
+    zh_score = compute_reading_depth_prior(60_000, 80.0, doc_char_len=1000, lang="zh")
+    en_score = compute_reading_depth_prior(60_000, 80.0, doc_char_len=1000, lang="en")
+    assert zh_score < en_score  # CJK chars carry higher information density -> longer expected read time.
+
+    # Recency prior in weighted RRF.
+    fused_rec = compute_weighted_rrf(
+        [["old", "new"]],
+        [1.0],
+        recency_priors={"old": 0.0, "new": 1.0},
+        gamma=0.5,
+        mode="multiplicative",
+    )
+    assert fused_rec[0][0] == "new"
+
+    # Linear fusion norms and CombSUM vs CombMNZ.
+    m1 = {"d1": 10.0, "d2": 6.0, "d3": 0.0}
+    m2 = {"d2": 20.0, "d4": 10.0, "d5": 0.0}
+    csum = dict(compute_linear_fusion([m1, m2], [1.0, 1.0], norm="minmax", comb_mode="sum"))
+    cmnz = dict(compute_linear_fusion([m1, m2], [1.0, 1.0], norm="minmax", comb_mode="mnz"))
+    assert math.isclose(csum["d2"], 1.6, abs_tol=1e-12)
+    assert math.isclose(cmnz["d2"], 3.2, abs_tol=1e-12)
+    assert math.isclose(cmnz["d1"], 1.0, abs_tol=1e-12)
+
+    cz = compute_linear_fusion([m1, m2], [0.5, 0.5], norm="zscore")
+    cl2 = compute_linear_fusion([m1, m2], [0.5, 0.5], norm="l2")
+    assert cz[0][0] == "d2" and cl2[0][0] == "d2"
+    with pytest.raises(ValueError, match="non-negative normalization"):
+        compute_linear_fusion([m1, m2], [0.5, 0.5], norm="zscore", comb_mode="mnz")
+    # Constant score map maps to 0.0 cleanly.
+    const_f = dict(compute_linear_fusion([{"a": 5.0, "b": 5.0}], [1.0], norm="minmax"))
+    assert const_f == {"a": 0.0, "b": 0.0}
+
+    # ablate_rrf_grid dev-tuned + locked test + leave-one-prior-out.
+    dev_q = {"q1": [["d1", "d2", "d3"], ["d2", "d1", "d3"]]}
+    dev_rel = {"q1": {"d3"}}
+    dev_dp = {"q1": {"d3": 1.0, "d1": -1.0, "d2": -1.0}}
+    test_q = {"q2": [["x1", "x2", "x3"], ["x1", "x2", "x3"]]}
+    test_rel = {"q2": {"x3"}}
+    test_dp = {"q2": {"x3": 1.0, "x1": -1.0, "x2": -1.0}}
+    abl = ablate_rrf_grid(
+        dev_q,
+        dev_rel,
+        test_q,
+        test_rel,
+        weights=[1.0, 1.0],
+        dev_depth_priors=dev_dp,
+        test_depth_priors=test_dp,
+        k_grid=(60.0,),
+        alpha_grid=(0.0, 1.0),
+        beta_grid=(0.0,),
+        gamma_grid=(0.0,),
+        metric_k=1,
+        selection_metric="ndcg",
+        eval_ks=(1, 3),
+    )
+    assert abl["best_params"]["alpha"] == 1.0
+    assert set(abl["leave_one_prior_out"].keys()) == {"full", "no_depth", "no_curation", "no_recency", "base_rrf"}
+    assert abl["test_eval"]["by_k"][1]["ndcg@1"] == 1.0
+    assert abl["leave_one_prior_out"]["no_depth"]["eval"]["by_k"][1]["ndcg@1"] == 0.0

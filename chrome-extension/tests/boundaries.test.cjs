@@ -577,3 +577,109 @@ test('content script tears down observers, intervals, and listeners when runtime
   assert.equal(removedDoc, true);
   assert.ok(removedWin >= 4);
 });
+
+test('shadow DOM ambient capsule CSS includes focus-visible, forced-colors, reduced-transparency, and reduced-motion rules', () => {
+  const code = source('content.js');
+  assert.ok(code.includes('.btn:focus-visible'), 'missing :focus-visible style');
+  assert.ok(code.includes('@media (forced-colors: active)'), 'missing forced-colors media query');
+  assert.ok(code.includes('@media (prefers-reduced-transparency: reduce)'), 'missing prefers-reduced-transparency media query');
+  assert.ok(code.includes('@media (prefers-reduced-motion: reduce)'), 'missing prefers-reduced-motion media query');
+});
+
+test('background worker enforces bounded last-5 per-tab URL LRU on RECORD_VISIT and RECORD_FEED', async () => {
+  let listener, onRemovedListener;
+  const stored = {}, sessionStored = {};
+  let tabUrl = 'https://example.test/page-0';
+  const chrome = {
+    runtime: {
+      id: 'id',
+      getURL: name => `chrome-extension://id/${name}`,
+      getManifest: () => ({ version: 'test' }),
+      onMessage: { addListener: fn => { listener = fn; } },
+      onInstalled: { addListener() {} },
+      onStartup: { addListener() {} },
+    },
+    alarms: { get: async () => null, create: async () => {}, onAlarm: { addListener() {} } },
+    storage: {
+      local: {
+        get: async keys => structuredClone(Object.fromEntries(keys.map(k => [k, stored[k]]))),
+        set: async val => Object.assign(stored, structuredClone(val)),
+        remove: async keys => keys.forEach(k => delete stored[k]),
+        setAccessLevel: async () => {},
+      },
+      session: {
+        get: async keys => structuredClone(Object.fromEntries(keys.map(k => [k, sessionStored[k]]))),
+        set: async val => Object.assign(sessionStored, structuredClone(val)),
+        remove: async keys => keys.forEach(k => delete sessionStored[k]),
+        setAccessLevel: async () => {},
+      },
+    },
+    tabs: {
+      get: async () => ({ url: tabUrl, incognito: false }),
+      query: async () => [],
+      sendMessage: async () => {},
+      onRemoved: { addListener: fn => { onRemovedListener = fn; } },
+    },
+  };
+  const mockFetch = async () => ({ ok: true, status: 200, text: async () => JSON.stringify({ recorded: 1 }) });
+  vm.runInNewContext(source('background.js'), { chrome, IDMCollector: core, importScripts() {}, fetch: mockFetch, URL });
+  const send = (message, sender) => new Promise(resolve => listener(message, sender, resolve));
+  const popup = { id: 'id', url: chrome.runtime.getURL('popup.html') };
+  const content = { id: 'id', tab: { id: 42, incognito: false }, frameId: 0, url: tabUrl };
+  await send({ type: 'UPDATE_SETTINGS', payload: { enabled: true, apiToken: 't'.repeat(43) } }, popup);
+
+  // Seed page-0 and feed page into tab 42 LRU
+  assert.equal((await send({ type: 'CAN_COLLECT' }, content)).ok, true);
+  tabUrl = 'https://www.zhihu.com/hot';
+  assert.equal((await send({ type: 'CAN_COLLECT' }, content)).ok, true);
+
+  // Simulate post-navigation pagehide flush while tab.url is about:blank
+  tabUrl = 'about:blank';
+  const okVisit = await send({
+    type: 'RECORD_VISIT',
+    payload: { url: 'https://example.test/page-0', visitedAt: 1000, activeDwellMs: 5000, maxScrollPct: 50 },
+  }, content);
+  assert.equal(okVisit.ok, true, 'recent URL in LRU must be allowed for post-navigation RECORD_VISIT');
+  const okFeed = await send({
+    type: 'RECORD_FEED',
+    payload: { url: 'https://www.zhihu.com/hot', channel: 'soc', startedAt: 2000, activeDwellMs: 5000, scrollBursts: 2 },
+  }, content);
+  assert.equal(okFeed.ok, true, 'recent feed URL in LRU must be allowed for post-navigation RECORD_FEED');
+
+  // Arbitrary spoofed URL never visited in this tab is denied
+  const spoofVisit = await send({
+    type: 'RECORD_VISIT',
+    payload: { url: 'https://evil.example/spoof', visitedAt: 3000, activeDwellMs: 5000 },
+  }, content);
+  assert.equal(spoofVisit.reason, 'invalid_url');
+  const spoofFeed = await send({
+    type: 'RECORD_FEED',
+    payload: { url: 'https://www.weibo.com/', channel: 'soc', startedAt: 4000, activeDwellMs: 5000, scrollBursts: 1 },
+  }, content);
+  assert.equal(spoofFeed.reason, 'invalid_url');
+
+  // Visit 5 more distinct URLs so page-0 and zhihu/hot are evicted from bounded last-5 LRU
+  for (let i = 1; i <= 5; i++) {
+    tabUrl = `https://example.test/page-${i}`;
+    assert.equal((await send({ type: 'CAN_COLLECT' }, content)).ok, true);
+  }
+  const evictedVisit = await send({
+    type: 'RECORD_VISIT',
+    payload: { url: 'https://example.test/page-0', visitedAt: 5000, activeDwellMs: 5000 },
+  }, content);
+  assert.equal(evictedVisit.reason, 'invalid_url', 'evicted URL beyond LRU size 5 must be rejected');
+  const evictedFeed = await send({
+    type: 'RECORD_FEED',
+    payload: { url: 'https://www.zhihu.com/hot', channel: 'soc', startedAt: 6000, activeDwellMs: 5000, scrollBursts: 1 },
+  }, content);
+  assert.equal(evictedFeed.reason, 'invalid_url', 'evicted feed URL beyond LRU size 5 must be rejected');
+
+  // Closing tab clears its LRU
+  onRemovedListener(42);
+  tabUrl = 'about:blank';
+  const afterClose = await send({
+    type: 'RECORD_VISIT',
+    payload: { url: 'https://example.test/page-5', visitedAt: 7000, activeDwellMs: 5000 },
+  }, content);
+  assert.equal(afterClose.reason, 'invalid_url', 'closed tab LRU must be cleared');
+});

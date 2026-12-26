@@ -302,8 +302,8 @@ function buildConstellationSeries(constellation, category, settings, ui, labels,
       dwellMs: Number(star.dwell_ms || 0),
       name: star.title || star.domain || `#${star.id}`,
       value: [Number(star.x || 0) * 100, Number(star.y || 0) * 100, Number(star.dwell_ms || 0)],
-      x: Number(star.x || 0) * 160,
-      y: Number(star.y || 0) * 122,
+      x: Number(star.x || 0) * 134,
+      y: Number(star.y || 0) * 104,
       symbolSize,
       z,
       itemStyle: {
@@ -320,10 +320,10 @@ function buildConstellationSeries(constellation, category, settings, ui, labels,
         distance: 7,
         formatter: params => {
           const raw = String(params.data?.name || '')
-          return raw.length > 12 ? raw.slice(0, 12) + '…' : raw
+          return raw.length > 10 ? raw.slice(0, 10) + '…' : raw
         },
         color: settings.isLightMode ? '#0f172a' : '#f1f5f9',
-        fontSize: 10.5,
+        fontSize: 11,
         fontWeight: (isFiltered || isLandmark || bridgeOnly) ? '600' : '500',
         fontFamily: ui.fontFamily,
         backgroundColor: 'transparent',
@@ -804,7 +804,7 @@ export function buildCyberChartOptions(
   const repetition = {
     textStyle,
     tooltip: tooltip('axis'),
-    grid: { left: '10%', right: '8%', bottom: '15%', top: '15%' },
+    grid: { left: '10%', right: '8%', bottom: '16%', top: '15%' },
     ...axes(hasRepeat, repeatCeiling),
     graphic: hasRepeat ? [] : horizonStandbyGraphics(noMetric, ui, settings.isLightMode),
     series: hasRepeat ? [{
@@ -816,7 +816,7 @@ export function buildCyberChartOptions(
       connectNulls: false,
       showSymbol: true,
       showAllSymbol: true,
-      symbolSize: 6.5,
+      symbolSize: 7,
       lineStyle: { color: settings.themeColor, width: 3.2, shadowColor: settings.themeColor, shadowBlur: settings.isLightMode ? 0 : 15 },
       itemStyle: { color: settings.themeColor, borderWidth: 2, borderColor: settings.isLightMode ? '#ffffff' : '#0b101d' },
       areaStyle: { color: new graphic.LinearGradient(0, 0, 0, 1, [{ offset: 0, color: `${settings.themeColor}${settings.isLightMode ? '24' : '90'}` }, { offset: 1, color: 'transparent' }]) },

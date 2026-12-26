@@ -1,0 +1,468 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>隐私说明 · Information Diet Manager</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #070b14;
+      --bg-glow-a: rgba(56, 189, 248, 0.14);
+      --bg-glow-b: rgba(52, 211, 153, 0.09);
+      --surface: rgba(14, 21, 36, 0.86);
+      --surface-solid: #0e1524;
+      --surface-subtle: rgba(255, 255, 255, 0.04);
+      --border: rgba(255, 255, 255, 0.1);
+      --text: #f1f5f9;
+      --text-2: #cbd5e1;
+      --muted: #94a3b8;
+      --cyan-ink: #7dd3fc;
+      --emerald-ink: #6ee7b7;
+      --amber-ink: #fde68a;
+      --emerald-bg: rgba(52, 211, 153, 0.14);
+      --emerald-border: rgba(52, 211, 153, 0.36);
+      --cyan-bg: rgba(56, 189, 248, 0.13);
+      --cyan-border: rgba(56, 189, 248, 0.34);
+      --amber-bg: rgba(251, 191, 36, 0.12);
+      --amber-border: rgba(251, 191, 36, 0.34);
+      --shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 18px 42px -20px rgba(0, 0, 0, 0.65);
+    }
+
+    @media (prefers-color-scheme: light) {
+      :root {
+        color-scheme: light;
+        --bg: #f1f5f9;
+        --bg-glow-a: rgba(14, 165, 233, 0.11);
+        --bg-glow-b: rgba(16, 185, 129, 0.08);
+        --surface: rgba(255, 255, 255, 0.94);
+        --surface-solid: #ffffff;
+        --surface-subtle: rgba(15, 23, 42, 0.035);
+        --border: rgba(15, 23, 42, 0.11);
+        --text: #0f172a;
+        --text-2: #334155;
+        --muted: #475569;
+        --cyan-ink: #0369a1;
+        --emerald-ink: #047857;
+        --amber-ink: #92400e;
+        --emerald-bg: rgba(16, 185, 129, 0.11);
+        --emerald-border: rgba(5, 150, 105, 0.32);
+        --cyan-bg: rgba(14, 165, 233, 0.11);
+        --cyan-border: rgba(2, 132, 199, 0.3);
+        --amber-bg: rgba(245, 158, 11, 0.12);
+        --amber-border: rgba(217, 119, 6, 0.34);
+        --shadow: inset 0 1px 0 rgba(255, 255, 255, 0.95), 0 10px 28px -16px rgba(15, 23, 42, 0.16);
+      }
+    }
+
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      padding: 28px 16px 48px;
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'PingFang SC', 'Microsoft YaHei UI', system-ui, sans-serif;
+      background:
+        radial-gradient(ellipse 80% 40% at 15% -5%, var(--bg-glow-a), transparent 60%),
+        radial-gradient(ellipse 70% 35% at 90% 0%, var(--bg-glow-b), transparent 55%),
+        var(--bg);
+      color: var(--text);
+      line-height: 1.62;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .page {
+      max-width: 780px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    .top-nav {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+
+    .back-link {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 12px;
+      border-radius: 999px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      color: var(--cyan-ink);
+      font-size: 12.5px;
+      font-weight: 600;
+      text-decoration: none;
+    }
+
+    .back-link:hover {
+      border-color: var(--cyan-border);
+      background: var(--cyan-bg);
+    }
+
+    .back-link:focus-visible {
+      outline: 2px solid var(--cyan-ink);
+      outline-offset: 2px;
+    }
+
+    .meta {
+      font-size: 12px;
+      color: var(--muted);
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 18px;
+      padding: 20px 22px;
+      box-shadow: var(--shadow);
+    }
+
+    .hero {
+      display: flex;
+      align-items: flex-start;
+      gap: 14px;
+    }
+
+    .emblem {
+      width: 44px;
+      height: 44px;
+      border-radius: 12px;
+      flex-shrink: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: var(--emerald-bg);
+      border: 1px solid var(--emerald-border);
+      color: var(--emerald-ink);
+    }
+
+    h1 {
+      margin: 0;
+      font-size: 21px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      line-height: 1.25;
+    }
+
+    .subtitle {
+      margin: 6px 0 0;
+      font-size: 13.5px;
+      color: var(--text-2);
+    }
+
+    .label-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 10px;
+      margin-top: 16px;
+    }
+
+    .label-tile {
+      padding: 12px;
+      border-radius: 11px;
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .tile-tag {
+      display: inline-flex;
+      align-self: flex-start;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 650;
+    }
+
+    .tile-tag.is-green {
+      background: var(--emerald-bg);
+      border: 1px solid var(--emerald-border);
+      color: var(--emerald-ink);
+    }
+
+    .tile-tag.is-cyan {
+      background: var(--cyan-bg);
+      border: 1px solid var(--cyan-border);
+      color: var(--cyan-ink);
+    }
+
+    .tile-tag.is-amber {
+      background: var(--amber-bg);
+      border: 1px solid var(--amber-border);
+      color: var(--amber-ink);
+    }
+
+    .label-tile strong {
+      font-size: 13.5px;
+      color: var(--text);
+    }
+
+    .label-tile span {
+      font-size: 12px;
+      color: var(--text-2);
+      line-height: 1.45;
+    }
+
+    h2 {
+      margin: 0 0 10px;
+      font-size: 15.5px;
+      font-weight: 680;
+      letter-spacing: -0.01em;
+    }
+
+    p {
+      margin: 0 0 10px;
+      font-size: 13px;
+      color: var(--text-2);
+    }
+
+    p:last-child { margin-bottom: 0; }
+
+    ul {
+      margin: 0;
+      padding-left: 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      font-size: 13px;
+      color: var(--text-2);
+    }
+
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+      padding: 1px 5px;
+      border-radius: 5px;
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+      color: var(--text);
+    }
+
+    .table-wrap {
+      overflow-x: auto;
+      margin-top: 8px;
+      border: 1px solid var(--border);
+      border-radius: 11px;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12.5px;
+      text-align: left;
+    }
+
+    th, td {
+      padding: 9px 11px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
+
+    tr:last-child td { border-bottom: none; }
+
+    th {
+      background: var(--surface-subtle);
+      font-weight: 650;
+      color: var(--text);
+      white-space: nowrap;
+    }
+
+    td { color: var(--text-2); }
+
+    .method {
+      display: inline-block;
+      min-width: 42px;
+      text-align: center;
+      font-size: 10.5px;
+      font-weight: 700;
+      padding: 1px 5px;
+      border-radius: 4px;
+      background: var(--cyan-bg);
+      border: 1px solid var(--cyan-border);
+      color: var(--cyan-ink);
+      margin-right: 4px;
+    }
+
+    .note-box {
+      margin-top: 12px;
+      padding: 11px 13px;
+      border-radius: 11px;
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+      font-size: 12.5px;
+      color: var(--text-2);
+    }
+
+    footer {
+      text-align: center;
+      font-size: 12px;
+      color: var(--muted);
+      padding-top: 4px;
+    }
+
+    @media (max-width: 640px) {
+      .label-grid { grid-template-columns: 1fr; }
+      .card { padding: 16px; }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      * { transition: none !important; animation: none !important; }
+    }
+
+    @media (prefers-reduced-transparency: reduce) {
+      body { background: var(--bg); }
+      .card, .back-link { background: var(--surface-solid); backdrop-filter: none; -webkit-backdrop-filter: none; }
+    }
+
+    @media (forced-colors: active) {
+      body, .card, .label-tile, .note-box, .table-wrap, .back-link, code {
+        background: Canvas;
+        color: CanvasText;
+        border-color: CanvasText;
+        box-shadow: none;
+      }
+      .back-link { color: LinkText; }
+      .tile-tag, .method {
+        background: ButtonFace;
+        color: ButtonText;
+        border-color: ButtonText;
+      }
+    }
+  </style>
+</head>
+<body>
+  <main class="page">
+    <nav class="top-nav" aria-label="页面导航">
+      <a class="back-link" href="popup.html">← 返回扩展弹窗</a>
+      <span class="meta">扩展版本 0.5.0 · 更新日期 2026-12-26</span>
+    </nav>
+
+    <section class="card" aria-labelledby="pageTitle">
+      <div class="hero">
+        <div class="emblem" aria-hidden="true">
+          <svg width="24" height="24" viewBox="0 0 24 24" fill="none">
+            <path d="M12 3l7 3v5.5c0 4.6-3.1 7.9-7 9.5-3.9-1.6-7-4.9-7-9.5V6l7-3z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/>
+            <path d="M8.8 12.2l2.2 2.2 4.4-4.6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </div>
+        <div>
+          <h1 id="pageTitle">Information Diet Manager · 隐私说明</h1>
+          <p class="subtitle">像管理日常饮食一样管理你每天摄入的信息。默认关闭、零上云、全部数据仅留在本机回环。</p>
+        </div>
+      </div>
+
+      <div class="label-grid" role="list" aria-label="隐私营养标签">
+        <div class="label-tile" role="listitem">
+          <span class="tile-tag is-green">不关联云端身份</span>
+          <strong>零账户 · 零广告 · 零埋点</strong>
+          <span>不向开发者、云端服务器、统计平台或广告网络发送任何数据。</span>
+        </div>
+        <div class="label-tile" role="listitem">
+          <span class="tile-tag is-cyan">仅发往本机回环</span>
+          <strong>CSP 硬件级隔离</strong>
+          <span><code>connect-src</code> 仅允许 <code>127.0.0.1</code>、<code>localhost</code> 与 <code>[::1]</code>。</span>
+        </div>
+        <div class="label-tile" role="listitem">
+          <span class="tile-tag is-amber">默认关闭 · 随时撤回</span>
+          <strong>显式开启才运行</strong>
+          <span>安装后不读取任何网页；可随时暂停、拉黑站点、清空队列或断开配对。</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="card" aria-labelledby="endpointsTitle">
+      <h2 id="endpointsTitle">仅使用的 6 个本机回环接口（All 6 Loopback Endpoints）</h2>
+      <p>开启并配对后，扩展仅与您本机配置的回环工作台通信。下列为扩展代码会调用的全部 6 个接口：</p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>接口</th>
+              <th>用途与发送字段</th>
+              <th>鉴权方式</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><span class="method">POST</span><code>/collect</code></td>
+              <td>净菜摘要记录：脱敏 URL、标题（≤300 字）、正文摘录或视听元信息（≤1,000 字）、语言、频道、作者、最多 4 个标签、时间戳与 <code>meta.pluginVersion</code>。</td>
+              <td><code>Bearer</code> 采集密钥</td>
+            </tr>
+            <tr>
+              <td><span class="method">POST</span><code>/collect/visit</code></td>
+              <td>阅读消化节律：脱敏 URL、访问时间戳、前台可见停留时长（<code>active_dwell_ms</code>）与最大滚动深度百分比（<code>max_scroll_pct</code>）。</td>
+              <td><code>Bearer</code> 采集密钥</td>
+            </tr>
+            <tr>
+              <td><span class="method">POST</span><code>/collect/feed</code></td>
+              <td>门户瀑布流节律：<strong>仅站点 Origin</strong>（不含路径与查询参数）、频道、开始时间、前台停留时长与滚动脉冲数；绝不抓取信息流正文。</td>
+              <td><code>Bearer</code> 采集密钥</td>
+            </tr>
+            <tr>
+              <td><span class="method">GET</span><code>/diet/pulse</code></td>
+              <td>读取本机工作台当前食谱模式与受限频道，仅用于可选的网页端灵动胶囊轻提醒。</td>
+              <td><code>Bearer</code> 采集密钥</td>
+            </tr>
+            <tr>
+              <td><span class="method">POST</span><code>/pair/request</code></td>
+              <td>发起 PKCE S256 一键配对握手，仅发送客户端名称与 SHA-256 <code>code_challenge</code>，返回校验码。</td>
+              <td>本机用户确认</td>
+            </tr>
+            <tr>
+              <td><span class="method">POST</span><code>/pair/claim</code></td>
+              <td>携带 <code>request_id</code> 与 <code>code_verifier</code> 轮询领取只写 <code>collector_token</code>，写入仅限 <code>TRUSTED_CONTEXTS</code> 的扩展存储。</td>
+              <td>PKCE 校验</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="note-box">
+        <strong>关于本机 HTTP 明文与回环阻断边界（Transport &amp; Loopback Isolation）：</strong><br>
+        1. <strong>回环明文说明：</strong>默认本机地址使用 <code>http://127.0.0.1:&lt;port&gt;</code>，流量严格限制在操作系统本地回环（OS loopback），不会离开您的设备或经过公共网络；同时扩展 CSP 与校验器也完整支持 HTTPS 本机回环（<code>https://127.0.0.1:*</code>、<code>https://localhost:*</code>、<code>https://[::1]:*</code>）。<br>
+        2. <strong>双重回环排除机制：</strong>清单文件 <code>exclude_matches</code> 静态排除了 <code>localhost</code>、<code>*.localhost</code>、<code>127.0.0.1</code>、<code>[::1]</code> 与 <code>0.0.0.0</code>；扩展 JavaScript URL 校验层还额外拦截整个 IPv4 回环网段（<code>^127\.</code>）及 IPv4 映射 IPv6 回环地址（<code>^::ffff:7f[0-9a-f]{2}:</code>）。
+      </div>
+    </section>
+
+    <section class="card" aria-labelledby="neverTitle">
+      <h2 id="neverTitle">绝不采集的数据（Data Never Collected）</h2>
+      <ul>
+        <li>无痕 / 隐私浏览窗口（<code>"incognito": "not_allowed"</code>）。</li>
+        <li>浏览器内部页面（<code>chrome://</code>、<code>edge://</code>、<code>about:</code>、扩展页面）及全部本机回环地址。</li>
+        <li>含密码框或 <code>current-password</code> / <code>new-password</code> / <code>one-time-code</code> 字段的页面，含开放 Shadow DOM 迭代扫描（超过 25,000 个元素或嵌套超过 12 层时安全失败关闭，直接跳过采集）。</li>
+        <li>表单、<code>&lt;textarea&gt;</code>、<code>&lt;input&gt;</code>、<code>&lt;select&gt;</code>、富文本编辑器及脚本/样式标签内容。</li>
+        <li>Cookie、<code>history</code> API 历史记录、书签、下载列表、剪贴板或跨站追踪标识。</li>
+        <li>您列入「不记录名单」的域名；开启净菜过滤时同时跳过搜索结果页、登录、结算与支付路径。</li>
+      </ul>
+    </section>
+
+    <section class="card" aria-labelledby="limitedUseTitle">
+      <h2 id="limitedUseTitle">Chrome Web Store Limited Use &amp; 数据控制权</h2>
+      <p>
+        本扩展对浏览器 API 数据的使用严格遵循 <strong>Chrome Web Store User Data Policy</strong>（含 <strong>Limited Use</strong> 要求）：
+        数据仅用于向您本人提供纯本地阅读营养分析、消化节律度量与轻提醒功能；绝不出售、绝不转让给第三方、绝不用于广告投放或信用评估，也绝不用于训练通用外部 AI/ML 模型。
+      </p>
+      <p>
+        In compliance with the Chrome Web Store User Data Policy (including Limited Use requirements), this loopback-only extension processes data strictly on your own device after explicit opt-in, stores the write-only <code>collector_token</code> in <code>TRUSTED_CONTEXTS</code> storage, and never transmits browsing data to external servers.
+      </p>
+      <ul>
+        <li><strong>暂停与隔离：</strong>随时在弹窗点击「暂停」会立即终止在途请求；点击「不记录此站」可一键拉黑当前域名。</li>
+        <li><strong>清空与断连：</strong>点击「清空队列」永久删除扩展内待同步队列；在设置中点击「断开配对」清除本地密钥。</li>
+        <li><strong>工作台数据：</strong>已入库记录保存在您电脑上的本地 SQLite 文件中，可在工作台内删除或直接移除数据库文件。</li>
+      </ul>
+    </section>
+
+    <footer>
+      Information Diet Manager · 随身信息饮食表（本地开源版） · 完整中英对照策略见仓库 <code>PRIVACY.md</code>
+    </footer>
+  </main>
+</body>
+</html>

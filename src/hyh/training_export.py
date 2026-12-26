@@ -58,7 +58,7 @@ _AUTH_PATH_RE = re.compile(
     r"(?:^|/)(?:"
     r"login|signin|sign[-_]?in|signup|sign[-_]?up|oauth2?|authorize|sso|"
     r"callback|logout|sign[-_]?out|register|captcha|verify|auth|authn|authz|"
-    r"2fa|mfa|otp|billing|saml|password|passwd|"
+    r"2fa|mfa|otp|billing|checkout|orders?|payment|cart|saml|password|passwd|"
     r"reset[-_]?password|forgot[-_]?password|verify[-_]?email|auth[-_]?callback|oauth[-_]?callback"
     r")(?:/|\.(?:html?|php|aspx?|jsp|cgi)|$)",
     re.IGNORECASE,
@@ -81,8 +81,12 @@ _AUTH_TITLE_ASCII_RE = re.compile(
     r")(?![a-z0-9])",
     re.IGNORECASE,
 )
-_AUTH_CJK_KEYWORDS = ("登录", "密码", "订单")
-_SEARCH_PATH_RE = re.compile(r"(?<![a-z0-9])search(?![a-z0-9])", re.IGNORECASE)
+_AUTH_CJK_KEYWORDS = (
+    "登录", "密码", "我的订单", "订单详情", "确认订单", "订单结算", "提交订单",
+    "订单中心", "订单列表", "订单支付", "支付订单", "订单确认", "待付款",
+    "取消订单", "历史订单", "全部订单", "去结算", "确认收货",
+)
+_SEARCH_PATH_RE = re.compile(r"(?:^|/)search(?:/|\.(?:html?|php|aspx?|jsp)|$)", re.IGNORECASE)
 _SEARCH_QUERY_KEYS = frozenset({"q", "query", "wd", "kw", "search_query"})
 _SEARCH_TITLE_PHRASES = ("code search results", "google search")
 _SEARCH_CJK_KEYWORDS = ("搜索",)

@@ -1597,3 +1597,60 @@ def test_classifier_reuses_adaptive_routing_sep_token_and_validates_id2label(mon
     )
     assert clf.load_model(str(onnx_dir)) is True
     assert captured["default_id2label"][1] == "Learning"
+
+
+@pytest.mark.parametrize(
+    "label2id_payload,id2label_payload,num_labels",
+    [
+        ({"Learning": True, "News": 1}, {"0": "Learning", "1": "News"}, 2),
+        ({"Learning": -1, "News": 1}, {"-1": "Learning", "1": "News"}, 2),
+        ({"": 0, "News": 1}, {"0": "", "1": "News"}, 2),
+        ({"LABEL_0": 0, "LABEL_1": 1}, {"0": "LABEL_0", "1": "LABEL_1"}, 2),
+        ({"Learning": 0, "News": 1}, {"0": "Learning", "1": "Social"}, 2),
+        ({"Learning": 0, "News": 1}, {"0": "Learning", "1": "News"}, 3),
+        ({"Learning": 0, "News": 0}, {"0": "News"}, 1),
+        ("not-a-dict", {"0": "Learning"}, 1),
+        ({"Learning": 0}, {"0": "Learning", "1": "Learning"}, 2),
+    ],
+)
+def test_classifier_pytorch_load_model_rejects_invalid_label_maps(
+    monkeypatch, tmp_path, label2id_payload, id2label_payload, num_labels
+):
+    class FakeTorch:
+        cuda = types.SimpleNamespace(is_available=lambda: False)
+
+        @staticmethod
+        def device(v):
+            return v
+
+    class FakeModel:
+        config = types.SimpleNamespace(label2id={}, id2label={}, num_labels=num_labels)
+
+        @classmethod
+        def from_pretrained(cls, _source, **_kwargs):
+            return cls()
+
+        def to(self, _dev):
+            return self
+
+        def eval(self):
+            return self
+
+    class FakeTokenizer:
+        @classmethod
+        def from_pretrained(cls, _source, **_kwargs):
+            return cls()
+
+    transformers_stub = types.SimpleNamespace(
+        AutoModelForSequenceClassification=FakeModel,
+        AutoTokenizer=FakeTokenizer,
+    )
+    module = _load_classifier_module(monkeypatch, torch_mod=FakeTorch, transformers_mod=transformers_stub)
+    pt_dir = tmp_path / "bad_pt"
+    pt_dir.mkdir()
+    (pt_dir / "label2id.json").write_text(json.dumps(label2id_payload), encoding="utf-8")
+    (pt_dir / "id2label.json").write_text(json.dumps(id2label_payload), encoding="utf-8")
+
+    clf = module.ContentClassifier()
+    assert clf.load_model(str(pt_dir)) is False
+    assert clf.model is None and clf.tokenizer is None

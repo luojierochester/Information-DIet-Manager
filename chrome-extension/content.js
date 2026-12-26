@@ -12,24 +12,42 @@
   let tornDown = false, mutationObserver = null, pollIntervalId = null;
   const supportsShadowDom = typeof HTMLElement !== 'undefined' && typeof document.createElement === 'function';
   const SENSITIVE_INPUT_SELECTOR = 'input[type="password"],input[autocomplete~="current-password"],input[autocomplete~="new-password"],input[autocomplete~="one-time-code"]';
+  const MAX_SENSITIVE_NODES = 25000;
+  const MAX_SENSITIVE_DEPTH = 12;
   const isContextAlive = () => {
     try { return typeof chrome !== 'undefined' && Boolean(chrome.runtime?.id); } catch { return false; }
   };
-  function hasSensitiveInput(root, depth = 0) {
-    if (!root || depth > 4) return false;
-    try {
-      if (typeof root.querySelector === 'function' && root.querySelector(SENSITIVE_INPUT_SELECTOR)) {
-        return true;
-      }
-      if (typeof root.querySelectorAll === 'function') {
-        const nodes = root.querySelectorAll('*');
-        for (let i = 0; i < nodes.length && i < 2000; i++) {
-          if (nodes[i]?.shadowRoot && hasSensitiveInput(nodes[i].shadowRoot, depth + 1)) {
-            return true;
+  function hasSensitiveInput(root) {
+    if (!root) return false;
+    const stack = [{ node: root, depth: 0 }];
+    const visited = new Set();
+    let inspected = 0;
+    while (stack.length > 0) {
+      const { node, depth } = stack.pop();
+      if (!node || visited.has(node)) continue;
+      if (depth > MAX_SENSITIVE_DEPTH) return true;
+      visited.add(node);
+      try {
+        if (typeof node.querySelector === 'function' && node.querySelector(SENSITIVE_INPUT_SELECTOR)) {
+          return true;
+        }
+        if (typeof node.querySelectorAll === 'function') {
+          const nodes = node.querySelectorAll('*');
+          const len = nodes?.length || 0;
+          for (let i = 0; i < len; i++) {
+            inspected++;
+            if (inspected > MAX_SENSITIVE_NODES) return true;
+            const sr = nodes[i]?.shadowRoot;
+            if (sr) {
+              if (depth + 1 > MAX_SENSITIVE_DEPTH) return true;
+              stack.push({ node: sr, depth: depth + 1 });
+            }
           }
         }
+      } catch {
+        return true; // fail closed on unexpected DOM or security exceptions
       }
-    } catch { /* minimal DOM test fixtures or restricted trees */ }
+    }
     return false;
   }
   const clean = value => String(value || '').replace(/\s+/g, ' ').trim();
@@ -267,9 +285,12 @@
       '.msg { font-weight: 540; letter-spacing: -0.01em; }',
       '.btn { border: 1px solid rgba(255, 255, 255, 0.18); background: rgba(255, 255, 255, 0.08); color: #e2e8f0; border-radius: 999px; padding: 3px 9px; font: inherit; font-size: 11.5px; cursor: pointer; white-space: nowrap; transition: background 0.2s ease; }',
       '.btn:hover { background: rgba(56, 189, 248, 0.24); border-color: rgba(56, 189, 248, 0.5); color: #fff; }',
+      '.btn:focus-visible { outline: 2px solid #38bdf8; outline-offset: 2px; }',
       '@keyframes island-in { from { opacity: 0; transform: translateY(-10px) scale(0.94); } to { opacity: 1; transform: translateY(0) scale(1); } }',
       '@keyframes breathe { 0%, 100% { transform: scale(0.86); opacity: 0.72; } 50% { transform: scale(1.22); opacity: 1; } }',
-      '@media (prefers-reduced-motion: reduce) { .island, .orb { animation: none !important; } }',
+      '@media (prefers-reduced-transparency: reduce) { .island { background: #0f172a; backdrop-filter: none; -webkit-backdrop-filter: none; } }',
+      '@media (prefers-reduced-motion: reduce) { .island, .orb { animation: none !important; } .btn { transition: none !important; } }',
+      '@media (forced-colors: active) { .island { background: Canvas; color: CanvasText; border: 1px solid CanvasText; box-shadow: none; } .orb { background: Highlight; box-shadow: none; forced-color-adjust: none; } .btn { background: ButtonFace; color: ButtonText; border: 1px solid ButtonText; } .btn:focus-visible { outline: 2px solid Highlight; } }',
     ].join('\n');
     const island = document.createElement('div');
     island.className = 'island';

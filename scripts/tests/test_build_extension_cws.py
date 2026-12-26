@@ -35,8 +35,11 @@ def test_reproducible_allowlist_zip_and_sidecar(tmp_path: Path) -> None:
 
     assert res1.sha256 == res2.sha256
     assert res1.zip_path.read_bytes() == res2.zip_path.read_bytes()
+    assert len(CWS_ALLOWLIST) == 17
+    assert "privacy.html" in CWS_ALLOWLIST
     assert res1.file_count == len(CWS_ALLOWLIST)
     assert res1.sha256_path.read_text(encoding="utf-8") == f"{res1.sha256}  {res1.zip_path.name}\n"
+    assert any("16px" in w and "store-icon-128.png" in w for w in res1.warnings)
 
     with zipfile.ZipFile(res1.zip_path, "r") as zf:
         assert zf.testzip() is None
@@ -148,3 +151,14 @@ def test_fails_on_secret_and_dynamic_eval(tmp_path: Path) -> None:
     msg = str(exc_info.value)
     assert "hardcoded_collector_token" in msg
     assert "eval_call" in msg
+
+
+def test_fails_on_script_in_privacy_html(tmp_path: Path) -> None:
+    ext = _copy_extension(tmp_path / "ext")
+    privacy_html = ext / "privacy.html"
+    privacy_html.write_text(
+        privacy_html.read_text(encoding="utf-8") + "\n<script>console.log(1)</script>\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(BuildGateError, match="privacy.html"):
+        build_cws_package(source_dir=ext, output_dir=tmp_path / "out")

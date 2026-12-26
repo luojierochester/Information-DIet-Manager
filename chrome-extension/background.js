@@ -8,7 +8,39 @@ const collector = IDMCollector.createCollector({
   version: chrome.runtime.getManifest().version,
 });
 const ALARM_NAME = 'idm_flush_alarm';
+const MAX_TAB_URL_HISTORY = 5;
+const MAX_TRACKED_TABS = 200;
+const tabUrlHistory = new Map();
 let ready;
+
+function rememberTabUrl(tabId, rawUrl) {
+  if (!Number.isInteger(tabId) || !rawUrl) return;
+  let norm;
+  try {
+    norm = IDMCollector.normalizeUrl(rawUrl);
+  } catch {
+    return;
+  }
+  const list = (tabUrlHistory.get(tabId) || []).filter(url => url !== norm);
+  list.push(norm);
+  if (list.length > MAX_TAB_URL_HISTORY) list.splice(0, list.length - MAX_TAB_URL_HISTORY);
+  tabUrlHistory.delete(tabId);
+  tabUrlHistory.set(tabId, list);
+  if (tabUrlHistory.size > MAX_TRACKED_TABS) {
+    const oldestKey = tabUrlHistory.keys().next().value;
+    tabUrlHistory.delete(oldestKey);
+  }
+}
+
+function isAllowedTabUrl(tabId, currentTabUrl, normalizedPayloadUrl) {
+  if (currentTabUrl) {
+    try {
+      if (IDMCollector.normalizeUrl(currentTabUrl) === normalizedPayloadUrl) return true;
+    } catch { /* non-HTTP tab URL such as about:blank */ }
+  }
+  const list = tabUrlHistory.get(tabId);
+  return Boolean(list && list.includes(normalizedPayloadUrl));
+}
 
 async function ensureAlarm() {
   const settings = await collector.settings();
@@ -54,11 +86,21 @@ async function handleMessage(message, sender) {
     // Query the browser's current top-level tab URL and re-verify incognito state.
     const tab = await chrome.tabs.get(sender.tab.id);
     if (!tab || tab.incognito) return { ok: false, reason: 'filtered' };
-    if (message.type === 'RECORD_VISIT') {
-      return collector.recordVisit(message.payload);
-    }
-    if (message.type === 'RECORD_FEED') {
-      return collector.recordFeedSession(message.payload);
+    if (tab.url) rememberTabUrl(sender.tab.id, tab.url);
+    if (message.type === 'RECORD_VISIT' || message.type === 'RECORD_FEED') {
+      let payloadUrl;
+      try {
+        payloadUrl = IDMCollector.normalizeUrl(message.payload?.url);
+      } catch {
+        return { ok: false, reason: 'invalid_url' };
+      }
+      if (!isAllowedTabUrl(sender.tab.id, tab.url, payloadUrl)) {
+        return { ok: false, reason: 'invalid_url' };
+      }
+      if (message.type === 'RECORD_VISIT') {
+        return collector.recordVisit({ ...message.payload, url: payloadUrl });
+      }
+      return collector.recordFeedSession({ ...message.payload, url: payloadUrl });
     }
     if (!tab.url) return { ok: false, reason: 'filtered' };
     if (message.type === 'CHECK_AMBIENT_NUDGE') {
@@ -107,10 +149,16 @@ async function handleMessage(message, sender) {
 }
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   handleMessage(message, sender).then(sendResponse).catch(error => {
-    const reason = ['invalid_settings', 'invalid_endpoint', 'invalid_storage', 'invalid_token'].includes(error.code) ? error.code : 'storage_error';
+    const reason = ['invalid_settings', 'invalid_endpoint', 'invalid_storage', 'invalid_token', 'storage_quota_exceeded'].includes(error.code) ? error.code : 'storage_error';
     sendResponse({ ok: false, reason });
   });
   return true;
+});
+chrome.tabs?.onUpdated?.addListener?.((tabId, changeInfo, tab) => {
+  if (tab && !tab.incognito && changeInfo?.url) rememberTabUrl(tabId, changeInfo.url);
+});
+chrome.tabs?.onRemoved?.addListener?.(tabId => {
+  tabUrlHistory.delete(tabId);
 });
 chrome.runtime.onInstalled.addListener(() => { initialize().catch(() => {}); });
 chrome.runtime.onStartup.addListener(() => { initialize().catch(() => {}); });
