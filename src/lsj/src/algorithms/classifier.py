@@ -44,6 +44,7 @@ _NON_HOST_SCHEME_RE = re.compile(
     re.IGNORECASE,
 )
 _HF_DEFAULT_LABEL_RE = re.compile(r"^LABEL_\d+$", re.IGNORECASE)
+_STRICT_NONNEG_INT_KEY_RE = re.compile(r"^[0-9]+\Z")
 _DISALLOWED_MODEL_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\ud800-\udfff]")
 _DEFAULT_RULES_CACHE: Optional[Dict[str, List[str]]] = None
 _FORMAT_CLASSIFIER_INPUT_FN = None
@@ -90,22 +91,32 @@ def _parse_id2label_json(raw_obj: object, *, source_name: str) -> Optional[Dict[
         logger.warning("Ignoring invalid %s payload (expected non-empty dict)", source_name)
         return None
     parsed: Dict[int, str] = {}
+    seen_labels = set()
     for k, v in raw_obj.items():
         if isinstance(k, bool):
             logger.warning("Ignoring boolean key in %s", source_name)
             return None
-        try:
-            idx = int(str(k).strip())
-        except (ValueError, TypeError):
+        if isinstance(k, int):
+            idx = k
+        elif isinstance(k, str) and _STRICT_NONNEG_INT_KEY_RE.fullmatch(k):
+            idx = int(k)
+        else:
             logger.warning("Ignoring non-integer key in %s", source_name)
             return None
         if idx < 0:
             logger.warning("Ignoring negative label id in %s", source_name)
             return None
-        label = str(v).strip()
-        if not label:
-            logger.warning("Ignoring empty label in %s", source_name)
+        if idx in parsed:
+            logger.warning("Ignoring duplicate label id in %s", source_name)
             return None
+        if not isinstance(v, str) or not v.strip():
+            logger.warning("Ignoring empty or non-string label in %s", source_name)
+            return None
+        label = v.strip()
+        if label in seen_labels:
+            logger.warning("Ignoring duplicate label name in %s", source_name)
+            return None
+        seen_labels.add(label)
         parsed[idx] = label
     return parsed
 
@@ -229,6 +240,10 @@ class ContentClassifier:
         self._compiled_domain_rules, self._compiled_rules = self._build_compiled_rule_sets(self.rules)
         self._compiled_rules_source = self.rules
 
+        if isinstance(max_length, bool) or not isinstance(max_length, int):
+            raise ValueError("max_length must be an int (not bool)")
+        if isinstance(inference_batch_size, bool) or not isinstance(inference_batch_size, int):
+            raise ValueError("inference_batch_size must be an int (not bool)")
         self.pretrained_model_name = pretrained_model_name
         self.max_length = max_length if max_length > 0 else 128
         self.inference_batch_size = inference_batch_size if inference_batch_size > 0 else 8

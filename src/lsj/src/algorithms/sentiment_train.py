@@ -15,7 +15,6 @@ from __future__ import annotations
 import json
 import math
 import os
-import pickle
 import random
 from abc import ABC, abstractmethod
 from dataclasses import asdict, dataclass
@@ -125,8 +124,32 @@ def _validate_model_output_name(model_output_name: Any) -> str:
 
 
 def _sanitize_model_cache_name(model_name: str) -> str:
-    """将 repo id/path 转为稳定目录名，避免 Windows 路径非法字符问题。"""
-    return model_name.replace("\\", "__").replace("/", "__").replace(":", "_")
+    """将 repo id/path 转为稳定目录名，避免 Windows 路径非法字符与保留名问题。"""
+    if not isinstance(model_name, str) or not model_name.strip():
+        raise ValueError("model_name must be a non-empty string")
+    if "\x00" in model_name:
+        raise ValueError(f"model_name contains null byte: {model_name!r}")
+    if model_name in {".", ".."} or model_name.endswith((" ", ".")):
+        raise ValueError(f"Invalid model_name for cache directory: {model_name!r}")
+    for part in model_name.replace("\\", "/").split("/"):
+        if not part:
+            continue
+        if part in {".", ".."}:
+            raise ValueError(f"model_name contains invalid path segment: {model_name!r}")
+        if part.endswith((" ", ".")):
+            raise ValueError(f"model_name segment must not end with space or dot: {model_name!r}")
+        part_stem = part.split(".", 1)[0].rstrip(" ").upper()
+        if part_stem in _WINDOWS_RESERVED_NAMES:
+            raise ValueError(f"model_name uses a Windows reserved device name: {model_name!r}")
+    sanitized = model_name.replace("\\", "__").replace("/", "__").replace(":", "_")
+    if not sanitized or not sanitized.strip() or sanitized in {".", ".."}:
+        raise ValueError(f"Invalid sanitized model cache name: {model_name!r}")
+    if sanitized.endswith((" ", ".")):
+        raise ValueError(f"Invalid sanitized model cache name: {model_name!r}")
+    stem = sanitized.split(".", 1)[0].rstrip(" ").upper()
+    if stem in _WINDOWS_RESERVED_NAMES:
+        raise ValueError(f"model_name uses a Windows reserved device name: {model_name!r}")
+    return sanitized
 
 
 
@@ -329,12 +352,33 @@ class SentimentTrainer(BaseTrainer, BasePredictor):
             raise ValueError(f"Missing columns: {missing}")
 
         df = data[[cfg.text_column, cfg.label_column]].copy()
-        df[cfg.text_column] = df[cfg.text_column].astype(str).str.strip()
-        df[cfg.label_column] = df[cfg.label_column].astype(str).str.strip()
+        valid_mask = (
+            df[cfg.text_column].notna()
+            & df[cfg.label_column].notna()
+            & df[cfg.text_column].map(lambda v: isinstance(v, str))
+            & df[cfg.label_column].map(lambda v: isinstance(v, str))
+        )
+        df = df.loc[valid_mask].copy()
+        if df.empty:
+            raise ValueError("No valid rows left after cleaning.")
+
+        df[cfg.text_column] = df[cfg.text_column].str.strip()
+        df[cfg.label_column] = df[cfg.label_column].str.strip()
 
         df = df[df[cfg.text_column].str.len() > 0]
         df = df[df[cfg.label_column].str.len() > 0]
+        if df.empty:
+            raise ValueError("No valid rows left after cleaning.")
+
         df = df.drop_duplicates(subset=[cfg.text_column, cfg.label_column]).reset_index(drop=True)
+        label_counts = df.groupby(cfg.text_column)[cfg.label_column].nunique()
+        conflicting_texts = label_counts[label_counts > 1].index
+        if len(conflicting_texts) > 0:
+            logger.warning(
+                "Dropping %d conflicting duplicate text(s) with multiple labels before splitting.",
+                len(conflicting_texts),
+            )
+            df = df[~df[cfg.text_column].isin(conflicting_texts)].reset_index(drop=True)
 
         if df.empty:
             raise ValueError("No valid rows left after cleaning.")
@@ -770,22 +814,6 @@ class SentimentTrainer(BaseTrainer, BasePredictor):
         )
         with open(save_dir / "model_card.md", "w", encoding="utf-8") as f:
             f.write(model_card)
-
-        # 为旧版 sentiment.py 推理加载逻辑额外写出 metadata.pkl。
-        try:
-            from sklearn.preprocessing import LabelEncoder
-
-            encoder = LabelEncoder()
-            encoder.fit(sorted(self.label2id.keys()))
-            pkl_metadata = {
-                "model_type": "BERT",
-                "label_encoder": encoder,
-                "bert_model_name": cfg.model_name,
-            }
-            with open(save_dir / "metadata.pkl", "wb") as f:
-                pickle.dump(pkl_metadata, f)
-        except Exception as e:
-            logger.warning("Failed to save metadata.pkl compatibility file: %s", e)
 
         logger.info("Model artifacts saved to: %s", save_dir)
         return save_dir

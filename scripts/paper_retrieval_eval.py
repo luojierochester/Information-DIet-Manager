@@ -263,7 +263,7 @@ def compute_linear_fusion(
     *,
     comb_mode: str = "sum",
 ) -> List[Tuple[Any, float]]:
-    """Score-based linear fusion (CombSUM, CombMNZ, convex combinations; Bruch et al. 2023).
+    """Score-based linear fusion (CombSUM/CombMNZ: Fox & Shaw 1994; convex combinations: Bruch et al., ACM TOIS 2024).
 
     Normalizes each retriever's observed scores independently using ``"minmax"``,
     ``"zscore"``, or ``"l2"`` normalization, then combines across retrievers via

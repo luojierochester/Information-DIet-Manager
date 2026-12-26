@@ -331,3 +331,94 @@ def test_vector_cache_lru_cap_missing_ts_filter_and_unlink_warning(tmp_path, mon
     with caplog.at_level("WARNING", logger=search_engine.__name__):
         search_engine._reset_sidecar_files(db_paths[0])
     assert any("Failed to unlink FTS5 sidecar file" in rec.message for rec in caplog.records)
+
+
+def test_attention_channel_taxonomy_none_tz_and_bool_guards(tmp_path):
+    import sqlite3
+    from contextlib import closing
+    from src.hyh.attention_metrics import (
+        CHANNEL_ALIAS_MAP,
+        CHANNEL_CANONICAL_KEYS,
+        build_attention_summary,
+        upsert_page_visit,
+    )
+
+    assert CHANNEL_CANONICAL_KEYS == ("ent", "edu", "news", "soc", "shopping", "tools", "other")
+    assert CHANNEL_ALIAS_MAP["shopping"] == "shopping"
+    assert CHANNEL_ALIAS_MAP["购物"] == "shopping"
+    assert CHANNEL_ALIAS_MAP["tools"] == "tools"
+    assert CHANNEL_ALIAS_MAP["工具"] == "tools"
+
+    db_file = tmp_path / "att_guards.sqlite3"
+    with closing(sqlite3.connect(db_file)) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.executescript(
+            """
+            CREATE TABLE items (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title TEXT NOT NULL,
+                url TEXT NOT NULL,
+                channel TEXT
+            );
+            CREATE TABLE page_visits (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                item_id INTEGER NOT NULL,
+                visited_at INTEGER NOT NULL,
+                active_dwell_ms INTEGER NOT NULL,
+                max_scroll_pct INTEGER,
+                source TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                UNIQUE(item_id, visited_at)
+            );
+            """
+        )
+
+        # Empty DB with tz_offset_minutes=None defaults cleanly to UTC.
+        empty = build_attention_summary(
+            conn, from_ts=BASE_TS - 1000, to_ts=BASE_TS + 10_000, days=1, tz_offset_minutes=None,
+        )
+        assert empty["window"]["date_timezone"] == "UTC"
+        assert set(empty["channel_dwell_ms"].keys()) == set(CHANNEL_CANONICAL_KEYS)
+        assert set(empty["channel_visits"].keys()) == set(CHANNEL_CANONICAL_KEYS)
+
+        # Reject bool for active_dwell_ms and max_scroll_pct.
+        for bad_dwell, bad_scroll in ((True, 50), (False, None), (1000, True), (1000, False)):
+            with pytest.raises(TypeError):
+                upsert_page_visit(
+                    conn,
+                    item_id=1,
+                    visited_at=BASE_TS,
+                    active_dwell_ms=bad_dwell,
+                    max_scroll_pct=bad_scroll,
+                    now_ms=BASE_TS,
+                )
+
+        # Seed shopping/tools (both English and CJK aliases) and confirm they are preserved.
+        channels = [("shopping", 10_000), ("购物", 20_000), ("tools", 30_000), ("工具", 40_000)]
+        for idx, (ch, dwell) in enumerate(channels):
+            cur = conn.execute(
+                "INSERT INTO items (title, url, channel) VALUES (?, ?, ?)",
+                (f"Page {idx}", f"https://example.invalid/{idx}", ch),
+            )
+            upsert_page_visit(
+                conn,
+                item_id=int(cur.lastrowid),
+                visited_at=BASE_TS + idx * 1000,
+                active_dwell_ms=dwell,
+                max_scroll_pct=50,
+                now_ms=BASE_TS + idx * 1000,
+            )
+
+        # Non-empty DB with tz_offset_minutes=None must not raise TypeError.
+        summary = build_attention_summary(
+            conn, from_ts=BASE_TS - 1000, to_ts=BASE_TS + 10_000, days=1, tz_offset_minutes=None,
+        )
+        assert summary["window"]["date_timezone"] == "UTC"
+        assert summary["hourly_visits"]
+        assert summary["channel_dwell_ms"]["shopping"] == 30_000
+        assert summary["channel_visits"]["shopping"] == 2
+        assert summary["channel_dwell_ms"]["tools"] == 70_000
+        assert summary["channel_visits"]["tools"] == 2
+        assert summary["channel_dwell_ms"]["other"] == 0
+        assert summary["channel_visits"]["other"] == 0
+        assert {p["channel"] for p in summary["top_pages"]} == {"shopping", "tools"}

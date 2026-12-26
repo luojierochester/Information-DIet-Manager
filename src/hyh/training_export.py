@@ -68,6 +68,9 @@ _AUTH_QUERY_KEY_RE = re.compile(
     r"login|signin|sign[-_]?in|signup|sign[-_]?up|oauth2?|authorize|sso|"
     r"callback|logout|sign[-_]?out|register|captcha|verify|verify[-_]?token|verification[-_]?token|"
     r"auth|authn|authz|auth[-_]?token|id[-_]?token|access[-_]?token|refresh[-_]?token|"
+    r"token|api[-_]?key|key|session|session[-_]?id|sid|phpsessid|jsessionid|"
+    r"csrf[-_]?token|xsrf[-_]?token|client[-_]?secret|secret|jwt|sig|signature|"
+    r"code|state|nonce|invite[-_]?token|magic[-_]?token|email|"
     r"2fa|mfa|otp|billing|saml|samlrequest|samlresponse|password|passwd|reset[-_]?token"
     r")$",
     re.IGNORECASE,
@@ -232,8 +235,20 @@ def _is_internal_url(url: str) -> bool:
         return True
 
 
-def _unquote_twice(value: str) -> str:
-    return unquote(unquote(value or ""))
+def _unquote_iteratively(value: str, max_passes: int = 4) -> str:
+    current = value or ""
+    for _ in range(max_passes):
+        decoded = unquote(current)
+        if decoded == current:
+            break
+        current = decoded
+    return current
+
+
+def _strip_matrix_params(path: str) -> str:
+    if ";" not in path:
+        return path
+    return "/".join(seg.split(";", 1)[0] for seg in path.split("/"))
 
 
 def _is_auth_like(url: str, title: Optional[str] = None) -> bool:
@@ -243,24 +258,27 @@ def _is_auth_like(url: str, title: Optional[str] = None) -> bool:
             host = (u.hostname or "").strip().lower().rstrip(".")
             if host and _AUTH_HOST_RE.search(host):
                 return True
-            path = _unquote_twice(u.path).lower()
+            path = _strip_matrix_params(_unquote_iteratively(u.path).lower())
             if path and (_AUTH_PATH_RE.search(path) or any(k in path for k in _AUTH_CJK_KEYWORDS)):
                 return True
             query_sources = [u.query]
-            frag = _unquote_twice(u.fragment).lower()
+            frag = _unquote_iteratively(u.fragment).lower()
             if frag:
                 frag_path, sep, frag_query = frag.partition("?")
-                if frag_path and (
-                    _AUTH_PATH_RE.search(frag_path)
-                    or any(k in frag_path for k in _AUTH_CJK_KEYWORDS)
+                frag_path_clean = _strip_matrix_params(frag_path)
+                if frag_path_clean and (
+                    _AUTH_PATH_RE.search(frag_path_clean)
+                    or any(k in frag_path_clean for k in _AUTH_CJK_KEYWORDS)
                 ):
                     return True
                 if sep and frag_query:
                     query_sources.append(frag_query)
+                if "=" in frag_path:
+                    query_sources.append(frag_path)
             for qs in query_sources:
                 for k, v in parse_qsl(qs, keep_blank_values=True):
-                    k_norm = _unquote_twice(k).strip().lower()
-                    v_norm = _unquote_twice(v).strip().lower()
+                    k_norm = _unquote_iteratively(k).strip().lower()
+                    v_norm = _unquote_iteratively(v).strip().lower()
                     if _AUTH_QUERY_KEY_RE.fullmatch(k_norm):
                         return True
                     if any(kw in k_norm or kw in v_norm for kw in _AUTH_CJK_KEYWORDS):
@@ -269,18 +287,18 @@ def _is_auth_like(url: str, title: Optional[str] = None) -> bool:
                         try:
                             vu = urlsplit(v_norm)
                             v_host = (vu.hostname or "").strip().lower().rstrip(".")
-                            if (v_host and _AUTH_HOST_RE.search(v_host)) or _AUTH_PATH_RE.search(
-                                _unquote_twice(vu.path).lower()
-                            ):
+                            v_path = _strip_matrix_params(_unquote_iteratively(vu.path).lower())
+                            if (v_host and _AUTH_HOST_RE.search(v_host)) or _AUTH_PATH_RE.search(v_path):
                                 return True
                         except Exception:
                             pass
         except Exception:
-            raw = _unquote_twice(url).lower()
-            if _AUTH_PATH_RE.search(raw) or any(k in raw for k in _AUTH_CJK_KEYWORDS):
+            raw = _unquote_iteratively(url).lower()
+            raw_path = _strip_matrix_params(raw.partition("?")[0])
+            if _AUTH_PATH_RE.search(raw_path) or _AUTH_PATH_RE.search(raw) or any(k in raw for k in _AUTH_CJK_KEYWORDS):
                 return True
     if title:
-        t_norm = _unquote_twice(title).lower()
+        t_norm = _unquote_iteratively(title).lower()
         if _AUTH_TITLE_ASCII_RE.search(t_norm) or any(k in t_norm for k in _AUTH_CJK_KEYWORDS):
             return True
     return False
@@ -316,11 +334,11 @@ def _is_search_like(url: str, title: Optional[str] = None) -> bool:
     if isinstance(url, str) and url:
         try:
             u = urlsplit(url)
-            path = _unquote_twice(u.path).lower()
+            path = _unquote_iteratively(u.path).lower()
             if _SEARCH_PATH_RE.search(path) or any(k in path for k in _SEARCH_CJK_KEYWORDS):
                 return True
             query_sources = [u.query]
-            frag = _unquote_twice(u.fragment).lower()
+            frag = _unquote_iteratively(u.fragment).lower()
             if frag:
                 frag_path, sep, frag_query = frag.partition("?")
                 if _SEARCH_PATH_RE.search(frag_path) or any(k in frag_path for k in _SEARCH_CJK_KEYWORDS):
@@ -329,18 +347,18 @@ def _is_search_like(url: str, title: Optional[str] = None) -> bool:
                     query_sources.append(frag_query)
             for qs in query_sources:
                 for k, v in parse_qsl(qs, keep_blank_values=True):
-                    k_norm = _unquote_twice(k).strip().lower()
-                    v_norm = _unquote_twice(v).strip().lower()
+                    k_norm = _unquote_iteratively(k).strip().lower()
+                    v_norm = _unquote_iteratively(v).strip().lower()
                     if k_norm in _SEARCH_QUERY_KEYS:
                         return True
                     if any(kw in k_norm or kw in v_norm for kw in _SEARCH_CJK_KEYWORDS):
                         return True
         except Exception:
-            raw = _unquote_twice(url).lower()
+            raw = _unquote_iteratively(url).lower()
             if _SEARCH_PATH_RE.search(raw) or any(kw in raw for kw in _SEARCH_CJK_KEYWORDS):
                 return True
     if title:
-        t_norm = _unquote_twice(title).lower()
+        t_norm = _unquote_iteratively(title).lower()
         if any(phrase in t_norm for phrase in _SEARCH_TITLE_PHRASES):
             return True
         if any(kw in t_norm for kw in _SEARCH_CJK_KEYWORDS):
@@ -353,6 +371,39 @@ def _compress_ws(text: str) -> str:
 
 
 def prepare_training_rows(
+    rows: Iterable[Dict[str, Any]],
+    *,
+    budget: export_io.PreparationBudget,
+    label_field: str,
+    exclude_internal: bool,
+    exclude_auth_pages: bool,
+    exclude_search_pages: bool,
+    dedup_by_input: bool,
+    max_input_len: int,
+    curated_labels: Optional[Dict[int, str]] = None,
+    include_research_meta: bool = False,
+    curation_meta: Optional[Dict[int, Dict[str, Any]]] = None,
+    attention_meta: Optional[Dict[int, Dict[str, Any]]] = None,
+) -> Iterable[Dict[str, Any]]:
+    if isinstance(max_input_len, bool) or not isinstance(max_input_len, int) or max_input_len <= 0:
+        raise ValueError("max_input_len must be a positive integer")
+    return _iter_training_rows(
+        rows,
+        budget=budget,
+        label_field=label_field,
+        exclude_internal=exclude_internal,
+        exclude_auth_pages=exclude_auth_pages,
+        exclude_search_pages=exclude_search_pages,
+        dedup_by_input=dedup_by_input,
+        max_input_len=max_input_len,
+        curated_labels=curated_labels,
+        include_research_meta=include_research_meta,
+        curation_meta=curation_meta,
+        attention_meta=attention_meta,
+    )
+
+
+def _iter_training_rows(
     rows: Iterable[Dict[str, Any]],
     *,
     budget: export_io.PreparationBudget,

@@ -477,3 +477,64 @@ def test_r11_1_jsonl_line_separators_csv_triggers_filename_and_symlink_safety(cl
         with pytest.raises(OSError, match="symlink or junction"):
             export_io._ensure_private_export_dir()
         assert export_io._private_export_dir is None
+
+
+def test_r15_3_auth_filter_hardening_and_max_input_len_validation():
+    from src.hyh.export_io import PreparationBudget
+    from src.hyh.training_export import _is_auth_like, prepare_training_rows
+
+    # Extended query keys must be caught.
+    for key in (
+        "token", "api_key", "apikey", "key", "session", "sessionid", "session_id",
+        "sid", "phpsessid", "jsessionid", "csrf_token", "xsrf_token",
+        "client_secret", "secret", "jwt", "sig", "signature", "code", "state",
+        "nonce", "reset_token", "invite_token", "magic_token", "email",
+    ):
+        assert _is_auth_like(f"https://example.com/docs/page?{key}=val", "Doc") is True, key
+
+    # Benign query parameters and fragments still pass.
+    assert _is_auth_like("https://example.com/docs/page?lang=en&page=2", "Guide") is False
+    assert _is_auth_like("https://example.com/docs/intro#getting-started", "Intro") is False
+    assert _is_auth_like("https://example.com/docs/physics#/wiki/E=mc2", "Relativity") is False
+
+    # OAuth implicit-flow fragments without '?' must be parsed and caught.
+    for frag_url in (
+        "https://example.com/app#access_token=eyJabc",
+        "https://example.com/app#id_token=eyJxyz&token_type=bearer",
+        "https://example.com/app#access_token%3Dabc%26state%3D1",
+        "https://example.com/app#access_token=a?b=c",
+    ):
+        assert _is_auth_like(frag_url, "App") is True, frag_url
+
+    # Matrix parameters in path segments must be stripped before _AUTH_PATH_RE matching.
+    for matrix_url in (
+        "https://example.com/orders;jsessionid=ABC/123",
+        "https://example.com/orders%253Bjsessionid=ABC/123",
+        "https://example.com/page?next=/orders;jsessionid=ABC/123",
+        "https://example.com/app#/orders;jsessionid=ABC/123",
+    ):
+        assert _is_auth_like(matrix_url, "Store") is True, matrix_url
+
+    # Iterative percent-decoding up to 4 passes catches triple/quadruple-encoded auth paths.
+    for encoded_url in (
+        "https://example.com/app%25252flogin",
+        "https://example.com/%25252flogin",
+        "https://example.com/app%2525252flogin",
+        "https://example.com/app#%25252flogin",
+        "https://example.com/page?next=%25252flogin",
+    ):
+        assert _is_auth_like(encoded_url, "Portal") is True, encoded_url
+
+    # prepare_training_rows eagerly rejects bool and non-positive max_input_len values.
+    for bad_len in (0, -1, -100, True, False, 1.5):
+        with pytest.raises(ValueError, match="max_input_len"):
+            prepare_training_rows(
+                [],
+                budget=PreparationBudget(),
+                label_field="channel",
+                exclude_internal=True,
+                exclude_auth_pages=True,
+                exclude_search_pages=False,
+                dedup_by_input=True,
+                max_input_len=bad_len,
+            )

@@ -11,7 +11,9 @@
 import hashlib
 import json
 import math
+import os
 import random
+import secrets
 import sys
 from collections import Counter
 from dataclasses import asdict, dataclass
@@ -69,9 +71,53 @@ def _safe_text_reference(value: object) -> str:
     return f"<redacted len={len(text)} sha256={digest}>"
 
 
+_WINDOWS_RESERVED_NAMES = frozenset({
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+})
+
+
+def _create_private_temp_file(target_path: Path) -> Tuple[Path, int]:
+    """Create a unique sibling temp file with O_EXCL and mode 0o600."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    for _ in range(32):
+        candidate = target_path.with_name(f".{target_path.name}.{secrets.token_hex(8)}.tmp")
+        try:
+            fd = os.open(candidate, flags, 0o600)
+        except FileExistsError:
+            continue
+        return candidate, fd
+    raise RuntimeError(f"Failed to allocate unique temp file for {target_path.name}")
+
+
 def _sanitize_model_cache_name(model_name: str) -> str:
-    """将 repo id/path 转为稳定目录名，适配 Windows 文件系统。"""
-    return model_name.replace("\\", "__").replace("/", "__").replace(":", "_")
+    """将 repo id/path 转为稳定目录名，避免 Windows 路径非法字符与保留名问题。"""
+    if not isinstance(model_name, str) or not model_name.strip():
+        raise ValueError("model_name must be a non-empty string")
+    if "\x00" in model_name:
+        raise ValueError(f"model_name contains null byte: {model_name!r}")
+    if model_name in {".", ".."} or model_name.endswith((" ", ".")):
+        raise ValueError(f"Invalid model_name for cache directory: {model_name!r}")
+    for part in model_name.replace("\\", "/").split("/"):
+        if not part:
+            continue
+        if part in {".", ".."}:
+            raise ValueError(f"model_name contains invalid path segment: {model_name!r}")
+        if part.endswith((" ", ".")):
+            raise ValueError(f"model_name segment must not end with space or dot: {model_name!r}")
+        part_stem = part.split(".", 1)[0].rstrip(" ").upper()
+        if part_stem in _WINDOWS_RESERVED_NAMES:
+            raise ValueError(f"model_name uses a Windows reserved device name: {model_name!r}")
+    sanitized = model_name.replace("\\", "__").replace("/", "__").replace(":", "_")
+    if not sanitized or not sanitized.strip() or sanitized in {".", ".."}:
+        raise ValueError(f"Invalid sanitized model cache name: {model_name!r}")
+    if sanitized.endswith((" ", ".")):
+        raise ValueError(f"Invalid sanitized model cache name: {model_name!r}")
+    stem = sanitized.split(".", 1)[0].rstrip(" ").upper()
+    if stem in _WINDOWS_RESERVED_NAMES:
+        raise ValueError(f"model_name uses a Windows reserved device name: {model_name!r}")
+    return sanitized
 
 
 
@@ -533,19 +579,45 @@ class TransformerTrainer:
         self.model.save_pretrained(output_path)
         self.tokenizer.save_pretrained(output_path)
 
-        with open(output_path / "label2id.json", "w", encoding="utf-8") as f:
-            json.dump(self.label2id, f, ensure_ascii=False, indent=2)
+        json_targets = (
+            (output_path / "label2id.json", self.label2id),
+            (output_path / "id2label.json", {str(key): value for key, value in self.id2label.items()}),
+            (output_path / "training_config.json", asdict(self.config)),
+        )
+        staged: List[Tuple[Path, Path]] = []
+        open_fd: Optional[int] = None
+        current_tmp: Optional[Path] = None
+        try:
+            for target_path, payload in json_targets:
+                current_tmp, open_fd = _create_private_temp_file(target_path)
+                with os.fdopen(open_fd, "w", encoding="utf-8", newline="\n") as f:
+                    open_fd = None
+                    json.dump(payload, f, ensure_ascii=False, indent=2, allow_nan=False)
+                    f.flush()
+                    os.fsync(f.fileno())
+                staged.append((current_tmp, target_path))
+                current_tmp = None
 
-        with open(output_path / "id2label.json", "w", encoding="utf-8") as f:
-            json.dump(
-                {str(key): value for key, value in self.id2label.items()},
-                f,
-                ensure_ascii=False,
-                indent=2,
-            )
-
-        with open(output_path / "training_config.json", "w", encoding="utf-8") as f:
-            json.dump(asdict(self.config), f, ensure_ascii=False, indent=2)
+            for idx, (tmp_path, target_path) in enumerate(staged):
+                os.replace(tmp_path, target_path)
+                staged[idx] = (None, target_path)
+        finally:
+            if open_fd is not None:
+                try:
+                    os.close(open_fd)
+                except OSError:
+                    pass
+            if current_tmp is not None:
+                try:
+                    current_tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            for tmp_path, _target_path in staged:
+                if tmp_path is not None:
+                    try:
+                        tmp_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
 
         logger.info("Transformer 模型已保存到: %s", output_path)
 
@@ -557,6 +629,11 @@ def set_seed(seed: int) -> None:
     torch.manual_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
+    backends = getattr(torch, "backends", None)
+    cudnn = getattr(backends, "cudnn", None) if backends is not None else None
+    if cudnn is not None:
+        cudnn.deterministic = True
+        cudnn.benchmark = False
 
 
 def step1_load_and_inspect(data_path):
@@ -863,7 +940,7 @@ def step7_remove_duplicates(data):
         return data
 
 
-def step8_balance_data(data, strategy="downsample"):
+def step8_balance_data(data, strategy="downsample", random_seed: int = 42):
     """
     按类别做简单重采样平衡。
 
@@ -888,25 +965,28 @@ def step8_balance_data(data, strategy="downsample"):
         if not label_groups:
             return data
 
+        rng = random.Random(random_seed)
+
         if strategy == "downsample":
             min_count = min(len(items) for items in label_groups.values())
             logger.info("下采样目标: 每类 %d 条", min_count)
 
             balanced_data = []
-            for _, items in label_groups.items():
-                random.shuffle(items)
-                balanced_data.extend(items[:min_count])
+            for _, items in sorted(label_groups.items()):
+                shuffled_items = list(items)
+                rng.shuffle(shuffled_items)
+                balanced_data.extend(shuffled_items[:min_count])
 
         elif strategy == "upsample":
             max_count = max(len(items) for items in label_groups.values())
             logger.info("上采样目标: 每类 %d 条", max_count)
 
             balanced_data = []
-            for _, items in label_groups.items():
+            for _, items in sorted(label_groups.items()):
                 sampled_items = items.copy()
                 while len(sampled_items) < max_count:
                     sampled_items.extend(
-                        random.sample(items, min(len(items), max_count - len(sampled_items)))
+                        rng.sample(items, min(len(items), max_count - len(sampled_items)))
                     )
                 balanced_data.extend(sampled_items[:max_count])
         else:
@@ -1086,7 +1166,11 @@ def create_stratified_splits(
 
         if train_balance_strategy:
             logger.info("仅对训练集执行重采样，策略: %s", train_balance_strategy)
-            train_data = step8_balance_data(train_data, strategy=train_balance_strategy)
+            train_data = step8_balance_data(
+                train_data,
+                strategy=train_balance_strategy,
+                random_seed=random_seed,
+            )
             train_counts_after_balance = Counter(item["label"] for item in train_data)
             _log_distribution_comparison(
                 "训练集重采样前后标签分布对比:",
@@ -1197,7 +1281,7 @@ def evaluate_on_test_set(
             logger.info("平均置信度: %.4f", float(np.mean(confidences)))
 
         logger.info("详细分类报告:")
-        report = classification_report(test_labels, predictions, digits=4)
+        report = classification_report(test_labels, predictions, digits=4, zero_division=0)
         for line in report.split("\n"):
             if line.strip():
                 logger.info("  %s", line)

@@ -1,0 +1,274 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg"
+     viewBox="0 0 600 320"
+     width="600"
+     height="320"
+     font-family="Arial, Helvetica, sans-serif"
+     role="img"
+     aria-labelledby="fig1p-title fig1p-desc">
+  <title id="fig1p-title">Information Diet Manager: Calibrated Evidence Gating (Print-Legible Companion)</title>
+  <desc id="fig1p-desc">Three-band stacked conceptual architecture diagram sized for Springer LNCS 12.2 cm and ACM sigconf 17.8 cm print legibility, with all text at 11 to 13 px. Band A covers local DOM capture, extraction status tagging, and PII-scrubbed SQLite/FTS5 storage. Band B covers Tier-0 rules, Tier-1 ONNX CPU calibration, the CRC/LTT/PAV evidence gate, and accept/defer/abstain outcomes. Band C covers hard anti-leakage filtering, 3-list retrieval, pre-query priors, and wRRF versus CombSUM/CombMNZ fusion. Conceptual architecture only; no empirical curves are plotted.</desc>
+
+  <defs>
+    <!-- Uniform-scale arrowheads -->
+    <marker id="arr-gray" viewBox="0 0 8 7" refX="7.2" refY="3.5" markerWidth="7" markerHeight="6" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0,0.4 L7.2,3.5 L0,6.6 L1.5,3.5 Z" fill="#4D4D4D"/>
+    </marker>
+    <marker id="arr-blue" viewBox="0 0 8 7" refX="7.2" refY="3.5" markerWidth="7" markerHeight="6" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0,0.4 L7.2,3.5 L0,6.6 L1.5,3.5 Z" fill="#0072B2"/>
+    </marker>
+    <marker id="arr-sky" viewBox="0 0 8 7" refX="7.2" refY="3.5" markerWidth="7" markerHeight="6" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0,0.4 L7.2,3.5 L0,6.6 L1.5,3.5 Z" fill="#2B8AB8"/>
+    </marker>
+    <marker id="arr-green" viewBox="0 0 8 7" refX="7.2" refY="3.5" markerWidth="7" markerHeight="6" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0,0.4 L7.2,3.5 L0,6.6 L1.5,3.5 Z" fill="#007A59"/>
+    </marker>
+    <marker id="arr-amber" viewBox="0 0 8 7" refX="7.2" refY="3.5" markerWidth="7" markerHeight="6" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0,0.4 L7.2,3.5 L0,6.6 L1.5,3.5 Z" fill="#C48200"/>
+    </marker>
+    <marker id="arr-verm" viewBox="0 0 8 7" refX="7.2" refY="3.5" markerWidth="7" markerHeight="6" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0,0.4 L7.2,3.5 L0,6.6 L1.5,3.5 Z" fill="#D55E00"/>
+    </marker>
+
+    <!-- Diagonal hatch pattern for blocked future region (non-color cue) -->
+    <pattern id="hatch-verm" width="6" height="6" patternTransform="rotate(45)" patternUnits="userSpaceOnUse">
+      <line x1="0" y1="0" x2="0" y2="6" stroke="#D55E00" stroke-width="1.3" stroke-opacity="0.30"/>
+    </pattern>
+  </defs>
+
+  <!-- Pure white canvas -->
+  <rect x="0" y="0" width="600" height="320" fill="#FFFFFF"/>
+
+  <!-- Outer dashed privacy boundary -->
+  <rect x="4" y="12" width="592" height="282" rx="7" fill="#FBFCFD" stroke="#4D4D4D" stroke-width="1.2" stroke-dasharray="5.5,3.2"/>
+
+  <!-- Top-left boundary label (cleanly masks dashed stroke) -->
+  <rect x="13" y="2" width="160" height="17" rx="2" fill="#FFFFFF"/>
+  <g transform="translate(17, 4)">
+    <path d="M5.5,0.6 L10.2,2.4 L10.2,6.4 C10.2,9.3 8.1,11.6 5.5,12.5 C2.9,11.6 0.8,9.3 0.8,6.4 L0.8,2.4 Z" fill="#EEF8F4" stroke="#009E73" stroke-width="1.2"/>
+    <path d="M3.4,6.4 L4.9,7.9 L7.7,4.9" fill="none" stroke="#007A59" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+  <text x="32" y="14.5" font-size="11" font-weight="bold" fill="#333333">On-Device · Local-First</text>
+
+  <!-- Top-right conceptual disclaimer badge (cleanly masks dashed stroke) -->
+  <rect x="304" y="2" width="282" height="17" rx="3.5" fill="#F4F6F8" stroke="#94A3B8" stroke-width="0.9"/>
+  <text x="445" y="14.3" text-anchor="middle" font-size="11" font-style="italic" fill="#333333">Conceptual Architecture (no empirical curves)</text>
+
+  <!-- ===================================================================== -->
+  <!-- BAND A: Local Capture & Noise   (x=22..578, y=30..92, h=62)           -->
+  <!-- ===================================================================== -->
+  <rect x="22" y="30" width="556" height="62" rx="6" fill="#FFFFFF" stroke="#B8C7D6" stroke-width="1.15"/>
+  <!-- Floating pill tab -->
+  <rect x="29" y="21" width="186" height="18" rx="4" fill="#EEF5FA" stroke="#0072B2" stroke-width="1.0"/>
+  <circle cx="40" cy="30" r="6.8" fill="#0072B2"/>
+  <text x="40" y="33.8" text-anchor="middle" font-size="11" font-weight="bold" fill="#FFFFFF">A</text>
+  <text x="51" y="34.4" font-size="13" font-weight="bold" fill="#1F2933">Local Capture &amp; Noise</text>
+
+  <!-- A1: Browser DOM Capture -->
+  <rect x="30" y="42" width="152" height="44" rx="4.5" fill="#F3FAFE" stroke="#2B8AB8" stroke-width="1.2"/>
+  <rect x="30.6" y="43.5" width="3.2" height="41" rx="1.2" fill="#56B4E9"/>
+  <text x="108" y="59.5" text-anchor="middle" font-size="11.5" font-weight="bold" fill="#1F2933">DOM Capture</text>
+  <text x="108" y="76" text-anchor="middle" font-size="11" fill="#3D4852">ZH/EN · ≤1,000 chars</text>
+
+  <!-- Arrow A1 -> A2 -->
+  <line x1="182" y1="64" x2="196" y2="64" stroke="#4D4D4D" stroke-width="1.25" marker-end="url(#arr-gray)"/>
+
+  <!-- A2: Extraction Status q ∈ Q (centered rows with non-color shape icons) -->
+  <rect x="197" y="42" width="201" height="44" rx="4.5" fill="#FFFBF2" stroke="#E69F00" stroke-width="1.2"/>
+  <text x="297.5" y="54.8" text-anchor="middle" font-size="11" font-weight="bold" fill="#1F2933">Status <tspan font-style="italic" fill="#0072B2">q</tspan> ∈ <tspan font-style="italic">Q</tspan></text>
+  <!-- Row 1 (centered at 297.5): circle=ok, tri=boilerplate, tri=js_shell -->
+  <circle cx="224.2" cy="64.8" r="2.8" fill="#009E73"/>
+  <text x="230.2" y="68.5" font-size="11" font-weight="bold" fill="#007A59">ok</text>
+  <polygon points="258.1,61.9 261.3,67.4 254.9,67.4" fill="#E69F00"/>
+  <text x="264.3" y="68.5" font-size="11" fill="#3D4852">boilerplate</text>
+  <polygon points="329.3,61.9 332.5,67.4 326.1,67.4" fill="#E69F00"/>
+  <text x="335.5" y="68.5" font-size="11" fill="#3D4852">js_shell</text>
+  <!-- Row 2 (centered at 297.5): cross=paywall, tri=truncated -->
+  <g transform="translate(238.5, 75.7)" stroke="#D55E00" stroke-width="1.5" stroke-linecap="round">
+    <line x1="0" y1="0" x2="5.4" y2="5.4"/>
+    <line x1="5.4" y1="0" x2="0" y2="5.4"/>
+  </g>
+  <text x="247.5" y="82.0" font-size="11" font-weight="bold" fill="#B34700">paywall</text>
+  <polygon points="303.5,75.5 306.7,81.0 300.3,81.0" fill="#E69F00"/>
+  <text x="309.7" y="82.0" font-size="11" fill="#3D4852">truncated</text>
+
+  <!-- Arrow A2 -> A3 -->
+  <line x1="398" y1="64" x2="412" y2="64" stroke="#4D4D4D" stroke-width="1.25" marker-end="url(#arr-gray)"/>
+
+  <!-- A3: PII Scrub + SQLite WAL / FTS5 -->
+  <rect x="413" y="42" width="157" height="44" rx="4.5" fill="#EEF8F4" stroke="#009E73" stroke-width="1.2"/>
+  <g transform="translate(421, 53.5)">
+    <path d="M0,3.2 L0,17 C0,18.8 8.5,20.2 8.5,20.2 C8.5,20.2 17,18.8 17,17 L17,3.2" fill="#DFF2EA" stroke="#009E73" stroke-width="1.15"/>
+    <ellipse cx="8.5" cy="3.2" rx="8.5" ry="2.8" fill="#FFFFFF" stroke="#009E73" stroke-width="1.15"/>
+    <path d="M0,9 C0,10.8 8.5,12 8.5,12 C8.5,12 17,10.8 17,9" fill="none" stroke="#009E73" stroke-width="0.95"/>
+    <path d="M0,13.4 C0,15.2 8.5,16.4 8.5,16.4 C8.5,16.4 17,15.2 17,13.4" fill="none" stroke="#009E73" stroke-width="0.95"/>
+  </g>
+  <text x="503" y="59.5" text-anchor="middle" font-size="11.5" font-weight="bold" fill="#1F2933">SQLite · FTS5</text>
+  <text x="503" y="76" text-anchor="middle" font-size="11" fill="#3D4852">PII · miss → None</text>
+
+  <!-- ===================================================================== -->
+  <!-- BAND B: Calibrated Intake Gate  (x=22..578, y=114..206, h=92)         -->
+  <!-- ===================================================================== -->
+  <rect x="22" y="114" width="556" height="92" rx="6" fill="#FFFFFF" stroke="#B8C7D6" stroke-width="1.15"/>
+  <!-- Floating pill tab -->
+  <rect x="29" y="105" width="196" height="18" rx="4" fill="#EEF5FA" stroke="#0072B2" stroke-width="1.0"/>
+  <circle cx="40" cy="114" r="6.8" fill="#0072B2"/>
+  <text x="40" y="117.8" text-anchor="middle" font-size="11" font-weight="bold" fill="#FFFFFF">B</text>
+  <text x="51" y="118.4" font-size="13" font-weight="bold" fill="#1F2933">Calibrated Intake Gate</text>
+
+  <!-- Subtle right-aligned zero-cloud note inside Band B top margin -->
+  <text x="570" y="125" text-anchor="end" font-size="11" fill="#52606D">Zero-cloud default · extraction-aware</text>
+
+  <!-- B1: Tier-0 Rule Gate -->
+  <rect x="30" y="130" width="152" height="25" rx="4" fill="#FFFFFF" stroke="#0072B2" stroke-width="1.2"/>
+  <!-- Vector circumflex dead-centered over pi (cx=134.13) -->
+  <path d="M131.5,138.3 L134.13,136.2 L136.8,138.3" fill="none" stroke="#0072B2" stroke-width="0.95" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="106" y="146.5" text-anchor="middle" font-size="11" font-weight="bold" fill="#1F2933">Tier-0 · Rules <tspan font-weight="normal" fill="#0072B2">(<tspan font-style="italic">π</tspan> ≥ <tspan font-style="italic">τ</tspan>)</tspan></text>
+
+  <!-- Arrow B1 -> B2 (miss) -->
+  <line x1="106" y1="155" x2="106" y2="165" stroke="#4D4D4D" stroke-width="1.2" marker-end="url(#arr-gray)"/>
+  <text x="113" y="164" font-size="11" fill="#3D4852">miss</text>
+
+  <!-- B2: Tier-1 ONNX CPU -->
+  <rect x="30" y="166" width="152" height="35" rx="4.5" fill="#F2F8FC" stroke="#0072B2" stroke-width="1.25"/>
+  <text x="106" y="180.5" text-anchor="middle" font-size="11.5" font-weight="bold" fill="#1F2933">Tier-1 · ONNX CPU</text>
+  <text x="106" y="195" text-anchor="middle" font-size="11" fill="#0072B2">calib. <tspan font-style="italic">T_q</tspan> · score <tspan font-style="italic">s</tspan></text>
+
+  <!-- Tier-0 direct pass arrow B1 -> O1 -->
+  <path d="M182,136.5 L421,136.5" fill="none" stroke="#007A59" stroke-width="1.3" marker-end="url(#arr-green)"/>
+  <rect x="250" y="128.5" width="76" height="16" rx="3" fill="#EEF8F4" stroke="#009E73" stroke-width="0.85"/>
+  <text x="288" y="140.3" text-anchor="middle" font-size="11" font-weight="bold" fill="#007A59">rule accept</text>
+
+  <!-- Arrow B2 -> Evidence Gate -->
+  <line x1="182" y1="183.5" x2="219" y2="183.5" stroke="#0072B2" stroke-width="1.3" marker-end="url(#arr-blue)"/>
+  <text x="200" y="177.5" text-anchor="middle" font-size="11" font-style="italic" font-weight="bold" fill="#0072B2">s, q</text>
+
+  <!-- B_gate: Chamfered octagon Evidence Gate (x=220..356, w=136, center=288) -->
+  <polygon points="228,152 348,152 356,160 356,194 348,202 228,202 220,194 220,160" fill="#FFFDF5" stroke="#E69F00" stroke-width="1.4"/>
+  <text x="288" y="165.8" text-anchor="middle" font-size="11.5" font-weight="bold" fill="#1F2933">Evidence Gate</text>
+  <line x1="231" y1="169.5" x2="345" y2="169.5" stroke="#F0D28A" stroke-width="0.9"/>
+  <text x="288" y="182.2" text-anchor="middle" font-size="11" fill="#0072B2">CRC/LTT: <tspan font-style="italic">s</tspan> ≥ <tspan font-style="italic">τ*</tspan></text>
+  <!-- Vector circumflex dead-centered over g in ĝ (cx=285.35) -->
+  <path d="M282.8,188.6 L285.35,186.5 L287.9,188.6" fill="none" stroke="#0072B2" stroke-width="0.95" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="288" y="196.5" text-anchor="middle" font-size="11" fill="#0072B2">PAV: <tspan font-style="italic">g</tspan> ≤ <tspan font-style="italic">λ</tspan>·<tspan font-style="italic">κ</tspan>₂</text>
+
+  <!-- Branching arrows B_gate -> O1, O2, O3 (wide gap x=356..422, w=66) -->
+  <!-- Pass -> O1 -->
+  <path d="M356,156 L407,156 Q411,156 411,152 L411,149 Q411,145 415,145 L421,145" fill="none" stroke="#007A59" stroke-width="1.3" marker-end="url(#arr-green)"/>
+  <text x="384" y="152.2" text-anchor="middle" font-size="11" font-weight="bold" fill="#007A59">pass</text>
+
+  <!-- Defer -> O2 (aligned to O2 center y=167 with clear shaft + arrowhead) -->
+  <line x1="356" y1="167" x2="421" y2="167" stroke="#C48200" stroke-width="1.3" marker-end="url(#arr-amber)"/>
+  <rect x="370.5" y="160.5" width="32" height="13" rx="2" fill="#FFFFFF"/>
+  <text x="386.5" y="170.8" text-anchor="middle" font-size="11" font-weight="bold" fill="#9A6500">defer</text>
+
+  <!-- Abstain -> O3 (aligned to O3 center y=192 with clear dashed shaft + arrowhead) -->
+  <path d="M356,192 L421,192" fill="none" stroke="#D55E00" stroke-width="1.3" stroke-dasharray="4,2.2" marker-end="url(#arr-verm)"/>
+  <rect x="366" y="185.5" width="42" height="13" rx="2" fill="#FFFFFF"/>
+  <text x="387" y="195.8" text-anchor="middle" font-size="11" font-weight="bold" fill="#B34700">abstain</text>
+
+  <!-- O1: Accept + Provenance -->
+  <rect x="422" y="131" width="148" height="20" rx="4" fill="#EEF8F4" stroke="#009E73" stroke-width="1.25"/>
+  <circle cx="432" cy="141" r="4.8" fill="#009E73"/>
+  <path d="M429.7,141.1 L431.4,142.8 L434.5,139.2" fill="none" stroke="#FFFFFF" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="502" y="144.8" text-anchor="middle" font-size="11" font-weight="bold" fill="#007A59">Accept + Provenance</text>
+
+  <!-- O2: Tier-2 Fallback -->
+  <rect x="422" y="157" width="148" height="20" rx="4" fill="#FFFBF2" stroke="#E69F00" stroke-width="1.2"/>
+  <polygon points="432,162.5 436.6,170.5 427.4,170.5" fill="#E69F00"/>
+  <text x="502" y="170.8" text-anchor="middle" font-size="11" font-weight="bold" fill="#9A6500">Tier-2 Fallback (κ₂)</text>
+
+  <!-- O3: Abstain / Human -->
+  <rect x="422" y="182" width="148" height="20" rx="4" fill="#FDF3EE" stroke="#D55E00" stroke-width="1.2" stroke-dasharray="4,2"/>
+  <circle cx="432" cy="192" r="4.0" fill="#CC79A7"/>
+  <text x="502" y="195.8" text-anchor="middle" font-size="11" font-weight="bold" fill="#9E4775">Abstain → Human</text>
+
+  <!-- ===================================================================== -->
+  <!-- BAND C: Leakage-Safe Re-Finding  (x=22..578, y=224..287, h=63)        -->
+  <!-- ===================================================================== -->
+  <rect x="22" y="224" width="556" height="63" rx="6" fill="#FFFFFF" stroke="#B8C7D6" stroke-width="1.15"/>
+  <!-- Floating pill tab -->
+  <rect x="29" y="215" width="212" height="18" rx="4" fill="#EEF5FA" stroke="#0072B2" stroke-width="1.0"/>
+  <circle cx="40" cy="224" r="6.8" fill="#0072B2"/>
+  <text x="40" y="227.8" text-anchor="middle" font-size="11" font-weight="bold" fill="#FFFFFF">C</text>
+  <text x="51" y="228.4" font-size="13" font-weight="bold" fill="#1F2933">Leakage-Safe Re-Finding</text>
+
+  <!-- C1: Hard Anti-Leakage Gate + Timeline -->
+  <rect x="30" y="236" width="150" height="45" rx="4.5" fill="#FDF3EE" stroke="#D55E00" stroke-width="1.2"/>
+  <text x="105" y="250.5" text-anchor="middle" font-size="11" font-weight="bold" fill="#1F2933">Gate: <tspan font-style="italic" fill="#007A59">t_i</tspan><tspan fill="#007A59"> ≤ </tspan><tspan font-style="italic" fill="#1F2933">t_q</tspan></text>
+  <!-- Timeline allowed vs hatched future -->
+  <rect x="36" y="257" width="76" height="18" rx="2" fill="#DFF2EA" stroke="#009E73" stroke-width="0.95"/>
+  <text x="74" y="270" text-anchor="middle" font-size="11" font-weight="bold" fill="#007A59">allowed</text>
+  <rect x="112" y="257" width="62" height="18" rx="2" fill="url(#hatch-verm)" stroke="#D55E00" stroke-width="0.95" stroke-dasharray="3,1.8"/>
+  <rect x="116" y="259" width="54" height="14" rx="2" fill="#FDF3EE" fill-opacity="0.88"/>
+  <text x="143" y="270" text-anchor="middle" font-size="11" font-weight="bold" fill="#B34700">✗ future</text>
+  <line x1="112" y1="254" x2="112" y2="278" stroke="#222222" stroke-width="1.6"/>
+
+  <!-- Arrow C1 -> C2 -->
+  <line x1="180" y1="258.5" x2="191" y2="258.5" stroke="#4D4D4D" stroke-width="1.25" marker-end="url(#arr-gray)"/>
+
+  <!-- C2: 3-List Retrieval -->
+  <rect x="192" y="236" width="126" height="45" rx="4.5" fill="#F2F8FC" stroke="#0072B2" stroke-width="1.2"/>
+  <text x="255" y="249" text-anchor="middle" font-size="11" font-weight="bold" fill="#1F2933">3-List (<tspan font-style="italic">ω_j</tspan>)</text>
+  <circle cx="201" cy="259.5" r="2.6" fill="#0072B2"/>
+  <text x="207" y="263" font-size="11" fill="#1F2933">BM25 · chargram</text>
+  <circle cx="201" cy="272.5" r="2.6" fill="#009E73"/>
+  <text x="207" y="276" font-size="11" fill="#1F2933">hybrid-concept</text>
+
+  <!-- Plus connector C2 + C3 -->
+  <circle cx="326" cy="258.5" r="6.5" fill="#EEF5FA" stroke="#4D4D4D" stroke-width="0.9"/>
+  <line x1="322.5" y1="258.5" x2="329.5" y2="258.5" stroke="#4D4D4D" stroke-width="1.3"/>
+  <line x1="326" y1="255" x2="326" y2="262" stroke="#4D4D4D" stroke-width="1.3"/>
+
+  <!-- C3: Pre-Query Priors psi(i) -->
+  <rect x="334" y="236" width="102" height="45" rx="4.5" fill="#FBF4F8" stroke="#CC79A7" stroke-width="1.2"/>
+  <text x="385" y="249" text-anchor="middle" font-size="11" font-weight="bold" fill="#1F2933">Priors <tspan font-style="italic">ψ(i)</tspan></text>
+  <text x="385" y="263" text-anchor="middle" font-size="11" fill="#1F2933">depth · curation</text>
+  <text x="385" y="276" text-anchor="middle" font-size="11" fill="#1F2933">decay <tspan font-style="italic">ρ</tspan></text>
+
+  <!-- Arrow C3 -> C4 -->
+  <line x1="436" y1="258.5" x2="447" y2="258.5" stroke="#007A59" stroke-width="1.25" marker-end="url(#arr-green)"/>
+
+  <!-- C4: wRRF vs CombSUM / CombMNZ -->
+  <rect x="448" y="236" width="122" height="45" rx="4.5" fill="#EEF8F4" stroke="#009E73" stroke-width="1.25"/>
+  <text x="509" y="249" text-anchor="middle" font-size="11" font-weight="bold" fill="#0072B2">wRRF (<tspan font-style="italic">k</tspan> = 60)</text>
+  <text x="509" y="263" text-anchor="middle" font-size="11" fill="#3D4852">vs. CombSUM</text>
+  <text x="509" y="276" text-anchor="middle" font-size="11" fill="#3D4852">&amp; CombMNZ</text>
+
+  <!-- ===================================================================== -->
+  <!-- NON-CROSSING INTER-BAND BUS CONNECTORS (proven zero intersections)    -->
+  <!-- Outer dashed sky-blue: A3 -> C1 archive snapshot (x=460, y=95, x=10)  -->
+  <!-- Inner solid gray:      A3 -> B1 live x,q stream  (x=532, y=101, x=16) -->
+  <!-- ===================================================================== -->
+  <path d="M460,86 L460,95.5 L10,95.5 L10,258.5 L29,258.5" fill="none" stroke="#2B8AB8" stroke-width="1.45" stroke-dasharray="4.5,2.5" marker-end="url(#arr-sky)"/>
+  <path d="M532,86 L532,101.5 L16,101.5 L16,142.5 L29,142.5" fill="none" stroke="#4D4D4D" stroke-width="1.35" marker-end="url(#arr-gray)"/>
+
+  <!-- ===================================================================== -->
+  <!-- BOTTOM LEGEND BAR (Okabe-Ito + non-color cues, all 11 px)             -->
+  <!-- ===================================================================== -->
+  <rect x="4" y="298" width="592" height="19" rx="3.5" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="0.9"/>
+
+  <line x1="12" y1="307.5" x2="27" y2="307.5" stroke="#2B8AB8" stroke-width="1.5" stroke-dasharray="4,2"/>
+  <text x="31" y="311.2" font-size="11" fill="#333333">FTS5 bus</text>
+
+  <line x1="90" y1="307.5" x2="105" y2="307.5" stroke="#4D4D4D" stroke-width="1.5"/>
+  <text x="109" y="311.2" font-size="11" fill="#333333">Live <tspan font-style="italic">x,q</tspan></text>
+
+  <rect x="165" y="303" width="9" height="9" rx="1.5" fill="#0072B2"/>
+  <text x="178" y="311.2" font-size="11" fill="#333333">Core</text>
+
+  <rect x="216" y="303" width="9" height="9" rx="1.5" fill="#009E73"/>
+  <text x="229" y="311.2" font-size="11" fill="#333333">Pass</text>
+
+  <rect x="267" y="303" width="9" height="9" rx="1.5" fill="#E69F00"/>
+  <text x="280" y="311.2" font-size="11" fill="#333333">Gate/Defer</text>
+
+  <rect x="349" y="303" width="9" height="9" rx="1.5" fill="url(#hatch-verm)" stroke="#D55E00" stroke-width="1.0" stroke-dasharray="2.5,1.2"/>
+  <text x="362" y="311.2" font-size="11" fill="#333333">Block/Abstain</text>
+
+  <circle cx="449" cy="307.5" r="4.5" fill="#CC79A7"/>
+  <text x="458" y="311.2" font-size="11" fill="#333333">Human/Prior</text>
+
+  <line x1="528" y1="302.5" x2="528" y2="312.5" stroke="#CBD5E1" stroke-width="1.0"/>
+  <text x="588" y="311.2" text-anchor="end" font-size="11" font-style="italic" fill="#52606D">Okabe–Ito</text>
+</svg>

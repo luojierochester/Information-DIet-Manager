@@ -10,9 +10,11 @@ _WS_RE = re.compile(r"\s+")
 _PRIVATE_QUERY_PARAM_RE = re.compile(
     r"^(access_token|refresh_token|id_token|token|auth_token|code|auth|authorization|"
     r"password|passwd|api_key|apikey|key|session|sessionid|session_id|sid|"
-    r"phpsessid|jsessionid|csrf_token|xsrf_token|client_secret|secret|jwt|"
+    r"phpsessid|jsessionid|csrf_token|xsrf_token|csrf|xsrf|client_secret|secret|"
+    r"secret_key|private_key|bearer|cookie|jwt|"
     r"sig|signature|x-amz-signature|x-amz-credential|x-amz-security-token|"
     r"x-goog-signature|state|nonce|reset_token|invite_token|magic_token|"
+    r"verify_token|verification_token|session_token|samlrequest|samlresponse|"
     r"access_key|otp|email)$",
     re.IGNORECASE,
 )

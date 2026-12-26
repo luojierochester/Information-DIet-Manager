@@ -11,12 +11,14 @@ DEEP_READ_THRESHOLD_MS = 120_000   # >= 2 minutes active visible reading
 SKIM_VISIT_THRESHOLD_MS = 15_000   # < 15 seconds quick bounce / skim
 RAPID_SWITCH_GAP_MS = 20_000       # consecutive visits separated by < 20s
 
-CHANNEL_CANONICAL_KEYS = ("ent", "edu", "news", "soc", "other")
+CHANNEL_CANONICAL_KEYS = ("ent", "edu", "news", "soc", "shopping", "tools", "other")
 CHANNEL_ALIAS_MAP = {
     "ent": "ent",
     "edu": "edu",
     "news": "news",
     "soc": "soc",
+    "shopping": "shopping",
+    "tools": "tools",
     "other": "other",
     "entertainment": "ent",
     "learning": "edu",
@@ -25,6 +27,8 @@ CHANNEL_ALIAS_MAP = {
     "学习": "edu",
     "新闻": "news",
     "社交": "soc",
+    "购物": "shopping",
+    "工具": "tools",
 }
 
 
@@ -45,6 +49,10 @@ def upsert_page_visit(
     source: str = "plugin",
     now_ms: int,
 ) -> None:
+    if isinstance(active_dwell_ms, bool):
+        raise TypeError("active_dwell_ms must not be a bool")
+    if isinstance(max_scroll_pct, bool):
+        raise TypeError("max_scroll_pct must not be a bool")
     dwell = max(0, min(86_400_000, int(active_dwell_ms)))
     scroll = None if max_scroll_pct is None else max(0, min(100, int(max_scroll_pct)))
     src = source if source in {"plugin", "import"} else "plugin"
@@ -132,10 +140,11 @@ def build_attention_summary(
     from_ts: int,
     to_ts: int,
     days: int,
-    tz_offset_minutes: int = 0,
+    tz_offset_minutes: Optional[int] = 0,
     top_limit: int = 5,
 ) -> Dict[str, Any]:
     """Push window aggregations into SQLite C-engine GROUP BY & index-only LAG scan."""
+    resolved_tz_offset = 0 if tz_offset_minutes is None else int(tz_offset_minutes)
     channel_dwell_ms = {k: 0 for k in CHANNEL_CANONICAL_KEYS}
     channel_visits = {k: 0 for k in CHANNEL_CANONICAL_KEYS}
 
@@ -179,7 +188,7 @@ def build_attention_summary(
                 "from_ts": from_ts,
                 "to_ts": to_ts,
                 "days": days,
-                "date_timezone": format_timezone_label(tz_offset_minutes),
+                "date_timezone": format_timezone_label(resolved_tz_offset),
             },
             "totals": {
                 "unique_pages": 0,
@@ -201,7 +210,7 @@ def build_attention_summary(
         }
 
     # Pure covering-index scan on idx_page_visits_visited_at (FK ON DELETE CASCADE keeps item_id valid)
-    offset_ms = int(tz_offset_minutes) * 60_000
+    offset_ms = resolved_tz_offset * 60_000
     hour_rows = conn.execute(
         """
         SELECT
@@ -322,7 +331,7 @@ def build_attention_summary(
             "from_ts": from_ts,
             "to_ts": to_ts,
             "days": days,
-            "date_timezone": format_timezone_label(tz_offset_minutes),
+            "date_timezone": format_timezone_label(resolved_tz_offset),
         },
         "totals": {
             "unique_pages": unique_pages,

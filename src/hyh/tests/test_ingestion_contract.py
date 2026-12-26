@@ -314,6 +314,15 @@ def test_null_bytes_and_surrogates_rejected_and_meta_node_budget_bounded():
         "https://example.invalid/p?auth_token=1&phpsessid=2&x-amz-signature=3&email=a@b.com&keep=ok"
     )
     assert scrubbed == "https://example.invalid/p?keep=ok"
+    extra_secret_keys = (
+        "verify_token", "verification_token", "samlrequest", "samlresponse",
+        "session_token", "csrf", "xsrf", "bearer", "cookie", "secret_key", "private_key",
+    )
+    query = "&".join(f"{k}=secret{i}" for i, k in enumerate(extra_secret_keys))
+    scrubbed_extra = sanitize_ingest_url(
+        f"https://example.invalid/p?{query}&CSRF=upper&keep=ok"
+    )
+    assert scrubbed_extra == "https://example.invalid/p?keep=ok"
 
 
 def test_curation_custom_tags_reject_blank_or_whitespace_only_entries(client):

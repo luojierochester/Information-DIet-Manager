@@ -113,7 +113,8 @@ def normalize_payload(payload: Any) -> Tuple[List[Dict[str, Any]], Dict[str, Any
         if not isinstance(item, dict):
             raise ValueError(f"records[{idx - 1}] 必须是对象。")
 
-        title = str(item.get("title", "")).strip()
+        raw_title = item.get("title")
+        title = "" if raw_title is None else str(raw_title).strip()
         if not title:
             raise ValueError(f"records[{idx - 1}].title 不能为空。")
 
