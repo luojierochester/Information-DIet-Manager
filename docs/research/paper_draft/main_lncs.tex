@@ -14,9 +14,9 @@
 % Slightly relax inter-word stretch so inline identifiers wrap cleanly in LNCS's 12.2cm column.
 \tolerance=1200
 \emergencystretch=2em
-\setlength{\textfloatsep}{10pt plus 2pt minus 2pt}
-\setlength{\floatsep}{8pt plus 2pt minus 2pt}
-\setlength{\intextsep}{8pt plus 2pt minus 2pt}
+\setlength{\textfloatsep}{8pt plus 2pt minus 2pt}
+\setlength{\floatsep}{6pt plus 2pt minus 2pt}
+\setlength{\intextsep}{6pt plus 2pt minus 2pt}
 
 % Honest placeholder macro for every metric awaiting frozen real-data runs.
 \newcommand{\TBD}[1]{\textcolor{red!65!black}{\textbf{[TBD:~#1]}}}
@@ -47,7 +47,7 @@ Everyday web browsing resembles an information diet: savouring a thoughtful film
 \emph{``Manage the information you take in every day just like you manage your diet.''} Daily web consumption spans long-form research essays, cultural criticism, hobby documentation, breaking news, social discussion threads, shopping comparisons, and utility workflows. Evaluating intake by \emph{nutritional quality and digestion rhythm}—rather than utilitarian topic bias or productivity policing—implies two core design commitments. First, enjoying a documentary critique or pour-over coffee guide is nourishing whole-food intake, whereas rapid-bouncing through sub-15\,s algorithmic snippets or outrage threads represents empty-calorie clutter regardless of host domain. Second, because personal browsing histories reveal sensitive habits and curiosity patterns, measurement and re-finding must run locally on the user's own hardware with strict missing-data honesty and explicit user control over corrections.
 
 Operating on local edge CPUs (Windows and Chrome) introduces four intertwined challenges that cloud-scale NLP and LLM routing benchmarks rarely model:
-\begin{enumerate}
+\begin{enumerate}\setlength{\itemsep}{1pt}\setlength{\parsep}{0pt}\setlength{\topsep}{2pt}
   \item \textbf{Noisy, truncated extraction.} Client-side \texttt{readability.js} caps (1{,}000 chars) yield degraded slices—\texttt{boilerplate}, \texttt{js\_shell} stubs, \texttt{paywall} teasers, or \texttt{truncated} prose—inducing overconfidence in compact classifiers.
   \item \textbf{Bilingual (\textsc{ZH/EN}) drift.} Everyday reading mixes Chinese and English publishers, making hostname rules brittle and demanding zero-leakage cross-domain, near-duplicate, and temporal checks.
   \item \textbf{Matched-budget local abstention.} Escalating every page violates edge CPU and privacy budgets; a local router must decide when to accept fast predictions, escalate, or abstain honestly.
@@ -79,12 +79,13 @@ Table~\ref{tab:positioning} summarizes how our work builds on prior literature w
 \label{tab:positioning}
 \scriptsize
 \setlength{\tabcolsep}{3.5pt}
+\renewcommand{\arraystretch}{0.93}
 \begin{tabular}{@{}>{\raggedright\arraybackslash}p{2.1cm}>{\raggedright\arraybackslash}p{3.0cm}>{\raggedright\arraybackslash}p{3.0cm}>{\raggedright\arraybackslash}p{3.1cm}@{}}
 \toprule
 Thread & Key Prior Work & Adapted Baseline / Primitive & IDM-Specific Extension \\
 \midrule
 Post-hoc calibration \& OOD & \cite{guo2017calibration,nixon2019measuring,kull2019dirichlet,kumar2019verified,platt1999probabilistic,zadrozny2002transforming,brier1950verification,liu2020energy} & Temp., vector, matrix, Dirichlet, Platt, isotonic, scaling-binning; ECE, Brier, NLL, energy & Evaluated across \texttt{ok} vs.\ degraded DOM extraction slices on bilingual 1{,}000-char captures \\
-Selective risk control & \cite{chow1970optimum,geifman2017selective,geifman2019selectivenet,hendrickx2024reject,angelopoulos2024crc,angelopoulos2025ltt,xu2025scrc} & Reject-option AURC, monotone CRC, conditional LTT/SGR bounds & Audits exchangeability violations under \texttt{domain}, \texttt{neardup}, and \texttt{temporal\_group} shifts \\
+Selective risk control & \cite{chow1970optimum,geifman2017selective,geifman2019selectivenet,hendrickx2024reject,angelopoulos2024crc,angelopoulos2025ltt,xu2025scrc} & Reject-option AURC, CRC, LTT/SGR (SCRC set-valued) & Audits exchangeability violations under \texttt{domain}, \texttt{neardup}, and \texttt{temporal\_group} shifts \\
 Adaptive routing \& cascades & \cite{chen2024frugalgpt,ding2024hybridllm,aggarwal2024automix,ong2025routellm,dekoninck2025unified,valkanas2025c3po} & Matched-budget Pareto frontiers, unified cascade deferral gain & Local edge CPU (zero cloud API spend), extraction-status gating, abstention option \\
 Hybrid retrieval \& fusion & \cite{robertson2009bm25,cormack2009rrf,bruch2023fusion} & BM25 (FTS5), RRF ($k{=}60$), normalized \textsc{CombSUM}/\textsc{CombMNZ} & Zero-download \textsc{ZH/EN} cold-start sidecar; overlap audit; \texttt{Recall@$k$} vs.\ \texttt{Hit@$k$} \\
 Personal IR \& implicit dwell & \cite{dumais2003sis,kelly2004display,fox2005implicit,teevan2007reretrieval,tyler2010refinding,kim2014dwell,kovacs2021browsing} & Re-finding archive, task-aware display time, focus reconstruction limits & Strictly observable reading-depth priors (\texttt{None} neutral); explicit click-only proxy separation \\
@@ -94,7 +95,7 @@ Statistical rigor \& IAA & \cite{wilcoxon1945,mcnemar1947,cohen1960kappa,fleiss1
 \end{table}
 
 \paragraph{Calibration, Energy Scoring, and Risk Control.}
-Modern classifiers are often miscalibrated \cite{guo2017calibration}, motivating Platt scaling \cite{platt1999probabilistic}, isotonic regression \cite{zadrozny2002transforming}, temperature/vector/matrix scaling \cite{guo2017calibration}, Dirichlet calibration \cite{kull2019dirichlet}, and scaling-binning \cite{kumar2019verified}, audited via NLL, Brier \cite{brier1950verification}, and adaptive/classwise/debiased-$L_2$ ECE \cite{nixon2019measuring,kumar2019verified} alongside free-energy OOD gating \cite{liu2020energy}. Reject-option theory \cite{chow1970optimum,hendrickx2024reject} and selective classification \cite{geifman2017selective,geifman2019selectivenet} link confidence to risk--coverage curves. Monotone CRC \cite{angelopoulos2024crc} bounds \emph{marginal} expected loss under exchangeability, whereas non-monotone conditional risk requires LTT \cite{angelopoulos2025ltt}, SGR \cite{geifman2017selective}, or Selective CRC \cite{xu2025scrc}; we evaluate CRC and LTT separately under shift.
+Modern classifiers are often miscalibrated \cite{guo2017calibration}, motivating Platt scaling \cite{platt1999probabilistic}, isotonic regression \cite{zadrozny2002transforming}, temperature/vector/matrix scaling \cite{guo2017calibration}, Dirichlet calibration \cite{kull2019dirichlet}, and scaling-binning \cite{kumar2019verified}, audited via NLL, Brier \cite{brier1950verification}, and adaptive/classwise/debiased-$L_2$ ECE \cite{nixon2019measuring,kumar2019verified} alongside free-energy OOD gating \cite{liu2020energy}. Reject-option theory \cite{chow1970optimum,hendrickx2024reject} and selective classification \cite{geifman2017selective,geifman2019selectivenet} link confidence to risk--coverage curves. Monotone CRC \cite{angelopoulos2024crc} bounds \emph{marginal} expected loss under exchangeability, whereas non-monotone conditional singleton risk requires LTT \cite{angelopoulos2025ltt} or SGR \cite{geifman2017selective}; Selective CRC (SCRC) \cite{xu2025scrc} addresses two-stage set-valued prediction sets and is scoped as future work. We evaluate CRC and LTT separately under shift.
 
 \paragraph{Adaptive Routing, Hybrid Retrieval, and Statistical Rigor.}
 Cloud LLM routers—FrugalGPT \cite{chen2024frugalgpt}, Hybrid LLM \cite{ding2024hybridllm}, AutoMix \cite{aggarwal2024automix}, RouteLLM \cite{ong2025routellm}, unified routing/cascading \cite{dekoninck2025unified}, and C3PO \cite{valkanas2025c3po}—minimize API spend on clean prompts; IDM instead targets local CPUs, zero mandatory cloud calls, noisy web text, and abstention, adapting \cite{dekoninck2025unified} into antitonic PAV cascade-gain deferral. For personal re-finding \cite{dumais2003sis,teevan2007reretrieval,tyler2010refinding}, we pair BM25 \cite{robertson2009bm25} and RRF \cite{cormack2009rrf} against linear \textsc{CombSUM}/\textsc{CombMNZ} fusion \cite{bruch2023fusion} because RRF is not universally dominant. Mindful of task-dependent display time \cite{kelly2004display}, implicit-signal noise \cite{fox2005implicit,kim2014dwell}, and browser-history reconstruction limits \cite{kovacs2021browsing}, dwell/scroll act strictly as observable priors. Significance tests \cite{dror2018hitchhiker} combine exact McNemar \cite{mcnemar1947}, Wilcoxon signed-rank \cite{wilcoxon1945}, exact-discrete permutation $(b{+}1)/(m{+}1)$ \cite{phipson2010perm}, Holm--Bonferroni \cite{holm1979}, Cohen's $\kappa$ \cite{cohen1960kappa}, and Fleiss' $\kappa$ \cite{fleiss1971kappa}.
@@ -107,7 +108,7 @@ Cloud LLM routers—FrugalGPT \cite{chen2024frugalgpt}, Hybrid LLM \cite{ding202
 \label{sec:arch}
 
 IDM comprises a Chromium extension collector, a local Python backend backed by SQLite in Write-Ahead Logging (WAL) mode with a disposable FTS5 full-text sidecar, and a local dashboard supporting inspection, search, and human curation. Three engineering invariants govern all modeling decisions:
-\begin{enumerate}
+\begin{enumerate}\setlength{\itemsep}{1pt}\setlength{\parsep}{0pt}\setlength{\topsep}{2pt}
   \item \textbf{Canonical taxonomy and input cap.} Every item maps to one of seven mutually exclusive classes $\mathcal{Y} = \{$Entertainment, Learning, News, Other, Shopping, Social, Tools$\}$ ($K{=}7$, alphabetical). Inputs concatenate $(\text{title}, \text{url}, \text{text})$ with newline separators (supporting \texttt{title\_text} URL-free ablations), control-character sanitization, and a $L_{\max}{=}1{,}000$-char cap mirroring \texttt{readability.js}.
   \item \textbf{Missing-data neutrality.} Unmeasured telemetry (dwell, scroll, timestamp, unavailable logits) stays \texttt{None} and contributes exact neutral $0.0$ deltas rather than imputed zeros.
   \item \textbf{Privacy and priority-0 curation.} Export filters drop auth/login, search-query, and internal/LAN URLs. Human overrides (\texttt{starred}, \texttt{deep}, \texttt{dismissed}) steer digestion and retrieval without overwriting raw observations.
@@ -119,7 +120,7 @@ All calibration, risk-control, routing, retrieval, and statistical routines are 
 \label{sec:routing}
 
 Given a captured webpage $x = (\text{title}, \text{url}, \text{text}, e_{\text{stat}})$ with optional extraction status $e_{\text{stat}} \in \{\text{ok}, \text{boilerplate}, \text{js\_shell}, \text{paywall}, \text{truncated}\}$, the router executes up to three stages:
-\begin{enumerate}
+\begin{enumerate}\setlength{\itemsep}{1pt}\setlength{\parsep}{0pt}\setlength{\topsep}{2pt}
   \item \textbf{Tier-0 (deterministic rule/lexical gate).} Evaluates explicit rule keys and checks inter-rule conflicts. Each rule key $r$ carries a calibration-split empirical precision prior $\hat{\pi}_r$; a Tier-0 hit is accepted only when no conflict flag fires and $\hat{\pi}_r \ge \tau_{\text{rule}}$.
   \item \textbf{Tier-1 (compact local ONNX classifier).} Produces raw class logits $\mathbf{z}(x) \in \mathbb{R}^{K}$ on CPU for the $1{,}000$-character capture. Logits are post-hoc calibrated and scored for certainty/OOD risk. Items satisfying the acceptance rule exit locally; others escalate or abstain.
   \item \textbf{Tier-2 (fallback / deferral).} Represents either an optional higher-capacity local model or explicit abstention routing ambiguous captures to human curation or residual unknown, incurring higher unit cost $c_2$.
@@ -152,7 +153,7 @@ guaranteeing $\mathbb{E}[L_{n+1}(\tau_{\text{CRC}})] \le \alpha$ under exchangea
   n_{\min}(\alpha, \delta) = \left\lceil \frac{\ln \delta}{\ln(1 - \alpha)} \right\rceil,
   \label{eq:ltt_nmin}
 \end{equation}
-and accepts thresholds sequentially as long as the exact one-sided Clopper--Pearson upper bound $U_{\text{CP}}(k(\tau), n(\tau); \delta) \le \alpha$, stopping at the first failure to preserve family-wise error control without Bonferroni loss (where $k(\tau)$ counts accepted errors among $n(\tau)$ accepted items). Note that fitting $T$ on the same calibration split introduces mild coupling relative to a three-way split, and order-statistic scanning under distribution shift requires empirical auditing (Section~\ref{sec:threats}). Direct empirical comparison with Selective CRC \cite{xu2025scrc} is scheduled alongside the frozen-corpus runs.
+and accepts thresholds sequentially as long as the exact one-sided Clopper--Pearson upper bound $U_{\text{CP}}(k(\tau), n(\tau); \delta) \le \alpha$, stopping at the first failure to preserve family-wise error control without Bonferroni loss (where $k(\tau)$ counts accepted errors among $n(\tau)$ accepted items). Note that fitting $T$ on the same calibration split introduces mild coupling relative to a three-way split, and order-statistic scanning under distribution shift requires empirical auditing (Section~\ref{sec:threats}). Selective CRC (SCRC, \texttt{arXiv:2512.12844v2}) \cite{xu2025scrc} is scoped as a \emph{future set-valued conformal prediction-set extension}: Stage~1 selects inputs via $S_{\lambda_1}(X)$ and Stage~2 outputs nested prediction sets $C_{\lambda_2}(X)$ rather than singleton top-1 labels. Locking $|C(X)| \equiv 1$ collapses SCRC to SGR/LTT, and SCRC-I's union-bound margin $\sqrt{\frac{1}{2n}\ln\frac{4|\Lambda_1||\Lambda_2|}{\delta}}$ requires large calibration splits ($n \gtrsim 700\text{--}2{,}250$ depending on grid size), making it suitable for large public benchmarks (\texttt{THUCNews}, \texttt{AG News}, \texttt{TNEWS}) rather than tiny splits.
 
 \paragraph{Cascade Deferral Gain and Pareto Evaluation.}
 Following \cite{dekoninck2025unified}, Eq.~\eqref{eq:cascade_gain} estimates net expected accuracy gain from escalating Tier-1 to Tier-2 given certainty $s$:
@@ -215,6 +216,7 @@ To counter small-corpus selection bias without relying on external human subject
 \label{tab:datasets}
 \scriptsize
 \setlength{\tabcolsep}{3.5pt}
+\renewcommand{\arraystretch}{0.93}
 \begin{tabular}{@{}>{\raggedright\arraybackslash}p{2.1cm}c>{\raggedright\arraybackslash}p{2.5cm}>{\raggedright\arraybackslash}p{2.0cm}>{\raggedright\arraybackslash}p{3.9cm}@{}}
 \toprule
 Dataset & Lang & Native Signal & Role & Dual-Label \& Proxy Caveat \\
@@ -322,9 +324,9 @@ LTT \cite{angelopoulos2025ltt} & 0.20 & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--
 % Camera-ready replacement:
 % \input{figures/reliability_diagram.tex}
 % \input{figures/risk_coverage.tex}
-\fbox{\parbox[c][1.35cm][c]{0.47\textwidth}{\centering\scriptsize\textbf{Placeholder: Reliability Diagram}\\\TBD{insert \texttt{figures/reliability\_diagram.tex}}}}
+\fbox{\parbox[c][1.05cm][c]{0.47\textwidth}{\centering\scriptsize\textbf{Placeholder: Reliability Diagram}\\\TBD{insert \texttt{figures/reliability\_diagram.tex}}}}
 \hfill
-\fbox{\parbox[c][1.35cm][c]{0.47\textwidth}{\centering\scriptsize\textbf{Placeholder: Risk--Coverage Curves}\\\TBD{insert \texttt{figures/risk\_coverage.tex}}}}
+\fbox{\parbox[c][1.05cm][c]{0.47\textwidth}{\centering\scriptsize\textbf{Placeholder: Risk--Coverage Curves}\\\TBD{insert \texttt{figures/risk\_coverage.tex}}}}
 \caption{Planned RQ1 visual diagnostics comparing raw vs.\ calibrated reliability bins (left) and selective risk--coverage curves with CRC/LTT markers (right).}
 \label{fig:reliability_risk}
 \end{figure}
@@ -394,9 +396,9 @@ Linear \textsc{CombMNZ} \cite{bruch2023fusion} & \TBD{--} & \TBD{--} & \TBD{--} 
 % Camera-ready replacement:
 % \input{figures/routing_pareto.tex}
 % \input{figures/retrieval_ablation.tex}
-\fbox{\parbox[c][1.35cm][c]{0.47\textwidth}{\centering\scriptsize\textbf{Placeholder: Routing Pareto Frontier}\\\TBD{insert \texttt{figures/routing\_pareto.tex}}}}
+\fbox{\parbox[c][1.05cm][c]{0.47\textwidth}{\centering\scriptsize\textbf{Placeholder: Routing Pareto Frontier}\\\TBD{insert \texttt{figures/routing\_pareto.tex}}}}
 \hfill
-\fbox{\parbox[c][1.35cm][c]{0.47\textwidth}{\centering\scriptsize\textbf{Placeholder: Retrieval Ablation}\\\TBD{insert \texttt{figures/retrieval\_ablation.tex}}}}
+\fbox{\parbox[c][1.05cm][c]{0.47\textwidth}{\centering\scriptsize\textbf{Placeholder: Retrieval Ablation}\\\TBD{insert \texttt{figures/retrieval\_ablation.tex}}}}
 \caption{Planned RQ2/RQ3 figures showing budget-sweep Macro-F1 vs.\ CPU latency Pareto frontiers with random IQR bands (left) and retrieval engine metrics with 95\% bootstrap CIs (right).}
 \label{fig:routing_retrieval}
 \end{figure}
@@ -409,7 +411,7 @@ Linear \textsc{CombMNZ} \cite{bruch2023fusion} & \TBD{--} & \TBD{--} & \TBD{--} 
 \label{sec:threats}
 
 We record eight threats to validity (and corresponding mitigations):
-{\small\begin{enumerate}
+{\small\begin{enumerate}\setlength{\itemsep}{1pt}\setlength{\parsep}{0pt}\setlength{\topsep}{2pt}
   \item \textbf{Exchangeability breakdown under shift:} CRC \cite{angelopoulos2024crc} and calibration bounds assume exchangeability; realized risk can exceed $\alpha$ under \texttt{domain}, \texttt{temporal\_group}, or layout shift, so all three split modes report observed violations separately.
   \item \textbf{Dwell and engagement proxy limits:} \texttt{active\_dwell\_ms}/\texttt{max\_scroll\_pct} face idle-tab, media, length, and task confounders \cite{kelly2004display,kovacs2021browsing}; \textbf{MIND is click-only (zero dwell)} \cite{wu2020mind} and \textbf{Tenrec is feed engagement (not browser dwell/scroll)} \cite{yuan2022tenrec}. All priors remain optional and never claim comprehension.
   \item \textbf{Synthetic truncation vs.\ real DOM noise:} \texttt{truncate\_chars(1000)} probes short contexts only and cannot mimic \texttt{js\_shell}, \texttt{paywall}, or \texttt{boilerplate} failures; both are evaluated separately.
@@ -417,7 +419,7 @@ We record eight threats to validity (and corresponding mitigations):
   \item \textbf{Small-sample/domain skew:} A 1{,}500--2{,}000-item opt-in set exhibits sparse tail classes (\texttt{Shopping}, \texttt{Tools}, \texttt{Other}); stratified bootstrap CIs, exact slice counts, $\kappa$, and eight public benchmarks mitigate variance.
   \item \textbf{Hardware assumptions:} Edge Windows/Chrome CPU and SQLite~WAL/FTS5 figures do not generalize to mobile/ARM/GPU deployments; \texttt{provenance.json} records full specs and isolates fixture latency from model inference.
   \item \textbf{Leakage risks:} Rule circularity, URL shortcuts, future clicks, and duplicates are mitigated via blind exports, \texttt{--hide-url}, hard $t_i \le t_q$ enforcement, and zero-overlap component certificates.
-  \item \textbf{No empirical results yet:} No frozen \texttt{gold.jsonl}, downloaded public corpora, or trained baselines exist yet; smoke-test artifacts are strictly excluded from empirical evidence.
+  \item \textbf{No empirical results yet:} No frozen \texttt{gold.jsonl}, downloaded public corpora, or trained baselines exist yet; smoke-test artifacts are excluded from empirical evidence.
 \end{enumerate}}
 
 \paragraph{Ethical Local-First Boundaries.}
@@ -427,10 +429,10 @@ IDM serves voluntary self-reflection on everyday information nutrition. Raw brow
 \section{Conclusion and Artifact Availability}
 \label{sec:conclusion}
 
-We have presented the design, mathematical formulation (Sections~\ref{sec:arch}--\ref{sec:retrieval}), zero-leakage evaluation protocol, and honest experimental skeleton for \emph{Information Diet Manager} (see also Sections~\ref{sec:intro} and~\ref{sec:related}), uniting extraction-aware three-tier adaptive routing on edge CPUs with pre-query temporal-decay hybrid personal re-finding. All evaluation primitives—post-hoc calibrators, free-energy scoring, CRC/LTT thresholding, antitonic PAV cascade-gain deferral, weighted RRF vs.\ \textsc{CombSUM}/\textsc{CombMNZ}, eight local-path-only public dataset loaders, SHA-256 provenance logging, and automated LaTeX verification—are implemented in pure-stdlib scripts ready for execution once the frozen bilingual corpus and trained local baselines are complete.
+We presented the design, formulation (Sections~\ref{sec:intro}--\ref{sec:related}, \ref{sec:arch}--\ref{sec:retrieval}), zero-leakage protocol, and experimental skeleton for \emph{Information Diet Manager}, pairing extraction-aware edge routing with pre-query temporal-decay hybrid re-finding. Pure-stdlib scripts implement calibrators, free-energy gating, CRC/LTT thresholds, PAV cascade-gain deferral, wRRF vs.\ \textsc{CombSUM}/\textsc{CombMNZ}, eight local public loaders, SHA-256 provenance, and draft verification, ready for frozen corpus runs.
 
 \paragraph{Artifact Availability.}
-An anonymized reproducibility package (harness code, annotation manual, static manuscript verifier, and artifact guide—excluding personal databases, raw corpora, and identifying metadata) is prepared for double-blind review at \texttt{[ANONYMOUS\_ARTIFACT\_URL]}.
+An anonymized reproducibility package (harness code, annotation manual, verifier, and guide; no personal DBs or identifying metadata) is prepared at \texttt{[ANONYMOUS\_ARTIFACT\_URL]}.
 
 \bibliographystyle{splncs04}
 \bibliography{../references}

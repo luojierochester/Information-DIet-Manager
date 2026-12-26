@@ -14,6 +14,7 @@ from __future__ import annotations  # 让 Python 3.8/3.9 支持 | 类型注解
 # ======== 标准库导入 ========
 import pickle  # 模型持久化
 import math
+import warnings
 from pathlib import Path  # 路径处理
 from typing import List, Dict, Optional, Tuple, Any
 from dataclasses import dataclass, field
@@ -30,6 +31,34 @@ from utils.logger import setup_logger
 logger = setup_logger(__name__, "../../logs/sentiment.log")
 MODEL_API_VERSION = "1.0"
 _YAML_DICT_PROCESS_CACHE: Dict[str, Dict[str, Any]] = {}
+
+
+def _parse_non_negative_int(value: Any) -> Optional[int]:
+    """Parse a finite non-negative integer count, rejecting booleans and negatives."""
+    if isinstance(value, bool) or pd.api.types.is_bool(value):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(number) or number < 0 or not number.is_integer():
+        return None
+    return int(number)
+
+
+def _require_unsafe_pickle(allow_unsafe_pickle: bool, artifact_label: str) -> None:
+    """Gate pickle.load behind explicit keyword-only opt-in."""
+    if not allow_unsafe_pickle:
+        raise ValueError(
+            f"Refusing to unpickle {artifact_label}. "
+            "Pass allow_unsafe_pickle=True only for trusted local artifacts."
+        )
+    warnings.warn(
+        f"Unpickling {artifact_label} is unsafe and deprecated; "
+        "migrate to a safe non-pickle format.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
 # ==================== 判断依赖是否存在 ====================
 def _pkg_exists(name: str) -> bool:
     """判断某个包是否可被导入"""
@@ -252,10 +281,11 @@ class CntextSentimentBackend:
                 mapped = emotion_key_mapping.get(category)
                 if mapped is None:
                     continue
-                try:
-                    emotions[mapped] = emotions.get(mapped, 0) + int(value)
-                except Exception:
+                parsed = _parse_non_negative_int(value)
+                if parsed is None:
+                    logger.warning("忽略无效情绪计数值: %s=%r", category, value)
                     continue
+                emotions[mapped] = emotions.get(mapped, 0) + parsed
             return emotions
         except Exception as e:
             logger.exception(f"情绪分析失败: {e}")
@@ -364,15 +394,16 @@ class ModelBackend:
             "Please use sentiment_train.train(...) or run_training_pipeline(...)."
         )
 
-    def load_bert_model(self, model_dir: str) -> bool:
+    def load_bert_model(self, model_dir: str, *, allow_unsafe_pickle: bool = False) -> bool:
         if not BERT_AVAILABLE:
             self.analyzer._reset_model_state()
             logger.error("BERT 不可用")
             return False
 
+        model_path = Path(model_dir)
+        metadata_json_path = model_path / 'metadata.json'
+        metadata_path = model_path / 'metadata.pkl'
         try:
-            model_path = Path(model_dir)
-            metadata_json_path = model_path / 'metadata.json'
             if metadata_json_path.exists():
                 # 通过 api_version 在反序列化权重前校验产物格式，避免不兼容模型被加载。
                 import json
@@ -383,7 +414,21 @@ class ModelBackend:
                     raise ValueError(
                         f"模型 api_version 不匹配: model={api_version}, expected={MODEL_API_VERSION}"
                     )
+        except Exception as e:
+            self.analyzer._reset_model_state()
+            logger.exception(f"加载 BERT 模型失败: {e}")
+            return False
 
+        has_metadata_pkl = metadata_path.exists() and metadata_path.suffix.lower() == '.pkl'
+        if has_metadata_pkl and not allow_unsafe_pickle:
+            self.analyzer._reset_model_state()
+            logger.error(
+                "Refusing to unpickle BERT metadata.pkl. "
+                "Pass allow_unsafe_pickle=True only for trusted local artifacts."
+            )
+            _require_unsafe_pickle(False, "BERT metadata.pkl")
+
+        try:
             new_model = BertForSequenceClassification.from_pretrained(
                 model_path,
                 local_files_only=True,
@@ -399,8 +444,8 @@ class ModelBackend:
 
             new_label_encoder = None
             new_bert_model_name = self.analyzer.bert_model_name
-            metadata_path = model_path / 'metadata.pkl'
-            if metadata_path.exists() and metadata_path.suffix.lower() == '.pkl':
+            if has_metadata_pkl:
+                _require_unsafe_pickle(allow_unsafe_pickle, "BERT metadata.pkl")
                 with open(metadata_path, 'rb') as f:
                     metadata = pickle.load(f)
                 new_label_encoder = metadata.get('label_encoder')
@@ -418,12 +463,24 @@ class ModelBackend:
             logger.exception(f"加载 BERT 模型失败: {e}")
             return False
 
-    def load_naive_bayes_model(self, path: str) -> bool:
+    def load_naive_bayes_model(self, path: str, *, allow_unsafe_pickle: bool = False) -> bool:
+        path_obj = Path(path)
+        if path_obj.suffix.lower() != '.pkl':
+            self.analyzer._reset_model_state()
+            logger.error(f"朴素贝叶斯模型仅支持 .pkl 文件: {path}")
+            return False
+        if not allow_unsafe_pickle:
+            self.analyzer._reset_model_state()
+            logger.error(
+                "Refusing to unpickle Naive Bayes model artifact. "
+                "Pass allow_unsafe_pickle=True only for trusted local artifacts."
+            )
+            _require_unsafe_pickle(False, "Naive Bayes model artifact")
         try:
-            path_obj = Path(path)
-            if not path_obj.is_file() or path_obj.suffix.lower() != '.pkl':
-                logger.error(f"朴素贝叶斯模型仅支持 .pkl 文件: {path}")
+            if not path_obj.is_file():
+                logger.error(f"朴素贝叶斯模型文件不存在: {path}")
                 return False
+            _require_unsafe_pickle(allow_unsafe_pickle, "Naive Bayes model artifact")
             with open(path_obj, 'rb') as f:
                 model_data = pickle.load(f)
 
@@ -470,7 +527,9 @@ class SentimentAnalyzer:
                  model_path: Optional[str] = None,
                  stopwords_path: Optional[str] = None,
                  bert_model_name: str = 'hfl/chinese-roberta-wwm-ext',
-                 use_bert: bool = False):
+                 use_bert: bool = False,
+                 *,
+                 allow_unsafe_pickle: bool = False):
         if not CNTEXT_AVAILABLE:
             logger.error("没有安装 cntext 库，建议 pip install cntext")
             raise ImportError("cntext is required but not installed")
@@ -520,8 +579,10 @@ class SentimentAnalyzer:
         # ===== 加载模型 =====
         self._onnx_sentiment = None
         if model_path is not None:
+            model_path_obj = Path(model_path)
+            if model_path_obj.suffix.lower() == '.pkl':
+                _require_unsafe_pickle(allow_unsafe_pickle, "SentimentAnalyzer model_path")
             try:
-                model_path_obj = Path(model_path)
                 if model_path_obj.suffix.lower() != '.pkl':
                     raise ValueError(f"Only .pkl model files are supported in __init__: {model_path}")
                 with open(model_path_obj, 'rb') as f:
@@ -555,7 +616,7 @@ class SentimentAnalyzer:
 
     @classmethod
     def load(cls, model_path: Path) -> "SentimentAnalyzer":
-        """稳定推理入口：加载模型并返回可用的分析器实例。"""
+        """稳定推理入口：加载安全模型产物并返回可用的分析器实例（默认拒绝不安全 .pkl）。"""
         analyzer = cls(use_bert=False)
         if not analyzer.load_model(str(model_path)):
             raise ValueError(f"Failed to load model from: {model_path}")
@@ -1140,17 +1201,19 @@ class SentimentAnalyzer:
         返回:
             float: 极性分数，范围 [-1, 1]
         """
-        if pos_count < 0:
-            logger.error(f"积极词不能为负: {pos_count}")
-            return 0.0
-        if neg_count < 0:
-            logger.error(f"消极词不能为负: {neg_count}")
-            return 0.0
+        pos = _parse_non_negative_int(pos_count)
+        if pos is None:
+            logger.error("积极词数量无效: %r", pos_count)
+            raise ValueError(f"pos_count must be a non-negative integer, got {pos_count!r}")
+        neg = _parse_non_negative_int(neg_count)
+        if neg is None:
+            logger.error("消极词数量无效: %r", neg_count)
+            raise ValueError(f"neg_count must be a non-negative integer, got {neg_count!r}")
 
-        total_count = pos_count + neg_count
+        total_count = pos + neg
         if total_count == 0:
             return 0.0
-        return (pos_count - neg_count) / total_count
+        return (pos - neg) / total_count
     
     def analyze_readability(self, text: str) -> dict[Any, Any] | None:
         """
@@ -1220,12 +1283,15 @@ class SentimentAnalyzer:
             if ct is None:
                 logger.error("cntext 未安装，无法计算相似度")
                 return None
-            similarity = ct.cosine_sim(text1, text2, lang='chinese')
+            similarity = float(ct.cosine_sim(text1, text2, lang='chinese'))
+            if not math.isfinite(similarity):
+                logger.warning("相似度计算结果为非有限值")
+                return None
             logger.debug(f"相似度: {similarity}")
-            return float(similarity)
+            return similarity
         except Exception as e:
             logger.exception(f"相似度计算失败: {e}")
-            return 0.0
+            return None
     
     # ==================== 模型持久化方法 ====================
     
@@ -1246,12 +1312,13 @@ class SentimentAnalyzer:
         self.label_encoder = None
         self.use_bert = False
 
-    def load_model(self, path: str) -> bool:
+    def load_model(self, path: str, *, allow_unsafe_pickle: bool = False) -> bool:
         """
         加载模型（自动识别 ONNX、BERT 或显式 .pkl 朴素贝叶斯模型）
 
         参数:
             path: 模型文件路径
+            allow_unsafe_pickle: 是否显式允许反序列化本地可信的 .pkl 产物（默认 False）
 
         返回:
             bool: 是否加载成功
@@ -1289,26 +1356,36 @@ class SentimentAnalyzer:
 
             # 检查是否是 BERT 模型目录
             if path_obj.is_dir() and (path_obj / 'config.json').exists():
-                return self._load_bert_model(path)
+                return self._load_bert_model(path, allow_unsafe_pickle=allow_unsafe_pickle)
             elif path_obj.is_file() and path_obj.suffix.lower() == '.pkl':
-                return self._load_naive_bayes_model(path)
+                return self._load_naive_bayes_model(path, allow_unsafe_pickle=allow_unsafe_pickle)
             else:
                 self._reset_model_state()
                 logger.error(f"无法识别模型类型: {path}")
                 return False
 
+        except ValueError as e:
+            self._reset_model_state()
+            logger.error("加载模型被拒绝: %s", e)
+            return False
         except Exception as e:
             self._reset_model_state()
             logger.exception(f"加载模型失败: {e}")
             return False
 
-    def _load_bert_model(self, model_dir: str) -> bool:
+    def _load_bert_model(self, model_dir: str, *, allow_unsafe_pickle: bool = False) -> bool:
         """加载 BERT 模型（委托给 ModelBackend）。"""
-        return self.model_backend.load_bert_model(model_dir)
+        return self.model_backend.load_bert_model(
+            model_dir,
+            allow_unsafe_pickle=allow_unsafe_pickle,
+        )
 
-    def _load_naive_bayes_model(self, path: str) -> bool:
+    def _load_naive_bayes_model(self, path: str, *, allow_unsafe_pickle: bool = False) -> bool:
         """加载朴素贝叶斯模型（委托给 ModelBackend）。"""
-        return self.model_backend.load_naive_bayes_model(path)
+        return self.model_backend.load_naive_bayes_model(
+            path,
+            allow_unsafe_pickle=allow_unsafe_pickle,
+        )
 
     # ==================== 统计分析方法 ====================
     
@@ -1362,13 +1439,13 @@ class SentimentAnalyzer:
                 continue
 
             for emotion, count in emotions_dict.items():
-                if emotion not in emotion_counts:
-                    emotion_counts[emotion] = 0
-                try:
-                    emotion_counts[emotion] += int(count)
-                except (ValueError, TypeError):
-                    logger.warning(f"无效的情绪计数值: {emotion}={count}")
+                if not isinstance(emotion, str):
                     continue
+                parsed = _parse_non_negative_int(count)
+                if parsed is None:
+                    logger.warning("无效的情绪计数值: %s=%r", emotion, count)
+                    continue
+                emotion_counts[emotion] = emotion_counts.get(emotion, 0) + parsed
 
         # 转换为 DataFrame，便于后续展示与排序。
         if not emotion_counts:
@@ -1413,10 +1490,41 @@ class SentimentAnalyzer:
         # 创建副本避免修改原数据
         df_copy = df.copy()
 
-        # 确保时间列是 datetime 类型，便于按频率分组。
+        # 确保时间列是 datetime 类型，便于按频率分组（兼容 epoch s / ms 数值时间戳）。
         if not pd.api.types.is_datetime64_any_dtype(df_copy[time_column]):
             try:
-                df_copy[time_column] = pd.to_datetime(df_copy[time_column])
+                raw_time = df_copy[time_column]
+                non_null = raw_time.dropna()
+                is_numeric_epoch = (
+                    pd.api.types.is_numeric_dtype(raw_time)
+                    and not pd.api.types.is_bool_dtype(raw_time)
+                ) or (
+                    not non_null.empty
+                    and all(
+                        isinstance(v, (int, float)) and not isinstance(v, bool)
+                        for v in non_null
+                    )
+                )
+                if is_numeric_epoch:
+                    ts_num = pd.to_numeric(raw_time, errors="coerce")
+                    finite_mask = ts_num.notna() & ts_num.map(
+                        lambda v: math.isfinite(float(v)) if pd.notna(v) else False
+                    )
+                    valid_ts = ts_num.loc[finite_mask]
+                    if not valid_ts.empty:
+                        inferred_unit = "ms" if float(valid_ts.median()) > 1e11 else "s"
+                        df_copy[time_column] = pd.to_datetime(
+                            ts_num.where(finite_mask),
+                            unit=inferred_unit,
+                            errors="coerce",
+                        )
+                    else:
+                        df_copy[time_column] = pd.to_datetime(
+                            ts_num.where(finite_mask),
+                            errors="coerce",
+                        )
+                else:
+                    df_copy[time_column] = pd.to_datetime(raw_time)
                 logger.info(f"已将 '{time_column}' 列转换为 datetime 类型")
             except Exception as e:
                 logger.error(f"无法将 '{time_column}' 转换为 datetime: {e}")

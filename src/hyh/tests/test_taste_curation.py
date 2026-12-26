@@ -326,3 +326,103 @@ def test_dual_ledger_feed_snacking_and_window_delta(isolated_client):
     assert metab["window_delta"]["has_baseline"] is True
     assert metab["window_delta"]["deep_pct_delta"] == 45.0  # 75.0% vs 30.0%
     assert metab["window_delta"]["feed_dwell_delta_ms"] == -300_000  # 2m vs 7m
+
+
+def test_curation_sidecar_database_id_mismatch_upgrade_controls_and_unlink_warning(isolated_client, monkeypatch, caplog):
+    from contextlib import closing
+    import sqlite3
+    from src.hyh import taste_curation
+
+    client, db_file = isolated_client
+    now_ms = int(time.time() * 1000)
+    item_ids = _seed_articles(client, now_ms)
+    target_id = item_ids[0]
+
+    # 1. _sanitize_custom_tags strips DEL (0x7f) and C1 controls (0x80-0x9f) while dropping C0/empty tags
+    assert taste_curation._sanitize_custom_tags([
+        "#电影\x7f剪辑\x85笔记\x9f",
+        "\x7f\x80\x9f",
+        "bad\x00tag",
+        "正常标签",
+    ]) == ["电影剪辑笔记", "正常标签"]
+
+    # 2. Legacy sidecar without sidecar_meta preserves existing rows and stamps current database_id on upgrade
+    sidecar = curation_sidecar_path(db_file)
+    with db.get_conn() as conn:
+        orig_db_id = conn.execute("SELECT database_id FROM items_revision WHERE singleton = 1").fetchone()[0]
+    with closing(sqlite3.connect(sidecar)) as sconn:
+        sconn.executescript(
+            """
+            CREATE TABLE item_curation (
+                item_id INTEGER PRIMARY KEY,
+                starred INTEGER NOT NULL DEFAULT 0,
+                digestion_override TEXT,
+                custom_category TEXT,
+                custom_tags TEXT,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE feed_sessions (
+                host TEXT NOT NULL,
+                channel TEXT NOT NULL,
+                started_at INTEGER NOT NULL,
+                active_dwell_ms INTEGER NOT NULL,
+                scroll_bursts INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (host, started_at)
+            );
+            """
+        )
+        sconn.execute(
+            "INSERT INTO item_curation VALUES (?, 1, 'deep', 'Learning', '[\"legacy\"]', ?)",
+            (target_id, now_ms),
+        )
+        sconn.execute(
+            "INSERT INTO feed_sessions VALUES ('weibo.com', 'soc', ?, 60000, 3, ?)",
+            (now_ms, now_ms),
+        )
+        sconn.commit()
+
+    upgraded = taste_curation.enrich_items_with_curation(db_file, [target_id])
+    assert upgraded[target_id]["starred"] is True
+    assert upgraded[target_id]["custom_category"] == "Learning"
+    with closing(sqlite3.connect(sidecar)) as sconn:
+        stamped = sconn.execute("SELECT value FROM sidecar_meta WHERE key = 'database_id'").fetchone()
+    assert stamped is not None and stamped[0] == orig_db_id
+
+    # 3. Simulate crash between apply_restore(mode='replace') DB commit and sidecar unlink()
+    new_db_id = "f" * 32
+    with db.get_conn() as conn:
+        conn.execute("UPDATE items_revision SET database_id = ?, revision = revision + 1 WHERE singleton = 1", (new_db_id,))
+    # Cached sidecar handle must detect mismatch and wipe stale item_curation & feed_sessions automatically
+    with caplog.at_level("WARNING", logger=taste_curation.__name__):
+        after_cached = taste_curation.enrich_items_with_curation(db_file, [target_id])
+    assert after_cached == {}
+    assert taste_curation.curation_category_signature(db_file) is None
+    assert taste_curation.summarize_feed_snacking(db_file, from_ts=0, to_ts=now_ms + 1000)["session_count"] == 0
+    assert any("database_id mismatch" in rec.message for rec in caplog.records)
+
+    # Also verify cold-open mismatch reset after closing sidecar handle
+    with db.get_conn() as main_conn:
+        taste_curation.upsert_item_curation(
+            main_conn,
+            db_file,
+            item_id=target_id,
+            starred=True,
+            now_ms=now_ms,
+        )
+    taste_curation.close_curation_sidecar(db_file)
+    with db.get_conn() as conn:
+        conn.execute("UPDATE items_revision SET database_id = ?, revision = revision + 1 WHERE singleton = 1", ("e" * 32,))
+    assert taste_curation.enrich_items_with_curation(db_file, [target_id]) == {}
+    with closing(sqlite3.connect(sidecar)) as sconn:
+        assert sconn.execute("SELECT value FROM sidecar_meta WHERE key = 'database_id'").fetchone()[0] == "e" * 32
+
+    # 4. remove_curation_sidecar logs warning on unlink OSError instead of swallowing silently
+    def fail_unlink(self, missing_ok=False):
+        raise OSError("synthetic busy file")
+
+    caplog.clear()
+    monkeypatch.setattr(Path, "unlink", fail_unlink)
+    with caplog.at_level("WARNING", logger=taste_curation.__name__):
+        taste_curation.remove_curation_sidecar(db_file)
+    assert any("Failed to unlink curation sidecar file" in rec.message for rec in caplog.records)

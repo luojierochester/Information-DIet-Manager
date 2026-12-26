@@ -730,3 +730,105 @@ def test_r3_3_nutrition_sidecar_key_normalization_single_acl_and_static_csp(tmp_
     assert "object-src 'none'" in csp
     assert "frame-ancestors 'none'" in csp
     assert "connect-src 'self'" in csp
+
+
+def test_nutrition_sidecar_database_id_mismatch_upgrade_midflight_conflict_and_unlink_warning(
+    isolated_client, monkeypatch: pytest.MonkeyPatch, caplog
+):
+    from contextlib import closing
+    import sqlite3
+    from src.hyh import llm_nutrition
+
+    client, db_file = isolated_client
+    headers = {"Authorization": f"Bearer {ADMIN_KEY}"}
+    confirm_headers = {**headers, "X-IDM-Confirm": "update-llm-config"}
+    assert client.post(
+        "/collect",
+        headers=headers,
+        json={"url": "https://example.test/nut-dbid", "title": "Nutrition Sidecar", "text": "Body text", "ts": 1790208050000, "source": "plugin"},
+    ).status_code == 200
+    with db.get_conn() as conn:
+        orig_db_id = conn.execute("SELECT database_id FROM items_revision WHERE singleton = 1").fetchone()[0]
+
+    # 1. Legacy sidecar without sidecar_meta preserves existing row and stamps current database_id
+    sidecar = llm_nutrition.nutrition_sidecar_path(db_file)
+    with closing(sqlite3.connect(sidecar)) as sconn:
+        sconn.executescript(
+            """
+            CREATE TABLE item_nutrition (
+                item_id INTEGER PRIMARY KEY,
+                content_hash TEXT NOT NULL,
+                diet_quality TEXT NOT NULL,
+                sodium_level INTEGER NOT NULL,
+                category TEXT NOT NULL,
+                refined_tags TEXT NOT NULL,
+                one_line_essence TEXT NOT NULL,
+                digestion_tip TEXT NOT NULL,
+                provider TEXT NOT NULL,
+                model TEXT NOT NULL,
+                analyzed_at INTEGER NOT NULL
+            );
+            """
+        )
+        sconn.execute(
+            "INSERT INTO item_nutrition VALUES (1, 'h1', 'whole_food', 10, 'Learning', '[]', 'legacy essence', 'tip', 'ollama', 'qwen2.5:3b', 1790208050000)"
+        )
+        sconn.commit()
+
+    upgraded = llm_nutrition.enrich_items_with_nutrition(db_file, [1])
+    assert 1 in upgraded and upgraded[1]["one_line_essence"] == "legacy essence"
+    with closing(sqlite3.connect(sidecar)) as sconn:
+        assert sconn.execute("SELECT value FROM sidecar_meta WHERE key = 'database_id'").fetchone()[0] == orig_db_id
+
+    # 2. Simulate crash between apply_restore(mode='replace') DB commit and sidecar unlink() (cached handle)
+    with db.get_conn() as conn:
+        conn.execute("UPDATE items_revision SET database_id = ?, revision = revision + 1 WHERE singleton = 1", ("1" * 32,))
+    with caplog.at_level("WARNING", logger=llm_nutrition.__name__):
+        assert llm_nutrition.enrich_items_with_nutrition(db_file, [1]) == {}
+    assert llm_nutrition.count_analyzed_nutrition(db_file) == 0
+    assert any("database_id mismatch" in rec.message for rec in caplog.records)
+
+    # 3. Mid-flight database_id rotation during outbound LLM call returns 409 without persisting stale card
+    assert client.post(
+        "/nutrition/config",
+        headers=confirm_headers,
+        json={"provider": "ollama", "base_url": "http://127.0.0.1:11434", "model": "qwen2.5:3b"},
+    ).status_code == 200
+
+    def rotating_transport(_cfg, _prompt):
+        with closing(sqlite3.connect(db_file, timeout=1.0)) as conn:
+            conn.execute("UPDATE items_revision SET database_id = ?, revision = revision + 1 WHERE singleton = 1", ("2" * 32,))
+            conn.commit()
+        return json.dumps({
+            "diet_quality": "whole_food",
+            "sodium_level": 8,
+            "category": "Learning",
+            "refined_tags": ["一致性"],
+            "one_line_essence": "模拟恢复切换库ID时应拒绝写入旧分析结果。",
+            "digestion_tip": "请重试。",
+        }, ensure_ascii=False)
+
+    monkeypatch.setattr(llm_nutrition, "_ACTIVE_TRANSPORT", rotating_transport)
+    assert client.post("/nutrition/analyze/1", headers=headers).status_code == 409
+    assert llm_nutrition.count_analyzed_nutrition(db_file) == 0
+
+    # 4. Cold-open mismatch reset after closing cached sidecar handle
+    with closing(sqlite3.connect(sidecar)) as sconn:
+        sconn.execute(
+            "INSERT INTO item_nutrition VALUES (1, 'h2', 'light_snack', 20, 'Tools', '[]', 'stale card', 'tip', 'ollama', 'qwen2.5:3b', 1790208051000)"
+        )
+        sconn.commit()
+    llm_nutrition.close_nutrition_sidecar(db_file)
+    with db.get_conn() as conn:
+        conn.execute("UPDATE items_revision SET database_id = ?, revision = revision + 1 WHERE singleton = 1", ("3" * 32,))
+    assert llm_nutrition.count_analyzed_nutrition(db_file) == 0
+
+    # 5. remove_nutrition_sidecar logs warning on unlink OSError
+    def fail_unlink(self, missing_ok=False):
+        raise OSError("synthetic locked nutrition sidecar")
+
+    caplog.clear()
+    monkeypatch.setattr(Path, "unlink", fail_unlink)
+    with caplog.at_level("WARNING", logger=llm_nutrition.__name__):
+        llm_nutrition.remove_nutrition_sidecar(db_file)
+    assert any("Failed to unlink nutrition sidecar file" in rec.message for rec in caplog.records)

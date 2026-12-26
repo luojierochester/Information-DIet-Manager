@@ -18,6 +18,7 @@ import atexit
 from contextlib import nullcontext
 import ipaddress
 import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -55,6 +56,7 @@ DEFAULT_OPENAI_MODEL = "deepseek-chat"
 _CONFIG_LOCK = threading.RLock()
 _DB_LOCK = threading.RLock()
 _NUTRITION_CONNS: Dict[str, sqlite3.Connection] = {}
+logger = logging.getLogger(__name__)
 
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.IGNORECASE | re.DOTALL)
@@ -504,7 +506,102 @@ def close_nutrition_sidecar(db_path: Path) -> None:
                 pass
 
 
-def _get_nutrition_conn(db_path: Path, *, create_if_missing: bool = True) -> Optional[sqlite3.Connection]:
+def _read_db_id_from_conn(conn: sqlite3.Connection) -> Optional[str]:
+    try:
+        row = conn.execute("SELECT database_id FROM items_revision WHERE singleton = 1").fetchone()
+    except sqlite3.Error:
+        return None
+    if row is None or not row[0]:
+        return None
+    return str(row[0])
+
+
+def _read_current_database_id(db_path: Path | str) -> Optional[str]:
+    raw = str(db_path or "")
+    if not raw or raw == ":memory:" or raw.startswith("file::memory:"):
+        return None
+    candidate = Path(db_path)
+    if not candidate.is_file():
+        return None
+    conn: Optional[sqlite3.Connection] = None
+    try:
+        uri = f"{candidate.resolve().as_uri()}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=1.0)
+        return _read_db_id_from_conn(conn)
+    except (OSError, ValueError, sqlite3.Error):
+        return None
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def _sync_sidecar_database_id(
+    conn: sqlite3.Connection,
+    db_path: Path | str,
+    *,
+    database_id: Optional[str] = None,
+) -> None:
+    """Bind sidecar contents to primary items_revision.database_id (caller holds _DB_LOCK)."""
+    current_db_id = database_id if database_id is not None else _read_current_database_id(db_path)
+    if not current_db_id:
+        return
+    try:
+        meta_row = conn.execute("SELECT value FROM sidecar_meta WHERE key = 'database_id'").fetchone()
+    except sqlite3.OperationalError:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS sidecar_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            )
+            """
+        )
+        conn.commit()
+        meta_row = conn.execute("SELECT value FROM sidecar_meta WHERE key = 'database_id'").fetchone()
+    if meta_row is None:
+        # Fresh sidecar or upgrade from older version lacking sidecar_meta: preserve existing rows and stamp id.
+        conn.execute(
+            "INSERT INTO sidecar_meta (key, value) VALUES ('database_id', ?) ON CONFLICT(key) DO NOTHING",
+            (current_db_id,),
+        )
+        conn.commit()
+        return
+    if str(meta_row[0]) == current_db_id:
+        return
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("DELETE FROM item_nutrition")
+        conn.execute(
+            """
+            INSERT INTO sidecar_meta (key, value)
+            VALUES ('database_id', ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+            """,
+            (current_db_id,),
+        )
+        conn.commit()
+    except BaseException:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
+    try:
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    except sqlite3.Error:
+        pass
+    logger.warning("Reset nutrition sidecar after main database_id mismatch")
+
+
+def _get_nutrition_conn(
+    db_path: Path,
+    *,
+    create_if_missing: bool = True,
+    database_id: Optional[str] = None,
+) -> Optional[sqlite3.Connection]:
     sidecar = nutrition_sidecar_path(db_path)
     key = _normalize_db_key(sidecar)
     with _DB_LOCK:
@@ -512,13 +609,15 @@ def _get_nutrition_conn(db_path: Path, *, create_if_missing: bool = True) -> Opt
         if cached is not None and sidecar.is_file():
             try:
                 cached.execute("SELECT 1")
-                return cached
             except sqlite3.Error:
                 try:
                     cached.close()
                 except Exception:
                     pass
                 _NUTRITION_CONNS.pop(key, None)
+            else:
+                _sync_sidecar_database_id(cached, db_path, database_id=database_id)
+                return cached
         elif cached is not None:
             try:
                 cached.close()
@@ -556,6 +655,11 @@ def _get_nutrition_conn(db_path: Path, *, create_if_missing: bool = True) -> Opt
             conn.execute("PRAGMA temp_store = MEMORY")
             conn.executescript(
                 """
+                CREATE TABLE IF NOT EXISTS sidecar_meta (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+
                 CREATE TABLE IF NOT EXISTS item_nutrition (
                     item_id INTEGER PRIMARY KEY,
                     content_hash TEXT NOT NULL,
@@ -572,6 +676,7 @@ def _get_nutrition_conn(db_path: Path, *, create_if_missing: bool = True) -> Opt
                 """
             )
             _harden_nutrition_sidecar_files(sidecar)
+            _sync_sidecar_database_id(conn, db_path, database_id=database_id)
         except BaseException:
             try:
                 conn.close()
@@ -615,8 +720,12 @@ def remove_nutrition_sidecar(db_path: Path) -> None:
             candidate = Path(str(base) + suffix)
             try:
                 candidate.unlink(missing_ok=True)
-            except OSError:
-                pass
+            except OSError as exc:
+                logger.warning(
+                    "Failed to unlink nutrition sidecar file (%s: %s)",
+                    suffix or "main",
+                    type(exc).__name__,
+                )
 
 
 def _row_to_nutrition_dict(row: sqlite3.Row) -> Dict[str, Any]:
@@ -872,9 +981,10 @@ def _lookup_cached_nutrition(
     content_hash: str,
     provider: str,
     model: str,
+    database_id: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
     with _DB_LOCK:
-        n_conn = _get_nutrition_conn(db_path, create_if_missing=False)
+        n_conn = _get_nutrition_conn(db_path, create_if_missing=False, database_id=database_id)
         if n_conn is None:
             return None
         cached_row = n_conn.execute(
@@ -896,10 +1006,11 @@ def _persist_nutrition_row(
     validated: Dict[str, Any],
     config: Dict[str, Any],
     now_ms: Optional[int] = None,
+    database_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Upsert one nutrition label. Caller must hold ``_DB_LOCK``."""
     ts_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
-    n_conn = _get_nutrition_conn(db_path, create_if_missing=True)
+    n_conn = _get_nutrition_conn(db_path, create_if_missing=True, database_id=database_id)
     assert n_conn is not None
     n_conn.execute(
         """
@@ -956,6 +1067,7 @@ def analyze_single_item_nutrition_two_phase(
             "SELECT id, url, title, text, channel, content_hash FROM items WHERE id = ? LIMIT 1",
             (int(item_id),),
         ).fetchone()
+        initial_db_id = _read_db_id_from_conn(conn)
     if row is None:
         raise KeyError(f"Item {item_id} not found")
     item = dict(row)
@@ -972,6 +1084,7 @@ def analyze_single_item_nutrition_two_phase(
             content_hash=c_hash,
             provider=config["provider"],
             model=config["model"],
+            database_id=initial_db_id,
         )
         if cached_card is not None:
             return cached_card, True
@@ -1000,6 +1113,9 @@ def analyze_single_item_nutrition_two_phase(
                 "SELECT title, text, content_hash FROM items WHERE id = ? LIMIT 1",
                 (int(item_id),),
             ).fetchone()
+            current_db_id = _read_db_id_from_conn(conn)
+        if initial_db_id is not None and current_db_id != initial_db_id:
+            raise NutritionConflictError("Database was replaced during nutrition analysis; retry.")
         if current is None:
             raise KeyError(f"Item {item_id} not found")
         current_hash = str(current["content_hash"] or "") or sha256_hex(
@@ -1014,6 +1130,7 @@ def analyze_single_item_nutrition_two_phase(
                 content_hash=c_hash,
                 validated=validated,
                 config=config,
+                database_id=current_db_id,
             ),
             False,
         )
@@ -1062,6 +1179,7 @@ def analyze_batch_nutrition_two_phase(
         if len(target_ids) >= bounded_limit:
             break
         with conn_factory() as conn:
+            batch_db_id = _read_db_id_from_conn(conn)
             if scope == "priority":
                 candidates = [
                     dict(r)
@@ -1103,7 +1221,7 @@ def analyze_batch_nutrition_two_phase(
         existing_cache: Dict[int, Tuple[str, str, str]] = {}
         if not force:
             with _DB_LOCK:
-                n_conn = _get_nutrition_conn(db_path, create_if_missing=False)
+                n_conn = _get_nutrition_conn(db_path, create_if_missing=False, database_id=batch_db_id)
                 if n_conn is not None:
                     ids = [int(r["id"]) for r in candidates]
                     placeholders = ",".join("?" for _ in ids)

@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import secrets
 import sqlite3
 import time
 from contextlib import closing
@@ -265,16 +266,36 @@ def _delete_item_sync(item_id: int):
     return {"deleted": 1, "analysis_cleared": True}
 
 
+def _cleanup_sidecars_after_replace() -> None:
+    err_log = logging.getLogger("uvicorn.error")
+    for name, fn in (
+        ("search_index", remove_search_index),
+        ("nutrition_sidecar", remove_nutrition_sidecar),
+        ("curation_sidecar", remove_curation_sidecar),
+        ("diet_mode_sidecar", cognitive_metabolism.remove_diet_mode_sidecar),
+    ):
+        try:
+            fn(db.DB_PATH)
+        except OSError as exc:
+            err_log.warning(
+                "Failed to remove %s after destructive data operation (%s)",
+                name,
+                type(exc).__name__,
+            )
+
+
 def _delete_all_sync():
     with get_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
         count = conn.execute("SELECT COUNT(*) FROM items").fetchone()[0]
         clear_all(conn)
+        if count > 0:
+            conn.execute(
+                "UPDATE items_revision SET database_id = ?, revision = revision + 1 WHERE singleton = 1",
+                (secrets.token_hex(16),),
+            )
         is_wal = _is_wal_mode(conn)
-    remove_search_index(db.DB_PATH)
-    remove_nutrition_sidecar(db.DB_PATH)
-    remove_curation_sidecar(db.DB_PATH)
-    cognitive_metabolism.remove_diet_mode_sidecar(db.DB_PATH)
+    _cleanup_sidecars_after_replace()
     if is_wal:
         _checkpoint_wal_after_delete()
     return {"deleted": count, "analysis_cleared": True}
@@ -334,19 +355,24 @@ def install_data_routes(app, insert_items):
 
             with get_conn() as conn:
                 conn.execute("BEGIN IMMEDIATE")
+                had_items = False
                 if mode == "replace":
+                    had_items = conn.execute("SELECT 1 FROM items LIMIT 1").fetchone() is not None
                     clear_all(conn)
                 inserted, duplicates = insert_items(backup.items, connection=conn, preserve_text=True)
                 if mode == "replace" and duplicates:
                     raise HTTPException(422, "Backup contains duplicate normalized page URLs; nothing changed")
+                if mode == "replace" and (had_items or inserted > 0):
+                    # Rotate database_id so stale sidecars self-reset even if process crashes before unlink.
+                    conn.execute(
+                        "UPDATE items_revision SET database_id = ?, revision = revision + 1 WHERE singleton = 1",
+                        (secrets.token_hex(16),),
+                    )
                 if mode == "merge" and inserted > 0:
                     clear_derived(conn)
                 is_wal = _is_wal_mode(conn) if mode == "replace" else False
             if mode == "replace":
-                remove_search_index(db.DB_PATH)
-                remove_nutrition_sidecar(db.DB_PATH)
-                remove_curation_sidecar(db.DB_PATH)
-                cognitive_metabolism.remove_diet_mode_sidecar(db.DB_PATH)
+                _cleanup_sidecars_after_replace()
                 if is_wal:
                     _checkpoint_wal_after_delete()
                 return {"restored": inserted, "analysis_cleared": True}

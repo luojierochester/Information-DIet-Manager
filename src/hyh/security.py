@@ -175,12 +175,18 @@ foreach ($sid in @($owner, [System.Security.Principal.SecurityIdentifier]::new('
 
 def write_new_credentials(path: Path, *, replace: bool = False) -> None:
     payload = {"version": 1, "admin_token": secrets.token_urlsafe(32), "collector_token": secrets.token_urlsafe(32)}
-    temporary = path.with_name(path.name + ".new")
+    temporary = path.with_name(f"{path.name}.{secrets.token_hex(6)}.new")
     created = False
     # The caller holds process_ownership. A leftover temporary file is never treated as valid credentials.
     try:
-        with open(temporary, "x", encoding="utf-8", opener=lambda name, flags: os.open(name, flags, 0o600)) as stream:
-            created = True
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        created = True
+        try:
+            stream = os.fdopen(fd, "w", encoding="utf-8")
+        except BaseException:
+            os.close(fd)
+            raise
+        with stream:
             protect_credential_file(temporary)
             json.dump(payload, stream)
             stream.flush()
@@ -189,8 +195,14 @@ def write_new_credentials(path: Path, *, replace: bool = False) -> None:
             raise RuntimeError("Credential file already exists.")
         os.replace(temporary, path)
     finally:
-        if created and temporary.exists():
-            temporary.unlink()
+        if created:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError as exc:
+                logging.getLogger("uvicorn.error").warning(
+                    "Failed to remove temporary credential file (%s)",
+                    type(exc).__name__,
+                )
 
 
 def valid_loopback_netloc(value: str) -> bool:

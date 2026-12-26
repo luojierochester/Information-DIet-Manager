@@ -53,7 +53,8 @@
             :title="lang === 'zh' ? '当前运行在系统临时目录隔离沙盒，绝不触碰或修改你的个人数据库' : 'Running in an isolated temporary sandbox; your personal database is untouched'"
           >
             <span class="demo-sandbox-dot"></span>
-            <span>{{ lang === 'zh' ? '演示沙盒 · 与个人库隔离' : 'Demo Sandbox · Isolated' }}</span>
+            <span class="demo-sandbox-label-full">{{ lang === 'zh' ? '演示沙盒 · 与个人库隔离' : 'Demo Sandbox · Isolated' }}</span>
+            <span class="demo-sandbox-label-short">{{ lang === 'zh' ? '演示沙盒' : 'Sandbox' }}</span>
           </div>
 
           <div class="connection-capsule" :class="{ 'is-live': connected }">
@@ -542,6 +543,9 @@ watch(settings, value => {
 const lang = computed(() => settings.lang)
 const t = computed(() => MESSAGES[lang.value] || MESSAGES.zh)
 watch(lang, value => { document.documentElement.lang = value === 'zh' ? 'zh-CN' : 'en' }, { immediate: true })
+watch(() => settings.isLightMode, value => {
+  document.documentElement.classList.toggle('light-mode', Boolean(value))
+}, { immediate: true })
 
 const showSettings = ref(false)
 const activePrefTab = ref('connection')
@@ -733,11 +737,12 @@ const sentimentMixLabel = computed(() => {
 const constellationBadgeText = computed(() => {
   if (!isLiveConstellation.value) return t.value.constellationFallbackBadge
   const c = metabolismData.value?.constellation
+  const crossCount = activeCrossBridgeCount.value
   if (category.value === 'global') {
     const nodes = Number(c?.nodeCount || 0)
     const edges = Number(c?.edgeCount || 0)
     return edges > 0
-      ? `${t.value.constellationLiveBadge} (${nodes} · ${edges} ${t.value.constellationBridges})`
+      ? `${t.value.constellationLiveBadge} (${nodes} · ${edges} ${t.value.constellationLinks} · ${crossCount} ${t.value.constellationBridges})`
       : `${t.value.constellationLiveBadge} (${nodes})`
   }
   const matchedIds = new Set(
@@ -746,7 +751,7 @@ const constellationBadgeText = computed(() => {
   const nodes = matchedIds.size
   const edges = (c?.edges || []).filter(e => matchedIds.has(e.source) || matchedIds.has(e.target)).length
   return edges > 0
-    ? `${t.value.constellationLiveBadge} (${nodes} · ${edges} ${t.value.constellationBridges})`
+    ? `${t.value.constellationLiveBadge} (${nodes} · ${edges} ${t.value.constellationLinks} · ${crossCount} ${t.value.constellationBridges})`
     : `${t.value.constellationLiveBadge} (${nodes})`
 })
 
@@ -1806,6 +1811,8 @@ function updateCharts() {
 
 watch([analysis, category, settings, metabolismData, constellationBridgeOnly, sentimentViewMode], () => nextTick(updateCharts), { deep: true })
 const resize = () => charts?.resize()
+let forcedColorsQuery = null
+const onForcedColorsChange = () => nextTick(updateCharts)
 
 onMounted(() => {
   charts = createCyberCharts(
@@ -1816,6 +1823,10 @@ onMounted(() => {
   updateCharts()
   window.addEventListener('resize', resize)
   window.addEventListener('keydown', onWindowKeydown)
+  if (typeof window.matchMedia === 'function') {
+    forcedColorsQuery = window.matchMedia('(forced-colors: active)')
+    forcedColorsQuery.addEventListener?.('change', onForcedColorsChange)
+  }
 
   const rawHash = window.location.hash || ''
   if (rawHash.startsWith('#idm-bootstrap=')) {
@@ -1866,6 +1877,8 @@ onUnmounted(() => {
   restoreBodyScroll?.()
   window.removeEventListener('resize', resize)
   window.removeEventListener('keydown', onWindowKeydown)
+  forcedColorsQuery?.removeEventListener?.('change', onForcedColorsChange)
+  forcedColorsQuery = null
   charts?.dispose()
 })
 </script>
@@ -2013,6 +2026,10 @@ onUnmounted(() => {
   color: var(--ink-amber);
   background: rgba(245, 158, 11, 0.11);
   border: 1px solid rgba(245, 158, 11, 0.3);
+  white-space: nowrap;
+}
+.demo-sandbox-label-short {
+  display: none;
 }
 .demo-sandbox-dot {
   width: 6px;
@@ -2474,11 +2491,62 @@ onUnmounted(() => {
   }
 }
 @media (max-width: 600px) {
+  .spatial-topbar {
+    gap: 10px;
+    padding: 12px 2px;
+  }
+  .brand-titles {
+    gap: 2px 10px;
+  }
+  .topbar-actions {
+    width: 100%;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: nowrap;
+  }
+  .apple-nav-search-btn {
+    width: 34px;
+    height: 34px;
+    padding: 0;
+    justify-content: center;
+    flex-shrink: 0;
+    border-color: var(--hairline);
+    background: var(--glass-bg-subtle);
+  }
+  .nav-search-text,
+  .nav-search-shortcut {
+    display: none;
+  }
+  .demo-sandbox-label-full {
+    display: none;
+  }
+  .demo-sandbox-label-short {
+    display: inline;
+  }
+  .demo-sandbox-capsule {
+    padding: 5px 10px;
+    flex-shrink: 0;
+  }
+  .connection-capsule {
+    white-space: nowrap;
+    padding: 5px 8px;
+    flex-shrink: 0;
+  }
+  .icon-pill-btn {
+    flex-shrink: 0;
+  }
   .hero-bento {
     padding: 20px 18px 22px;
   }
   .bento-card {
     padding: 18px 16px;
+  }
+  .bento-card-head {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .card-head-tools {
+    flex-wrap: wrap;
   }
   .sentiment-footer-row {
     flex-wrap: wrap;

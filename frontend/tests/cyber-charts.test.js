@@ -222,3 +222,44 @@ test('dual-ring dwell halo, bridge-only spotlight, adaptive echo ceiling, and sp
   assert.ok(charts.sentiment.series.every(s => s.type === 'bar' && s.stack === 'affect-spectrum'))
   assert.deepEqual(charts.sentiment.series[0].data, [100, null, 0])
 })
+
+test('constellation pads edges with left-placed rightmost labels and forced-colors uses high-contrast ink', () => {
+  const analysis = ready()
+  analysis.counts = { learning: 2, social: 1 }
+  const constellation = {
+    nodes: [
+      { id: 1, title: 'Left Landmark', category: 'learning', x: -0.9, y: 0.1, dwell_ms: 120000 },
+      { id: 2, title: 'Middle Landmark', category: 'learning', x: -0.1, y: 0.2, dwell_ms: 90000 },
+      { id: 3, title: 'Outrage Thread Right', category: 'social', x: 0.95, y: 0.3, dwell_ms: 80000 },
+    ],
+    edges: [{ source: 1, target: 3, similarity: 0.52, bridge: true }],
+  }
+  const forcedColors = {
+    canvas: 'rgb(255, 255, 255)',
+    canvasText: 'rgb(0, 0, 0)',
+    highlight: 'rgb(55, 0, 110)',
+    buttonBorder: 'rgb(0, 0, 0)',
+    isLightCanvas: true,
+  }
+  const charts = buildCyberChartOptions({
+    analysis,
+    category: 'global',
+    settings: { ...settings, isLightMode: false, forcedColors },
+    labels,
+    constellation,
+  })
+  const graphSeries = charts.graph.series[0]
+  assert.equal(graphSeries.left, '11%')
+  assert.equal(graphSeries.right, '11%')
+  const byId = Object.fromEntries(graphSeries.data.map(n => [n.itemId, n]))
+  assert.equal(byId[1].label.position, 'right')
+  assert.equal(byId[3].label.position, 'left')
+  assert.equal(byId[3].label.color, forcedColors.canvasText)
+  // Forced-colors overrides dark-mode light ink on Donut center and 35% alert badge
+  assert.equal(charts.pie.graphic[0].children[0].style.fill, forcedColors.canvasText)
+  assert.equal(charts.pie.graphic[0].children[1].style.fill, forcedColors.canvasText)
+  const alertLabel = charts.repetition.series[0].markLine.data[0].label
+  assert.equal(alertLabel.color, forcedColors.canvasText)
+  assert.equal(alertLabel.backgroundColor, forcedColors.canvas)
+  assert.equal(alertLabel.borderColor, forcedColors.canvasText)
+})

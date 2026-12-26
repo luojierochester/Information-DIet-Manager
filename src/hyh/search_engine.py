@@ -9,6 +9,7 @@ purge stale index entries — including O(1) surgical single-record eviction.
 from __future__ import annotations
 
 import atexit
+from collections import OrderedDict
 import logging
 import math
 import os
@@ -114,10 +115,13 @@ def _reset_sidecar_files(db_path: Path) -> None:
     for suffix in ("", "-wal", "-shm", "-journal"):
         candidate = Path(f"{base}{suffix}")
         try:
-            if candidate.exists():
-                candidate.unlink()
-        except OSError:
-            pass
+            candidate.unlink(missing_ok=True)
+        except OSError as exc:
+            logger.warning(
+                "Failed to unlink FTS5 sidecar file (%s: %s)",
+                suffix or "main",
+                type(exc).__name__,
+            )
 
 
 def _close_all_sidecars() -> None:
@@ -549,7 +553,8 @@ class _VectorCacheEntry:
         self.py_vectors: List[Tuple[float, ...]] = []
 
 
-_VECTOR_CACHE: Dict[str, _VectorCacheEntry] = {}
+_VECTOR_CACHE_MAX_ENTRIES = 4
+_VECTOR_CACHE: "OrderedDict[str, _VectorCacheEntry]" = OrderedDict()
 
 
 def invalidate_vector_cache(db_path: Path) -> None:
@@ -807,6 +812,7 @@ def _load_vector_cache(
         and entry.max_id == max_id
         and entry.emb_state == emb_state
     ):
+        _VECTOR_CACHE.move_to_end(key)
         return entry
 
     can_extend = (
@@ -844,8 +850,12 @@ def _load_vector_cache(
             _append_embedding_rows(entry, rows, target_dim)
             entry.max_id = max_id
             entry.emb_state = emb_state
+            _VECTOR_CACHE.move_to_end(key)
             return entry
 
+    _VECTOR_CACHE.pop(key, None)
+    while len(_VECTOR_CACHE) >= _VECTOR_CACHE_MAX_ENTRIES:
+        _VECTOR_CACHE.popitem(last=False)
     entry = _VectorCacheEntry(db_id, revision, target_model, target_dim)
     _VECTOR_CACHE[key] = entry
     rows = primary_conn.execute(
@@ -927,11 +937,15 @@ def _passes_metadata_filters(
         ch = str(row.get("channel") or "").strip().lower()
         if ch != channel.strip().lower():
             return False
-    ts = int(row.get("ts") or 0)
-    if from_ts is not None and ts < from_ts:
-        return False
-    if to_ts is not None and ts > to_ts:
-        return False
+    if from_ts is not None or to_ts is not None:
+        raw_ts = row.get("ts")
+        if raw_ts is None:
+            return False
+        ts = int(raw_ts)
+        if from_ts is not None and ts < from_ts:
+            return False
+        if to_ts is not None and ts > to_ts:
+            return False
     return True
 
 

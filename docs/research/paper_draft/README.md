@@ -84,20 +84,20 @@ Always verify the official 2027 Call for Papers before porting:
 ## 4. Camera-Ready Checklist (`% TODO:` Audit)
 
 ### 4.1 `docs/research/references.bib` Verification (`% TODO:` entries)
-- [ ] `aggarwal2024automix`: verify complete co-author list on NeurIPS 2024 camera-ready PDF.
-- [ ] `cohen1960kappa`: verify official DOI on SAGE / Crossref.
-- [ ] `xu2025scrc`: check whether a peer-reviewed venue proceedings replaced arXiv:2512.12844.
-- [ ] `valkanas2025c3po`: check whether a peer-reviewed venue proceedings replaced arXiv:2511.07396.
-- [ ] `sun2016thuctc`: confirm exact archival citation and academic license statement for THUCNews.
-- [ ] `xu2020clue`: spot-check complete author list order against ACL Anthology `2020.coling-main.419`.
-- [ ] `wu2020mind`: spot-check full author list order against ACL Anthology `2020.acl-main.331`.
-- [ ] `yuan2022tenrec`: spot-check full author list order against NeurIPS 2022 proceedings PDF.
+- [x] `aggarwal2024automix`: updated with all 13 verified NeurIPS 2024 authors, `volume = {37}`, `pages = {131000--131034}`, `year = {2024}`, `doi = {10.52202/079017-4164}` (`eprint = {2310.12963}` kept).
+- [x] `cohen1960kappa`: verified `volume = {20}`, `number = {1}`, `pages = {37--46}`, and added `doi = {10.1177/001316446002000104}`.
+- [x] `sun2016thuctc`: updated `note` with academic-free / commercial-license-required clause and official acknowledgement phrase (`"THUCTC"`).
+- [x] `xu2020clue`: added verified ACL Anthology DOI `10.18653/v1/2020.coling-main.419`.
+- [x] `wu2020mind`: added verified ACL Anthology DOI `10.18653/v1/2020.acl-main.331`.
+- [x] `yuan2022tenrec`: confirmed `volume = {35}`, `pages = {11480--11493}`, and final author `Qie, Xiaohu`.
+- [ ] `valkanas2025c3po`: upgraded to NeurIPS 2025 `@inproceedings` (`volume = {38}`, `eprint = {2511.07396}`); **spot-check page range `84481--84522` against the NeurIPS 2025 PDF header before final camera-ready**.
+- [ ] `xu2025scrc`: updated `note` (`v1 Dec 2025; v2 Apr 2026 arXiv preprint`; set-valued prediction sets, not singleton top-1); **check whether a peer-reviewed venue replaced `arXiv:2512.12844v2` before final camera-ready**.
 
 ### 4.2 Empirical & Protocol Gates
 - [ ] 50-item pilot completed with pairwise `Cohen's κ ≥ 0.75` on `category`.
 - [ ] Frozen `gold.jsonl` (1,500–2,000 items, `overlap = 350`) with SHA-256 hash recorded.
 - [ ] All three split modes (`domain`, `neardup`, `temporal_group`) show `0` cross-split overlap in `leakage_audit`.
-- [ ] SCRC (`xu2025scrc`) benchmarked alongside CRC and LTT (if scoped into final submission) and all placeholder prose replaced.
+- [ ] Future set-valued SCRC extension (`xu2025scrc`, `arXiv:2512.12844v2`: Stage 1 $S_{\lambda_1}(X)$, Stage 2 nested sets $C_{\lambda_2}(X)$) kept distinct from singleton CRC/LTT (locking $|C(X)| \equiv 1$ collapses to SGR/LTT; SCRC-I's union-bound margin $\sqrt{\frac{1}{2n}\ln\frac{4|\Lambda_1||\Lambda_2|}{\delta}}$ requires $n \gtrsim 700\text{–}2{,}250$, targeting large public splits such as `THUCNews`/`AG News`/`TNEWS` rather than tiny splits).
 - [ ] `MIND` explicitly remains labeled *click-only (no dwell time)*; `Tenrec` explicitly remains labeled *engagement proxy only*.
 - [ ] Native-taxonomy results on `THUCNews`, `TNEWS`, `AG News`, `BBC News`, `20 Newsgroups`, and `ChnSentiCorp` reported separately from `mapped_7_label` transfer tables.
 - [ ] `scripts/verify_paper_draft.py --fail-on-tbd` exits `0` (zero `\TBD{}` remaining, zero leaks, zero missing citations or dangling refs).

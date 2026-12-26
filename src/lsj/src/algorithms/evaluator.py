@@ -119,11 +119,11 @@ class DiversityMetrics:
     dominant_category: str
     dominant_category_ratio: float
 
-    # 内容多样性
-    content_diversity_score: float  # 0-1
-    avg_similarity: float
-    duplicate_ratio: float
-    cluster_count: int
+    # 内容多样性（无有效相似度时为 None，不伪造默认值）
+    content_diversity_score: Optional[float]  # 0-1
+    avg_similarity: Optional[float]
+    duplicate_ratio: Optional[float]
+    cluster_count: Optional[int]
 
     # 原始数据（用于详细分析）
     category_distribution: Dict[str, int] = field(default_factory=dict)
@@ -684,8 +684,7 @@ class InformationQualityEvaluator:
         elif config is not None:
             raise TypeError("config 必须是 dict、EvaluatorConfig 或 None")
 
-        # 初始化缓存和状态变量
-        self._cache : Dict[str, Any] = {}
+        # 初始化状态变量
         self.last_report: Optional[EvaluationReport] = None
 
         logger.info("InformationQualityEvaluator 初始化完成")
@@ -880,8 +879,8 @@ class InformationQualityEvaluator:
 
         processed_df = processed_df.dropna(subset=["category", "sentiment", "polarity", "similarity"])
 
-        processed_df['polarity'] = pd.to_numeric(processed_df['polarity'], errors='coerce')
-        processed_df['similarity'] = pd.to_numeric(processed_df['similarity'], errors='coerce')
+        processed_df['polarity'] = pd.to_numeric(processed_df['polarity'], errors='coerce').replace([np.inf, -np.inf], np.nan)
+        processed_df['similarity'] = pd.to_numeric(processed_df['similarity'], errors='coerce').replace([np.inf, -np.inf], np.nan)
 
         processed_df = processed_df.dropna(subset=["polarity", "similarity"])
 
@@ -981,26 +980,33 @@ class InformationQualityEvaluator:
 
         return score
 
-    def _calculate_content_diversity(self, df: pd.DataFrame) -> float:
+    def _calculate_content_diversity_with_details(
+        self,
+        df: pd.DataFrame,
+    ) -> Tuple[Optional[float], Dict[str, Any]]:
         """
-        计算内容多样性（基于相似度）
+        计算内容多样性分数及明细（基于相似度），无有效相似度时返回 (None, 空明细) 而非伪造默认值。
         """
         if not isinstance(df, pd.DataFrame):
             raise TypeError("输入数据必须是 pandas.DataFrame")
         if "similarity" not in df.columns:
             raise ValueError("缺少 similarity 列，无法计算内容多样性")
 
-        sim = pd.to_numeric(df["similarity"], errors="coerce").dropna().clip(0.0, 1.0)
+        sim = (
+            pd.to_numeric(df["similarity"], errors="coerce")
+            .replace([np.inf, -np.inf], np.nan)
+            .dropna()
+            .clip(0.0, 1.0)
+        )
         if sim.empty:
-            # 无有效相似度时 给中性分 缓存空细节
-            self._cache["content_diversity_details"] = {
-                "avg_similarity": 0.5,
-                "duplicate_ratio": 0.0,
-                "cluster_count": 0,
-                "concentration": 0.0,
-                "similarity_distribution": []
+            return None, {
+                "avg_similarity": None,
+                "duplicate_ratio": None,
+                "cluster_count": None,
+                "concentration": None,
+                "similarity_distribution": [],
+                "bucket_distribution": {},
             }
-            return 0.5
 
         avg_similarity = float(sim.mean())
         duplicate_threshold = 0.85
@@ -1017,15 +1023,21 @@ class InformationQualityEvaluator:
         score = 1.0 - (0.50 * avg_similarity + 0.35 * duplicate_ratio + 0.15 * concentration)
         score = float(np.clip(score, 0.0, 1.0))
 
-        self._cache["content_diversity_details"] = {
+        details = {
             "avg_similarity": avg_similarity,
             "duplicate_ratio": duplicate_ratio,
             "cluster_count": cluster_count,
             "concentration": concentration,
             "similarity_distribution": sim.tolist(),
-            "bucket_distribution": {str(k): int(v) for k, v in bucket_counts.to_dict().items()}
+            "bucket_distribution": {str(k): int(v) for k, v in bucket_counts.to_dict().items()},
         }
+        return score, details
 
+    def _calculate_content_diversity(self, df: pd.DataFrame) -> Optional[float]:
+        """
+        计算内容多样性（基于相似度），无有效相似度时返回 None。
+        """
+        score, _details = self._calculate_content_diversity_with_details(df)
         return score
 
     def _detect_echo_chamber(self, df: pd.DataFrame) -> Tuple[bool, float, Dict[str, Any]]:
@@ -1042,9 +1054,14 @@ class InformationQualityEvaluator:
 
         category_series = self._normalize_existing_column(df, "category")
 
-        sim_series = pd.to_numeric(df["similarity"], errors="coerce").dropna().clip(0.0, 1.0) \
-            if "similarity" in df.columns \
+        sim_series = (
+            pd.to_numeric(df["similarity"], errors="coerce")
+            .replace([np.inf, -np.inf], np.nan)
+            .dropna()
+            .clip(0.0, 1.0)
+            if "similarity" in df.columns
             else pd.Series([], dtype=float)
+        )
 
         if category_series.empty:
             dominant_ratio = 0.0
@@ -1287,7 +1304,10 @@ class InformationQualityEvaluator:
             entropy = calculate_shannon_entropy(ratios.tolist())
             variety_score = float(np.clip(entropy / 2.0, 0.0, 1.0))
             sim_series = (
-                pd.to_numeric(df["similarity"], errors="coerce").dropna().clip(0.0, 1.0)
+                pd.to_numeric(df["similarity"], errors="coerce")
+                .replace([np.inf, -np.inf], np.nan)
+                .dropna()
+                .clip(0.0, 1.0)
                 if "similarity" in df.columns
                 else pd.Series([], dtype=float)
             )
@@ -1732,16 +1752,21 @@ class InformationQualityEvaluator:
 
         # 信息茧房：类别过于集中 + 内容相似度过高
         dom_ratio = float(metrics.diversity.dominant_category_ratio)
-        avg_similarity = float(metrics.diversity.avg_similarity)
+        avg_similarity = metrics.diversity.avg_similarity
         dom_limit = self._get_threshold("dominant_category_ratio")
         sim_limit = self._get_threshold("echo_chamber_similarity")
+        sim_exceeds = avg_similarity is not None and float(avg_similarity) > sim_limit
 
-        if dom_ratio > dom_limit or avg_similarity > sim_limit:
-            exceed_ratio = max(
-                (dom_ratio - dom_limit) / max(1e-6, 1 - dom_limit),
-                (avg_similarity - sim_limit) / max(1e-6, 1 - sim_limit),
+        if dom_ratio > dom_limit or sim_exceeds:
+            dom_exceed = (dom_ratio - dom_limit) / max(1e-6, 1 - dom_limit)
+            sim_exceed = (
+                (float(avg_similarity) - sim_limit) / max(1e-6, 1 - sim_limit)
+                if avg_similarity is not None
+                else 0.0
             )
+            exceed_ratio = max(dom_exceed, sim_exceed)
             severity = 3 + int(np.clip(np.ceil(exceed_ratio * 2), 0, 2))
+            sim_desc = f"{float(avg_similarity):.2f}" if avg_similarity is not None else "未知"
             risks.append(
                 self._build_alert(
                     risk_type=RiskType.ECHO_CHAMBER,
@@ -1749,13 +1774,13 @@ class InformationQualityEvaluator:
                     brief_description="内容同质化明显，存在信息茧房倾向",
                     detailed_description=(
                         f"主导类别占比 {dom_ratio:.1%}（阈值 {dom_limit:.1%}），"
-                        f"平均相似度 {avg_similarity:.2f}（阈值 {sim_limit:.2f}）。"
+                        f"平均相似度 {sim_desc}（阈值 {sim_limit:.2f}）。"
                     ),
                     impact_analysis="信息输入结构单一，可能导致认知视角收窄。",
                     key_statistics={
                         "dominant_category": metrics.diversity.dominant_category,
                         "dominant_category_ratio": dom_ratio,
-                        "avg_similarity": avg_similarity,
+                        "avg_similarity": None if avg_similarity is None else float(avg_similarity),
                     },
                     suggestions=[
                         "主动尝试平时较少接触的领域或观点",
@@ -2074,10 +2099,11 @@ class InformationQualityEvaluator:
         self,
         processed_df: pd.DataFrame,
         category_diversity_score: float,
-        content_diversity_score: float,
+        content_diversity_score: Optional[float],
         content_quality_score: float,
         sentiment_health_score: float,
         time_alloc: Dict[str, Any],
+        content_diversity_details: Optional[Dict[str, Any]] = None,
     ) -> EvaluationMetrics:
         """将各维度计算结果组装为 EvaluationMetrics。"""
         category_counts = self._normalize_existing_column(processed_df, "category").value_counts()
@@ -2085,7 +2111,7 @@ class InformationQualityEvaluator:
         polarity_series = pd.to_numeric(processed_df["polarity"], errors="coerce").dropna()
 
         # 1) DiversityMetrics
-        content_div_details = self._cache.get("content_diversity_details", {})
+        content_div_details = content_diversity_details if isinstance(content_diversity_details, dict) else {}
         category_distribution = {str(k): int(v) for k, v in category_counts.to_dict().items()}
         category_ratios = (category_counts / category_counts.sum()).tolist() if len(category_counts) > 0 else []
         category_entropy = calculate_shannon_entropy(category_ratios)
@@ -2097,16 +2123,19 @@ class InformationQualityEvaluator:
             dominant_category = "other"
             dominant_category_ratio = 0.0
 
+        raw_avg_similarity = content_div_details.get("avg_similarity")
+        raw_duplicate_ratio = content_div_details.get("duplicate_ratio")
+        raw_cluster_count = content_div_details.get("cluster_count")
         diversity_metrics = DiversityMetrics(
             category_diversity_score=float(category_diversity_score),
             category_count=int(len(category_counts)),
             category_entropy=float(category_entropy),
             dominant_category=dominant_category,
             dominant_category_ratio=float(dominant_category_ratio),
-            content_diversity_score=float(content_diversity_score),
-            avg_similarity=float(content_div_details.get("avg_similarity", 0.0)),
-            duplicate_ratio=float(content_div_details.get("duplicate_ratio", 0.0)),
-            cluster_count=int(content_div_details.get("cluster_count", 0)),
+            content_diversity_score=None if content_diversity_score is None else float(content_diversity_score),
+            avg_similarity=None if raw_avg_similarity is None else float(raw_avg_similarity),
+            duplicate_ratio=None if raw_duplicate_ratio is None else float(raw_duplicate_ratio),
+            cluster_count=None if raw_cluster_count is None else int(raw_cluster_count),
             category_distribution=category_distribution,
             similarity_distribution=list(content_div_details.get("similarity_distribution", [])),
         )
@@ -2266,7 +2295,10 @@ class InformationQualityEvaluator:
         # 实验性跨题材中性指标：不按题材高低打分，改用均衡度与新颖度（1 - 平均相似度）。
         variety_score = float(np.clip(entropy / 2.0, 0.0, 1.0))
         sim_series = (
-            pd.to_numeric(processed_df["similarity"], errors="coerce").dropna().clip(0.0, 1.0)
+            pd.to_numeric(processed_df["similarity"], errors="coerce")
+            .replace([np.inf, -np.inf], np.nan)
+            .dropna()
+            .clip(0.0, 1.0)
             if "similarity" in processed_df.columns
             else pd.Series([], dtype=float)
         )
@@ -2308,7 +2340,9 @@ class InformationQualityEvaluator:
         processed_df = self._filter_by_time_range(processed_df, time_range=time_range)
 
         category_diversity_score = self._calculate_category_diversity(df=processed_df)
-        content_diversity_score = self._calculate_content_diversity(df=processed_df)
+        content_diversity_score, content_diversity_details = (
+            self._calculate_content_diversity_with_details(df=processed_df)
+        )
         content_quality_score = self._calculate_content_quality(df=processed_df)
         sentiment_health_score = self._calculate_sentiment_health(df=processed_df)
         time_alloc = self._analyze_time_allocation(df=processed_df)
@@ -2320,6 +2354,7 @@ class InformationQualityEvaluator:
             content_quality_score=content_quality_score,
             sentiment_health_score=sentiment_health_score,
             time_alloc=time_alloc,
+            content_diversity_details=content_diversity_details,
         )
 
         overall_score = float(metrics.overall_score)
@@ -2528,7 +2563,12 @@ class InformationQualityEvaluator:
             if "sentiment" in work.columns else {}
         )
 
-        sim = pd.to_numeric(work.get("similarity", pd.Series(dtype=float)), errors="coerce").dropna().clip(0.0, 1.0)
+        sim = (
+            pd.to_numeric(work.get("similarity", pd.Series(dtype=float)), errors="coerce")
+            .replace([np.inf, -np.inf], np.nan)
+            .dropna()
+            .clip(0.0, 1.0)
+        )
         similarity_histogram = {}
         if not sim.empty:
             bins = [0.0, 0.2, 0.4, 0.6, 0.8, 1.01]

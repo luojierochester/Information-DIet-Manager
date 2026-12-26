@@ -229,3 +229,67 @@ def test_failed_rollback_preserves_initialization_error_and_still_closes_connect
     assert raised.value is original
     with pytest.raises(sqlite3.ProgrammingError):
         raw.execute("SELECT 1")
+
+
+def test_wal_synchronous_normal_gated_on_actual_wal_mode(environment, monkeypatch, tmp_path):
+    module = load_database_module()
+    monkeypatch.setenv("IDM_SQLITE_WAL", "1")
+    recorded = []
+    real_connect = sqlite3.connect
+
+    class JournalStubConn:
+        def __init__(self, inner, mode_result):
+            self._inner = inner
+            self._mode_result = mode_result
+            self.row_factory = None
+
+        def execute(self, sql, *args, **kwargs):
+            recorded.append(sql)
+            upper = sql.strip().upper()
+            if upper.startswith("PRAGMA JOURNAL_MODE"):
+                if self._mode_result == "error":
+                    raise sqlite3.OperationalError("wal unavailable")
+                return type("_Cur", (), {"fetchone": lambda _s: (self._mode_result,)})()
+            return self._inner.execute(sql, *args, **kwargs)
+
+        def executescript(self, text):
+            return self._inner.executescript(text)
+
+        def commit(self):
+            return self._inner.commit()
+
+        def rollback(self):
+            return self._inner.rollback()
+
+        def close(self):
+            return self._inner.close()
+
+    # 1. init_db returning non-WAL ("delete") must force synchronous = FULL
+    db_file = tmp_path / "wal-fallback.sqlite3"
+    module.DB_PATH = db_file
+    monkeypatch.setattr(module.sqlite3, "connect", lambda *a, **k: JournalStubConn(real_connect(*a, **k), "delete"))
+    module.init_db(SCHEMA)
+    assert "PRAGMA synchronous = FULL" in recorded
+    assert "PRAGMA synchronous = NORMAL" not in recorded
+
+    # 2. init_db raising OperationalError on journal_mode = WAL must force synchronous = FULL
+    recorded.clear()
+    monkeypatch.setattr(module.sqlite3, "connect", lambda *a, **k: JournalStubConn(real_connect(*a, **k), "error"))
+    module.init_db(SCHEMA)
+    assert "PRAGMA synchronous = FULL" in recorded
+    assert "PRAGMA synchronous = NORMAL" not in recorded
+
+    # 3. get_conn with actual journal_mode != "wal" forces FULL; actual "wal" enables NORMAL
+    recorded.clear()
+    monkeypatch.setattr(module.sqlite3, "connect", lambda *a, **k: JournalStubConn(real_connect(*a, **k), "delete"))
+    with module.get_conn() as _conn:
+        pass
+    assert "PRAGMA synchronous = FULL" in recorded
+    assert "PRAGMA synchronous = NORMAL" not in recorded
+
+    recorded.clear()
+    monkeypatch.setattr(module.sqlite3, "connect", lambda *a, **k: JournalStubConn(real_connect(*a, **k), "wal"))
+    with module.get_conn() as _conn:
+        pass
+    assert "PRAGMA synchronous = NORMAL" in recorded
+    assert "PRAGMA synchronous = FULL" not in recorded

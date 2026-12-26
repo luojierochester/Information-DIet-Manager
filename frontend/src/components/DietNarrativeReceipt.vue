@@ -1207,6 +1207,16 @@ function exportShareCardPng() {
   }
 }
 @media (max-width: 600px) {
+  .receipt-header {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+  }
+  .archetype-cluster {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 6px;
+  }
   .receipt-stubs-grid {
     grid-template-columns: 1fr;
   }

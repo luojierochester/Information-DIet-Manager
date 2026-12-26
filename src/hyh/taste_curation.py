@@ -159,7 +159,104 @@ def _close_all_curation_sidecars() -> None:
 atexit.register(_close_all_curation_sidecars)
 
 
-def _get_curation_conn(db_path: Path | str, *, create_if_missing: bool) -> Optional[sqlite3.Connection]:
+def _read_db_id_from_conn(conn: sqlite3.Connection) -> Optional[str]:
+    try:
+        row = conn.execute("SELECT database_id FROM items_revision WHERE singleton = 1").fetchone()
+    except sqlite3.Error:
+        return None
+    if row is None or not row[0]:
+        return None
+    return str(row[0])
+
+
+def _read_current_database_id(db_path: Path | str) -> Optional[str]:
+    if _is_memory_db(db_path):
+        return None
+    candidate = Path(db_path)
+    if not candidate.is_file():
+        return None
+    conn: Optional[sqlite3.Connection] = None
+    try:
+        uri = f"{candidate.resolve().as_uri()}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=1.0)
+        return _read_db_id_from_conn(conn)
+    except (OSError, ValueError, sqlite3.Error):
+        return None
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def _sync_sidecar_database_id(
+    conn: sqlite3.Connection,
+    db_path: Path | str,
+    *,
+    database_id: Optional[str] = None,
+) -> None:
+    """Bind sidecar contents to primary items_revision.database_id (caller holds _DB_LOCK)."""
+    global _MUTATION_SEQ
+    current_db_id = database_id if database_id is not None else _read_current_database_id(db_path)
+    if not current_db_id:
+        return
+    try:
+        meta_row = conn.execute("SELECT value FROM sidecar_meta WHERE key = 'database_id'").fetchone()
+    except sqlite3.OperationalError:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS sidecar_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            )
+            """
+        )
+        conn.commit()
+        meta_row = conn.execute("SELECT value FROM sidecar_meta WHERE key = 'database_id'").fetchone()
+    if meta_row is None:
+        # Fresh sidecar or upgrade from older version lacking sidecar_meta: preserve existing rows and stamp id.
+        conn.execute(
+            "INSERT INTO sidecar_meta (key, value) VALUES ('database_id', ?) ON CONFLICT(key) DO NOTHING",
+            (current_db_id,),
+        )
+        conn.commit()
+        return
+    if str(meta_row[0]) == current_db_id:
+        return
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("DELETE FROM item_curation")
+        conn.execute("DELETE FROM feed_sessions")
+        conn.execute(
+            """
+            INSERT INTO sidecar_meta (key, value)
+            VALUES ('database_id', ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+            """,
+            (current_db_id,),
+        )
+        conn.commit()
+    except BaseException:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
+    _MUTATION_SEQ += 1
+    try:
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    except sqlite3.Error:
+        pass
+    logger.warning("Reset curation sidecar after main database_id mismatch")
+
+
+def _get_curation_conn(
+    db_path: Path | str,
+    *,
+    create_if_missing: bool,
+    database_id: Optional[str] = None,
+) -> Optional[sqlite3.Connection]:
     if _is_memory_db(db_path):
         return None
     sidecar = curation_sidecar_path(db_path)
@@ -169,9 +266,11 @@ def _get_curation_conn(db_path: Path | str, *, create_if_missing: bool) -> Optio
         if cached is not None and sidecar.exists():
             try:
                 cached.execute("SELECT 1")
-                return cached
             except sqlite3.Error:
                 pass
+            else:
+                _sync_sidecar_database_id(cached, db_path, database_id=database_id)
+                return cached
         if cached is not None:
             try:
                 cached.close()
@@ -200,6 +299,11 @@ def _get_curation_conn(db_path: Path | str, *, create_if_missing: bool) -> Optio
             conn.execute("PRAGMA secure_delete = ON")
             conn.executescript(
                 """
+                CREATE TABLE IF NOT EXISTS sidecar_meta (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+
                 CREATE TABLE IF NOT EXISTS item_curation (
                     item_id INTEGER PRIMARY KEY,
                     starred INTEGER NOT NULL DEFAULT 0 CHECK (starred IN (0, 1)),
@@ -226,6 +330,7 @@ def _get_curation_conn(db_path: Path | str, *, create_if_missing: bool) -> Optio
                 """
             )
             _harden_sidecar_files(sidecar)
+            _sync_sidecar_database_id(conn, db_path, database_id=database_id)
         except BaseException:
             try:
                 conn.close()
@@ -258,7 +363,8 @@ def _sanitize_custom_tags(raw_tags: Optional[Sequence[str]]) -> Optional[List[st
     for entry in raw_tags:
         if not isinstance(entry, str):
             continue
-        cleaned = re.sub(r"\s+", " ", entry).strip().lstrip("#").strip("[]【】《》\"'")
+        cleaned = re.sub(r"[\x7f-\x9f]", "", entry)
+        cleaned = re.sub(r"\s+", " ", cleaned).strip().lstrip("#").strip("[]【】《》\"'")
         if not cleaned or any(ord(c) < 32 or 0xD800 <= ord(c) <= 0xDFFF for c in cleaned):
             continue
         cleaned = cleaned[:24]
@@ -325,9 +431,10 @@ def upsert_item_curation(
 
     ts_ms = int(now_ms if now_ms is not None else time.time() * 1000)
 
+    current_db_id = _read_db_id_from_conn(main_conn)
     global _MUTATION_SEQ
     with _DB_LOCK:
-        conn = _get_curation_conn(db_path, create_if_missing=True)
+        conn = _get_curation_conn(db_path, create_if_missing=True, database_id=current_db_id)
         if conn is None:
             raise CurationValidationError("Item curation requires a file-backed database")
         existing = conn.execute(
@@ -687,6 +794,10 @@ def remove_curation_sidecar(db_path: Path | str) -> None:
         for suffix in ("", "-wal", "-shm", "-journal"):
             try:
                 Path(f"{base}{suffix}").unlink(missing_ok=True)
-            except OSError:
-                pass
+            except OSError as exc:
+                logger.warning(
+                    "Failed to unlink curation sidecar file (%s: %s)",
+                    suffix or "main",
+                    type(exc).__name__,
+                )
         _MUTATION_SEQ += 1

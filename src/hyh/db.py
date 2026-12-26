@@ -75,6 +75,21 @@ def _validate_existing_timestamp_column(conn: sqlite3.Connection) -> None:
         )
 
 
+def _apply_synchronous_for_journal_mode(conn: sqlite3.Connection, *, enable_wal: bool = False) -> None:
+    if enable_wal:
+        try:
+            row = conn.execute("PRAGMA journal_mode = WAL").fetchone()
+        except sqlite3.OperationalError:
+            row = None
+    else:
+        row = conn.execute("PRAGMA journal_mode").fetchone()
+    actual_mode = str(row[0]).strip().lower() if row is not None and row[0] is not None else ""
+    if actual_mode == "wal":
+        conn.execute("PRAGMA synchronous = NORMAL")
+    else:
+        conn.execute("PRAGMA synchronous = FULL")
+
+
 def init_db(schema_path: Path) -> None:
     # A missing/unreadable schema must not create an empty database file.
     schema = schema_path.read_text(encoding="utf-8")
@@ -85,11 +100,7 @@ def init_db(schema_path: Path) -> None:
         # Keep additive setup atomic without attempting to migrate old tables.
         conn.executescript("BEGIN IMMEDIATE;\n" + schema + "\nCOMMIT;")
         if wal_enabled():
-            try:
-                conn.execute("PRAGMA journal_mode = WAL")
-                conn.execute("PRAGMA synchronous = NORMAL")
-            except sqlite3.OperationalError:
-                pass
+            _apply_synchronous_for_journal_mode(conn, enable_wal=True)
 
 
 @contextmanager
@@ -100,6 +111,6 @@ def get_conn(*, timeout: float = 5.0) -> Generator[sqlite3.Connection, None, Non
         conn.execute("PRAGMA secure_delete = ON")
         conn.execute("PRAGMA temp_store = MEMORY")
         if wal_enabled():
-            conn.execute("PRAGMA synchronous = NORMAL")
+            _apply_synchronous_for_journal_mode(conn, enable_wal=False)
         yield conn
         conn.commit()

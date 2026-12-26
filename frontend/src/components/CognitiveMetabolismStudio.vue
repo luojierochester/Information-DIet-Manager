@@ -259,8 +259,8 @@ const ringSpecs = computed(() => {
   const defs = [
     {
       id: 'deep',
-      r: 82,
-      width: 11.5,
+      r: 84,
+      width: 10,
       solidColor: '#38bdf8',
       label: props.t.ringDeep,
       sub: props.t.ringDeepSub,
@@ -271,8 +271,8 @@ const ringSpecs = computed(() => {
     },
     {
       id: 'calm',
-      r: 63,
-      width: 11.5,
+      r: 67,
+      width: 10,
       solidColor: '#10b981',
       label: props.t.ringCalm,
       sub: props.t.ringCalmSub,
@@ -283,8 +283,8 @@ const ringSpecs = computed(() => {
     },
     {
       id: 'entropy',
-      r: 44,
-      width: 11.5,
+      r: 50,
+      width: 10,
       solidColor: '#a78bfa',
       label: props.t.ringEntropy,
       sub: props.t.ringEntropySub,
@@ -477,33 +477,35 @@ const serendipity = computed(() => props.metabolism?.serendipity || [])
 
 .dial-center-readout {
   position: absolute;
-  inset: 44px;
+  inset: 42px;
   border-radius: 50%;
   z-index: 2;
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
+  text-align: center;
   pointer-events: auto;
   cursor: help;
 }
 .dial-index-num {
-  font-size: 1.65rem;
+  font-size: 1.5rem;
   font-weight: 700;
   font-variant-numeric: tabular-nums;
   letter-spacing: -0.035em;
-  line-height: 1.05;
+  line-height: 1.02;
   color: var(--text-primary);
 }
 .dial-index-label {
   margin-top: 2px;
-  font-size: 0.72rem;
+  font-size: 0.6875rem;
+  line-height: 1.12;
   color: var(--text-tertiary);
 }
 .dial-index-exp {
-  margin-top: 2px;
-  font-size: 0.72rem;
-  line-height: 1.1;
+  margin-top: 1px;
+  font-size: 0.6875rem;
+  line-height: 1.12;
   color: var(--text-tertiary);
 }
 
@@ -887,6 +889,24 @@ const serendipity = computed(() => props.metabolism?.serendipity || [])
   .chronograph-cluster {
     flex-direction: column;
     align-items: flex-start;
+  }
+  .prescription-bar {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+  }
+  .mode-pills {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    width: 100%;
+    border-radius: 16px;
+    gap: 4px;
+    padding: 4px;
+  }
+  .mode-pill {
+    justify-content: center;
+    white-space: nowrap;
+    padding: 6px 10px;
   }
 }
 </style>

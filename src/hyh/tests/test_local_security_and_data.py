@@ -374,3 +374,62 @@ def test_launcher_and_offline_rotation_revoke_old_keys_and_preserve_records(tmp_
 def test_invalid_security_configuration_fails_closed(tmp_path, monkeypatch, name, value):
     monkeypatch.setenv(name, value)
     with pytest.raises(RuntimeError): LocalSecurity.load(tmp_path / "test.sqlite3")
+
+
+def test_write_new_credentials_uses_unique_temp_cleans_up_on_failure_and_ignores_stale_new(tmp_path, monkeypatch):
+    from src.hyh import security
+
+    cred = tmp_path / "idm.credentials.json"
+    # A leftover fixed .new file from an older crash must never block creation or rotation.
+    stale_new = cred.with_name(cred.name + ".new")
+    stale_new.write_text("stale leftover", encoding="utf-8")
+
+    # Simulate failure right after temp file creation (before os.replace); temp file must be cleaned up.
+    seen_temps = []
+    real_protect = security.protect_credential_file
+
+    def fail_protect(path):
+        seen_temps.append(Path(path))
+        raise RuntimeError("synthetic acl failure")
+
+    monkeypatch.setattr(security, "protect_credential_file", fail_protect)
+    with pytest.raises(RuntimeError, match="synthetic acl failure"):
+        write_new_credentials(cred)
+    assert len(seen_temps) == 1
+    temp_path = seen_temps[0]
+    assert temp_path != stale_new
+    assert temp_path.name.startswith(cred.name + ".") and temp_path.name.endswith(".new")
+    assert not temp_path.exists()
+    assert not cred.exists()
+    assert stale_new.exists()
+
+    # Subsequent creation succeeds cleanly and leaves no new temp files behind.
+    monkeypatch.setattr(security, "protect_credential_file", real_protect)
+    write_new_credentials(cred)
+    assert cred.is_file()
+    leftovers = [p for p in tmp_path.iterdir() if p.name.startswith(cred.name + ".") and p.name != stale_new.name]
+    assert leftovers == []
+
+
+def test_restore_replace_rotates_database_id_and_logs_sidecar_cleanup_oserror(client, monkeypatch, caplog):
+    seed(client, 2)
+    backup = client.get("/data/backup", headers=ADMIN).json()
+    with db.get_conn() as conn:
+        db_id_before = conn.execute("SELECT database_id FROM items_revision WHERE singleton = 1").fetchone()[0]
+
+    def boom_cleanup(_path):
+        raise OSError("synthetic sidecar locked")
+
+    monkeypatch.setattr(data_management, "remove_curation_sidecar", boom_cleanup)
+    caplog.set_level(logging.WARNING, logger="uvicorn.error")
+    res = client.post(
+        "/data/restore?mode=replace",
+        headers={**ADMIN, "X-IDM-Confirm": "replace-records"},
+        json=backup,
+    )
+    assert res.status_code == 200
+    assert res.json()["restored"] == 2
+    with db.get_conn() as conn:
+        db_id_after = conn.execute("SELECT database_id FROM items_revision WHERE singleton = 1").fetchone()[0]
+    assert db_id_after != db_id_before
+    assert any("curation_sidecar" in rec.message and "OSError" in rec.message for rec in caplog.records)

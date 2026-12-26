@@ -411,10 +411,14 @@ class ReportMarkdownGenerator:
         self.md.add_paragraph("**关键指标**:")
         self.md.add_list_item(
             f"类别多样性: {diversity.category_diversity_score:.2f} (香农熵: {diversity.category_entropy:.2f})")
-        self.md.add_list_item(f"内容多样性: {diversity.content_diversity_score:.2f}")
-        self.md.add_list_item(f"平均相似度: {diversity.avg_similarity:.2f}")
-        self.md.add_list_item(f"重复内容比例: {diversity.duplicate_ratio * 100:.1f}%")
-        self.md.add_list_item(f"聚类数量: {diversity.cluster_count}")
+        content_div_text = f"{diversity.content_diversity_score:.2f}" if diversity.content_diversity_score is not None else "不可用"
+        avg_sim_text = f"{diversity.avg_similarity:.2f}" if diversity.avg_similarity is not None else "不可用"
+        dup_ratio_text = f"{diversity.duplicate_ratio * 100:.1f}%" if diversity.duplicate_ratio is not None else "不可用"
+        cluster_text = f"{diversity.cluster_count}" if diversity.cluster_count is not None else "不可用"
+        self.md.add_list_item(f"内容多样性: {content_div_text}")
+        self.md.add_list_item(f"平均相似度: {avg_sim_text}")
+        self.md.add_list_item(f"重复内容比例: {dup_ratio_text}")
+        self.md.add_list_item(f"聚类数量: {cluster_text}")
 
         self.md.add_line()
 

@@ -184,17 +184,57 @@ function selectClusterLandmarks(stars, edges, cap = 6) {
   return pickedIds
 }
 
+function parseCssColorLuminance(colorStr) {
+  if (typeof colorStr !== 'string') return null
+  const m = /rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)/i.exec(colorStr)
+  if (!m) return null
+  const toLin = v => {
+    const s = Math.max(0, Math.min(255, Number(v))) / 255
+    return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4)
+  }
+  return 0.2126 * toLin(m[1]) + 0.7152 * toLin(m[2]) + 0.0722 * toLin(m[3])
+}
+
+function detectForcedColorsPalette() {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return null
+  if (!window.matchMedia?.('(forced-colors: active)')?.matches) return null
+  try {
+    const probe = document.createElement('span')
+    probe.style.cssText = 'position:fixed;left:-9999px;top:-9999px;visibility:hidden;background-color:Canvas;color:CanvasText;border-color:Highlight;outline-color:ButtonBorder;'
+    document.body.appendChild(probe)
+    const cs = window.getComputedStyle(probe)
+    const canvas = cs.backgroundColor || '#ffffff'
+    const canvasText = cs.color || '#000000'
+    const highlight = cs.borderTopColor || '#37006e'
+    const buttonBorder = cs.outlineColor || canvasText
+    document.body.removeChild(probe)
+    const lum = parseCssColorLuminance(canvas)
+    const isLightCanvas = lum === null ? true : lum >= 0.5
+    return { canvas, canvasText, highlight, buttonBorder, isLightCanvas }
+  } catch {
+    return null
+  }
+}
+
 function buildConstellationSeries(constellation, category, settings, ui, labels, bridgeOnly = false) {
   const isFiltered = category !== 'global'
   const starCatMap = new Map()
   const matchedIds = new Set()
+  let minX = Infinity
+  let maxX = -Infinity
   for (const star of constellation.nodes) {
+    const sx = Number(star.x || 0)
+    if (Number.isFinite(sx)) {
+      if (sx < minX) minX = sx
+      if (sx > maxX) maxX = sx
+    }
     const c = resolveStarCategory(star)
     starCatMap.set(star.id, c)
     if (!isFiltered || c === category) {
       matchedIds.add(star.id)
     }
   }
+  const spanX = Number.isFinite(minX) && Number.isFinite(maxX) ? maxX - minX : 0
 
   const hasCrossTopicEdge = (constellation.edges || []).some(
     edge => starCatMap.get(edge.source) !== starCatMap.get(edge.target)
@@ -293,6 +333,9 @@ function buildConstellationSeries(constellation, category, settings, ui, labels,
       showLabel = smallGraph || isLandmark
     }
 
+    const normX = spanX > 1e-6 ? (Number(star.x || 0) - minX) / spanX : 0.5
+    const labelPos = normX >= 0.62 ? 'left' : 'right'
+
     return {
       id: `star:${star.id}`,
       itemId: star.id,
@@ -311,26 +354,26 @@ function buildConstellationSeries(constellation, category, settings, ui, labels,
         opacity,
         shadowBlur,
         shadowColor: settings.isLightMode ? 'transparent' : `${color}99`,
-        borderColor: settings.isLightMode ? 'rgba(255,255,255,0.94)' : 'rgba(255,255,255,0.68)',
-        borderWidth,
+        borderColor: ui.forced ? ui.forced.canvas : (settings.isLightMode ? 'rgba(255,255,255,0.94)' : 'rgba(255,255,255,0.68)'),
+        borderWidth: ui.forced ? 1.8 : borderWidth,
       },
       label: {
         show: showLabel,
-        position: 'right',
+        position: labelPos,
         distance: 7,
         formatter: params => {
           const raw = String(params.data?.name || '')
           return raw.length > 10 ? raw.slice(0, 10) + '…' : raw
         },
-        color: settings.isLightMode ? '#0f172a' : '#f1f5f9',
+        color: ui.forced ? ui.forced.canvasText : (settings.isLightMode ? '#0f172a' : '#f1f5f9'),
         fontSize: 11,
         fontWeight: (isFiltered || isLandmark || bridgeOnly) ? '600' : '500',
         fontFamily: ui.fontFamily,
         backgroundColor: 'transparent',
         borderColor: 'transparent',
         borderWidth: 0,
-        textBorderColor: settings.isLightMode ? 'rgba(255,255,255,0.88)' : 'rgba(9,13,22,0.88)',
-        textBorderWidth: 2.5,
+        textBorderColor: ui.forced ? ui.forced.canvas : (settings.isLightMode ? 'rgba(255,255,255,0.88)' : 'rgba(9,13,22,0.88)'),
+        textBorderWidth: ui.forced ? 3 : 2.5,
         padding: [1, 2],
       },
     }
@@ -372,7 +415,7 @@ function buildConstellationSeries(constellation, category, settings, ui, labels,
     }
 
     if (!isFiltered) {
-      const dashed = Boolean(edge.bridge) || cross
+      const dashed = cross
       return {
         source: `star:${edge.source}`,
         target: `star:${edge.target}`,
@@ -380,7 +423,7 @@ function buildConstellationSeries(constellation, category, settings, ui, labels,
         lineStyle: {
           width: dashed ? 1.85 : 1.1,
           type: dashed ? 'dashed' : 'solid',
-          color: dashed ? settings.themeColor : (settings.isLightMode ? 'rgba(15,23,42,0.13)' : 'rgba(148,163,184,0.22)'),
+          color: ui.forced ? (dashed ? ui.forced.highlight : ui.forced.buttonBorder) : (dashed ? settings.themeColor : (settings.isLightMode ? 'rgba(15,23,42,0.13)' : 'rgba(148,163,184,0.22)')),
           opacity: dashed ? 0.78 : 0.65,
           curveness: 0.22,
         },
@@ -431,6 +474,10 @@ function buildConstellationSeries(constellation, category, settings, ui, labels,
   return {
     type: 'graph',
     layout: 'none',
+    left: '11%',
+    right: '11%',
+    top: '12%',
+    bottom: '12%',
     roam: true,
     draggable: false,
     data: nodes,
@@ -541,10 +588,13 @@ export function buildCyberChartOptions(
   { analysis, category = 'global', settings, labels, constellation = null, bridgeOnly = false, sentimentMode = 'line' },
   onSelect = () => {}
 ) {
+  const forced = settings.forcedColors || detectForcedColorsPalette()
+  const effectiveLight = forced ? forced.isLightCanvas : settings.isLightMode
   const ui = {
-    text: settings.isLightMode ? '#334155' : '#cbd5e1',
-    line: settings.isLightMode ? 'rgba(15, 23, 42, 0.10)' : 'rgba(148, 163, 184, 0.14)',
-    tooltip: settings.isLightMode ? 'rgba(255,255,255,0.96)' : 'rgba(10,14,24,0.96)',
+    forced,
+    text: forced ? forced.canvasText : (settings.isLightMode ? '#334155' : '#cbd5e1'),
+    line: forced ? forced.buttonBorder : (settings.isLightMode ? 'rgba(15, 23, 42, 0.10)' : 'rgba(148, 163, 184, 0.14)'),
+    tooltip: forced ? forced.canvas : (settings.isLightMode ? 'rgba(255,255,255,0.96)' : 'rgba(10,14,24,0.96)'),
     fontFamily: settings.fontFamily,
   }
   const textStyle = { fontFamily: ui.fontFamily }
@@ -617,7 +667,7 @@ export function buildCyberChartOptions(
       pieGraphics.push({
         type: 'group',
         left: 'center',
-        top: '38%',
+        top: '37%',
         silent: true,
         children: [
           {
@@ -626,21 +676,21 @@ export function buildCyberChartOptions(
             top: 0,
             style: {
               text: String(totalPie),
-              fill: settings.isLightMode ? '#0f172a' : '#f8fafc',
+              fill: forced ? forced.canvasText : (settings.isLightMode ? '#0f172a' : '#f8fafc'),
               fontFamily: ui.fontFamily,
-              fontSize: 27,
+              fontSize: 23,
               fontWeight: '700',
             },
           },
           {
             type: 'text',
             left: 'center',
-            top: 29,
+            top: 25,
             style: {
               text: labels.pieCenterSamples || '',
-              fill: settings.isLightMode ? '#64748b' : '#94a3b8',
+              fill: forced ? forced.canvasText : (settings.isLightMode ? '#64748b' : '#94a3b8'),
               fontFamily: ui.fontFamily,
-              fontSize: 11,
+              fontSize: 10.5,
               fontWeight: '500',
             },
           },
@@ -649,11 +699,11 @@ export function buildCyberChartOptions(
     } else {
       const catCount = Number(analysis?.counts?.[category] || 0)
       const pctText = totalPie > 0 ? `${Number(((catCount / totalPie) * 100).toFixed(1))}%` : '0%'
-      const activeHue = settings.isLightMode ? lightInk(colorFor(category, settings)) : colorFor(category, settings)
+      const activeHue = forced ? forced.canvasText : (settings.isLightMode ? lightInk(colorFor(category, settings)) : colorFor(category, settings))
       pieGraphics.push({
         type: 'group',
         left: 'center',
-        top: '37.5%',
+        top: '37%',
         cursor: 'pointer',
         onclick: () => onSelect('global'),
         children: [
@@ -665,19 +715,19 @@ export function buildCyberChartOptions(
               text: pctText,
               fill: activeHue,
               fontFamily: ui.fontFamily,
-              fontSize: 23,
+              fontSize: 21,
               fontWeight: '700',
             },
           },
           {
             type: 'text',
             left: 'center',
-            top: 28,
+            top: 25,
             style: {
               text: `${labels.categoryName(category)} · ${labels.returnGlobal}`,
-              fill: settings.isLightMode ? '#334155' : '#cbd5e1',
+              fill: forced ? forced.canvasText : (settings.isLightMode ? '#334155' : '#cbd5e1'),
               fontFamily: ui.fontFamily,
-              fontSize: 11,
+              fontSize: 10.5,
               fontWeight: '600',
             },
           },
@@ -693,7 +743,7 @@ export function buildCyberChartOptions(
       selectedOffset: 5,
       radius: ['45%', '75%'],
       center: ['50%', '45%'],
-      itemStyle: { borderRadius: 6, borderColor: settings.isLightMode ? '#fff' : '#0b101d', borderWidth: 2.5 },
+      itemStyle: { borderRadius: 6, borderColor: forced ? forced.canvasText : (settings.isLightMode ? '#fff' : '#0b101d'), borderWidth: forced ? 2 : 2.5 },
       label: { show: false },
       emphasis: { scaleSize: 6, itemStyle: { shadowBlur: 16, shadowColor: 'rgba(15,23,42,0.22)' } },
       data: pieData,
@@ -703,7 +753,7 @@ export function buildCyberChartOptions(
         type: 'pie',
         radius: ['80%', '86%'],
         center: ['50%', '45%'],
-        itemStyle: { borderRadius: 4, borderColor: settings.isLightMode ? '#fff' : '#0b101d', borderWidth: 1.8 },
+        itemStyle: { borderRadius: 4, borderColor: forced ? forced.canvasText : (settings.isLightMode ? '#fff' : '#0b101d'), borderWidth: 1.8 },
         label: { show: false },
         emphasis: { scaleSize: 3 },
         data: dwellPieData,
@@ -841,19 +891,19 @@ export function buildCyberChartOptions(
           {
             yAxis: 35,
             lineStyle: {
-              color: '#f59e0b',
+              color: forced ? forced.canvasText : '#f59e0b',
               type: 'dashed',
-              width: 1.2,
-              opacity: 0.65,
+              width: forced ? 1.5 : 1.2,
+              opacity: forced ? 0.9 : 0.65,
             },
             label: {
               show: true,
               position: 'insideEndTop',
               formatter: labels.echoAlertLine || '35% 连刷警戒（实验）',
-              color: settings.isLightMode ? '#b45309' : '#fbbf24',
-              backgroundColor: settings.isLightMode ? 'rgba(255,251,235,0.92)' : 'rgba(11,16,29,0.86)',
-              borderColor: settings.isLightMode ? 'rgba(245,158,11,0.28)' : 'rgba(245,158,11,0.32)',
-              borderWidth: 1,
+              color: forced ? forced.canvasText : (effectiveLight ? '#b45309' : '#fbbf24'),
+              backgroundColor: forced ? forced.canvas : (effectiveLight ? 'rgba(255,251,235,0.92)' : 'rgba(11,16,29,0.86)'),
+              borderColor: forced ? forced.canvasText : (effectiveLight ? 'rgba(245,158,11,0.28)' : 'rgba(245,158,11,0.32)'),
+              borderWidth: forced ? 1.5 : 1,
               borderRadius: 4,
               padding: [2, 6],
               fontSize: 10,
@@ -867,9 +917,9 @@ export function buildCyberChartOptions(
   }
   const hasSentiment = ['positive', 'neutral', 'negative'].some(metric => data[metric].some(value => value !== null))
   const isBarSentiment = sentimentMode === 'bar'
-  const barBorder = settings.isLightMode ? '#ffffff' : '#0b101d'
-  const neutralHue = settings.isLightMode ? '#cbd5e1' : 'rgba(148, 163, 184, 0.44)'
-  const neutralLineHue = settings.isLightMode ? '#94a3b8' : 'rgba(148, 163, 184, 0.68)'
+  const barBorder = forced ? forced.canvasText : (settings.isLightMode ? '#ffffff' : '#0b101d')
+  const neutralHue = forced ? (forced.isLightCanvas ? '#cbd5e1' : '#64748b') : (settings.isLightMode ? '#cbd5e1' : 'rgba(148, 163, 184, 0.44)')
+  const neutralLineHue = forced ? forced.canvasText : (settings.isLightMode ? '#94a3b8' : 'rgba(148, 163, 184, 0.68)')
 
   const sentimentSeries = !hasSentiment
     ? []

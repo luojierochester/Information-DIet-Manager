@@ -11,9 +11,12 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 from pathlib import Path
+import secrets
 import struct
 import sys
+import time
 from typing import Dict, List, Optional, Tuple
 import zlib
 
@@ -310,7 +313,26 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     target = args.input if args.in_place else (args.out or args.input)
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_bytes(out_bytes)
+    tmp_path = target.with_name(f"{target.name}.{secrets.token_hex(6)}.tmp")
+    try:
+        tmp_path.write_bytes(out_bytes)
+        last_err: Optional[OSError] = None
+        for attempt in range(5):
+            try:
+                os.replace(tmp_path, target)
+                last_err = None
+                break
+            except OSError as exc:
+                last_err = exc
+                time.sleep(0.05 * (attempt + 1))
+        if last_err is not None:
+            raise last_err
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
     stats = compute_pixel_stats(out_info["pixels"])
     print(
         json.dumps(

@@ -12,8 +12,10 @@
 """
 
 import json
+import math
 import os
 import pickle
+import secrets
 import warnings
 from pathlib import Path
 from typing import List, Dict, Optional, Tuple, Any, Set, Union
@@ -31,6 +33,38 @@ from utils.logger import setup_logger
 logger = setup_logger(__name__, "similarity.log")
 _STOPWORDS_FILE_CACHE: Dict[str, Set[str]] = {}
 _PORTABLE_FORMAT = "idm-similarity-tfidf-v1"
+
+
+def _reject_json_constant(token: str) -> None:
+    raise ValueError(f"Invalid JSON numeric constant: {token}")
+
+
+def _create_private_temp_file(target_path: Path) -> Tuple[Path, int]:
+    """Create a unique sibling temp file with O_EXCL and mode 0o600."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    for _ in range(32):
+        candidate = target_path.with_name(f".{target_path.name}.{secrets.token_hex(8)}.tmp")
+        try:
+            fd = os.open(candidate, flags, 0o600)
+        except FileExistsError:
+            continue
+        return candidate, fd
+    raise RuntimeError(f"Failed to allocate unique temp file for {target_path.name}")
+
+
+def _validate_df_param(value: Any, name: str) -> Union[int, float]:
+    """Validate sklearn TfidfVectorizer min_df / max_df parameter."""
+    if isinstance(value, bool):
+        raise ValueError(f"Invalid {name}: boolean is not allowed")
+    if isinstance(value, int):
+        if value < 1:
+            raise ValueError(f"Invalid {name}: integer must be >= 1")
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value) or value < 0.0 or value > 1.0:
+            raise ValueError(f"Invalid {name}: float must be finite and in [0.0, 1.0]")
+        return value
+    raise ValueError(f"Invalid {name}: expected int or float")
 
 
 class SimilarityAnalyzer:
@@ -325,13 +359,25 @@ class SimilarityAnalyzer:
         if vec1 is None or vec2 is None:
             return 0.0
 
-        # 防止除以 0，避免零向量导致 NaN。
-        denom = (np.linalg.norm(vec1) * np.linalg.norm(vec2))
-        if denom == 0:
+        arr1 = np.asarray(vec1, dtype=np.float64)
+        arr2 = np.asarray(vec2, dtype=np.float64)
+        if not (np.all(np.isfinite(arr1)) and np.all(np.isfinite(arr2))):
+            logger.warning("词向量包含非有限值，无法计算语义相似度")
+            return None
+
+        # 防止除以 0 或非有限范数，避免 NaN/Inf。
+        denom = float(np.linalg.norm(arr1) * np.linalg.norm(arr2))
+        if not math.isfinite(denom):
+            logger.warning("词向量范数乘积非有限，无法计算语义相似度")
+            return None
+        if denom == 0.0:
             return 0.0
 
-        similarity = np.dot(vec1, vec2) / denom
-        return float(similarity)
+        similarity = float(np.dot(arr1, arr2) / denom)
+        if not math.isfinite(similarity):
+            logger.warning("语义相似度计算结果为非有限值")
+            return None
+        return similarity
 
     def calculate_edit_similarity(self, text1: str, text2: str, normalize: bool = True) -> float:
         """
@@ -453,13 +499,29 @@ class SimilarityAnalyzer:
             logger.error("输入文本列表为空")
             raise ValueError("texts cannot be empty")
 
+        if method == "kmeans" and n_clusters is not None:
+            if isinstance(n_clusters, bool) or not isinstance(n_clusters, (int, np.integer)):
+                raise ValueError(f"n_clusters must be an integer, got {type(n_clusters).__name__}")
+            n_clusters = int(n_clusters)
+            if n_clusters <= 0:
+                raise ValueError(f"n_clusters must be positive, got {n_clusters}")
+
         logger.info(f"开始文本聚类，方法: {method}")
         self.fit(texts)
 
         if method == "kmeans":
+            n_docs = len(self.documents)
+            if n_docs < 2:
+                raise ValueError(
+                    f"kmeans clustering requires at least 2 valid documents, got {n_docs}"
+                )
             if n_clusters is None:
-                n_clusters = max(2, int(np.sqrt(len(self.documents) / 2)))
+                n_clusters = max(2, min(n_docs, int(np.sqrt(n_docs / 2))))
                 logger.info(f"自动确定聚类数: {n_clusters}")
+            elif n_clusters > n_docs:
+                raise ValueError(
+                    f"n_clusters must be in [1, {n_docs}], got {n_clusters}"
+                )
 
             if len(self.documents) > 2000:
                 clusterer = MiniBatchKMeans(
@@ -658,20 +720,40 @@ class SimilarityAnalyzer:
             "vocabulary": vocabulary,
         }
 
-        tmp_arrays = arrays_path.with_name(arrays_path.name + ".tmp")
-        tmp_meta = meta_path.with_name(meta_path.name + ".tmp")
+        tmp_arrays: Optional[Path] = None
+        tmp_meta: Optional[Path] = None
+        arrays_fd: Optional[int] = None
+        meta_fd: Optional[int] = None
         try:
-            with open(tmp_arrays, "wb") as af:
+            tmp_arrays, arrays_fd = _create_private_temp_file(arrays_path)
+            with os.fdopen(arrays_fd, "wb") as af:
+                arrays_fd = None
                 np.savez(af, **arrays)
-            with open(tmp_meta, "w", encoding="utf-8") as mf:
+                af.flush()
+                os.fsync(af.fileno())
+
+            tmp_meta, meta_fd = _create_private_temp_file(meta_path)
+            with os.fdopen(meta_fd, "w", encoding="utf-8", newline="\n") as mf:
+                meta_fd = None
                 json.dump(meta, mf, ensure_ascii=False, allow_nan=False)
+                mf.flush()
+                os.fsync(mf.fileno())
+
             os.replace(tmp_arrays, arrays_path)
+            tmp_arrays = None
             os.replace(tmp_meta, meta_path)
+            tmp_meta = None
         finally:
-            for leftover in (tmp_arrays, tmp_meta):
-                if leftover.exists():
+            for fd in (arrays_fd, meta_fd):
+                if fd is not None:
                     try:
-                        leftover.unlink()
+                        os.close(fd)
+                    except OSError:
+                        pass
+            for leftover in (tmp_arrays, tmp_meta):
+                if leftover is not None:
+                    try:
+                        leftover.unlink(missing_ok=True)
                     except OSError:
                         pass
 
@@ -686,7 +768,10 @@ class SimilarityAnalyzer:
             return False
 
         try:
-            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            meta = json.loads(
+                meta_path.read_text(encoding="utf-8"),
+                parse_constant=_reject_json_constant,
+            )
             if not isinstance(meta, dict) or meta.get("format") != _PORTABLE_FORMAT or meta.get("version") != 1:
                 raise ValueError("Unsupported portable similarity model format/version")
 
@@ -716,6 +801,27 @@ class SimilarityAnalyzer:
             if dtype_name not in ("float32", "float64"):
                 raise ValueError("Unsupported dtype")
             dtype_obj = np.float32 if dtype_name == "float32" else np.float64
+
+            max_features = params.get("max_features", 5000)
+            if max_features is not None and (
+                isinstance(max_features, bool) or not isinstance(max_features, int) or max_features < 1
+            ):
+                raise ValueError("Invalid max_features")
+            norm = params.get("norm", "l2")
+            if norm not in (None, "l1", "l2"):
+                raise ValueError("Invalid norm")
+            min_df = _validate_df_param(params.get("min_df", 1), "min_df")
+            max_df = _validate_df_param(params.get("max_df", 1.0), "max_df")
+            if type(min_df) is type(max_df) and max_df < min_df:
+                raise ValueError("max_df must be >= min_df")
+            for flag_name, default_val in (
+                ("lowercase", True),
+                ("sublinear_tf", True),
+                ("use_idf", True),
+                ("smooth_idf", True),
+            ):
+                if not isinstance(params.get(flag_name, default_val), bool):
+                    raise ValueError(f"Invalid {flag_name}")
 
             raw_stopwords = meta.get("stopwords", [])
             if not isinstance(raw_stopwords, list) or any(not isinstance(s, str) for s in raw_stopwords):
@@ -765,28 +871,28 @@ class SimilarityAnalyzer:
                         raise ValueError("doc_indices length mismatch with TF-IDF rows")
 
             new_vectorizer = TfidfVectorizer(
-                max_features=params.get("max_features", 5000),
+                max_features=max_features,
                 tokenizer=self._tokenize,
                 token_pattern=None,
-                lowercase=bool(params.get("lowercase", True)),
+                lowercase=params.get("lowercase", True),
                 ngram_range=(ngram_raw[0], ngram_raw[1]),
                 dtype=dtype_obj,
-                sublinear_tf=bool(params.get("sublinear_tf", True)),
-                norm=params.get("norm", "l2"),
-                use_idf=bool(params.get("use_idf", True)),
-                smooth_idf=bool(params.get("smooth_idf", True)),
-                min_df=params.get("min_df", 1),
-                max_df=params.get("max_df", 1.0),
+                sublinear_tf=params.get("sublinear_tf", True),
+                norm=norm,
+                use_idf=params.get("use_idf", True),
+                smooth_idf=params.get("smooth_idf", True),
+                min_df=min_df,
+                max_df=max_df,
                 vocabulary=vocabulary,
             )
             new_vectorizer.vocabulary_ = vocabulary
             new_vectorizer.fixed_vocabulary_ = True
             new_vectorizer._tfidf.idf_ = idf_arr
             new_vectorizer._tfidf._idf_diag = sp.diags(idf_arr, format="csr")
-            new_vectorizer._tfidf.use_idf = bool(params.get("use_idf", True))
-            new_vectorizer._tfidf.smooth_idf = bool(params.get("smooth_idf", True))
-            new_vectorizer._tfidf.sublinear_tf = bool(params.get("sublinear_tf", True))
-            new_vectorizer._tfidf.norm = params.get("norm", "l2")
+            new_vectorizer._tfidf.use_idf = params.get("use_idf", True)
+            new_vectorizer._tfidf.smooth_idf = params.get("smooth_idf", True)
+            new_vectorizer._tfidf.sublinear_tf = params.get("sublinear_tf", True)
+            new_vectorizer._tfidf.norm = norm
 
             # Commit state atomically; raw documents are intentionally never persisted.
             self.stopwords = set(raw_stopwords)

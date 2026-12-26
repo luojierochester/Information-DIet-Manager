@@ -34,6 +34,10 @@ test('all modular Spatial Liquid Glass SFCs and optical stylesheets compile clea
   assert.ok(glassCss.includes('mask-composite: exclude'), 'Diagonal 1px refractive bevel rim required')
   assert.ok(glassCss.includes('--spot-x') && glassCss.includes('--spot-y'), 'Cursor-reactive spotlight tokens required')
   assert.ok(glassCss.includes('prefers-reduced-motion: reduce'), 'Reduced motion accessibility guard required')
+  assert.ok(glassCss.includes('prefers-contrast: more'), 'Increased contrast accessibility guard required')
+  assert.ok(glassCss.includes('SelectedItem') && glassCss.includes('SelectedItemText'), 'Forced-colors active controls must use SelectedItem/SelectedItemText')
+  assert.ok(glassCss.includes('.eq-fill') && glassCss.includes('.eq-jade-core'), 'Forced-colors equalizer bars must retain visible fills')
+  assert.ok(glassCss.includes('html.light-mode'), 'Opaque html/body root background must match light theme')
 
   for (const sfc of [
     '../src/App.vue',

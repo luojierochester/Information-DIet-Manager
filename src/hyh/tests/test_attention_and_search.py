@@ -269,3 +269,65 @@ def test_import_and_duplicate_collect_do_not_synthesize_zero_dwell_visits(client
     with db.get_conn() as conn:
         rows = conn.execute("SELECT item_id, visited_at, source FROM page_visits ORDER BY id").fetchall()
         assert [(r["visited_at"], r["source"]) for r in rows] == [(BASE_TS + 1000, "plugin")]
+
+
+def test_vector_cache_lru_cap_missing_ts_filter_and_unlink_warning(tmp_path, monkeypatch, caplog):
+    from pathlib import Path
+    import sqlite3
+    from src.hyh import search_engine
+
+    # 1. Missing ts must never match from_ts=0 or to_ts=0; explicit epoch 0 must match
+    assert search_engine._passes_metadata_filters(
+        {"source": "plugin", "channel": "edu", "ts": None},
+        source=None, channel=None, from_ts=0, to_ts=None,
+    ) is False
+    assert search_engine._passes_metadata_filters(
+        {"source": "plugin", "channel": "edu", "ts": None},
+        source=None, channel=None, from_ts=None, to_ts=0,
+    ) is False
+    assert search_engine._passes_metadata_filters(
+        {"source": "plugin", "channel": "edu", "ts": 0},
+        source=None, channel=None, from_ts=0, to_ts=0,
+    ) is True
+    assert search_engine._passes_metadata_filters(
+        {"source": "plugin", "channel": "edu", "ts": None},
+        source=None, channel=None, from_ts=None, to_ts=None,
+    ) is True
+
+    # 2. _VECTOR_CACHE enforces LRU cap of 4 entries and retains MRU entry
+    from contextlib import closing
+    search_engine._VECTOR_CACHE.clear()
+    db_paths = [tmp_path / f"lru_{i}.sqlite3" for i in range(6)]
+    for i, path in enumerate(db_paths):
+        with closing(sqlite3.connect(path)) as conn:
+            conn.row_factory = sqlite3.Row
+            conn.executescript(
+                """
+                CREATE TABLE items_revision (singleton INTEGER PRIMARY KEY, database_id TEXT NOT NULL, revision INTEGER NOT NULL);
+                INSERT INTO items_revision VALUES (1, 'db-%d', 0);
+                CREATE TABLE items (id INTEGER PRIMARY KEY);
+                CREATE TABLE embeddings (id INTEGER PRIMARY KEY, item_id INTEGER, vector BLOB, model TEXT, dim INTEGER, created_at INTEGER);
+                """ % i
+            )
+            search_engine._load_vector_cache(conn, path, target_model="hybrid-concept-v2", target_dim=256)
+            if i == 3:
+                # Touch db_paths[0] so db_paths[1] becomes the LRU victim when db_paths[4] loads
+                with closing(sqlite3.connect(db_paths[0])) as c0:
+                    c0.row_factory = sqlite3.Row
+                    search_engine._load_vector_cache(c0, db_paths[0], target_model="hybrid-concept-v2", target_dim=256)
+        assert len(search_engine._VECTOR_CACHE) <= 4
+    keys = list(search_engine._VECTOR_CACHE.keys())
+    assert len(keys) == 4
+    assert search_engine._normalize_db_key(db_paths[1]) not in keys
+    assert search_engine._normalize_db_key(db_paths[0]) in keys
+    assert search_engine._normalize_db_key(db_paths[5]) in keys
+    search_engine._VECTOR_CACHE.clear()
+
+    # 3. _reset_sidecar_files logs warning on unlink OSError
+    def fail_unlink(self, missing_ok=False):
+        raise OSError("synthetic locked fts sidecar")
+
+    monkeypatch.setattr(Path, "unlink", fail_unlink)
+    with caplog.at_level("WARNING", logger=search_engine.__name__):
+        search_engine._reset_sidecar_files(db_paths[0])
+    assert any("Failed to unlink FTS5 sidecar file" in rec.message for rec in caplog.records)
