@@ -2,20 +2,24 @@
 from __future__ import annotations
 
 import hashlib
+import http.server
 import importlib.util
 import io
 import json
 import math
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import sys
+import threading
+import types
 from typing import Any
 
 import pytest
 
 from scripts import paper_ml_baseline_runner as runner
-from src.hyh.adaptive_routing import CANONICAL_LABELS
+from src.hyh.adaptive_routing import CANONICAL_LABELS, energy_score, softmax_temperature
 
 ROOT = Path(__file__).resolve().parents[2]
 HARNESS_CLI = ROOT / "scripts" / "paper_ml_baseline_runner.py"
@@ -182,6 +186,8 @@ def test_baseline_runner_feeds_run_paper_experiments_and_propagates_temperature(
     assert prov["models"]["tier0_rules"]["output_sha256"] == _sha256(pred_dir / "tier0.jsonl")
     assert prov["models"]["tier1_mnb_chargram"]["output_file"] == "tier1_mnb_chargram.jsonl"
     assert prov["models"]["tier1_mnb_chargram"]["output_sha256"] == _sha256(pred_dir / "tier1_mnb_chargram.jsonl")
+    assert prov["models"]["tier1_mnb_chargram"]["mnb_score_semantics"] == "centered_log_joint"
+    assert prov["models"]["tier1_mnb_chargram"]["energy_gating_note"]
 
     expected_eval_uids = sorted(set(splits_obj["splits"]["cal"]) | set(splits_obj["splits"]["test"]))
 
@@ -365,6 +371,64 @@ def test_fail_closed_leakage_gates_and_gold_sha_mismatch(tmp_path: Path) -> None
     assert r3.returncode == 2
     assert "gold_sha256 mismatch" in r3.stderr
 
+    # 4. Both leakage_audit and leakage_certificate absent -> fail closed
+    no_cert = json.loads(json.dumps(splits_obj))
+    no_cert.pop("leakage_audit", None)
+    no_cert.pop("leakage_certificate", None)
+    p_nocert = tmp_path / "splits_no_cert.json"
+    p_nocert.write_text(json.dumps(no_cert), encoding="utf-8")
+    r4 = _run_py(str(HARNESS_CLI), "--gold", str(gold_path), "--splits", str(p_nocert), "--out-dir", str(tmp_path / "o4"))
+    assert r4.returncode == 2
+    assert "leakage certificate" in r4.stderr.lower()
+
+    # 5. Non-dict leakage_audit with absent leakage_certificate -> fail closed
+    corrupt_cert = json.loads(json.dumps(splits_obj))
+    corrupt_cert["leakage_audit"] = "passed"
+    corrupt_cert.pop("leakage_certificate", None)
+    p_corrupt = tmp_path / "splits_corrupt_cert.json"
+    p_corrupt.write_text(json.dumps(corrupt_cert), encoding="utf-8")
+    r5 = _run_py(str(HARNESS_CLI), "--gold", str(gold_path), "--splits", str(p_corrupt), "--out-dir", str(tmp_path / "o5"))
+    assert r5.returncode == 2
+    assert "leakage_audit" in r5.stderr
+
+    # 6. Missing / empty / non-string gold_sha256 -> fail closed
+    for label, val in (("missing", ...), ("empty", "   "), ("non_str", 12345)):
+        bad_gsha = json.loads(json.dumps(splits_obj))
+        if val is ...:
+            bad_gsha.pop("gold_sha256", None)
+        else:
+            bad_gsha["gold_sha256"] = val
+        p_gsha = tmp_path / f"splits_gsha_{label}.json"
+        p_gsha.write_text(json.dumps(bad_gsha), encoding="utf-8")
+        rg = _run_py(str(HARNESS_CLI), "--gold", str(gold_path), "--splits", str(p_gsha), "--out-dir", str(tmp_path / f"og_{label}"))
+        assert rg.returncode == 2
+        assert "gold_sha256" in rg.stderr
+
+    # 7. Valid leakage_certificate alone (no leakage_audit) passes
+    cert_only = json.loads(json.dumps(splits_obj))
+    cert_only.pop("leakage_audit", None)
+    p_cert_only = tmp_path / "splits_cert_only.json"
+    p_cert_only.write_text(json.dumps(cert_only), encoding="utf-8")
+    r7 = _run_py(str(HARNESS_CLI), "--gold", str(gold_path), "--splits", str(p_cert_only), "--out-dir", str(tmp_path / "o7"))
+    assert r7.returncode == 0, r7.stderr
+
+    # 8. Valid leakage_audit alone (no leakage_certificate) passes
+    audit_only = json.loads(json.dumps(splits_obj))
+    audit_only.pop("leakage_certificate", None)
+    p_audit_only = tmp_path / "splits_audit_only.json"
+    p_audit_only.write_text(json.dumps(audit_only), encoding="utf-8")
+    r8 = _run_py(str(HARNESS_CLI), "--gold", str(gold_path), "--splits", str(p_audit_only), "--out-dir", str(tmp_path / "o8"))
+    assert r8.returncode == 0, r8.stderr
+
+    # 9. Valid leakage_audit paired with corrupt non-dict leakage_certificate -> fail closed
+    mixed_corrupt = json.loads(json.dumps(splits_obj))
+    mixed_corrupt["leakage_certificate"] = "ok"
+    p_mixed = tmp_path / "splits_mixed_corrupt.json"
+    p_mixed.write_text(json.dumps(mixed_corrupt), encoding="utf-8")
+    r9 = _run_py(str(HARNESS_CLI), "--gold", str(gold_path), "--splits", str(p_mixed), "--out-dir", str(tmp_path / "o9"))
+    assert r9.returncode == 2
+    assert "leakage_certificate" in r9.stderr
+
 
 @pytest.mark.parametrize(
     "bad_url",
@@ -488,3 +552,231 @@ def test_smoke_synthetic_flag_stamps_provenance(tmp_path: Path) -> None:
     assert "SYNTHETIC_SMOKE_ONLY" in prov["banner"]
     assert prov["test_overlap_checked"] is True
     assert prov["train_split_used"] == "train"
+
+
+def _serve_local_ollama(handler_cls: type[http.server.BaseHTTPRequestHandler]) -> tuple[http.server.ThreadingHTTPServer, int]:
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+    port = int(server.server_address[1])
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, port
+
+
+@pytest.mark.parametrize("status_code", [301, 302, 303, 307, 308])
+def test_ollama_blocks_all_http_redirects(status_code: int) -> None:
+    seen_paths: list[str] = []
+
+    class _RedirectHandler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            self.rfile.read(length)
+            seen_paths.append(self.path)
+            self.send_response(status_code)
+            self.send_header("Location", "http://127.0.0.1:9999/redirected")
+            self.end_headers()
+
+        def log_message(self, _fmt: str, *_args: Any) -> None:
+            return None
+
+    server, port = _serve_local_ollama(_RedirectHandler)
+    try:
+        with pytest.raises(runner.HarnessError, match="redirect"):
+            runner._run_tier2_ollama(
+                f"http://127.0.0.1:{port}",
+                "qwen2.5:3b",
+                ["u1"],
+                {"u1": "test doc"},
+                timeout_sec=5.0,
+            )
+        assert seen_paths == ["/api/generate"]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_ollama_dns_pinning_preserves_host_and_rejects_non_loopback() -> None:
+    seen_hosts: list[str | None] = []
+
+    class _OkHandler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            self.rfile.read(length)
+            seen_hosts.append(self.headers.get("Host"))
+            payload = json.dumps({"response": "Learning"}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, _fmt: str, *_args: Any) -> None:
+            return None
+
+    server, port = _serve_local_ollama(_OkHandler)
+    try:
+        rows, meta = runner._run_tier2_ollama(
+            f"http://localhost:{port}",
+            "qwen2.5:3b",
+            ["u1"],
+            {"u1": "deep learning paper"},
+            timeout_sec=5.0,
+            resolver=lambda host, p, type=None: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", p))],
+        )
+        assert rows[0]["pred"] == "Learning"
+        assert meta["ollama_pinned_ip"] == "127.0.0.1"
+        assert seen_hosts == [f"localhost:{port}"]
+
+        # Reject hosts-file alias resolving to non-loopback IP, dual-homed mix, IPv4-mapped IPv6, scoped IP, or empty.
+        bad_resolutions = [
+            [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))],
+            [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port)),
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.5", port)),
+            ],
+            [(socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("::ffff:127.0.0.1", port, 0, 0))],
+            [(socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("fe80::1%lo0", port, 0, 0))],
+            [],
+        ]
+        for bad_infos in bad_resolutions:
+            with pytest.raises(runner.HarnessError):
+                runner._run_tier2_ollama(
+                    f"http://localhost:{port}",
+                    "qwen2.5:3b",
+                    ["u1"],
+                    {"u1": "deep learning paper"},
+                    timeout_sec=5.0,
+                    resolver=lambda host, p, type=None, _infos=bad_infos: _infos,
+                )
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.parametrize(
+    ("body", "expected_msg"),
+    [
+        (b'{"response": "' + (b"a" * (256 * 1024 + 32)) + b'"}', "exceeded"),
+        (b'{"response": "Learning", "score": NaN}', "Non-standard JSON constant"),
+        (b'{"response": "Learning", "score": Infinity}', "Non-standard JSON constant"),
+        (b'["Learning"]', "JSON object"),
+        (b"\xff\xfeinvalid-utf8", "Invalid UTF-8"),
+    ],
+    ids=["oversized_body", "json_nan", "json_infinity", "json_array", "invalid_utf8"],
+)
+def test_ollama_response_validation_caps_bytes_and_rejects_bad_payloads(body: bytes, expected_msg: str) -> None:
+    class _BadBodyHandler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length", "0"))
+            self.rfile.read(length)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, _fmt: str, *_args: Any) -> None:
+            return None
+
+    server, port = _serve_local_ollama(_BadBodyHandler)
+    try:
+        with pytest.raises(runner.HarnessError, match=expected_msg):
+            runner._run_tier2_ollama(
+                f"http://127.0.0.1:{port}",
+                "qwen2.5:3b",
+                ["u1"],
+                {"u1": "test doc"},
+                timeout_sec=5.0,
+            )
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_mnb_centered_log_joint_prevents_energy_inversion_and_guards_raw_mode() -> None:
+    texts = [
+        "机器学习 深度学习 概率统计 线性代数 tutorial paper research",
+        "电影配乐 纪录片 长镜头 cinema documentary podcast soundtrack",
+        "国际财经 宏观经济 财报 通胀 breaking news trade policy",
+        "日常随笔 散步记录 观察片段 personal memo walk note",
+        "优惠券 机械键盘 开箱 促销 coupon unboxing discount price",
+        "社区问答 热榜讨论 论坛帖 forum thread debate community",
+        "效率工具 格式转换 日历 自动化 workflow automation pdf calendar",
+    ]
+    labels = list(CANONICAL_LABELS)
+
+    raw_model = runner.BilingualMultinomialNB(alpha=1.0, score_semantics="raw_log_joint").fit(texts, labels)
+    centered_model = runner.BilingualMultinomialNB(alpha=1.0, score_semantics="centered_log_joint").fit(texts, labels)
+
+    sample_long = "机器学习 深度学习 概率统计 线性代数 " * 12 + "tutorial paper research " * 8
+    raw_long = raw_model.predict_logits(sample_long)
+    raw_empty = raw_model.predict_logits("")
+    ctr_long = centered_model.predict_logits(sample_long)
+    ctr_empty = centered_model.predict_logits("")
+
+    # Sanity-check shift invariance: softmax & argmax identical between raw and centered.
+    assert softmax_temperature(ctr_long, 1.0) == pytest.approx(softmax_temperature(raw_long, 1.0), abs=1e-12)
+    assert math.fsum(ctr_long) == pytest.approx(0.0, abs=1e-9)
+    assert math.fsum(ctr_empty) == pytest.approx(0.0, abs=1e-9)
+
+    # Raw log-joint exhibits the inversion bug (empty beats long under energy_score).
+    assert energy_score(raw_empty, 1.0) > energy_score(raw_long, 1.0)
+    # Centered log-joint eliminates the inversion across temperatures and respects Jensen floor T*log(K).
+    for temp in (0.5, 1.0, 2.0):
+        jensen_floor = temp * math.log(len(CANONICAL_LABELS))
+        assert energy_score(ctr_empty, temp) == pytest.approx(jensen_floor, abs=1e-12)
+        assert energy_score(ctr_long, temp) > energy_score(ctr_empty, temp)
+
+    # Raw unnormalized and log_posterior MNB reject uncertainty_fn="energy".
+    with pytest.raises(runner.HarnessError, match="energy"):
+        runner.validate_mnb_uncertainty_method("energy", score_semantics="raw_log_joint")
+    with pytest.raises(runner.HarnessError, match="energy"):
+        runner.validate_mnb_uncertainty_method("energy", score_semantics="log_posterior")
+    with pytest.raises(runner.HarnessError, match="energy"):
+        runner._run_tier1_mnb(
+            ["t0"],
+            {"t0": "Learning"},
+            ["t0"],
+            {"t0": "machine learning"},
+            alpha=1.0,
+            train_split_used="train",
+            score_semantics="raw_log_joint",
+            uncertainty_fn="energy",
+        )
+
+
+def test_run_tier1_onnx_passes_none_default_id2label(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    onnx_dir = tmp_path / "onnx_fake"
+    onnx_dir.mkdir()
+    onnx_file = onnx_dir / "model.onnx"
+    onnx_file.write_bytes(b"fake-onnx")
+
+    real_find_spec = importlib.util.find_spec
+
+    def _pretend_installed(name: str, package: str | None = None) -> Any:
+        if name in ("onnxruntime", "numpy"):
+            return object()
+        return real_find_spec(name, package)
+
+    captured: dict[str, Any] = {}
+
+    class _FakeOnnxClassifier:
+        def __init__(self, model_path: Path, *, default_id2label: Any = "UNSET", max_length: int = 128) -> None:
+            captured["model_path"] = model_path
+            captured["default_id2label"] = default_id2label
+            captured["max_length"] = max_length
+            raise RuntimeError("ONNX classifier requires a non-empty id2label mapping")
+
+    fake_mod = types.ModuleType("src.hyh.local_inference")
+    fake_mod.OnnxSequenceClassifier = _FakeOnnxClassifier  # type: ignore[attr-defined]
+    monkeypatch.setattr(importlib.util, "find_spec", _pretend_installed)
+    monkeypatch.setitem(sys.modules, "src.hyh.local_inference", fake_mod)
+
+    with pytest.raises(runner.HarnessError, match="id2label"):
+        runner._run_tier1_onnx(
+            onnx_dir,
+            ["u1"],
+            {"u1": "sample text"},
+            max_length=128,
+            batch_size=8,
+        )
+    assert captured["default_id2label"] is None

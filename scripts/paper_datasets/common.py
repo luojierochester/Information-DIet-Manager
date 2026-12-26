@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 import hashlib
 import json
 from pathlib import Path
+import re
 import sys
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -33,7 +34,19 @@ CANONICAL_7_LABELS: Tuple[str, ...] = (
 CANONICAL_7_LABEL_SET = frozenset(CANONICAL_7_LABELS)
 
 DEFAULT_MAX_CHARS = 1000
+DEFAULT_MAX_TITLE_CHARS = 300
 _HASH_CHUNK_BYTES = 1024 * 1024
+_WHITESPACE_RE = re.compile(r"\s+")
+_LONE_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
+
+
+def _sanitize_and_collapse_whitespace(value: str) -> str:
+    """Strip NUL bytes and lone UTF-16 surrogates, then collapse whitespace runs."""
+    if not isinstance(value, str):
+        raise ValueError(f"text must be a str, got {type(value).__name__}")
+    cleaned = value.replace("\x00", "")
+    cleaned = _LONE_SURROGATE_RE.sub("", cleaned)
+    return _WHITESPACE_RE.sub(" ", cleaned).strip()
 
 
 def validate_max_chars(max_chars: Optional[int]) -> Optional[int]:
@@ -86,10 +99,18 @@ def collect_source_files(input_path: Path) -> List[Path]:
     if resolved.is_file():
         return [resolved]
     if resolved.is_dir():
-        files = sorted(
-            (p for p in resolved.rglob("*") if p.is_file()),
-            key=lambda p: p.relative_to(resolved).as_posix(),
-        )
+        files: List[Path] = []
+        for p in resolved.rglob("*"):
+            if p.is_symlink():
+                raise ValueError(f"Refusing symlink inside input directory: {p}")
+            if hasattr(p, "is_junction") and p.is_junction():
+                raise ValueError(f"Refusing junction inside input directory: {p}")
+            target = p.resolve()
+            if not target.is_relative_to(resolved):
+                raise ValueError(f"Refusing path escaping input directory: {p}")
+            if target.is_file():
+                files.append(p)
+        files.sort(key=lambda p: p.relative_to(resolved).as_posix())
         if not files:
             raise ValueError(f"Input directory contains no files: {resolved}")
         return files
@@ -155,8 +176,10 @@ def build_record(
 ) -> DatasetRecord:
     """Construct a validated ``DatasetRecord`` with readability-style truncation."""
     cap = validate_max_chars(max_chars)
-    clean_title = title.strip()
-    clean_text = text.strip()
+    clean_title = _sanitize_and_collapse_whitespace(title)
+    if cap is not None and len(clean_title) > DEFAULT_MAX_TITLE_CHARS:
+        clean_title = clean_title[:DEFAULT_MAX_TITLE_CHARS]
+    clean_text = _sanitize_and_collapse_whitespace(text)
     truncated_text, was_truncated = apply_truncation(clean_text, cap)
     meta = dict(metadata) if metadata is not None else {}
     meta.setdefault("synthetic_truncation", cap is not None)
@@ -206,6 +229,8 @@ def build_dataset_manifest(
 
     file_entries: List[Dict[str, Any]] = []
     for path in files:
+        if path.is_symlink() or not path.resolve().is_relative_to(base_dir):
+            raise ValueError(f"Refusing symlink or escaping path in manifest: {path}")
         rel_name = path.relative_to(base_dir).as_posix()
         file_entries.append(
             {
@@ -242,7 +267,7 @@ def build_dataset_manifest(
         "no_network_download": True,
     }
     canonical_bytes = json.dumps(
-        core_payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")
+        core_payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False
     ).encode("utf-8")
     manifest_sha256 = hashlib.sha256(canonical_bytes).hexdigest()
 
@@ -278,14 +303,16 @@ def write_jsonl(records: Sequence[DatasetRecord], out_path: Path) -> None:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     with out_path.open("w", encoding="utf-8", newline="\n") as handle:
         for record in records:
-            handle.write(json.dumps(record.to_dict(), ensure_ascii=False) + "\n")
+            handle.write(
+                json.dumps(record.to_dict(), ensure_ascii=False, sort_keys=True, allow_nan=False) + "\n"
+            )
 
 
 def write_json(data: Mapping[str, Any], out_path: Path) -> None:
     """Write ``data`` deterministically to UTF-8 JSON."""
     out_path.parent.mkdir(parents=True, exist_ok=True)
     with out_path.open("w", encoding="utf-8", newline="\n") as handle:
-        json.dump(data, handle, ensure_ascii=False, indent=2, sort_keys=True)
+        json.dump(data, handle, ensure_ascii=False, indent=2, sort_keys=True, allow_nan=False)
         handle.write("\n")
 
 
@@ -298,7 +325,7 @@ def infer_split_from_name(name: str) -> Optional[str]:
     return None
 
 
-def read_text_with_fallback(path: Path, encodings: Sequence[str] = ("utf-8", "utf-8-sig", "gb18030", "latin-1")) -> str:
+def read_text_with_fallback(path: Path, encodings: Sequence[str] = ("utf-8-sig", "utf-8", "gb18030", "latin-1")) -> str:
     """Read a local text file trying common encodings strictly in order."""
     last_err: Optional[UnicodeDecodeError] = None
     for enc in encodings:
@@ -369,5 +396,5 @@ def run_loader_cli(
     if args.manifest_out:
         write_json(manifest, Path(args.manifest_out))
 
-    print(json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True))
+    print(json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True, allow_nan=False))
     return 0

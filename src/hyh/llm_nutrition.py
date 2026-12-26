@@ -455,7 +455,7 @@ def load_raw_llm_config(db_path: Path) -> Dict[str, Any]:
             provider = str(stored.get("provider", "disabled")).strip().lower()
             if provider not in VALID_PROVIDERS:
                 provider = "disabled"
-            allow_remote = bool(stored.get("allow_remote_api", False)) if provider == "openai_compatible" else False
+            allow_remote = (stored.get("allow_remote_api") is True) if provider == "openai_compatible" else False
             base_url = str(stored.get("base_url") or DEFAULT_OLLAMA_URL).strip()
             try:
                 base_url = validate_llm_endpoint(provider, base_url, allow_remote_api=allow_remote)

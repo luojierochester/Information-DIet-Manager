@@ -1,0 +1,180 @@
+% Standalone, print-ready Springer LNCS (12.2 cm textwidth) booktabs table skeletons
+% for Information Diet Manager (IDM).
+%
+% Design invariants:
+%   - Directly \input-able (no \documentclass or \begin{document}).
+%   - Native tabular* sized to \textwidth (12.2 cm in llncs); ZERO \resizebox.
+%   - Unified collision-free notation from TOP_VENUE_WRITING_BLUEPRINT.md (Sec. 5):
+%       q in Q, k_{RRF}=60, alpha_{risk}, delta, lambda_{cost}, kappa_2,
+%       H_{days}, K_r, n_{min}, n_{cal}, n_{acc}, e_{acc}, T_q, w_d/w_u/w_rho.
+%   - Zero empirical results fabricated: every empirical cell uses \TBD{--}
+%     (matches main_lncs.tex convention; \providecommand below is a no-op when
+%     main_lncs.tex defines \TBD).
+%   - Zero \cite{} calls so this file compiles standalone without BibTeX; merge
+%     corresponding citations (incl. Fox & Shaw 1994 for CombSUM/CombMNZ and
+%     Bruch et al. 2024 for CC/TMM) when integrating into main_lncs.tex.
+%   - Zero personal paths, usernames, emails, or external URLs.
+%
+% Required preamble packages in host document:
+%   \usepackage{amsmath,amssymb}
+%   \usepackage{booktabs}
+% Optional (used by main_lncs.tex for colored \TBD badges):
+%   \usepackage{xcolor}
+%   \newcommand{\TBD}[1]{\textcolor{red!65!black}{\textbf{[TBD:~#1]}}}
+
+\providecommand{\TBD}[1]{\textbf{[TBD]}}
+
+% ============================================================================
+% Table 1: Dataset, Truncation & Extraction-Status Breakdown
+% ============================================================================
+\begin{table}[t]
+\centering
+\caption{Dataset, truncation ($L_{\max}=1{,}000$ chars), and extraction-status breakdown across $q \in \mathcal{Q} = \{\text{ok}, \text{boilerplate}, \text{js\_shell}, \text{paywall}, \text{truncated}\}$, plus blind double-annotation agreement. Empirical entries remain \TBD{--} pending frozen annotation and public-corpus runs. Panel~A reports counts (or shares once populated) across real DOM captures and synthetic-truncation public corpora; Panel~B reports pairwise Cohen's $\kappa$ and Fleiss' $\kappa$ against the pre-registered $\kappa \ge 0.75$ pilot gate. Dashes (--) denote structurally non-applicable cells.}
+\label{tab:preview_dataset_breakdown}
+\scriptsize
+\setlength{\tabcolsep}{1.5pt}
+\renewcommand{\arraystretch}{1.04}
+\begin{tabular*}{\textwidth}{@{\extracolsep{\fill}}lccccccc@{}}
+\toprule
+\multicolumn{8}{@{}l}{\textit{Panel A: Extraction-status and truncation breakdown ($q \in \mathcal{Q}$, $L_{\max}=1{,}000$ chars)}} \\
+\midrule
+Corpus / Lang. & ok & boil. & js\_shell & paywall & trunc. & Total & $\le 1\text{k}$\,\% \\
+\midrule
+Gold ZH (real)              & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} \\
+Gold EN (real)              & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} \\
+Gold ZH+EN                  & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} \\
+Public ZH (synth.)          & --       & --       & --       & --       & \TBD{--} & \TBD{--} & \TBD{--} \\
+Public EN (synth.)          & --       & --       & --       & --       & \TBD{--} & \TBD{--} & \TBD{--} \\
+\midrule
+\multicolumn{8}{@{}l}{\textit{Panel B: Blind double-annotation agreement (IAA; pilot gate $\kappa \ge 0.75$)}} \\
+\midrule
+Target & Lang. & $n_{\mathrm{dup}}$ & \multicolumn{2}{c}{Cohen's $\kappa$} & Fleiss' $\kappa$ & Adj.\ \% & Gate \\
+\midrule
+Category ($K{=}7$)          & ZH    & \TBD{--} & \multicolumn{2}{c}{\TBD{--}} & \TBD{--} & \TBD{--} & \TBD{--} \\
+Category ($K{=}7$)          & EN    & \TBD{--} & \multicolumn{2}{c}{\TBD{--}} & \TBD{--} & \TBD{--} & \TBD{--} \\
+Category ($K{=}7$)          & ZH+EN & \TBD{--} & \multicolumn{2}{c}{\TBD{--}} & \TBD{--} & \TBD{--} & \TBD{--} \\
+Status ($q \in \mathcal{Q}$)& ZH+EN & \TBD{--} & \multicolumn{2}{c}{\TBD{--}} & \TBD{--} & \TBD{--} & \TBD{--} \\
+Sentiment (5-lbl)           & ZH+EN & \TBD{--} & \multicolumn{2}{c}{\TBD{--}} & \TBD{--} & \TBD{--} & \TBD{--} \\
+\bottomrule
+\end{tabular*}
+\end{table}
+
+% ============================================================================
+% Table 2: Calibration & Selective-Intake Baselines
+% ============================================================================
+\begin{table}[t]
+\centering
+\caption{Calibration and selective-intake baselines on the held-out calibration/test protocol ($K=7$, $L_{\max}=1{,}000$ chars, $15$ adaptive bins). Panel~A compares the uncalibrated Tier-1 baseline against seven post-hoc calibrators using NLL, Brier score, adaptive ECE, classwise ECE (CW-ECE), debiased-$L_2$ ECE (Deb.-ECE), and AURC. Panel~B compares Tier-0, Tier-1, Tier-2, and \textsc{Cal-Gate} (parametrized by $\alpha_{\mathrm{risk}}$, $\delta$, $\lambda_{\mathrm{cost}}$, $\kappa_2$) on Macro-F1, AURC, APGR, CPT@0.5/0.8, and $\Delta_{\mathrm{IBC}}$ (\%); undefined single-tier efficiency terms return \texttt{None} (never $0.0$) at runtime.}
+\label{tab:preview_calibration_intake}
+\scriptsize
+\setlength{\tabcolsep}{2.5pt}
+\renewcommand{\arraystretch}{1.04}
+\begin{tabular*}{\textwidth}{@{\extracolsep{\fill}}lcccccc@{}}
+\toprule
+\multicolumn{7}{@{}l}{\textit{Panel A: Post-hoc calibrators on Tier-1 ONNX logits ($n_{\mathrm{cal}}$ fit; test-split evaluation)}} \\
+\midrule
+Calibrator & NLL & Brier & ECE & CW-ECE & Deb.-ECE & AURC \\
+\midrule
+Uncalibrated          & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} \\
+Temperature scaling   & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} \\
+Vector scaling        & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} \\
+Matrix scaling        & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} \\
+Dirichlet cal.        & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} \\
+Platt (OvR)           & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} \\
+Isotonic (OvR)        & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} \\
+Scaling-binning       & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} \\
+\midrule
+\multicolumn{7}{@{}l}{\textit{Panel B: Selective-intake tiers and \textsc{Cal-Gate} (matched budget; $\lambda_{\mathrm{cost}}$, $\kappa_2$)}} \\
+\midrule
+System / Policy & Macro-F1 & AURC & APGR & CPT@0.5 & CPT@0.8 & $\Delta_{\mathrm{IBC}}$ (\%) \\
+\midrule
+Tier-0 (rule gate)       & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} \\
+Tier-1 (ONNX CPU)        & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} \\
+Tier-2 (fallback)        & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} \\
+\textsc{Cal-Gate} (ours) & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} \\
+\bottomrule
+\end{tabular*}
+\end{table}
+
+% ============================================================================
+% Table 3: Extraction-Status Slice Analysis
+% ============================================================================
+\begin{table}[t]
+\centering
+\caption{Extraction-status slice analysis across $q \in \mathcal{Q}$ under \textsc{Cal-Gate} ($\alpha_{\mathrm{risk}}$, $\delta=0.05$, $\lambda_{\mathrm{cost}}$, $\kappa_2$). Temperature $T_q$ denotes the fitted slice-conditional temperature (shrunk toward pooled $T$ when $|\mathcal{D}_{\mathrm{cal},q}| < n_{\mathrm{slice,min}}$; pooled $T$ is listed in the final row). Accept, defer (Tier-2), and abstain rates sum to $100\%$ within each non-empty slice.}
+\label{tab:preview_extraction_slices}
+\scriptsize
+\setlength{\tabcolsep}{2.2pt}
+\renewcommand{\arraystretch}{1.04}
+\begin{tabular*}{\textwidth}{@{\extracolsep{\fill}}lccccccc@{}}
+\toprule
+Status ($q \in \mathcal{Q}$) & $n_q$ & $T_q$ & Acc. & F1 & Accept\,\% & Defer\,\% & Abst.\,\% \\
+\midrule
+ok                         & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} \\
+boilerplate                & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} \\
+js\_shell                  & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} \\
+paywall                    & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} \\
+truncated                  & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} \\
+\midrule
+Pooled (all $q \in \mathcal{Q}$) & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} \\
+\bottomrule
+\end{tabular*}
+\end{table}
+
+% ============================================================================
+% Table 4: Leakage-Safe Re-Finding & Fusion Diagnostics
+% ============================================================================
+\begin{table}[t]
+\centering
+\caption{Leakage-safe personal re-finding and fusion diagnostics (hard pre-query gate $t_i \le t_q$, zero-overlap audit). Weighted RRF uses $k_{\mathrm{RRF}}=60$ and half-life $H_{\mathrm{days}}=30$ with priors for depth ($w_d$), human curation ($w_u$), and recency ($w_{\rho}$), shown with leave-one-prior-out (LOPO) ablations. Evaluation cutoff $K_r \in \{5, 10\}$ keeps multi-relevant Recall@$K_r$ separate from binary Hit@$K_r$. Hurt\,\% reports per-query losses vs.\ best single retriever ($\Delta(q) < -\text{tol}$), whereas Tax\,\% is $(\text{best} - \text{fused})/\text{best} \times 100$ ($>0$ degrades; opposite sign from mean $\Delta(q)$). CC/TMM requires explicit theoretical bounds (FTS5 \texttt{bm25()} negated before $m_t=0.0$). Dashes (--) mark single-engine rows where fusion diagnostics do not apply.}
+\label{tab:preview_refinding_fusion}
+\scriptsize
+\setlength{\tabcolsep}{1.5pt}
+\renewcommand{\arraystretch}{1.04}
+\begin{tabular*}{\textwidth}{@{\extracolsep{\fill}}lcccccc@{}}
+\toprule
+Engine / Fusion Config & Recall@$K_r$ & Hit@$K_r$ & MRR@$K_r$ & nDCG@$K_r$ & Hurt\,\% & Tax\,\% \\
+\midrule
+BM25 (FTS5)                   & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} & --       & --       \\
+\texttt{chargram-v1}          & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} & --       & --       \\
+\texttt{hybrid-concept-v2}    & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} & --       & --       \\
+\midrule
+\textsc{CombSUM} (linear)     & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} \\
+\textsc{CombMNZ} (hit-mult.)  & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} \\
+CC/TMM (convex norm.)         & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} \\
+\midrule
+wRRF ($k_{\mathrm{RRF}}{=}60$, full)     & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} \\
+\quad w/o depth ($w_d{=}0$)                & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} \\
+\quad w/o curation ($w_u{=}0$)             & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} \\
+\quad w/o decay ($w_{\rho}{=}0$)           & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} \\
+\quad unwt.\ RRF ($w_{d,u,\rho}{=}0$)      & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} \\
+\bottomrule
+\end{tabular*}
+\end{table}
+
+% ============================================================================
+% Table 5: Full 8-Row Risk-Control Sweep (CRC vs. LTT at delta = 0.05)
+% ============================================================================
+\begin{table}[t]
+\centering
+\caption{Full 8-row selective risk-control sweep across $\alpha_{\mathrm{risk}} \in \{0.05, 0.10, 0.15, 0.20\}$ at family-wise failure probability $\delta=0.05$ (loss bound $B=1$ for $0$--$1$ error). CRC controls marginal expected loss $\mathbb{E}[\ell_{n_{\mathrm{cal}}+1}(\tau^*)] \le \alpha_{\mathrm{risk}}$ under exchangeability; LTT controls conditional selective risk $\mathbb{P}(\varepsilon_{n_{\mathrm{cal}}+1}=1 \mid s_{n_{\mathrm{cal}}+1} \ge \tau^*) \le \alpha_{\mathrm{risk}}$ via fixed-sequence one-sided Clopper--Pearson bounds starting at exact analytical minimum accepted count $n_{\min} = \lceil \ln \delta / \ln(1 - \alpha_{\mathrm{risk}}) \rceil = \{59, 29, 19, 14\}$. Infeasible slices ($n_{\mathrm{acc}} < n_{\min}$) report \textit{No} honestly rather than interpolating.}
+\label{tab:preview_risk_control_sweep}
+\scriptsize
+\setlength{\tabcolsep}{1.8pt}
+\renewcommand{\arraystretch}{1.04}
+\begin{tabular*}{\textwidth}{@{\extracolsep{\fill}}lcccccccc@{}}
+\toprule
+Method & $\alpha_{\mathrm{risk}}$ & $n_{\min}$ & Feas. & $\tau^*$ & Cal\,Cov. & Test\,Cov. & Marg. & Cond. \\
+\midrule
+CRC (marg.) & 0.05 & -- & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} \\
+CRC (marg.) & 0.10 & -- & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} \\
+CRC (marg.) & 0.15 & -- & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} \\
+CRC (marg.) & 0.20 & -- & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} \\
+\midrule
+LTT (cond.) & 0.05 & 59 & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} \\
+LTT (cond.) & 0.10 & 29 & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} \\
+LTT (cond.) & 0.15 & 19 & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} \\
+LTT (cond.) & 0.20 & 14 & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} & \TBD{--} \\
+\bottomrule
+\end{tabular*}
+\end{table}

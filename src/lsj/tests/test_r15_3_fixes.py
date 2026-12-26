@@ -32,17 +32,23 @@ def _stub(monkeypatch, name: str, **attrs):
     return mod
 
 
-def _load_sentiment_train(monkeypatch):
+def _load_sentiment_train(monkeypatch, *, report_calls=None):
     helper = _load_mod(monkeypatch, "_r15_3_hf_cache_st", ALGORITHMS / "utils" / "hf_cache.py")
     _stub(monkeypatch, "utils", __path__=[str(ALGORITHMS / "utils")])
     monkeypatch.setitem(sys.modules, "utils.hf_cache", helper)
     _stub(monkeypatch, "utils.logger", setup_logger=lambda *_a: logging.getLogger("r15-3-st"))
     monkeypatch.setitem(sys.modules, "matplotlib", None)
+
+    def fake_report(*args, **kwargs):
+        if report_calls is not None:
+            report_calls.append((args, kwargs))
+        return "report"
+
     _stub(
         monkeypatch,
         "sklearn.metrics",
         accuracy_score=lambda *a: 1.0,
-        classification_report=lambda *a, **k: "",
+        classification_report=fake_report,
         confusion_matrix=lambda *a, **k: np.zeros((2, 2)),
         precision_recall_fscore_support=lambda *a, **k: (1.0, 1.0, 1.0, None),
     )
@@ -513,3 +519,43 @@ def test_main_normalize_payload_rejects_none_title(monkeypatch):
         {"records": [{"title": "  Valid Title  ", "url": "https://example.invalid"}]}
     )
     assert records[0]["title"] == "Valid Title"
+
+
+def test_main_normalize_payload_handles_none_and_missing_url(monkeypatch):
+    main_mod = _load_mod(monkeypatch, "_r15_3_main_url", MAIN_PATH)
+    records, _options = main_mod.normalize_payload(
+        {
+            "records": [
+                {"title": "None URL", "url": None},
+                {"title": "Missing URL"},
+                {"title": "Padded URL", "url": "  https://example.invalid  "},
+            ]
+        }
+    )
+    assert [row["url"] for row in records] == ["", "", "https://example.invalid"]
+
+
+def test_sentiment_train_evaluate_test_uses_zero_division_zero(monkeypatch):
+    report_calls = []
+    st = _load_sentiment_train(monkeypatch, report_calls=report_calls)
+    trainer = st.SentimentTrainer(st.TrainConfig())
+    trainer.label2id = {"Negative": 0, "Positive": 1}
+    trainer.id2label = {0: "Negative", 1: "Positive"}
+    monkeypatch.setattr(trainer, "_to_loader", lambda *_a, **_k: [])
+    monkeypatch.setattr(
+        trainer,
+        "_evaluate_loader",
+        lambda _loader: {
+            "accuracy": 0.5,
+            "precision_weighted": 0.25,
+            "recall_weighted": 0.5,
+            "f1_weighted": 0.33,
+            "pred_ids": [0, 0],
+            "true_ids": [0, 1],
+        },
+    )
+    result = trainer.evaluate_test(pd.DataFrame({"text": ["a", "b"], "sentiment": ["Negative", "Positive"]}))
+    assert result["classification_report"] == "report"
+    assert len(report_calls) == 1
+    assert report_calls[0][1]["digits"] == 4
+    assert report_calls[0][1]["zero_division"] == 0

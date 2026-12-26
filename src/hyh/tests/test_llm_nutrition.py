@@ -1109,3 +1109,49 @@ def test_evict_item_nutrition_rolls_back_resets_handle_and_checks_wal_checkpoint
         conn.close()
         llm_nutrition._NUTRITION_CONNS.clear()
         llm_nutrition.remove_nutrition_sidecar(db_file)
+
+
+@pytest.mark.parametrize("bad_flag", ["false", "true", "1", 1, 0, None, [], {}])
+def test_load_raw_llm_config_requires_strict_bool_true_for_allow_remote_api(
+    tmp_path: Path, bad_flag
+):
+    from src.hyh import llm_nutrition
+
+    db_file = tmp_path / "strict_allow_remote.sqlite3"
+    cfg_path = llm_nutrition.llm_config_path(db_file)
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "provider": "openai_compatible",
+                "base_url": "https://api.deepseek.com/v1",
+                "model": "deepseek-chat",
+                "allow_remote_api": bad_flag,
+                "api_key": "sk-synthetic_test_key_0001",
+                "updated_at": 1,
+            }
+        ),
+        encoding="utf-8",
+    )
+    loaded = llm_nutrition.load_raw_llm_config(db_file)
+    assert loaded["allow_remote_api"] is False
+    assert loaded["provider"] == "disabled"
+    assert loaded["api_key"] == ""
+
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "provider": "openai_compatible",
+                "base_url": "https://api.deepseek.com/v1",
+                "model": "deepseek-chat",
+                "allow_remote_api": True,
+                "api_key": "sk-synthetic_test_key_0001",
+                "updated_at": 2,
+            }
+        ),
+        encoding="utf-8",
+    )
+    loaded_ok = llm_nutrition.load_raw_llm_config(db_file)
+    assert loaded_ok["allow_remote_api"] is True
+    assert loaded_ok["provider"] == "openai_compatible"

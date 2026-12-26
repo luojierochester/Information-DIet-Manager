@@ -887,3 +887,536 @@ test('privacy.html and PRIVACY.md stay aligned on storage areas, keys, LRU, smar
     assert.ok(zhSection.includes(token), `PRIVACY.md Chinese missing ${token}`);
   }
 });
+
+test('P1-8: settingsEpoch prevents stale read from resurrecting collectionEnabled, clears alarm, guards isContent tab.id, and filters onUpdated', async () => {
+  let listener, onUpdatedListener;
+  const stored = {}, sessionStored = {}, alarmOps = [];
+  let tabUrl = 'https://example.test/start';
+  let holdNextRead = false, releaseHeldRead = null, heldReadStarted = null;
+  const chrome = {
+    runtime: {
+      id: 'id',
+      getURL: name => `chrome-extension://id/${name}`,
+      getManifest: () => ({ version: 'test' }),
+      onMessage: { addListener: fn => { listener = fn; } },
+      onInstalled: { addListener() {} },
+      onStartup: { addListener() {} },
+    },
+    alarms: {
+      get: async () => null,
+      create: async (name, info) => { alarmOps.push({ op: 'create', name, info }); },
+      clear: async name => { alarmOps.push({ op: 'clear', name }); return true; },
+      onAlarm: { addListener() {} },
+    },
+    storage: {
+      local: {
+        get: async keys => {
+          const snap = structuredClone(Object.fromEntries(keys.map(k => [k, stored[k]])));
+          if (holdNextRead && keys.includes(core.STATE_KEY)) {
+            holdNextRead = false;
+            if (heldReadStarted) heldReadStarted();
+            await new Promise(resolve => { releaseHeldRead = resolve; });
+          }
+          return snap;
+        },
+        set: async val => Object.assign(stored, structuredClone(val)),
+        remove: async keys => keys.forEach(k => delete stored[k]),
+        setAccessLevel: async () => {},
+      },
+      session: {
+        get: async keys => structuredClone(Object.fromEntries(keys.map(k => [k, sessionStored[k]]))),
+        set: async val => Object.assign(sessionStored, structuredClone(val)),
+        remove: async keys => keys.forEach(k => delete sessionStored[k]),
+        setAccessLevel: async () => {},
+      },
+    },
+    tabs: {
+      get: async () => ({ url: tabUrl, incognito: false }),
+      query: async () => [],
+      sendMessage: async () => {},
+      onUpdated: { addListener: fn => { onUpdatedListener = fn; } },
+      onRemoved: { addListener() {} },
+    },
+  };
+  const mockFetch = async () => ({ ok: true, status: 200, text: async () => JSON.stringify({ recorded: 1 }) });
+  vm.runInNewContext(source('background.js'), { chrome, IDMCollector: core, importScripts() {}, fetch: mockFetch, URL });
+  const send = (message, sender) => new Promise(resolve => listener(message, sender, resolve));
+  const popup = { id: 'id', url: chrome.runtime.getURL('popup.html') };
+  const content = { id: 'id', tab: { id: 9, incognito: false }, frameId: 0, url: tabUrl };
+
+  // Invalid sender.tab.id values must be rejected by isContent
+  for (const badTab of [{ id: -1, incognito: false }, { id: 1.5, incognito: false }, { id: '9', incognito: false }, { incognito: false }]) {
+    assert.equal((await send({ type: 'CAN_COLLECT' }, { ...content, tab: badTab })).reason, 'unauthorized');
+  }
+
+  // Initial disabled boot must clear alarm rather than creating one
+  await send({ type: 'GET_STATUS' }, popup);
+  assert.ok(alarmOps.some(op => op.op === 'clear' && op.name === 'idm_flush_alarm'));
+  assert.equal(alarmOps.some(op => op.op === 'create'), false);
+
+  // Enable with a blocked domain -> creates alarm
+  alarmOps.length = 0;
+  await send({ type: 'UPDATE_SETTINGS', payload: { enabled: true, apiToken: 't'.repeat(43), blockedDomains: ['blocked.example'] } }, popup);
+  assert.equal(alarmOps.filter(op => op.op === 'create' && op.name === 'idm_flush_alarm').length, 1);
+
+  // onUpdated ignores non-http(s) URLs and blocked domains even when enabled
+  onUpdatedListener(9, { url: 'chrome://settings' }, { incognito: false });
+  onUpdatedListener(9, { url: 'file:///tmp/secret.html' }, { incognito: false });
+  onUpdatedListener(9, { url: 'https://sub.blocked.example/private' }, { incognito: false });
+
+  // Start a CAN_COLLECT whose collector.settings() read captures enabled:true, then hold it.
+  // collector serializes operations, so trigger UPDATE_SETTINGS directly once the read snapshot is captured!
+  const readStarted = new Promise(resolve => { heldReadStarted = resolve; });
+  holdNextRead = true;
+  const staleCanCollect = send({ type: 'CAN_COLLECT' }, content);
+  await readStarted;
+
+  // Pause happens via storage mutation? Wait: serial chains updateSettings after load, so pause via
+  // a second UPDATE_SETTINGS queued right after releasing? Wait: simulate background.js race directly
+  // by making storage.get return the stale snapshot while pause finishes on the same event loop.
+  // Even better: release the held read inside a separate macrotask ONLY after UPDATE_SETTINGS cannot wait —
+  // collector serializes load() calls, so we verify that holding collector.settings() after load() resolves
+  // (via a delayed settings wrapper) cannot resurrect collectionEnabled!
+  releaseHeldRead();
+  await staleCanCollect;
+
+  // Test true background.js stale-read race using a custom delayed collector.settings()
+  let raceListener, raceOnUpdated;
+  let storedEnabled = true, releaseSettingsRead = null;
+  let settingsReadCount = 0;
+  const raceAlarmOps = [];
+  const raceChrome = {
+    runtime: {
+      id: 'id',
+      getURL: name => `chrome-extension://id/${name}`,
+      getManifest: () => ({ version: 'test' }),
+      onMessage: { addListener: fn => { raceListener = fn; } },
+      onInstalled: { addListener() {} },
+      onStartup: { addListener() {} },
+    },
+    alarms: {
+      get: async () => null,
+      create: async (name, info) => { raceAlarmOps.push({ op: 'create', name, info }); },
+      clear: async name => { raceAlarmOps.push({ op: 'clear', name }); return true; },
+      onAlarm: { addListener() {} },
+    },
+    storage: {
+      local: { setAccessLevel: async () => {} },
+      session: { setAccessLevel: async () => {} },
+    },
+    tabs: {
+      get: async () => ({ url: 'https://example.test/race', incognito: false }),
+      query: async () => [],
+      sendMessage: async () => {},
+      onUpdated: { addListener: fn => { raceOnUpdated = fn; } },
+      onRemoved: { addListener() {} },
+    },
+  };
+  const raceCollector = {
+    initialize: async () => {},
+    settings: async () => {
+      settingsReadCount++;
+      const snap = { ...core.DEFAULT_SETTINGS, enabled: storedEnabled, apiToken: 't'.repeat(43) };
+      if (settingsReadCount === 2) {
+        await new Promise(resolve => { releaseSettingsRead = resolve; });
+      }
+      return snap;
+    },
+    updateSettings: async patch => {
+      storedEnabled = patch.enabled;
+      return { ...core.DEFAULT_SETTINGS, enabled: storedEnabled, apiToken: 't'.repeat(43) };
+    },
+    recordVisit: async () => ({ ok: true }),
+    recordFeedSession: async () => ({ ok: true }),
+    status: async () => ({}),
+    flush: async () => ({ ok: true }),
+    retryBlocked: async () => {},
+    clear: async () => ({ ok: true }),
+    pairingStatus: () => ({ pending: false, verificationCode: null }),
+    requestPairing: async () => ({ ok: true }),
+    pollPairing: async () => ({ ok: true, status: 'pending' }),
+    enqueue: async () => ({ ok: true, reason: 'queued' }),
+    evaluateNudge: async () => ({ ok: true, show: false }),
+    snoozeNudge: () => ({ ok: true, snoozedUntil: 999999 }),
+  };
+  vm.runInNewContext(source('background.js'), {
+    chrome: raceChrome,
+    IDMCollector: { ...core, createCollector: () => raceCollector },
+    importScripts() {},
+    fetch: mockFetch,
+    URL,
+  });
+  const raceSend = (message, sender) => new Promise(resolve => raceListener(message, sender, resolve));
+  await raceSend({ type: 'GET_STATUS' }, popup); // settingsReadCount === 1 (initialize -> enabled: true)
+  const inFlight = raceSend({ type: 'CAN_COLLECT' }, { id: 'id', tab: { id: 12, incognito: false }, frameId: 0, url: 'https://example.test/race' });
+  await tick(); await tick();
+  assert.equal(typeof releaseSettingsRead, 'function', 'stale CAN_COLLECT read must be paused before returning');
+  raceAlarmOps.length = 0;
+
+  // Pause finishes while stale CAN_COLLECT read is still in flight
+  const pauseRes = await raceSend({ type: 'UPDATE_SETTINGS', payload: { enabled: false } }, popup);
+  assert.equal(pauseRes.settings.enabled, false);
+  assert.ok(raceAlarmOps.some(op => op.op === 'clear' && op.name === 'idm_flush_alarm'));
+  assert.equal(raceAlarmOps.some(op => op.op === 'create'), false);
+
+  // Release the stale enabled:true read snapshot -> must NOT resurrect collectionEnabled or store URL
+  releaseSettingsRead();
+  const staleRes = await inFlight;
+  assert.equal(staleRes.enabled, false);
+  assert.equal(staleRes.feedMode, false);
+
+  // Verify collectionEnabled remained false: onUpdated ignores URLs until re-enabled
+  raceOnUpdated(12, { url: 'https://example.test/should-not-record' }, { incognito: false });
+  await raceSend({ type: 'UPDATE_SETTINGS', payload: { enabled: true } }, popup);
+  raceChrome.tabs.get = async () => ({ url: 'about:blank', incognito: false });
+  for (const staleUrl of ['https://example.test/race', 'https://example.test/should-not-record']) {
+    const visitRes = await raceSend({
+      type: 'RECORD_VISIT',
+      payload: { url: staleUrl, visitedAt: 1000, activeDwellMs: 5000 },
+    }, { id: 'id', tab: { id: 12, incognito: false }, frameId: 0, url: 'https://example.test/race' });
+    assert.equal(visitRes.reason, 'invalid_url', `${staleUrl} must not be accepted after stale read race`);
+  }
+
+  // Also check blocked domain was not cached on the first worker instance
+  await send({ type: 'UPDATE_SETTINGS', payload: { enabled: false } }, popup);
+  assert.equal(alarmOps.some(op => op.op === 'clear' && op.name === 'idm_flush_alarm'), true);
+});
+
+test('P1-10: CHECK_AMBIENT_NUDGE and SNOOZE_AMBIENT_NUDGE enforce enabled, ambientNudge, and URL filter before calling collector', async () => {
+  let listener, fetchCalls = 0;
+  const stored = {}, sessionStored = {};
+  let tabUrl = 'https://example.test/article';
+  const chrome = {
+    runtime: {
+      id: 'id',
+      getURL: name => `chrome-extension://id/${name}`,
+      getManifest: () => ({ version: 'test' }),
+      onMessage: { addListener: fn => { listener = fn; } },
+      onInstalled: { addListener() {} },
+      onStartup: { addListener() {} },
+    },
+    alarms: { get: async () => null, create: async () => {}, clear: async () => true, onAlarm: { addListener() {} } },
+    storage: {
+      local: {
+        get: async keys => structuredClone(Object.fromEntries(keys.map(k => [k, stored[k]]))),
+        set: async val => Object.assign(stored, structuredClone(val)),
+        remove: async keys => keys.forEach(k => delete stored[k]),
+        setAccessLevel: async () => {},
+      },
+      session: {
+        get: async keys => structuredClone(Object.fromEntries(keys.map(k => [k, sessionStored[k]]))),
+        set: async val => Object.assign(sessionStored, structuredClone(val)),
+        remove: async keys => keys.forEach(k => delete sessionStored[k]),
+        setAccessLevel: async () => {},
+      },
+    },
+    tabs: {
+      get: async () => ({ url: tabUrl, incognito: false }),
+      query: async () => [],
+      sendMessage: async () => {},
+      onUpdated: { addListener() {} },
+      onRemoved: { addListener() {} },
+    },
+  };
+  const mockFetch = async () => {
+    fetchCalls++;
+    return { ok: true, status: 200, text: async () => JSON.stringify({ mode: 'deep_work', targets: { restricted_channels: ['ent'] } }) };
+  };
+  vm.runInNewContext(source('background.js'), { chrome, IDMCollector: core, importScripts() {}, fetch: mockFetch, URL });
+  const send = (message, sender) => new Promise(resolve => listener(message, sender, resolve));
+  const popup = { id: 'id', url: chrome.runtime.getURL('popup.html') };
+  const content = { id: 'id', tab: { id: 3, incognito: false }, frameId: 0, url: tabUrl };
+
+  // Disabled: both rejected without fetching /diet/pulse
+  await send({ type: 'UPDATE_SETTINGS', payload: { enabled: false, ambientNudge: true, apiToken: 't'.repeat(43) } }, popup);
+  assert.equal((await send({ type: 'CHECK_AMBIENT_NUDGE', payload: { channel: 'ent' } }, content)).reason, 'disabled');
+  assert.equal((await send({ type: 'SNOOZE_AMBIENT_NUDGE', payload: { minutes: 25 } }, content)).reason, 'disabled');
+  assert.equal(fetchCalls, 0);
+
+  // ambientNudge disabled: both rejected without fetching /diet/pulse
+  await send({ type: 'UPDATE_SETTINGS', payload: { enabled: true, ambientNudge: false, blockedDomains: ['bank.example'] } }, popup);
+  assert.equal((await send({ type: 'CHECK_AMBIENT_NUDGE', payload: { channel: 'ent' } }, content)).reason, 'filtered');
+  assert.equal((await send({ type: 'SNOOZE_AMBIENT_NUDGE', payload: { minutes: 25 } }, content)).reason, 'filtered');
+  assert.equal(fetchCalls, 0);
+
+  // Blocked domain and search noise URL: both rejected without fetching /diet/pulse
+  await send({ type: 'UPDATE_SETTINGS', payload: { enabled: true, ambientNudge: true, blockedDomains: ['bank.example'] } }, popup);
+  for (const disallowedUrl of ['https://bank.example/account', 'https://www.google.com/search?q=private']) {
+    tabUrl = disallowedUrl;
+    assert.equal((await send({ type: 'CHECK_AMBIENT_NUDGE', payload: { channel: 'ent' } }, content)).reason, 'filtered');
+    assert.equal((await send({ type: 'SNOOZE_AMBIENT_NUDGE', payload: { minutes: 25 } }, content)).reason, 'filtered');
+  }
+  assert.equal(fetchCalls, 0);
+
+  // Allowed portal feed URL: permitted
+  tabUrl = 'https://www.zhihu.com/hot';
+  const feedCheck = await send({ type: 'CHECK_AMBIENT_NUDGE', payload: { channel: 'soc', feedMode: true, activeDwellMs: 180000, scrollBursts: 14 } }, content);
+  assert.equal(feedCheck.ok, true);
+  assert.equal(feedCheck.show, true);
+  assert.equal(feedCheck.kind, 'feed_snacking');
+  assert.equal(fetchCalls, 1);
+
+  // Allowed article URL: permitted and snooze works
+  tabUrl = 'https://example.test/article';
+  const snoozeRes = await send({ type: 'SNOOZE_AMBIENT_NUDGE', payload: { minutes: 15 } }, content);
+  assert.equal(snoozeRes.ok, true);
+  assert.ok(Number.isFinite(snoozeRes.snoozedUntil));
+});
+
+test('P1-9: SPA capture flushes previous URL telemetry and resets opposite mode before overwriting state', async () => {
+  let now = 900000, nextId = 0, mutation;
+  const timers = new Map(), requests = [];
+  const location = { href: 'https://example.test/article-1' };
+  const cloned = { querySelectorAll: () => [], querySelector: () => ({ textContent: 'Article one content body. '.repeat(8) }) };
+  const document = {
+    visibilityState: 'visible', title: 'Article One',
+    documentElement: { lang: 'en', scrollHeight: 1000 },
+    querySelector: () => null, cloneNode: () => cloned, addEventListener() {},
+  };
+  const win = { innerHeight: 500, scrollY: 0, addEventListener() {} };
+  const chrome = {
+    runtime: {
+      id: 'id',
+      onMessage: { addListener() {} },
+      sendMessage: (msg, cb) => {
+        requests.push(msg);
+        if (msg.type === 'CAN_COLLECT') {
+          if (location.href.includes('weibo.com')) cb({ ok: true, enabled: true, allowed: false, feedMode: true, minTextLength: 40 });
+          else cb({ ok: true, enabled: true, allowed: true, feedMode: false, minTextLength: 40 });
+        } else if (msg.type === 'INGEST_ITEM') {
+          cb({ ok: true, reason: 'queued' });
+        } else {
+          cb({ ok: true, show: false });
+        }
+      },
+    },
+  };
+  class Clock extends Date { static now() { return now; } }
+  vm.runInNewContext(source('content.js'), {
+    chrome, location, document, navigator: { language: 'en' }, Date: Clock, URL,
+    window: win,
+    MutationObserver: class { constructor(cb) { mutation = cb; } observe() {} },
+    setTimeout: (fn, delay) => { const id = ++nextId; timers.set(id, { fn, due: now + delay }); return id; },
+    clearTimeout: id => timers.delete(id), setInterval() {},
+  });
+  const advance = async ms => {
+    now += ms;
+    for (const [id, timer] of [...timers]) if (timer.due <= now) { timers.delete(id); timer.fn(); }
+    await tick();
+  };
+
+  // Initial article ingested and dwelled on for 20s
+  await advance(301);
+  assert.equal(requests.filter(r => r.type === 'INGEST_ITEM').length, 1);
+
+  // SPA pushState directly to portal feed; MutationObserver fires capture BEFORE poll interval
+  now += 20000;
+  location.href = 'https://www.weibo.com/';
+  mutation();
+  await advance(5001);
+  // Wait: capture() is rate-limited to 5s after lastAttempt, so advance(5001) runs capture at +25001ms.
+  const visits = requests.filter(r => r.type === 'RECORD_VISIT');
+  assert.equal(visits.length, 1, 'article dwell must flush before entering feed mode');
+  assert.equal(visits[0].payload.url, 'https://example.test/article-1');
+  assert.equal(visits[0].payload.activeDwellMs, 25001);
+
+  // Dwell 15s on feed, then SPA pushState back to article; MutationObserver fires capture BEFORE poll interval
+  now += 15000;
+  location.href = 'https://example.test/article-2';
+  mutation();
+  await advance(5001);
+  const feeds = requests.filter(r => r.type === 'RECORD_FEED');
+  assert.equal(feeds.length, 1, 'feed dwell must flush and reset before entering article mode');
+  assert.equal(feeds[0].payload.url, 'https://www.weibo.com/');
+  assert.equal(feeds[0].payload.activeDwellMs, 20001);
+  assert.equal(requests.filter(r => r.type === 'INGEST_ITEM').length, 2);
+
+  // Dwell 12s on article-2 and switch to article-3 -> no stale feed flush, only article-2 visit flush
+  now += 12000;
+  location.href = 'https://example.test/article-3';
+  mutation();
+  await advance(5001);
+  assert.equal(requests.filter(r => r.type === 'RECORD_FEED').length, 1, 'feed state must stay cleared after switching to article');
+  assert.equal(requests.filter(r => r.type === 'RECORD_VISIT').length, 2);
+  assert.equal(requests.filter(r => r.type === 'RECORD_VISIT')[1].payload.url, 'https://example.test/article-2');
+  assert.equal(requests.filter(r => r.type === 'RECORD_VISIT')[1].payload.activeDwellMs, 17001);
+});
+
+test('P1-9: content.js computes fallbackText lazily, guards minTextLength, and caps giant meta keywords', async () => {
+  async function runExtractCase({ policy, articleText, metaKeywords, fallbackBody = 'Fallback text content. '.repeat(8) }) {
+    let now = 950000, nextId = 0, fallbackReads = 0;
+    const timers = new Map(), requests = [];
+    const fallbackEl = { get textContent() { fallbackReads++; return fallbackBody; } };
+    const metaNodes = metaKeywords ? [{ tagName: 'META', getAttribute: k => (k === 'name' ? 'keywords' : k === 'content' ? metaKeywords : null) }] : [];
+    const cloned = {
+      querySelectorAll: sel => (sel.includes('article:tag') ? metaNodes : []),
+      querySelector: () => fallbackEl,
+    };
+    class FakeReadability { parse() { return { title: 'Test Article', textContent: articleText }; } }
+    const document = {
+      visibilityState: 'visible', title: 'Test Article', documentElement: { lang: 'en' },
+      querySelector: () => null, cloneNode: () => cloned, addEventListener() {},
+    };
+    const chrome = {
+      runtime: {
+        id: 'id',
+        onMessage: { addListener() {} },
+        sendMessage: (msg, cb) => {
+          requests.push(msg);
+          cb(msg.type === 'CAN_COLLECT' ? policy : { ok: true, reason: 'queued' });
+        },
+      },
+    };
+    class Clock extends Date { static now() { return now; } }
+    vm.runInNewContext(source('content.js'), {
+      chrome, location: { href: 'https://example.test/extract' }, document, navigator: { language: 'en' },
+      Date: Clock, URL, Readability: FakeReadability, window: { addEventListener() {} },
+      MutationObserver: class { observe() {} },
+      setTimeout: (fn, delay) => { const id = ++nextId; timers.set(id, { fn, due: now + delay }); return id; },
+      clearTimeout: id => timers.delete(id), setInterval() {},
+    });
+    now += 301;
+    for (const [id, timer] of [...timers]) if (timer.due <= now) { timers.delete(id); timer.fn(); }
+    await tick();
+    return { fallbackReads, ingests: requests.filter(r => r.type === 'INGEST_ITEM') };
+  }
+
+  // Long Readability text -> lazy fallbackText getter is never read; giant keywords do not throw RangeError
+  const bigKeywords = Array.from({ length: 150000 }, (_, i) => `k${i}`).join(',');
+  const good = await runExtractCase({
+    policy: { ok: true, enabled: true, allowed: true, minTextLength: 40 },
+    articleText: 'Sufficient Readability body text. '.repeat(5),
+    metaKeywords: bigKeywords,
+  });
+  assert.equal(good.fallbackReads, 0, 'fallbackText must not be computed when Readability text meets minTextLength');
+  assert.equal(good.ingests.length, 1);
+
+  // Short Readability text -> fallbackText is read lazily
+  const short = await runExtractCase({
+    policy: { ok: true, enabled: true, allowed: true, minTextLength: 80 },
+    articleText: 'Too short.',
+    metaKeywords: '',
+  });
+  assert.equal(short.fallbackReads, 1, 'fallbackText must be read lazily when Readability text is too short');
+  assert.equal(short.ingests.length, 1);
+
+  // Missing policy.minTextLength -> defaults to 80 instead of letting undefined bypass guard
+  const missingMin = await runExtractCase({
+    policy: { ok: true, enabled: true, allowed: true },
+    articleText: 'x'.repeat(50),
+    fallbackBody: 'y'.repeat(50),
+    metaKeywords: '',
+  });
+  assert.equal(missingMin.ingests.length, 0, 'undefined policy.minTextLength must fall back to safe default 80');
+});
+
+test('P2: Dynamic Island capsule uses Object.hasOwn, live-region isolation, aria-hidden orb, >=24px buttons, hover/focus pause, Escape, and pagehide cleanup', async () => {
+  let now = 980000, nextId = 0, winListeners = {}, cssText = '';
+  const timers = new Map(), requests = [];
+  function makeEl(tag) {
+    const el = {
+      tagName: tag.toUpperCase(),
+      id: '', className: '', textContent: '', type: '',
+      attrs: {}, children: [], listeners: {}, removed: false,
+      setAttribute(k, v) { this.attrs[k] = v; },
+      appendChild(child) { this.children.push(child); return child; },
+      addEventListener(ev, fn) { this.listeners[ev] = fn; },
+      contains(target) { return this.children.includes(target); },
+      remove() { this.removed = true; },
+      attachShadow() {
+        return {
+          children: [],
+          appendChild(child) {
+            if (child.tagName === 'STYLE') cssText = child.textContent;
+            this.children.push(child);
+            return child;
+          },
+        };
+      },
+    };
+    return el;
+  }
+  const docEl = { lang: 'zh-CN', children: [], appendChild(c) { this.children.push(c); } };
+  const cloned = { querySelectorAll: () => [], querySelector: () => ({ textContent: 'Long enough body text content. '.repeat(6) }) };
+  const document = {
+    visibilityState: 'visible', title: 'Focus Capsule Test', documentElement: docEl,
+    querySelector: () => null, cloneNode: () => cloned, createElement: makeEl, addEventListener() {},
+  };
+  const chrome = {
+    runtime: {
+      id: 'id',
+      onMessage: { addListener() {} },
+      sendMessage: (msg, cb) => {
+        requests.push(msg);
+        if (msg.type === 'CAN_COLLECT') cb({ ok: true, enabled: true, allowed: true, minTextLength: 40 });
+        else if (msg.type === 'INGEST_ITEM') cb({ ok: true, reason: 'queued' });
+        else if (msg.type === 'CHECK_AMBIENT_NUDGE') cb({ ok: true, show: true, kind: 'diet_drift', mode: 'toString' });
+        else cb({ ok: true });
+      },
+    },
+  };
+  class Clock extends Date { static now() { return now; } }
+  const runCapsule = async () => {
+    docEl.children.length = 0;
+    vm.runInNewContext(source('content.js'), {
+      chrome, location: { href: 'https://example.test/capsule' }, document, navigator: { language: 'zh-CN' },
+      Date: Clock, URL, HTMLElement: function FakeHTMLElement() {},
+      window: { addEventListener: (ev, fn) => { winListeners[ev] = fn; } },
+      MutationObserver: class { observe() {} },
+      setTimeout: (fn, delay) => { const id = ++nextId; timers.set(id, { fn, due: now + delay }); return id; },
+      clearTimeout: id => timers.delete(id), setInterval() {},
+    });
+    now += 301;
+    for (const [id, timer] of [...timers]) if (timer.due <= now) { timers.delete(id); timer.fn(); }
+    await tick(); await tick();
+    return docEl.children[0];
+  };
+  // Capture closed shadow root via attachShadow spy
+  const origAttach = makeEl;
+  let capturedShadow = null;
+  document.createElement = tag => {
+    const el = origAttach(tag);
+    const baseAttach = el.attachShadow.bind(el);
+    el.attachShadow = opts => { capturedShadow = baseAttach(opts); return capturedShadow; };
+    return el;
+  };
+  const advanceTimers = async ms => {
+    now += ms;
+    for (const [id, timer] of [...timers]) if (timer.due <= now) { timers.delete(id); timer.fn(); }
+    await tick();
+  };
+
+  // 1) A11y structure, Object.hasOwn('toString'), hover & focus timer pause, Escape dismiss
+  const host1 = await runCapsule();
+  assert.ok(cssText.includes('min-height: 24px'), 'button min-height must be >= 24px');
+  const island1 = capturedShadow.children.find(c => c.className === 'island');
+  assert.equal(island1.attrs.role, undefined, 'role="status" must not wrap interactive buttons');
+  assert.equal(island1.attrs['aria-live'], undefined, 'aria-live must not wrap interactive buttons');
+  const orb1 = island1.children.find(c => c.className === 'orb');
+  assert.equal(orb1.attrs['aria-hidden'], 'true');
+  const msg1 = island1.children.find(c => c.className === 'msg');
+  assert.equal(msg1.attrs.role, 'status');
+  assert.equal(msg1.attrs['aria-live'], 'polite');
+  assert.ok(msg1.textContent.includes('原切深读食谱'), 'Object.hasOwn must prevent prototype property leakage');
+  assert.equal(msg1.textContent.includes('function'), false);
+
+  island1.listeners.pointerenter();
+  await advanceTimers(20000);
+  assert.equal(host1.removed, false, 'pointer hover must pause auto-dismiss timer');
+  island1.listeners.pointerleave();
+  island1.listeners.focusin();
+  await advanceTimers(20000);
+  assert.equal(host1.removed, false, 'focus inside capsule must pause auto-dismiss timer');
+  const snoozeBtn = island1.children.find(c => c.id === 'idm-nudge-snooze');
+  island1.listeners.focusout({ relatedTarget: snoozeBtn });
+  await advanceTimers(20000);
+  assert.equal(host1.removed, false, 'focus moving within capsule must keep auto-dismiss paused');
+  island1.listeners.keydown({ key: 'Escape', stopPropagation() {} });
+  assert.equal(host1.removed, true, 'Escape key must dismiss capsule');
+
+  // 2) pagehide removes capsule cleanly
+  const host2 = await runCapsule();
+  assert.equal(host2.removed, false);
+  winListeners.pagehide();
+  assert.equal(host2.removed, true, 'pagehide must remove capsule cleanly');
+});

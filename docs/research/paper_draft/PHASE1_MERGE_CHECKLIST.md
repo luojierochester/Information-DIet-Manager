@@ -56,6 +56,7 @@ Also apply in the same sweep:
 - [ ] Apply Owner Decision #3 to Eq. (6) (`L174–L181`); reuse $\psi(i)$ inside Eq. (8) (`L193–L196`) rather than expanding twice.
 - [ ] Complete all **8 rows** of Table 5 (`tab:risk_control_skeleton`, `L310–L314`): add LTT `0.05` ($n_{\min}=59$) and CRC `0.15` / `0.20` (LTT $n_{\min}=\{59, 29, 19, 14\}$ at $\delta=0.05$).
 - [ ] Remove all `3` `\resizebox{\textwidth}{!}{...}` wrappers (`L259, L281, L376`); cut `\texttt{}` from `137` → `≤ 30`; fix `savouring` (`L38`) → `savoring`; fix awkward cross-ref on `L432`; trim `8` Unicode em-dashes (`—`).
+  - Staged print-ready reference template: [`tables_booktabs_preview.tex`](tables_booktabs_preview.tex) (standalone `\input`-able LNCS `12.2 cm` `booktabs` + `tabular*` skeletons for Tables 1–5, zero `\resizebox`, unified §5 notation, exact 8-row CRC/LTT sweep with $n_{\min}=\{59,29,19,14\}$, all empirical cells `\TBD{--}`).
 - [ ] Upgrade `Table 1` (`tab:positioning`) to the C3PO-inspired `✓/◐/✗` matrix (verify every cell against the actual PDFs) and check total LNCS page budget (**`≤ 15.0 pp` incl. references**, since `+14` entries add ~`+0.80 pp`).
 
 ### Step 3 — Include `algorithm1_gated_intake.tex` & Add `algorithm2e` Preamble
@@ -86,6 +87,8 @@ Also apply in the same sweep:
 > | **ACM `sigconf` `17.8 cm` (`504.57 pt`)** | `5.93 cm` | `0.526×` | **`2.73 pt`** | **`4.15 pt`** | **`5.47 pt`** | **Still cramped** (headers < 6 pt; subscripts < 3 pt) |
 >
 > **Action before camera-ready**: Either reflow Panel A/B/C into a taller stacked layout (e.g., `2` rows, ~`580–640 px` wide canvas) or increase SVG font sizes (`≥ 16.5–19 px` for LNCS `12.2 cm` or `≥ 11.5–13.5 px` for ACM `17.8 cm`) so rendered text stays **`≥ 6–7 pt`** in print. Also verify font substitution (`Arial, Helvetica, sans-serif`) during export.
+>
+> **Print-legible companion staged**: [`fig1_teaser_print.svg`](fig1_teaser_print.svg) (`viewBox="0 0 600 320"`, three stacked bands, `11–13 px` fonts → **`6.34–7.49 pt`** at LNCS `12.2 cm` and **`9.25–10.93 pt`** at ACM `17.8 cm`). Export it with the same Inkscape/`rsvg-convert` commands below when preparing the camera-ready PDF.
 
 **Vector PDF export commands** (run from `docs/research/paper_draft/`, pick whichever tool is installed):
 ```powershell
@@ -242,5 +245,6 @@ Items observed during the read-only audit of [`../RELATED_WORK_AND_CITATIONS.md`
    - Missing all `14` staged candidates from [`missing_refs_verified_candidates.bib`](missing_refs_verified_candidates.bib).
    - §4 checklist (`L53–L59`) is stale: still marks `aggarwal2024automix`, `cohen1960kappa`, `sun2016thuctc`, `xu2020clue`, `wu2020mind`, and `yuan2022tenrec` as `[ ]` unchecked, even though [`../references.bib`](../references.bib) and [`README.md`](README.md) §4.1 already resolved them (`[x]`). Only `valkanas2025c3po` and `xu2025scrc` remain open `% TODO:` items in `references.bib`.
 2. [`README.md`](README.md) (`L3`) & [`CIKM_2027_PORTING_GUIDE.md`](CIKM_2027_PORTING_GUIDE.md) (`L38, L40`): still carry `"70/30"` framing (update alongside Decision #1).
-3. [`fig1_teaser_concept.svg`](fig1_teaser_concept.svg): verified conceptual-only disclaimer, Okabe–Ito palette, and zero empirical curves — **only print font scaling** (§2 Step 4) needs adjustment before LNCS/ACM camera-ready PDF export.
-4. [`paper_draft/.vscode/settings.json`](.vscode/settings.json): confirmed located inside `docs/research/paper_draft/.vscode/` (not repo root `.vscode/`), configured for Windows LaTeX Workshop (`BIBINPUTS: "..;"`).
+3. [`fig1_teaser_concept.svg`](fig1_teaser_concept.svg): verified conceptual-only disclaimer, Okabe–Ito palette, and zero empirical curves — **only print font scaling** (§2 Step 4) needs adjustment before LNCS/ACM camera-ready PDF export (addressed by [`fig1_teaser_print.svg`](fig1_teaser_print.svg)).
+4. [`tables_booktabs_preview.tex`](tables_booktabs_preview.tex): staged standalone LNCS `12.2 cm` `booktabs` skeletons (Tables 1–5, zero `\resizebox`, unified §5 notation, `\TBD{--}` placeholders only).
+5. [`paper_draft/.vscode/settings.json`](.vscode/settings.json): confirmed located inside `docs/research/paper_draft/.vscode/` (not repo root `.vscode/`), configured for Windows LaTeX Workshop (`BIBINPUTS: "..;"`).

@@ -12,21 +12,44 @@ const MAX_TAB_URL_HISTORY = 5;
 const MAX_TRACKED_TABS = 200;
 const tabUrlHistory = new Map();
 let collectionEnabled = false;
+let blockedDomainSet = [];
+let settingsEpoch = 0;
 let ready;
 
-function syncCollectionEnabled(enabled) {
+function clearFlushAlarm() {
+  if (typeof chrome.alarms?.clear === 'function') {
+    Promise.resolve(chrome.alarms.clear(ALARM_NAME)).catch(() => {});
+  }
+}
+
+function isBlockedTabUrl(rawUrl) {
+  if (!blockedDomainSet.length) return false;
+  try {
+    const host = new URL(rawUrl).hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+    return blockedDomainSet.some(domain => host === domain || host.endsWith('.' + domain));
+  } catch {
+    return true;
+  }
+}
+
+function syncCollectionEnabled(enabled, blockedDomains) {
   collectionEnabled = Boolean(enabled);
-  if (!collectionEnabled) tabUrlHistory.clear();
+  if (Array.isArray(blockedDomains)) blockedDomainSet = blockedDomains;
+  if (!collectionEnabled) {
+    tabUrlHistory.clear();
+    clearFlushAlarm();
+  }
 }
 
 function rememberTabUrl(tabId, rawUrl) {
-  if (!collectionEnabled || !Number.isInteger(tabId) || !rawUrl) return;
+  if (!collectionEnabled || !Number.isInteger(tabId) || tabId < 0 || typeof rawUrl !== 'string' || !/^https?:\/\//i.test(rawUrl)) return;
   let norm;
   try {
     norm = IDMCollector.normalizeUrl(rawUrl);
   } catch {
     return;
   }
+  if (isBlockedTabUrl(norm)) return;
   const list = (tabUrlHistory.get(tabId) || []).filter(url => url !== norm);
   list.push(norm);
   if (list.length > MAX_TAB_URL_HISTORY) list.splice(0, list.length - MAX_TAB_URL_HISTORY);
@@ -49,11 +72,20 @@ function isAllowedTabUrl(tabId, currentTabUrl, normalizedPayloadUrl) {
 }
 
 async function ensureAlarm() {
+  const epoch = settingsEpoch;
   const settings = await collector.settings();
-  syncCollectionEnabled(settings.enabled);
+  if (epoch !== settingsEpoch) return;
+  syncCollectionEnabled(settings.enabled, settings.blockedDomains);
+  if (!settings.enabled) {
+    if (typeof chrome.alarms?.clear === 'function') {
+      await Promise.resolve(chrome.alarms.clear(ALARM_NAME)).catch(() => {});
+    }
+    return;
+  }
   const period = Number.isInteger(settings.flushIntervalMinutes) && settings.flushIntervalMinutes >= 1
     ? Math.min(30, settings.flushIntervalMinutes) : 1;
   const alarm = await chrome.alarms.get(ALARM_NAME);
+  if (epoch !== settingsEpoch) return;
   if (!alarm || alarm.periodInMinutes !== period) await chrome.alarms.create(ALARM_NAME, { periodInMinutes: period });
 }
 function initialize() {
@@ -76,8 +108,9 @@ function isPopup(sender) {
   return sender.id === chrome.runtime.id && sender.url === chrome.runtime.getURL('popup.html');
 }
 function isContent(sender) {
-  return sender.id === chrome.runtime.id && sender.tab && !sender.tab.incognito
-    && sender.frameId === 0 && /^https?:\/\//.test(sender.url || '');
+  return Boolean(sender && sender.id === chrome.runtime.id && sender.tab
+    && Number.isInteger(sender.tab.id) && sender.tab.id >= 0 && !sender.tab.incognito
+    && sender.frameId === 0 && /^https?:\/\//.test(sender.url || ''));
 }
 async function notifyContent() {
   const tabs = await chrome.tabs.query({ url: ['http://*/*', 'https://*/*'] });
@@ -93,9 +126,13 @@ async function handleMessage(message, sender) {
     // Query the browser's current top-level tab URL and re-verify incognito state.
     const tab = await chrome.tabs.get(sender.tab.id);
     if (!tab || tab.incognito) return { ok: false, reason: 'filtered' };
+    const epoch = settingsEpoch;
     const settings = await collector.settings();
-    syncCollectionEnabled(settings.enabled);
-    if (tab.url && settings.enabled) rememberTabUrl(sender.tab.id, tab.url);
+    if (epoch === settingsEpoch) {
+      syncCollectionEnabled(settings.enabled, settings.blockedDomains);
+    }
+    const isEnabled = settings.enabled && (epoch === settingsEpoch || collectionEnabled);
+    if (tab.url && isEnabled && epoch === settingsEpoch) rememberTabUrl(sender.tab.id, tab.url);
     if (message.type === 'RECORD_VISIT' || message.type === 'RECORD_FEED') {
       let payloadUrl;
       try {
@@ -103,7 +140,7 @@ async function handleMessage(message, sender) {
       } catch {
         return { ok: false, reason: 'invalid_url' };
       }
-      if (!settings.enabled) return { ok: false, reason: 'disabled' };
+      if (!isEnabled) return { ok: false, reason: 'disabled' };
       if (!isAllowedTabUrl(sender.tab.id, tab.url, payloadUrl)) {
         return { ok: false, reason: 'invalid_url' };
       }
@@ -113,17 +150,21 @@ async function handleMessage(message, sender) {
       return collector.recordFeedSession({ ...message.payload, url: payloadUrl });
     }
     if (!tab.url) return { ok: false, reason: 'filtered' };
+    const currentUrl = tab.url;
+    const allowed = IDMCollector.allowedUrl(currentUrl, settings);
+    const feedMode = Boolean(isEnabled && !allowed && IDMCollector.isFeedTrackingAllowed(currentUrl, settings));
     if (message.type === 'CHECK_AMBIENT_NUDGE') {
+      if (!isEnabled) return { ok: false, reason: 'disabled' };
+      if (!settings.ambientNudge || (!allowed && !feedMode)) return { ok: false, reason: 'filtered' };
       return collector.evaluateNudge(message.payload);
     }
     if (message.type === 'SNOOZE_AMBIENT_NUDGE') {
+      if (!isEnabled) return { ok: false, reason: 'disabled' };
+      if (!settings.ambientNudge || (!allowed && !feedMode)) return { ok: false, reason: 'filtered' };
       return collector.snoozeNudge(message.payload?.minutes);
     }
-    const currentUrl = tab.url;
-    const allowed = IDMCollector.allowedUrl(currentUrl, settings);
-    const feedMode = Boolean(settings.enabled && !allowed && IDMCollector.isFeedTrackingAllowed(currentUrl, settings));
-    if (message.type === 'CAN_COLLECT') return { ok: true, enabled: settings.enabled, allowed, feedMode, minTextLength: settings.minTextLength };
-    if (!settings.enabled || !allowed) return { ok: false, reason: settings.enabled ? 'filtered' : 'disabled' };
+    if (message.type === 'CAN_COLLECT') return { ok: true, enabled: isEnabled, allowed, feedMode, minTextLength: settings.minTextLength };
+    if (!isEnabled || !allowed) return { ok: false, reason: isEnabled ? 'filtered' : 'disabled' };
     // Reject stale/spoofed payloads; a content script cannot label text with another URL.
     try {
       if (IDMCollector.normalizeUrl(message.payload?.url) !== IDMCollector.normalizeUrl(currentUrl)) return { ok: false, reason: 'invalid_url' };
@@ -135,7 +176,8 @@ async function handleMessage(message, sender) {
     case 'GET_SETTINGS': return { ok: true, settings: redactSettings(await collector.settings()) };
     case 'UPDATE_SETTINGS': {
       const settings = await collector.updateSettings(message.payload);
-      syncCollectionEnabled(settings.enabled);
+      settingsEpoch++;
+      syncCollectionEnabled(settings.enabled, settings.blockedDomains);
       await ensureAlarm();
       await notifyContent();
       return { ok: true, settings: redactSettings(settings) };
@@ -146,9 +188,13 @@ async function handleMessage(message, sender) {
     case 'PAIRING_STATUS': return { ok: true, ...collector.pairingStatus() };
     case 'REQUEST_PAIRING': return collector.requestPairing(message.payload?.endpoint);
     case 'POLL_PAIRING': {
+      const epoch = settingsEpoch;
       const res = await collector.pollPairing();
       if (res.ok && res.status === 'approved') {
-        syncCollectionEnabled(res.settings?.enabled);
+        if (epoch === settingsEpoch) {
+          settingsEpoch++;
+          syncCollectionEnabled(res.settings?.enabled, res.settings?.blockedDomains);
+        }
         await ensureAlarm();
         await notifyContent();
         return { ...res, settings: redactSettings(res.settings) };
@@ -166,7 +212,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   return true;
 });
 chrome.tabs?.onUpdated?.addListener?.((tabId, changeInfo, tab) => {
-  if (collectionEnabled && tab && !tab.incognito && changeInfo?.url) rememberTabUrl(tabId, changeInfo.url);
+  if (collectionEnabled && tab && !tab.incognito && typeof changeInfo?.url === 'string' && /^https?:\/\//i.test(changeInfo.url)) {
+    rememberTabUrl(tabId, changeInfo.url);
+  }
 });
 chrome.tabs?.onRemoved?.addListener?.(tabId => {
   tabUrlHistory.delete(tabId);

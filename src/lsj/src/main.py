@@ -120,7 +120,8 @@ def normalize_payload(payload: Any) -> Tuple[List[Dict[str, Any]], Dict[str, Any
 
         row = dict(item)
         row["title"] = title
-        row["url"] = str(item.get("url", "")).strip()
+        raw_url = item.get("url")
+        row["url"] = "" if raw_url is None else str(raw_url).strip()
         normalized.append(row)
 
     return normalized, options

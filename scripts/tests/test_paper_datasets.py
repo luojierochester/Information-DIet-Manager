@@ -8,6 +8,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(_REPO_ROOT) not in sys.path:
@@ -18,6 +19,14 @@ from scripts.paper_datasets import (  # noqa: E402
     apply_truncation,
     print_provenance_notice,
     truncate_chars,
+)
+from scripts.paper_datasets.common import (  # noqa: E402
+    build_dataset_manifest,
+    build_record,
+    collect_source_files,
+    read_text_with_fallback,
+    write_json,
+    write_jsonl,
 )
 from scripts.paper_datasets.load_20newsgroups import load_20newsgroups, main as main_20ng  # noqa: E402
 from scripts.paper_datasets.load_ag_news import load_ag_news, main as main_ag  # noqa: E402
@@ -338,6 +347,126 @@ class PaperDatasetLoadersTests(unittest.TestCase):
                 sys.stderr, sys.stdout = old_err, old_out
             self.assertIn("CLICK-ONLY", stderr_buf.getvalue())
             self.assertIn("NO dwell time", stderr_buf.getvalue())
+
+    def test_collect_source_files_rejects_symlinks_and_escapes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "dataset"
+            root.mkdir()
+            good = root / "a.txt"
+            good.write_text("ok", encoding="utf-8")
+            outside = Path(tmp) / "secret.txt"
+            outside.write_text("secret", encoding="utf-8")
+
+            # Sanity: regular directory succeeds.
+            self.assertEqual(collect_source_files(root), [good.resolve()])
+
+            # Reject symlinks deterministically (even on Windows without symlink privileges).
+            with mock.patch.object(Path, "is_symlink", lambda self: self.name == "a.txt"):
+                with self.assertRaises(ValueError):
+                    collect_source_files(root)
+
+            # Reject any path whose resolved target escapes the input directory root.
+            real_resolve = Path.resolve
+
+            def _escape_resolve(self: Path, strict: bool = False) -> Path:
+                if self.name == "a.txt":
+                    return real_resolve(outside, strict=strict)
+                return real_resolve(self, strict=strict)
+
+            with mock.patch.object(Path, "resolve", _escape_resolve):
+                with self.assertRaises(ValueError):
+                    collect_source_files(root)
+
+    def test_build_record_readability_parity_and_sanitization(self) -> None:
+        dirty_title = "  Hello\x00\ud800\t\n  World   " + ("😀" * 350)
+        dirty_text = "  Alpha\x00\udfff\n\n  Beta\tGamma  " + ("x" * 1200)
+        rec = build_record(
+            dataset="test",
+            record_id="r1",
+            lang="en",
+            title=dirty_title,
+            text=dirty_text,
+            native_label="news",
+            mapped_7_label="News",
+            task_type="topic",
+            max_chars=1000,
+        )
+        self.assertNotIn("\x00", rec.title)
+        self.assertNotIn("\ud800", rec.title)
+        self.assertTrue(rec.title.startswith("Hello World "))
+        self.assertEqual(len(rec.title), 300)
+        self.assertNotIn("\x00", rec.text)
+        self.assertNotIn("\udfff", rec.text)
+        self.assertTrue(rec.text.startswith("Alpha Beta Gamma "))
+        self.assertTrue(rec.truncated)
+        self.assertEqual(len(rec.truncated_text), 1000)
+
+        # With max_chars=None, sanitization still runs but title/text are not truncated.
+        uncapped = build_record(
+            dataset="test",
+            record_id="r2",
+            lang="en",
+            title=dirty_title,
+            text=dirty_text,
+            native_label="news",
+            mapped_7_label="News",
+            task_type="topic",
+            max_chars=None,
+        )
+        self.assertGreater(len(uncapped.title), 300)
+        self.assertFalse(uncapped.truncated)
+        self.assertEqual(uncapped.truncated_text, uncapped.text)
+
+    def test_bom_stripping_and_strict_json_serialization(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bom_file = Path(tmp) / "bom.txt"
+            bom_file.write_bytes(b"\xef\xbb\xbfHello BOM")
+            self.assertEqual(read_text_with_fallback(bom_file), "Hello BOM")
+
+            # write_jsonl sorts keys and rejects NaN/Infinity; write_json rejects NaN/Infinity.
+            rec_ok = build_record(
+                dataset="test",
+                record_id="1",
+                lang="en",
+                title="Title",
+                text="Body",
+                native_label="news",
+                mapped_7_label="News",
+                task_type="topic",
+            )
+            out_jsonl = Path(tmp) / "out.jsonl"
+            write_jsonl([rec_ok], out_jsonl)
+            raw_line = out_jsonl.read_text(encoding="utf-8").strip()
+            parsed = json.loads(raw_line)
+            self.assertEqual(list(parsed.keys()), sorted(parsed.keys()))
+
+            rec_nan = build_record(
+                dataset="test",
+                record_id="2",
+                lang="en",
+                title="Title",
+                text="Body",
+                native_label="news",
+                mapped_7_label="News",
+                task_type="topic",
+                metadata={"bad": float("nan")},
+            )
+            with self.assertRaises(ValueError):
+                write_jsonl([rec_nan], Path(tmp) / "nan.jsonl")
+            with self.assertRaises(ValueError):
+                write_json({"bad": float("inf")}, Path(tmp) / "nan.json")
+
+            # build_dataset_manifest rejects NaN in label_mapping or metadata paths cleanly via allow_nan=False.
+            with mock.patch("scripts.paper_datasets.common.sha256_file", return_value="0" * 64):
+                with self.assertRaises(ValueError):
+                    build_dataset_manifest(
+                        "test",
+                        bom_file,
+                        [rec_ok],
+                        license_note="MIT",
+                        citation_key="k",
+                        label_mapping={"a": float("nan")},  # type: ignore[dict-item]
+                    )
 
 
 if __name__ == "__main__":

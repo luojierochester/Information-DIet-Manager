@@ -8,7 +8,10 @@
   let busy = false, pending = false, timer = null, firstScheduled = 0;
   let lastAttempt = 0, retryDelay = 5000, retryUntil = 0, observedUrl = location.href;
   const MAX_DWELL_TICK_MS = 60000;
+  const MAX_EXTRACTED_TAGS = 128;
+  const CAPSULE_AUTO_DISMISS_MS = 14000;
   let capsuleHost = null, capsuleTimer = null, dismissedForUrl = '';
+  let capsuleHovered = false, capsuleFocused = false;
   let tornDown = false, mutationObserver = null, pollIntervalId = null;
   const supportsShadowDom = typeof HTMLElement !== 'undefined' && typeof document.createElement === 'function';
   const SENSITIVE_INPUT_SELECTOR = 'input[type="password"],input[autocomplete~="current-password"],input[autocomplete~="new-password"],input[autocomplete~="one-time-code"]';
@@ -156,8 +159,17 @@
           if (prop === 'author') { if (!author) author = val; }
           else if (prop === 'og:description' || prop === 'description' || prop === 'twitter:description') {
             if (val.length > metaDesc.length) metaDesc = val;
-          } else if (prop === 'keywords') keywords.push(...val.split(/[,，;；|、]/));
-          else explicit.push(...val.split(/[,，;；|、]/));
+          } else if (prop === 'keywords') {
+            if (keywords.length < MAX_EXTRACTED_TAGS) {
+              const parts = val.split(/[,，;；|、]/).slice(0, MAX_EXTRACTED_TAGS - keywords.length);
+              for (const part of parts) keywords.push(part);
+            }
+          } else {
+            if (explicit.length < MAX_EXTRACTED_TAGS) {
+              const parts = val.split(/[,，;；|、]/).slice(0, MAX_EXTRACTED_TAGS - explicit.length);
+              for (const part of parts) explicit.push(part);
+            }
+          }
         } else {
           const idAttr = String(node.id || '').toLowerCase();
           const clsAttr = String(node.className || '');
@@ -169,7 +181,7 @@
             if (textVal.length > mediaDesc.length) mediaDesc = textVal;
           } else if (clsAttr.includes('up-name') || itemProp === 'author' || node.closest?.('#owner-name')) {
             if (!author && textVal.length <= 60) author = textVal;
-          } else {
+          } else if (explicit.length < MAX_EXTRACTED_TAGS) {
             explicit.push(textVal);
           }
         }
@@ -251,8 +263,18 @@
     const pct = currentScrollPct();
     if (pct !== null) maxScrollPct = maxScrollPct === null ? pct : Math.max(maxScrollPct, pct);
   }
-  function removeAmbientCapsule() {
+  function clearCapsuleTimer() {
     if (capsuleTimer) { clearTimeout(capsuleTimer); capsuleTimer = null; }
+  }
+  function scheduleCapsuleDismiss() {
+    clearCapsuleTimer();
+    if (!capsuleHost || capsuleHovered || capsuleFocused) return;
+    capsuleTimer = setTimeout(() => removeAmbientCapsule(), CAPSULE_AUTO_DISMISS_MS);
+  }
+  function removeAmbientCapsule() {
+    clearCapsuleTimer();
+    capsuleHovered = false;
+    capsuleFocused = false;
     if (capsuleHost) {
       try { capsuleHost.remove(); } catch { /* ignore detached */ }
       capsuleHost = null;
@@ -271,10 +293,12 @@
       exploration: '风味漫游食谱',
       balanced: '均衡膳食食谱',
     };
+    const modeLabel = typeof nudge.mode === 'string' && Object.hasOwn(modeNames, nudge.mode)
+      ? modeNames[nudge.mode] : '原切深读食谱';
     const copyText = nudge.kind === 'feed_snacking'
       ? `瀑布流零嘴提醒 · 已在信息流连续刷动 ${nudge.minutes || 3} 分钟，想换道耐嚼长文吗？`
       : nudge.kind === 'diet_drift'
-        ? `饮食节律提醒 · 当前为「${modeNames[nudge.mode] || '原切深读食谱'}」，留意短促碎片零食摄入`
+        ? `饮食节律提醒 · 当前为「${modeLabel}」，留意短促碎片零食摄入`
         : `细嚼慢咽提醒 · 近 10 分钟连续快刷 ${nudge.count || 4} 页，不妨放慢节奏`;
     const orbColor = nudge.kind === 'diet_drift' ? '#38bdf8' : (nudge.kind === 'feed_snacking' ? '#a78bfa' : '#fbbf24');
     const styleEl = document.createElement('style');
@@ -283,7 +307,7 @@
       '.island { pointer-events: auto; display: inline-flex; align-items: center; gap: 10px; max-width: min(440px, calc(100vw - 32px)); padding: 9px 14px; border-radius: 999px; background: rgba(10, 15, 28, 0.86); backdrop-filter: blur(24px) saturate(180%); -webkit-backdrop-filter: blur(24px) saturate(180%); border: 1px solid rgba(255, 255, 255, 0.18); box-shadow: inset 0 1px 0.5px rgba(255, 255, 255, 0.22), 0 14px 36px -8px rgba(0, 0, 0, 0.55); color: #f8fafc; font-size: 12.5px; line-height: 1.35; animation: island-in 0.42s cubic-bezier(0.22, 1, 0.36, 1) both; }',
       `.orb { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; background: ${orbColor}; box-shadow: 0 0 10px ${orbColor}; animation: breathe 3.8s ease-in-out infinite; }`,
       '.msg { font-weight: 540; letter-spacing: -0.01em; }',
-      '.btn { border: 1px solid rgba(255, 255, 255, 0.18); background: rgba(255, 255, 255, 0.08); color: #e2e8f0; border-radius: 999px; padding: 3px 9px; font: inherit; font-size: 11.5px; cursor: pointer; white-space: nowrap; transition: background 0.2s ease; }',
+      '.btn { border: 1px solid rgba(255, 255, 255, 0.18); background: rgba(255, 255, 255, 0.08); color: #e2e8f0; border-radius: 999px; min-height: 24px; min-width: 24px; display: inline-flex; align-items: center; justify-content: center; box-sizing: border-box; padding: 3px 9px; font: inherit; font-size: 11.5px; cursor: pointer; white-space: nowrap; transition: background 0.2s ease; }',
       '.btn:hover { background: rgba(56, 189, 248, 0.24); border-color: rgba(56, 189, 248, 0.5); color: #fff; }',
       '.btn:focus-visible { outline: 2px solid #38bdf8; outline-offset: 2px; }',
       '@keyframes island-in { from { opacity: 0; transform: translateY(-10px) scale(0.94); } to { opacity: 1; transform: translateY(0) scale(1); } }',
@@ -294,12 +318,37 @@
     ].join('\n');
     const island = document.createElement('div');
     island.className = 'island';
-    island.setAttribute('role', 'status');
-    island.setAttribute('aria-live', 'polite');
+    island.addEventListener('keydown', ev => {
+      if (ev?.key === 'Escape') {
+        ev.stopPropagation?.();
+        dismissedForUrl = cleanUrl(location.href);
+        removeAmbientCapsule();
+      }
+    });
+    island.addEventListener('pointerenter', () => {
+      capsuleHovered = true;
+      clearCapsuleTimer();
+    });
+    island.addEventListener('pointerleave', () => {
+      capsuleHovered = false;
+      scheduleCapsuleDismiss();
+    });
+    island.addEventListener('focusin', () => {
+      capsuleFocused = true;
+      clearCapsuleTimer();
+    });
+    island.addEventListener('focusout', ev => {
+      if (ev?.relatedTarget && island.contains?.(ev.relatedTarget)) return;
+      capsuleFocused = false;
+      scheduleCapsuleDismiss();
+    });
     const orb = document.createElement('span');
     orb.className = 'orb';
+    orb.setAttribute('aria-hidden', 'true');
     const msg = document.createElement('span');
     msg.className = 'msg';
+    msg.setAttribute('role', 'status');
+    msg.setAttribute('aria-live', 'polite');
     msg.textContent = copyText;
     const snoozeBtn = document.createElement('button');
     snoozeBtn.type = 'button';
@@ -329,7 +378,7 @@
     shadow.appendChild(island);
     document.documentElement.appendChild(host);
     capsuleHost = host;
-    capsuleTimer = setTimeout(() => removeAmbientCapsule(), 14000);
+    scheduleCapsuleDismiss();
   }
   function teardown() {
     if (tornDown) return;
@@ -450,17 +499,17 @@
     const due = Math.max(force ? now : lastAttempt + 5000, Math.min(now + delay, firstScheduled + 5000));
     timer = setTimeout(capture, Math.max(0, due - now));
   }
-  function extract() {
+  function extract(minTextLength = 80) {
     // Skip password / sensitive auth pages (including open Shadow DOM) and strip form/editable/script content.
     if (hasSensitiveInput(document)) return null;
     const cloned = document.cloneNode(true);
     cloned.querySelectorAll('form,input,textarea,select,[contenteditable],[role="textbox"],script,style,noscript').forEach(node => node.remove());
     const signals = collectRawDomSignals(cloned);
     const mediaPage = isMediaWatchUrl(location.href);
-    const fallback = cloned.querySelector('article,main,[role="main"]') || cloned.body;
-    const fallbackText = clean(fallback?.textContent);
+    let fallback = null;
     let article;
     if (!mediaPage) {
+      fallback = cloned.querySelector('article,main,[role="main"]') || cloned.body;
       try { if (typeof Readability !== 'undefined') article = new Readability(cloned).parse(); } catch { /* bounded fallback below */ }
     }
     const rawTitle = sliceChars(clean(article?.title || document.title), 300);
@@ -491,7 +540,9 @@
         bodyText = '';
       }
     } else {
-      bodyText = clean(article?.textContent) || fallbackText || clean(signals.metaDesc);
+      const articleText = clean(article?.textContent);
+      const fallbackText = (!articleText || articleText.length < minTextLength) ? clean(fallback?.textContent) : '';
+      bodyText = (articleText.length >= fallbackText.length ? articleText : fallbackText) || clean(signals.metaDesc);
     }
     return {
       url: location.href, title,
@@ -514,7 +565,12 @@
     try {
       const policy = await message({ type: 'CAN_COLLECT' });
       if (!policy?.ok) { retry = true; return; }
+      const currentClean = cleanUrl(location.href);
+      if (acknowledgedUrl && acknowledgedUrl !== currentClean) flushVisitTelemetry(true);
+      if (feedUrl && feedUrl !== currentClean) void flushFeedTelemetry(true);
       if (policy.enabled && !policy.allowed && policy.feedMode && url === location.href && document.visibilityState === 'visible') {
+        if (acknowledgedUrl) flushVisitTelemetry(true);
+        if (feedUrl) void flushFeedTelemetry(true);
         // Dual-Ledger Feed Mode: track foreground dwell & scroll rhythm only; NEVER scrape feed DOM text.
         feedUrl = cleanUrl(url);
         feedStartedAt = Date.now();
@@ -530,13 +586,17 @@
       }
       // Ask the worker before reading page content, even on an initial static document.
       if (!policy.enabled || !policy.allowed || url !== location.href || document.visibilityState !== 'visible') return;
-      const payload = extract();
-      if (!payload?.title || payload.text.length < policy.minTextLength) return;
+      const minTextLength = typeof policy.minTextLength === 'number' && Number.isFinite(policy.minTextLength)
+        ? Math.max(0, policy.minTextLength) : 80;
+      const payload = extract(minTextLength);
+      if (!payload?.title || payload.text.length < minTextLength) return;
       const fp = JSON.stringify([cleanUrl(payload.url), payload.title, payload.text]);
       if (fp === lastAcknowledged) return;
       const response = await message({ type: 'INGEST_ITEM', payload });
       if (response?.ok && ['queued', 'duplicate'].includes(response.reason)) {
         if (url === location.href) {
+          if (acknowledgedUrl && acknowledgedUrl !== cleanUrl(url)) flushVisitTelemetry(true);
+          if (feedUrl) void flushFeedTelemetry(true);
           lastAcknowledged = fp;
           acknowledgedUrl = cleanUrl(url);
           acknowledgedTs = payload.ts;
@@ -592,6 +652,7 @@
     }
   }
   function onPageHide() {
+    removeAmbientCapsule();
     flushVisitTelemetry(true);
     flushFeedTelemetry(true);
   }

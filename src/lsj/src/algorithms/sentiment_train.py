@@ -750,7 +750,7 @@ class SentimentTrainer(BaseTrainer, BasePredictor):
         pred_labels = [self.id2label[idx] for idx in metrics["pred_ids"]]
         true_labels = [self.id2label[idx] for idx in metrics["true_ids"]]
 
-        report = classification_report(true_labels, pred_labels, digits=4)
+        report = classification_report(true_labels, pred_labels, digits=4, zero_division=0)
         cm = confusion_matrix(true_labels, pred_labels, labels=sorted(self.label2id.keys()))
 
         return {

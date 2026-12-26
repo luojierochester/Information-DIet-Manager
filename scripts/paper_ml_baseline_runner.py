@@ -9,8 +9,8 @@ Built-in baselines (zero downloads, zero sklearn required):
   - ``tier1_mnb_chargram`` -> ``tier1_mnb_chargram.jsonl``: pure-stdlib bilingual
     (ZH char 1-3 grams + EN word & char 3-4 grams) Multinomial Naive Bayes classifier
     trained strictly on ``train`` (or ``cal`` with an explicit warning flag when
-    ``train`` is absent — NEVER ``test``), emitting finite unshifted float64
-    log-posterior ``logits`` in ``CANONICAL_LABELS`` order.
+    ``train`` is absent — NEVER ``test``), emitting finite mean-centered float64
+    log-joint ``logits`` in ``CANONICAL_LABELS`` order.
 
 Optional plug-in hooks (never invoked automatically, zero implicit fallbacks):
   - ``tier1_onnx`` -> ``tier1_onnx.jsonl`` (requires ``--onnx-model-dir`` and installed
@@ -24,7 +24,9 @@ import argparse
 from collections import Counter
 from datetime import datetime, timezone
 import hashlib
+import http.client
 import importlib.util
+import ipaddress
 import json
 import logging
 import math
@@ -33,6 +35,8 @@ from pathlib import Path
 import platform
 import random
 import re
+import socket
+import ssl
 import subprocess
 import sys
 import time
@@ -41,7 +45,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 import unicodedata
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
-from urllib.request import ProxyHandler, Request, build_opener
+from urllib.request import Request
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -60,6 +64,8 @@ FROZEN_STAMP = "FROZEN_EVAL"
 EXIT_CONFIG_OR_GATE_ERROR = 2
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_MAX_OLLAMA_RESPONSE_BYTES = 256 * 1024  # 256 KiB cap on loopback Ollama JSON response bodies.
+_VALID_MNB_SCORE_SEMANTICS = frozenset({"centered_log_joint", "log_posterior", "raw_log_joint"})
 _CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf]+")
 _LATIN_RUN_RE = re.compile(r"[a-z0-9]+")
 _CANONICAL_LOWER_MAP: Dict[str, str] = {lbl.lower(): lbl for lbl in CANONICAL_LABELS}
@@ -237,19 +243,37 @@ def _validate_and_load_inputs(
     if not isinstance(splits_obj, dict):
         raise HarnessError(f"Splits file {splits_path} must contain a JSON object")
 
-    audit_obj = splits_obj.get("leakage_audit")
-    if isinstance(audit_obj, dict) and audit_obj.get("all_checks_passed") is not True:
-        raise HarnessError(f"splits.json failed leakage_audit gate: {audit_obj}")
-    cert_obj = splits_obj.get("leakage_certificate")
-    if isinstance(cert_obj, dict) and cert_obj.get("passed") is not True:
-        raise HarnessError(f"splits.json failed leakage_certificate gate: {cert_obj}")
+    audit_present = "leakage_audit" in splits_obj and splits_obj["leakage_audit"] is not None
+    cert_present = "leakage_certificate" in splits_obj and splits_obj["leakage_certificate"] is not None
+    if not audit_present and not cert_present:
+        raise HarnessError(
+            "splits.json must contain a valid leakage certificate "
+            "('leakage_audit' with all_checks_passed=True or 'leakage_certificate' with passed=True)."
+        )
+    if audit_present:
+        audit_obj = splits_obj["leakage_audit"]
+        if not isinstance(audit_obj, dict) or audit_obj.get("all_checks_passed") is not True:
+            raise HarnessError(f"splits.json failed leakage_audit gate: {audit_obj}")
+    if cert_present:
+        cert_obj = splits_obj["leakage_certificate"]
+        if not isinstance(cert_obj, dict):
+            raise HarnessError(f"splits.json failed leakage_certificate gate: {cert_obj}")
+        if "passed" in cert_obj:
+            cert_passed = cert_obj.get("passed") is True
+        elif "all_checks_passed" in cert_obj:
+            cert_passed = cert_obj.get("all_checks_passed") is True
+        else:
+            cert_passed = False
+        if not cert_passed:
+            raise HarnessError(f"splits.json failed leakage_certificate gate: {cert_obj}")
 
     expected_sha = splits_obj.get("gold_sha256")
-    if expected_sha is not None and str(expected_sha).strip():
-        if str(expected_sha).strip().lower() != gold_sha.lower():
-            raise HarnessError(
-                f"gold_sha256 mismatch: splits.json expects {expected_sha}, got {gold_sha}"
-            )
+    if not isinstance(expected_sha, str) or not expected_sha.strip():
+        raise HarnessError("splits.json must contain a non-empty string 'gold_sha256' matching gold.jsonl.")
+    if expected_sha.strip().lower() != gold_sha.lower():
+        raise HarnessError(
+            f"gold_sha256 mismatch: splits.json expects {expected_sha}, got {gold_sha}"
+        )
 
     raw_splits = splits_obj.get("splits")
     if not isinstance(raw_splits, dict):
@@ -638,13 +662,47 @@ def extract_bilingual_features(text: str) -> Counter[str]:
     return counts
 
 
+def validate_mnb_uncertainty_method(
+    uncertainty_fn: Optional[str],
+    *,
+    score_semantics: str = "centered_log_joint",
+) -> None:
+    """Reject energy gating when MNB score semantics make it inverted or degenerate."""
+    if score_semantics not in _VALID_MNB_SCORE_SEMANTICS:
+        raise HarnessError(
+            f"Unsupported MNB score_semantics {score_semantics!r}; expected one of {sorted(_VALID_MNB_SCORE_SEMANTICS)}"
+        )
+    if uncertainty_fn is None:
+        return
+    method = str(uncertainty_fn).strip().lower()
+    if method == "energy" and score_semantics in ("raw_log_joint", "log_posterior"):
+        raise HarnessError(
+            f"uncertainty_fn='energy' is incompatible with MNB score_semantics={score_semantics!r}: "
+            "raw unnormalized log-joints invert energy gating (empty/OOV beats long docs) and "
+            "log_posterior yields constant logsumexp==0 at T=1. Use 'msp', 'margin', or 'entropy'."
+        )
+
+
+def _logsumexp(values: Sequence[float]) -> float:
+    m = max(values)
+    total = math.fsum(math.exp(x - m) for x in values)
+    if total <= 0.0 or not math.isfinite(total):
+        raise HarnessError("Non-finite logsumexp denominator computed for MNB logits")
+    return m + math.log(total)
+
+
 class BilingualMultinomialNB:
     """Pure-stdlib float64 Multinomial Naive Bayes over bilingual char/word n-grams."""
 
-    def __init__(self, alpha: float = 1.0) -> None:
+    def __init__(self, alpha: float = 1.0, score_semantics: str = "centered_log_joint") -> None:
         if isinstance(alpha, bool) or not isinstance(alpha, (int, float)) or not math.isfinite(alpha) or alpha <= 0.0:
             raise HarnessError(f"MNB smoothing alpha must be finite and > 0, got {alpha!r}")
+        if score_semantics not in _VALID_MNB_SCORE_SEMANTICS:
+            raise HarnessError(
+                f"Unsupported MNB score_semantics {score_semantics!r}; expected one of {sorted(_VALID_MNB_SCORE_SEMANTICS)}"
+            )
         self.alpha = float(alpha)
+        self.score_semantics = score_semantics
         self.n_classes = len(CANONICAL_LABELS)
         self.vocab: set[str] = set()
         self.class_doc_counts: List[int] = [0] * self.n_classes
@@ -695,16 +753,28 @@ class BilingualMultinomialNB:
     def predict_logits(self, text: str) -> List[float]:
         feats = extract_bilingual_features(text)
         active = [(f, cnt) for f, cnt in feats.items() if f in self.vocab]
-        logits: List[float] = []
+        raw_scores: List[float] = []
         for c in range(self.n_classes):
             lp_map = self.log_probs[c]
             lp_def = self.log_default[c]
-            # Unshifted log joint score log P(y=c) + log P(x|y=c) preserves evidence magnitude
-            # for energy gating while remaining strictly finite in float64.
             score = self.log_priors[c] + math.fsum(cnt * lp_map.get(f, lp_def) for f, cnt in active)
             if not math.isfinite(score):
                 raise HarnessError(f"Non-finite MNB logit computed for class {CANONICAL_ID2LABEL[c]}")
-            logits.append(float(score))
+            raw_scores.append(float(score))
+
+        if self.score_semantics == "raw_log_joint":
+            return raw_scores
+        if self.score_semantics == "log_posterior":
+            lse = _logsumexp(raw_scores)
+            logits = [float(s - lse) for s in raw_scores]
+        else:
+            # Mean-centering preserves exact NB softmax(z, T) == softmax(L, T) and argmax while
+            # eliminating negative-length energy inversion: by Jensen's inequality,
+            # T * logsumexp(z / T) >= T * log(K) with equality iff all classes tie.
+            mean_score = math.fsum(raw_scores) / len(raw_scores)
+            logits = [float(s - mean_score) for s in raw_scores]
+        if not all(math.isfinite(v) for v in logits):
+            raise HarnessError(f"Non-finite MNB logit computed under {self.score_semantics}")
         return logits
 
 
@@ -716,12 +786,15 @@ def _run_tier1_mnb(
     *,
     alpha: float,
     train_split_used: str,
+    score_semantics: str = "centered_log_joint",
+    uncertainty_fn: Optional[str] = None,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    validate_mnb_uncertainty_method(uncertainty_fn, score_semantics=score_semantics)
     train_texts = [formatted_texts_by_uid[u] for u in train_uids]
     train_labels = [train_labels_by_uid[u] for u in train_uids]
 
     t_fit_start = time.perf_counter()
-    model = BilingualMultinomialNB(alpha=alpha).fit(train_texts, train_labels)
+    model = BilingualMultinomialNB(alpha=alpha, score_semantics=score_semantics).fit(train_texts, train_labels)
     fit_ms = (time.perf_counter() - t_fit_start) * 1000.0
 
     rows: List[Dict[str, Any]] = []
@@ -748,6 +821,18 @@ def _run_tier1_mnb(
         "model_name": "tier1_mnb_chargram",
         "feature_extractor": "zh_char_1_3+en_word+en_char_3_4",
         "alpha": float(alpha),
+        "mnb_score_semantics": score_semantics,
+        "energy_gating_note": (
+            "Mean-centered log-joint preserves exact softmax/argmax and avoids negative-length "
+            "energy inversion (energy_score(z, T) >= T*log(K) for all T > 0); MNB scores remain "
+            "generative count log-likelihoods rather than neural OOD energy, so prefer msp/margin/entropy."
+            if score_semantics == "centered_log_joint"
+            else (
+                "log_posterior has constant logsumexp==0 at T=1; incompatible with energy gating."
+                if score_semantics == "log_posterior"
+                else "raw_log_joint inverts energy gating (empty/OOV docs beat long docs); incompatible with energy gating."
+            )
+        ),
         "train_split_used": train_split_used,
         "n_train_docs": len(train_uids),
         "vocab_size": len(model.vocab),
@@ -787,7 +872,7 @@ def _run_tier1_onnx(
     try:
         clf = OnnxSequenceClassifier(
             onnx_model_dir,
-            default_id2label=dict(CANONICAL_ID2LABEL),
+            default_id2label=None,
             max_length=max_length,
         )
     except Exception as exc:
@@ -797,6 +882,11 @@ def _run_tier1_onnx(
     canon_to_src_idx: Dict[str, int] = {}
     for src_idx, lbl in clf.id2label.items():
         canon = _canonicalize_label(lbl, context="onnx_id2label")
+        if canon in canon_to_src_idx:
+            raise HarnessError(
+                f"ONNX classifier label map contains duplicate canonical label {canon!r}",
+                exit_code=EXIT_CONFIG_OR_GATE_ERROR,
+            )
         canon_to_src_idx[canon] = int(src_idx)
     missing_labels = [lbl for lbl in CANONICAL_LABELS if lbl not in canon_to_src_idx]
     if missing_labels:
@@ -901,6 +991,134 @@ def _parse_ollama_label(raw_text: str) -> Tuple[str, bool]:
     return "Other", False
 
 
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPSConnection pinned to a pre-verified loopback IP while keeping TLS SNI/hostname."""
+
+    def __init__(
+        self,
+        pinned_ip: str,
+        tls_hostname: str,
+        port: int,
+        *,
+        timeout: float,
+        context: ssl.SSLContext,
+    ) -> None:
+        super().__init__(tls_hostname, port=port, timeout=timeout, context=context)
+        self._pinned_ip = pinned_ip
+
+    def connect(self) -> None:
+        sock = socket.create_connection((self._pinned_ip, self.port), self.timeout, self.source_address)
+        if self._tunnel_host:
+            self.sock = sock
+            self._tunnel()
+        self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+
+
+def _resolve_loopback_ip(
+    host: str,
+    port: int,
+    *,
+    resolver: Optional[Callable[..., Sequence[Any]]] = None,
+) -> str:
+    """Resolve ``host`` and verify EVERY returned address is strictly loopback."""
+    resolve_fn = socket.getaddrinfo if resolver is None else resolver
+    try:
+        infos = resolve_fn(host, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise HarnessError(
+            f"Failed to resolve loopback Ollama host {host!r} ({type(exc).__name__})",
+            exit_code=EXIT_CONFIG_OR_GATE_ERROR,
+        ) from exc
+    if not infos:
+        raise HarnessError(
+            f"Loopback Ollama host {host!r} resolved to no addresses",
+            exit_code=EXIT_CONFIG_OR_GATE_ERROR,
+        )
+    verified_ips: List[str] = []
+    for info in infos:
+        try:
+            raw_ip = info[4][0]
+        except (IndexError, TypeError) as exc:
+            raise HarnessError(
+                f"Malformed resolver entry for Ollama host {host!r}",
+                exit_code=EXIT_CONFIG_OR_GATE_ERROR,
+            ) from exc
+        if not isinstance(raw_ip, str) or not raw_ip:
+            raise HarnessError(
+                f"Invalid IP returned when resolving Ollama host {host!r}",
+                exit_code=EXIT_CONFIG_OR_GATE_ERROR,
+            )
+        if "%" in raw_ip:
+            raise HarnessError(
+                f"Refusing Ollama host {host!r}: scoped address {raw_ip!r} is not permitted",
+                exit_code=EXIT_CONFIG_OR_GATE_ERROR,
+            )
+        try:
+            ip_obj = ipaddress.ip_address(raw_ip)
+        except ValueError as exc:
+            raise HarnessError(
+                f"Invalid IP address {raw_ip!r} returned for Ollama host {host!r}",
+                exit_code=EXIT_CONFIG_OR_GATE_ERROR,
+            ) from exc
+        if not ip_obj.is_loopback:
+            raise HarnessError(
+                f"Refusing Ollama host {host!r}: resolved to non-loopback address {raw_ip!r}",
+                exit_code=EXIT_CONFIG_OR_GATE_ERROR,
+            )
+        verified_ips.append(str(ip_obj))
+    if host in verified_ips:
+        return host
+    return verified_ips[0]
+
+
+def _decode_and_parse_ollama_json(raw_bytes: bytes, *, uid: str) -> Dict[str, Any]:
+    if len(raw_bytes) > _MAX_OLLAMA_RESPONSE_BYTES:
+        raise HarnessError(
+            f"Loopback Ollama response exceeded {_MAX_OLLAMA_RESPONSE_BYTES} bytes for doc_uid={uid}",
+            exit_code=EXIT_CONFIG_OR_GATE_ERROR,
+        )
+    try:
+        raw_payload = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise HarnessError(
+            f"Invalid UTF-8 response from Ollama endpoint for doc_uid={uid}",
+            exit_code=EXIT_CONFIG_OR_GATE_ERROR,
+        ) from exc
+
+    def _reject_constant(token: str) -> Any:
+        raise HarnessError(
+            f"Non-standard JSON constant {token!r} from Ollama endpoint for doc_uid={uid}",
+            exit_code=EXIT_CONFIG_OR_GATE_ERROR,
+        )
+
+    try:
+        parsed = json.loads(raw_payload, parse_constant=_reject_constant)
+    except json.JSONDecodeError as exc:
+        raise HarnessError(
+            f"Invalid JSON response from Ollama endpoint for doc_uid={uid}",
+            exit_code=EXIT_CONFIG_OR_GATE_ERROR,
+        ) from exc
+    if not isinstance(parsed, dict):
+        raise HarnessError(
+            f"Expected JSON object response from Ollama endpoint for doc_uid={uid}",
+            exit_code=EXIT_CONFIG_OR_GATE_ERROR,
+        )
+    return parsed
+
+
+def _open_pinned_loopback_connection(
+    scheme: str,
+    pinned_ip: str,
+    host: str,
+    port: int,
+    timeout_sec: float,
+) -> http.client.HTTPConnection:
+    if scheme == "https":
+        ctx = ssl.create_default_context()
+        return _PinnedHTTPSConnection(pinned_ip, host, port, timeout=timeout_sec, context=ctx)
+    return http.client.HTTPConnection(pinned_ip, port=port, timeout=timeout_sec)
+
+
 def _run_tier2_ollama(
     ollama_url: str,
     ollama_model: str,
@@ -909,17 +1127,27 @@ def _run_tier2_ollama(
     *,
     timeout_sec: float,
     opener_factory: Optional[Callable[[], Any]] = None,
+    resolver: Optional[Callable[..., Sequence[Any]]] = None,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     base_url = validate_loopback_ollama_url(ollama_url)
     model_name = (ollama_model or "").strip()
     if not model_name:
         raise HarnessError("--ollama-model must be non-empty when --ollama-url is provided")
-    if not math.isfinite(timeout_sec) or timeout_sec <= 0.0:
+    if isinstance(timeout_sec, bool) or not isinstance(timeout_sec, (int, float)) or not math.isfinite(timeout_sec) or timeout_sec <= 0.0:
         raise HarnessError(f"--ollama-timeout must be finite and > 0, got {timeout_sec!r}")
 
+    parsed_url = urlsplit(base_url)
+    scheme = parsed_url.scheme.lower()
+    host = (parsed_url.hostname or "").lower()
+    port = parsed_url.port if parsed_url.port is not None else (443 if scheme == "https" else 80)
+    host_header = parsed_url.netloc
+    base_path = parsed_url.path.rstrip("/")
+    request_path = f"{base_path}/api/generate" if base_path else "/api/generate"
     endpoint = f"{base_url}/api/generate"
-    # Disable proxy handlers so environment proxies can never forward loopback traffic externally.
-    opener = opener_factory() if opener_factory is not None else build_opener(ProxyHandler({}))
+
+    # Pin DNS resolution once and verify EVERY resolved IP is strictly loopback.
+    pinned_ip = _resolve_loopback_ip(host, port, resolver=resolver)
+    opener = opener_factory() if opener_factory is not None else None
 
     rows: List[Dict[str, Any]] = []
     latencies: List[float] = []
@@ -935,29 +1163,86 @@ def _run_tier2_ollama(
             },
             ensure_ascii=False,
         ).encode("utf-8")
-        req = Request(
-            endpoint,
-            data=body,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
+
         t0 = time.perf_counter()
-        try:
-            with opener.open(req, timeout=timeout_sec) as resp:
-                raw_payload = resp.read().decode("utf-8")
-        except (HTTPError, URLError, OSError, TimeoutError) as exc:
-            raise HarnessError(
-                f"Loopback Ollama request failed for doc_uid={uid} ({type(exc).__name__})",
-                exit_code=EXIT_CONFIG_OR_GATE_ERROR,
-            ) from exc
+        if opener is not None:
+            req = Request(
+                endpoint,
+                data=body,
+                headers={"Content-Type": "application/json", "Host": host_header},
+                method="POST",
+            )
+            try:
+                with opener.open(req, timeout=timeout_sec) as resp:
+                    status = getattr(resp, "status", None)
+                    if status is None:
+                        getcode_fn = getattr(resp, "getcode", None)
+                        status = getcode_fn() if callable(getcode_fn) else None
+                    if status is not None and 300 <= int(status) < 400:
+                        raise HarnessError(
+                            f"Refusing HTTP redirect ({int(status)}) from loopback Ollama endpoint for doc_uid={uid}",
+                            exit_code=EXIT_CONFIG_OR_GATE_ERROR,
+                        )
+                    geturl_fn = getattr(resp, "geturl", None)
+                    if callable(geturl_fn):
+                        final_url = geturl_fn()
+                        if final_url and final_url != endpoint:
+                            raise HarnessError(
+                                f"Refusing redirected Ollama response for doc_uid={uid}",
+                                exit_code=EXIT_CONFIG_OR_GATE_ERROR,
+                            )
+                    if status is not None and not (200 <= int(status) < 300):
+                        raise HarnessError(
+                            f"Loopback Ollama request failed for doc_uid={uid} (HTTP {int(status)})",
+                            exit_code=EXIT_CONFIG_OR_GATE_ERROR,
+                        )
+                    raw_bytes = resp.read(_MAX_OLLAMA_RESPONSE_BYTES + 1)
+            except HarnessError:
+                raise
+            except (HTTPError, URLError, OSError, TimeoutError, http.client.HTTPException) as exc:
+                raise HarnessError(
+                    f"Loopback Ollama request failed for doc_uid={uid} ({type(exc).__name__})",
+                    exit_code=EXIT_CONFIG_OR_GATE_ERROR,
+                ) from exc
+        else:
+            conn: Optional[http.client.HTTPConnection] = None
+            try:
+                conn = _open_pinned_loopback_connection(scheme, pinned_ip, host, port, float(timeout_sec))
+                conn.putrequest("POST", request_path, skip_host=True)
+                conn.putheader("Host", host_header)
+                conn.putheader("Content-Type", "application/json")
+                conn.putheader("Content-Length", str(len(body)))
+                conn.putheader("Connection", "close")
+                conn.endheaders(body)
+                resp = conn.getresponse()
+                status = int(resp.status)
+                if 300 <= status < 400:
+                    raise HarnessError(
+                        f"Refusing HTTP redirect ({status}) from loopback Ollama endpoint for doc_uid={uid}",
+                        exit_code=EXIT_CONFIG_OR_GATE_ERROR,
+                    )
+                if not (200 <= status < 300):
+                    raise HarnessError(
+                        f"Loopback Ollama request failed for doc_uid={uid} (HTTP {status})",
+                        exit_code=EXIT_CONFIG_OR_GATE_ERROR,
+                    )
+                raw_bytes = resp.read(_MAX_OLLAMA_RESPONSE_BYTES + 1)
+            except HarnessError:
+                raise
+            except (OSError, TimeoutError, http.client.HTTPException) as exc:
+                raise HarnessError(
+                    f"Loopback Ollama request failed for doc_uid={uid} ({type(exc).__name__})",
+                    exit_code=EXIT_CONFIG_OR_GATE_ERROR,
+                ) from exc
+            finally:
+                if conn is not None:
+                    conn.close()
         lat_ms = (time.perf_counter() - t0) * 1000.0
         latencies.append(lat_ms)
 
-        try:
-            parsed = json.loads(raw_payload)
-        except json.JSONDecodeError as exc:
-            raise HarnessError(f"Invalid JSON response from Ollama endpoint for doc_uid={uid}") from exc
-        pred, matched = _parse_ollama_label(str(parsed.get("response") or ""))
+        parsed = _decode_and_parse_ollama_json(raw_bytes, uid=uid)
+        resp_text = parsed.get("response")
+        pred, matched = _parse_ollama_label(resp_text if isinstance(resp_text, str) else "")
         if matched:
             matched_count += 1
         rows.append(
@@ -976,6 +1261,7 @@ def _run_tier2_ollama(
     meta = {
         "model_name": "tier2_ollama",
         "ollama_url": base_url,
+        "ollama_pinned_ip": pinned_ip,
         "ollama_model": model_name,
         "matched_rate": round(matched_count / n, 6) if n else None,
         "latency_measurement": "per_item_wall_ms",
