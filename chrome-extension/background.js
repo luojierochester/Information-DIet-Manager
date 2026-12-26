@@ -20,10 +20,18 @@ async function ensureAlarm() {
 function initialize() {
   if (!ready) ready = (async () => {
     await chrome.storage.local.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' });
+    if (chrome.storage.session?.setAccessLevel) {
+      await chrome.storage.session.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' });
+    }
     await collector.initialize();
     await ensureAlarm();
   })().catch(error => { ready = null; throw error; });
   return ready;
+}
+function redactSettings(settings) {
+  if (!settings || typeof settings !== 'object') return settings;
+  const { apiToken, ...rest } = settings;
+  return { ...rest, hasApiToken: Boolean(apiToken) };
 }
 function isPopup(sender) {
   return sender.id === chrome.runtime.id && sender.url === chrome.runtime.getURL('popup.html');
@@ -33,7 +41,7 @@ function isContent(sender) {
     && sender.frameId === 0 && /^https?:\/\//.test(sender.url || '');
 }
 async function notifyContent() {
-  const tabs = await chrome.tabs.query({});
+  const tabs = await chrome.tabs.query({ url: ['http://*/*', 'https://*/*'] });
   await Promise.allSettled(tabs.map(tab => chrome.tabs.sendMessage(tab.id, { type: 'COLLECTION_SETTINGS_CHANGED' })));
 }
 async function handleMessage(message, sender) {
@@ -73,12 +81,12 @@ async function handleMessage(message, sender) {
   }
   switch (message.type) {
     case 'GET_STATUS': return { ok: true, ...await collector.status() };
-    case 'GET_SETTINGS': return { ok: true, settings: await collector.settings() };
+    case 'GET_SETTINGS': return { ok: true, settings: redactSettings(await collector.settings()) };
     case 'UPDATE_SETTINGS': {
       const settings = await collector.updateSettings(message.payload);
       await ensureAlarm();
       await notifyContent();
-      return { ok: true, settings };
+      return { ok: true, settings: redactSettings(settings) };
     }
     case 'FLUSH_NOW': return collector.flush({ force: true });
     case 'RETRY_BLOCKED': await collector.retryBlocked(); return collector.flush({ force: true });
@@ -90,6 +98,7 @@ async function handleMessage(message, sender) {
       if (res.ok && res.status === 'approved') {
         await ensureAlarm();
         await notifyContent();
+        return { ...res, settings: redactSettings(res.settings) };
       }
       return res;
     }

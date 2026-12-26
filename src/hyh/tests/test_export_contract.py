@@ -177,3 +177,118 @@ def test_csv_formula_neutralization_preserves_json_and_jsonl(client):
     assert [row["title"] for row in json_rows] == payloads
     jsonl_rows = [json.loads(line) for line in client.get("/export/lsj", params={"view": "raw", "fmt": "jsonl"}).text.splitlines()]
     assert [row["title"] for row in jsonl_rows] == payloads
+
+
+def test_auth_filter_keeps_engineering_essays_and_drops_real_auth_endpoints():
+    from src.hyh.training_export import _is_auth_like
+
+    # Engineering / CS essays referencing register/verify/callback/auth in prose or slugs must pass
+    assert _is_auth_like("https://example.com/posts/cpu-register-allocation", "CPU Register Allocation in LLVM") is False
+    assert _is_auth_like("https://example.com/blog/verify-rust-proofs", "How to verify distributed consensus algorithms") is False
+    assert _is_auth_like("https://example.com/docs/async-callback-hell", "Avoiding callback patterns in TypeScript") is False
+    assert _is_auth_like("https://example.com/guide/modern-auth-design", "Modern auth architecture deep dive") is False
+    assert _is_auth_like("https://author.example.com/essays/oauth-flow", "Understanding OAuth2 token lifetimes") is False
+
+    # Actual auth endpoints, hosts, query keys, redirect targets, and auth titles must be excluded
+    assert _is_auth_like("https://auth.example.com/session", "Portal") is True
+    assert _is_auth_like("https://example.com/oauth2/callback?code=abc&state=xyz", "Redirecting") is True
+    assert _is_auth_like("https://example.com/account/register", "Create account") is True
+    assert _is_auth_like("https://example.com/verify.html", "Confirm") is True
+    assert _is_auth_like("https://example.com/page?auth_token=tok", "Doc") is True
+    assert _is_auth_like("https://example.com/page?next=/login", "App") is True
+    assert _is_auth_like("https://example.com/page", "Sign in to Example") is True
+    assert _is_auth_like("https://example.com/app#/login", "SPA") is True
+
+
+def test_prepare_training_rows_opt_in_research_meta_preserves_legacy_default():
+    from src.hyh.export_io import PreparationBudget
+    from src.hyh.training_export import (
+        TRAINING_CSV_COLUMNS,
+        TRAINING_RESEARCH_CSV_COLUMNS,
+        prepare_training_rows,
+    )
+
+    sample_rows = [
+        {
+            "id": 10,
+            "url": "https://blog.example.co.uk/posts/register-allocation",
+            "title": "CPU Register Allocation",
+            "text": "Deep compiler essay about graph coloring register allocation.",
+            "ts": BASE_TS,
+            "source": "plugin",
+            "channel": "edu",
+            "url_hash": "uh-10",
+            "content_hash": "ch-10",
+        },
+        {
+            "id": 11,
+            "url": "https://www.news.sina.com.cn/story/1",
+            "title": "Short Title Only",
+            "text": None,
+            "ts": BASE_TS + 1000,
+            "source": "import",
+            "channel": "news",
+            "url_hash": "uh-11",
+            "content_hash": "ch-11",
+        },
+        {
+            "id": 12,
+            "url": "http://8.8.8.8/dns-notes",
+            "title": "DNS Notes",
+            "text": "DNS Notes",
+            "ts": BASE_TS + 2000,
+            "source": "plugin",
+            "channel": "tools",
+            "url_hash": "uh-12",
+            "content_hash": "ch-12",
+        },
+    ]
+
+    legacy = list(
+        prepare_training_rows(
+            sample_rows,
+            budget=PreparationBudget(),
+            label_field="channel",
+            exclude_internal=True,
+            exclude_auth_pages=True,
+            exclude_search_pages=False,
+            dedup_by_input=True,
+            max_input_len=1000,
+        )
+    )
+    assert len(legacy) == 3
+    assert all(tuple(row.keys()) == TRAINING_CSV_COLUMNS for row in legacy)
+
+    enriched = list(
+        prepare_training_rows(
+            sample_rows,
+            budget=PreparationBudget(),
+            label_field="curated",
+            curated_labels={10: "Learning", 11: "News", 12: "Tools"},
+            exclude_internal=True,
+            exclude_auth_pages=True,
+            exclude_search_pages=False,
+            dedup_by_input=True,
+            max_input_len=1000,
+            include_research_meta=True,
+            curation_meta={10: {"digestion_override": "deep"}},
+            attention_meta={10: {"active_dwell_ms": 185000, "max_scroll_pct": 92}},
+        )
+    )
+    assert len(enriched) == 3
+    assert all(tuple(row.keys()) == TRAINING_RESEARCH_CSV_COLUMNS for row in enriched)
+    assert enriched[0]["item_id"] == 10
+    assert enriched[0]["domain_group"] == "example.co.uk"
+    assert enriched[0]["url_hash"] == "uh-10"
+    assert enriched[0]["content_hash"] == "ch-10"
+    assert enriched[0]["is_title_only"] is False
+    assert enriched[0]["label_provenance"] == "curated"
+    assert enriched[0]["digestion_override"] == "deep"
+    assert enriched[0]["active_dwell_ms"] == 185000
+    assert enriched[0]["max_scroll_pct"] == 92
+    assert enriched[1]["domain_group"] == "sina.com.cn"
+    assert enriched[1]["is_title_only"] is True
+    assert enriched[1]["digestion_override"] is None
+    assert enriched[1]["active_dwell_ms"] is None
+    assert enriched[2]["domain_group"] == "8.8.8.8"
+    assert enriched[2]["is_title_only"] is True

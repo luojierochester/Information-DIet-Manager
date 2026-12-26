@@ -3,6 +3,9 @@ globalThis.IDMCollector = (() => {
   'use strict';
   const STATE_KEY = 'idm_state_v1';
   const PENDING_PAIRING_KEY = 'idm_pending_pairing_v1';
+  const SESSION_STATE_KEY = 'idm_session_state_v1';
+  const MAX_VISIT_QUEUE = 100;
+  const MAX_FEED_QUEUE = 100;
   const LEGACY_KEYS = ['idm_queue', 'idm_settings', 'idm_stats'];
   const DEFAULT_SETTINGS = Object.freeze({
     enabled: false, endpoint: 'http://127.0.0.1:8000/collect',
@@ -168,7 +171,116 @@ globalThis.IDMCollector = (() => {
     random = Math.random, requestTimeoutMs = 10000, batchLimit = 20, batchBudgetMs = 20000, version = 'unknown' }) {
     let serial = Promise.resolve(), flight = null, flightGeneration = -1, generation = 0, controller = null;
     let pendingPairing = null, pairingEpoch = 0, pairingPollFlight = null;
-    let recentVisits = [], snoozedUntil = 0, cachedPulse = { mode: 'balanced', restrictedChannels: [], fetchedAt: 0 };
+    let recentVisits = [], snoozedUntil = 0, cachedPulse = { mode: null, restrictedChannels: [], fetchedAt: 0 };
+    let visitQueue = [], feedQueue = [];
+    let sessionHydrated = false, sessionMutatedSnooze = false, sessionMutatedPulse = false;
+    function isTransientError(reason) {
+      return reason === 'network_error' || reason === 'http_401' || reason === 'http_403'
+        || reason === 'http_408' || reason === 'http_429' || /^http_5\d\d$/.test(reason || '');
+    }
+    async function persistSessionState() {
+      if (!sessionStorage?.set) return;
+      try {
+        await sessionStorage.set({
+          [SESSION_STATE_KEY]: clone({ snoozedUntil, recentVisits, cachedPulse, visitQueue, feedQueue }),
+        });
+      } catch { /* session storage unavailable or restricted */ }
+    }
+    async function hydrateSessionState() {
+      if (sessionHydrated) return;
+      sessionHydrated = true;
+      if (!sessionStorage?.get) return;
+      try {
+        const stored = await sessionStorage.get([SESSION_STATE_KEY]);
+        const entry = stored?.[SESSION_STATE_KEY];
+        if (!entry || typeof entry !== 'object') return;
+        if (!sessionMutatedSnooze && Number.isFinite(entry.snoozedUntil) && entry.snoozedUntil >= 0) {
+          snoozedUntil = entry.snoozedUntil;
+        }
+        if (Array.isArray(entry.recentVisits)) {
+          const validVisits = entry.recentVisits.filter(v => v && Number.isSafeInteger(v.visitedAt)
+            && Number.isFinite(v.at) && Number.isFinite(v.dwellMs) && v.dwellMs >= 0);
+          const merged = [...validVisits, ...recentVisits];
+          const dedup = new Map();
+          for (const v of merged) dedup.set(v.visitedAt, v);
+          recentVisits = [...dedup.values()].sort((a, b) => a.at - b.at).slice(-30);
+        }
+        if (!sessionMutatedPulse && entry.cachedPulse && typeof entry.cachedPulse === 'object') {
+          const mode = typeof entry.cachedPulse.mode === 'string' && entry.cachedPulse.mode.trim()
+            ? entry.cachedPulse.mode : null;
+          const restrictedChannels = Array.isArray(entry.cachedPulse.restrictedChannels)
+            ? entry.cachedPulse.restrictedChannels.filter(ch => typeof ch === 'string') : [];
+          const fetchedAt = Number.isFinite(entry.cachedPulse.fetchedAt) && entry.cachedPulse.fetchedAt >= 0
+            ? entry.cachedPulse.fetchedAt : 0;
+          cachedPulse = { mode, restrictedChannels, fetchedAt };
+        }
+        if (Array.isArray(entry.visitQueue)) {
+          const existing = [...visitQueue];
+          visitQueue = [];
+          for (const v of entry.visitQueue) {
+            if (v && typeof v.url === 'string' && Number.isSafeInteger(v.visitedAt)
+              && Number.isSafeInteger(v.activeDwellMs) && v.activeDwellMs >= 1) {
+              coalesceVisit(v);
+            }
+          }
+          for (const v of existing) coalesceVisit(v);
+        }
+        if (Array.isArray(entry.feedQueue)) {
+          const existing = [...feedQueue];
+          feedQueue = [];
+          for (const f of entry.feedQueue) {
+            if (f && typeof f.url === 'string' && Number.isSafeInteger(f.startedAt)
+              && Number.isSafeInteger(f.activeDwellMs) && f.activeDwellMs >= 1) {
+              coalesceFeed(f);
+            }
+          }
+          for (const f of existing) coalesceFeed(f);
+        }
+      } catch { /* ignore unavailable session storage */ }
+    }
+    function coalesceVisit(entry) {
+      const key = JSON.stringify([entry.url, entry.visitedAt]);
+      const idx = visitQueue.findIndex(v => JSON.stringify([v.url, v.visitedAt]) === key);
+      const scroll = Number.isSafeInteger(entry.maxScrollPct)
+        ? Math.max(0, Math.min(100, entry.maxScrollPct))
+        : null;
+      const dwell = Number.isSafeInteger(entry.activeDwellMs) ? Math.max(1, Math.min(86400000, entry.activeDwellMs)) : 1;
+      if (idx >= 0) {
+        const prev = visitQueue[idx];
+        prev.activeDwellMs = Math.max(prev.activeDwellMs, dwell);
+        prev.maxScrollPct = prev.maxScrollPct == null ? scroll
+          : (scroll == null ? prev.maxScrollPct : Math.max(prev.maxScrollPct, scroll));
+      } else {
+        visitQueue.push({ url: entry.url, visitedAt: entry.visitedAt, activeDwellMs: dwell, maxScrollPct: scroll });
+        if (visitQueue.length > MAX_VISIT_QUEUE) visitQueue = visitQueue.slice(-MAX_VISIT_QUEUE);
+      }
+    }
+    function removeVisit(url, visitedAt, ackedDwellMs) {
+      const idx = visitQueue.findIndex(v => v.url === url && v.visitedAt === visitedAt);
+      if (idx >= 0 && visitQueue[idx].activeDwellMs <= ackedDwellMs) visitQueue.splice(idx, 1);
+    }
+    function coalesceFeed(entry) {
+      const key = JSON.stringify([entry.url, entry.startedAt]);
+      const idx = feedQueue.findIndex(f => JSON.stringify([f.url, f.startedAt]) === key);
+      const dwell = Number.isSafeInteger(entry.activeDwellMs) ? Math.max(1, Math.min(86400000, entry.activeDwellMs)) : 1;
+      const bursts = Number.isSafeInteger(entry.scrollBursts) ? Math.max(0, Math.min(10000, entry.scrollBursts)) : 0;
+      if (idx >= 0) {
+        const prev = feedQueue[idx];
+        prev.activeDwellMs = Math.max(prev.activeDwellMs, dwell);
+        prev.scrollBursts = Math.max(prev.scrollBursts, bursts);
+        prev.channel = entry.channel || prev.channel;
+      } else {
+        feedQueue.push({ url: entry.url, channel: entry.channel || 'soc', startedAt: entry.startedAt,
+          activeDwellMs: dwell, scrollBursts: bursts });
+        if (feedQueue.length > MAX_FEED_QUEUE) feedQueue = feedQueue.slice(-MAX_FEED_QUEUE);
+      }
+    }
+    function removeFeed(url, startedAt, ackedDwellMs, ackedBursts) {
+      const idx = feedQueue.findIndex(f => f.url === url && f.startedAt === startedAt);
+      if (idx >= 0 && feedQueue[idx].activeDwellMs <= ackedDwellMs && feedQueue[idx].scrollBursts <= ackedBursts) {
+        feedQueue.splice(idx, 1);
+      }
+    }
     async function persistPendingPairing(value) {
       pendingPairing = value;
       if (!sessionStorage) return;
@@ -257,6 +369,8 @@ globalThis.IDMCollector = (() => {
         if (endpointOrTokenChanged) {
           clearEpoch = ++pairingEpoch;
           pendingPairing = null;
+          cachedPulse = { mode: null, restrictedChannels: [], fetchedAt: 0 };
+          sessionMutatedPulse = true;
           for (const entry of state.queue) if (['http_401', 'http_403'].includes(entry.blocked)) {
             entry.blocked = null; entry.error = null; entry.nextAttemptAt = 0;
           }
@@ -264,8 +378,11 @@ globalThis.IDMCollector = (() => {
         cancel(); state.settings = next;
         if (['invalid_settings', 'migrated_settings_reset'].includes(state.stats.lastError)) state.stats.lastError = null;
         await storage.set({ [STATE_KEY]: state });
-        if (endpointOrTokenChanged && pairingEpoch === clearEpoch) {
-          await persistPendingPairing(null);
+        if (endpointOrTokenChanged) {
+          await persistSessionState();
+          if (pairingEpoch === clearEpoch) {
+            await persistPendingPairing(null);
+          }
         }
         return clone(next);
       });
@@ -287,15 +404,31 @@ globalThis.IDMCollector = (() => {
         return { ok: true, reason: 'queued', size: state.queue.length };
       });
     }
-    async function clear() { return mutate(state => { cancel(); const removed = state.queue.length; state.queue = []; state.stats.lastError = null; return { ok: true, removed }; }); }
+    async function clear() {
+      await hydrateSessionState();
+      const result = await mutate(state => {
+        cancel();
+        const removed = state.queue.length;
+        state.queue = [];
+        state.stats.lastError = null;
+        return { ok: true, removed };
+      });
+      visitQueue = [];
+      feedQueue = [];
+      await persistSessionState();
+      return result;
+    }
     async function retryBlocked() {
       return mutate(state => { cancel(); for (const item of state.queue) { item.blocked = null; item.nextAttemptAt = 0; } return { ok: true }; });
     }
     async function status() {
+      await hydrateSessionState();
       return exclusive(async () => {
         const state = await load();
         const localMode = state.settings.localDietMode || 'sync';
         return clone({ enabled: state.settings.enabled, endpoint: state.settings.endpoint, queueSize: state.queue.length,
+          visitQueueSize: visitQueue.length,
+          feedQueueSize: feedQueue.length,
           paired: Boolean(state.settings.apiToken),
           smartFilter: state.settings.smartFilter !== false,
           localDietMode: localMode,
@@ -308,10 +441,55 @@ globalThis.IDMCollector = (() => {
           syncing: Boolean(flight), stats: state.stats });
       });
     }
+    async function drainTelemetryQueues(epoch, currentSettings, startedAt) {
+      let dirty = false;
+      let visitTarget, feedTarget;
+      try {
+        const vp = new URL(endpoint(currentSettings.endpoint));
+        vp.pathname = '/collect/visit';
+        visitTarget = vp.href;
+        const fp = new URL(endpoint(currentSettings.endpoint));
+        fp.pathname = '/collect/feed';
+        feedTarget = fp.href;
+      } catch { return; }
+      let attemptedVisits = 0;
+      while (visitQueue.length > 0 && attemptedVisits < batchLimit && clock() - startedAt < batchBudgetMs && epoch === generation) {
+        const entry = { ...visitQueue[0] };
+        attemptedVisits++;
+        const res = await postTelemetry(visitTarget, currentSettings.apiToken, {
+          url: entry.url, visited_at: entry.visitedAt, active_dwell_ms: entry.activeDwellMs, max_scroll_pct: entry.maxScrollPct,
+        });
+        if (epoch !== generation) break;
+        if (res.ok || !isTransientError(res.reason)) {
+          removeVisit(entry.url, entry.visitedAt, entry.activeDwellMs);
+          dirty = true;
+        } else {
+          break;
+        }
+      }
+      let attemptedFeeds = 0;
+      while (feedQueue.length > 0 && attemptedFeeds < batchLimit && clock() - startedAt < batchBudgetMs && epoch === generation) {
+        const entry = { ...feedQueue[0] };
+        attemptedFeeds++;
+        const res = await postTelemetry(feedTarget, currentSettings.apiToken, {
+          url: entry.url, channel: entry.channel, started_at: entry.startedAt,
+          active_dwell_ms: entry.activeDwellMs, scroll_bursts: entry.scrollBursts,
+        });
+        if (epoch !== generation) break;
+        if (res.ok || !isTransientError(res.reason)) {
+          removeFeed(entry.url, entry.startedAt, entry.activeDwellMs, entry.scrollBursts);
+          dirty = true;
+        } else {
+          break;
+        }
+      }
+      if (dirty) await persistSessionState();
+    }
     async function performFlush(force) {
+      await hydrateSessionState();
       const startedAt = clock(), epoch = generation, attempted = new Set();
       const result = { ok: true, inserted: 0, duplicates: 0, failed: 0, attempted: 0, cancelled: false };
-      let markedFlushAt = false;
+      let markedFlushAt = false, articleHalted = false;
       while (result.attempted < batchLimit && clock() - startedAt < batchBudgetMs) {
         const candidate = await mutateIf(state => {
           let persist = false;
@@ -366,7 +544,16 @@ globalThis.IDMCollector = (() => {
         });
         // A connection outage, auth failure, timeout, or invalid acknowledgement should not hammer the entire queue.
         if (error === 'network_error' || error === 'http_429' || error === 'http_401' || error === 'http_403'
-          || error === 'http_408' || error === 'invalid_ack' || (error && /^http_5\d\d$/.test(error))) break;
+          || error === 'http_408' || error === 'invalid_ack' || (error && /^http_5\d\d$/.test(error))) {
+          articleHalted = true;
+          break;
+        }
+      }
+      if (!articleHalted && epoch === generation && (visitQueue.length > 0 || feedQueue.length > 0)) {
+        const latestState = await exclusive(load);
+        if (epoch === generation && latestState.settings.enabled && latestState.settings.apiToken) {
+          await drainTelemetryQueues(epoch, latestState.settings, startedAt);
+        }
       }
       return mutate(state => {
         result.cancelled ||= epoch !== generation;
@@ -402,7 +589,27 @@ globalThis.IDMCollector = (() => {
       flight = wrapped;
       return wrapped;
     }
+    async function postTelemetry(targetUrl, apiToken, payload) {
+      const ac = new AbortController();
+      const timer = setTimeout(() => ac.abort(), requestTimeoutMs);
+      try {
+        const res = await fetchImpl(targetUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + apiToken },
+          body: JSON.stringify(payload),
+          redirect: 'error',
+          credentials: 'omit',
+          signal: ac.signal,
+        });
+        return { ok: res.ok, reason: res.ok ? 'recorded' : `http_${res.status}` };
+      } catch {
+        return { ok: false, reason: 'network_error' };
+      } finally {
+        clearTimeout(timer);
+      }
+    }
     async function recordVisit(raw) {
+      await hydrateSessionState();
       const state = await exclusive(load);
       if (!state.settings.enabled) return { ok: false, reason: 'disabled' };
       if (!state.settings.apiToken) return { ok: false, reason: 'not_paired' };
@@ -424,31 +631,30 @@ globalThis.IDMCollector = (() => {
       recentVisits = recentVisits.filter(v => now - v.at <= 600000 && v.visitedAt !== visitedAt);
       recentVisits.push({ visitedAt, at: now, dwellMs: activeDwellMs });
       if (recentVisits.length > 30) recentVisits = recentVisits.slice(-30);
-      const ac = new AbortController();
-      const timer = setTimeout(() => ac.abort(), requestTimeoutMs);
-      try {
-        const res = await fetchImpl(targetUrl, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + state.settings.apiToken },
-          body: JSON.stringify({ url, visited_at: visitedAt, active_dwell_ms: activeDwellMs, max_scroll_pct: scroll }),
-          redirect: 'error',
-          credentials: 'omit',
-          signal: ac.signal,
-        });
-        return { ok: res.ok, reason: res.ok ? 'recorded' : `http_${res.status}` };
-      } catch {
-        return { ok: false, reason: 'network_error' };
-      } finally {
-        clearTimeout(timer);
+      const myGen = generation;
+      const outcome = await postTelemetry(targetUrl, state.settings.apiToken, {
+        url, visited_at: visitedAt, active_dwell_ms: activeDwellMs, max_scroll_pct: scroll,
+      });
+      if (myGen !== generation) {
+        return outcome.ok ? outcome : { ...outcome, queued: false, cancelled: true };
       }
+      if (outcome.ok) {
+        removeVisit(url, visitedAt, activeDwellMs);
+      } else if (isTransientError(outcome.reason)) {
+        coalesceVisit({ url, visitedAt, activeDwellMs, maxScrollPct: scroll });
+      }
+      await persistSessionState();
+      return outcome.ok ? outcome : { ...outcome, queued: isTransientError(outcome.reason) };
     }
     async function recordFeedSession(raw) {
+      await hydrateSessionState();
       const state = await exclusive(load);
       if (!state.settings.enabled) return { ok: false, reason: 'disabled' };
       if (!state.settings.apiToken) return { ok: false, reason: 'not_paired' };
-      let url, targetUrl;
+      let url, originUrl, targetUrl;
       try {
         url = normalizeUrl(raw?.url);
+        originUrl = new URL(url).origin + '/';
         const parsed = new URL(endpoint(state.settings.endpoint));
         parsed.pathname = '/collect/feed';
         targetUrl = parsed.href;
@@ -461,23 +667,21 @@ globalThis.IDMCollector = (() => {
       if (!Number.isSafeInteger(activeDwellMs) || activeDwellMs < 1 || activeDwellMs > 86400000) return { ok: false, reason: 'invalid_record' };
       const scrollBursts = Number.isSafeInteger(raw?.scrollBursts) ? Math.max(0, Math.min(10000, raw.scrollBursts)) : 0;
       const channel = typeof raw?.channel === 'string' && raw.channel.trim() ? raw.channel.trim().toLowerCase().slice(0, 32) : 'soc';
-      const ac = new AbortController();
-      const timer = setTimeout(() => ac.abort(), requestTimeoutMs);
-      try {
-        const res = await fetchImpl(targetUrl, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + state.settings.apiToken },
-          body: JSON.stringify({ url, channel, started_at: startedAt, active_dwell_ms: activeDwellMs, scroll_bursts: scrollBursts }),
-          redirect: 'error',
-          credentials: 'omit',
-          signal: ac.signal,
-        });
-        return { ok: res.ok, reason: res.ok ? 'recorded' : `http_${res.status}` };
-      } catch {
-        return { ok: false, reason: 'network_error' };
-      } finally {
-        clearTimeout(timer);
+      const myGen = generation;
+      const outcome = await postTelemetry(targetUrl, state.settings.apiToken, {
+        url: originUrl, channel, started_at: startedAt, active_dwell_ms: activeDwellMs, scroll_bursts: scrollBursts,
+      });
+      if (myGen !== generation) {
+        return outcome.ok ? outcome : { ...outcome, queued: false, cancelled: true };
       }
+      if (outcome.ok) {
+        removeFeed(originUrl, startedAt, activeDwellMs, scrollBursts);
+        await persistSessionState();
+      } else if (isTransientError(outcome.reason)) {
+        coalesceFeed({ url: originUrl, channel, startedAt, activeDwellMs, scrollBursts });
+        await persistSessionState();
+      }
+      return outcome.ok ? outcome : { ...outcome, queued: isTransientError(outcome.reason) };
     }
     function pairingStatus() {
       if (!pendingPairing || clock() > pendingPairing.expiresAt) {
@@ -595,6 +799,7 @@ globalThis.IDMCollector = (() => {
       return pairingPollFlight;
     }
     async function evaluateNudge(raw) {
+      await hydrateSessionState();
       const state = await exclusive(load);
       const now = clock();
       if (!state.settings.enabled || !state.settings.ambientNudge || now < snoozedUntil) {
@@ -622,6 +827,8 @@ globalThis.IDMCollector = (() => {
                   restrictedChannels: Array.isArray(pulse.targets?.restricted_channels) ? pulse.targets.restricted_channels : [],
                   fetchedAt: now,
                 };
+                sessionMutatedPulse = true;
+                await persistSessionState();
               }
             }
           } finally {
@@ -662,10 +869,12 @@ globalThis.IDMCollector = (() => {
     function snoozeNudge(minutes = 25) {
       const mins = Math.max(1, Math.min(180, Number(minutes) || 25));
       snoozedUntil = clock() + mins * 60000;
+      sessionMutatedSnooze = true;
+      void persistSessionState();
       return { ok: true, snoozedUntil };
     }
     return {
-      initialize: async () => { await exclusive(load); await hydratePendingPairing(); },
+      initialize: async () => { await exclusive(load); await hydratePendingPairing(); await hydrateSessionState(); },
       settings, updateSettings, enqueue, clear, retryBlocked, status, flush, recordVisit, recordFeedSession,
       pairingStatus, requestPairing, pollPairing, evaluateNudge, snoozeNudge,
     };

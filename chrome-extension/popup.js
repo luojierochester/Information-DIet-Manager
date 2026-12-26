@@ -13,9 +13,9 @@ const reasons = {
 };
 const MODE_HINTS = {
   sync: '跟随本地工作台联动',
-  balanced: '均衡膳食 · 仅在连续短促快刷时轻提醒',
+  balanced: '均衡膳食 · 兼顾长篇细嚼与多元风味涉猎',
   deep_work: '原切深读 · 细嚼慢咽长篇好内容，少吃短促碎片零食',
-  exploration: '风味漫游 · 卸下主题设限，自由探索跨界内容',
+  exploration: '风味漫游 · 拓宽跨界口味，跳出单一算法投喂',
   detox: '低钠清淡 · 收敛高频秒关连刷与强争议情绪过载',
 };
 const SERVER_MODE_LABELS = {
@@ -39,15 +39,19 @@ function request(type, payload) {
 
 let enabled = false;
 let settingsLoaded = false;
+let hasApiToken = false;
+let lastServerDietMode = null;
 let pairingPollBusy = false;
 let pairingEpoch = 0;
+let refreshInFlight = null;
+let refreshPending = false;
 let currentSettings = structuredClone(IDMCollector.DEFAULT_SETTINGS);
 let activeTabInfo = { url: '', host: '', isHttp: false, isLoopback: false };
 const operations = new Set();
 
 function updateButtons() {
   const busySettings = operations.has('settings');
-  for (const id of ['toggleBtn', 'pairBtn', 'smartFilter', 'ambientNudge', 'toggleSiteBlockBtn']) {
+  for (const id of ['toggleBtn', 'pairBtn', 'smartFilter', 'ambientNudge', 'toggleSiteBlockBtn', 'disconnectBtn']) {
     if ($(id)) $(id).disabled = busySettings;
   }
   if ($('saveBtn')) $('saveBtn').disabled = !settingsLoaded || busySettings;
@@ -167,23 +171,43 @@ function renderActiveSiteCard() {
 
 function renderDietModeBar(localMode, serverMode) {
   const mode = localMode || 'sync';
-  for (const btn of document.querySelectorAll('#dietModeBar .mode-pill')) {
+  const buttons = [...document.querySelectorAll('#dietModeBar .mode-pill')];
+  let foundActive = false;
+  for (const btn of buttons) {
     const active = btn.dataset.mode === mode;
+    if (active) foundActive = true;
     btn.classList.toggle('is-active', active);
     btn.setAttribute('aria-checked', String(active));
+    btn.tabIndex = active ? 0 : -1;
   }
+  if (!foundActive && buttons[0]) buttons[0].tabIndex = 0;
   if (mode === 'sync') {
-    const label = SERVER_MODE_LABELS[serverMode] || '均衡膳食';
-    $('dietModeHint').textContent = `跟随工作台 · ${label}`;
+    const label = serverMode ? SERVER_MODE_LABELS[serverMode] : null;
+    $('dietModeHint').textContent = label ? `跟随工作台 · ${label}` : '跟随工作台 · 暂未同步';
   } else {
     $('dietModeHint').textContent = MODE_HINTS[mode] || MODE_HINTS.sync;
   }
 }
 
-async function refresh() {
+function renderTokenState() {
+  const tokenInput = $('apiToken');
+  if (tokenInput) {
+    tokenInput.placeholder = hasApiToken
+      ? '已配对（留空保持不变）'
+      : '点击上方一键配对，或粘贴采集密钥';
+  }
+  if ($('disconnectBtn')) $('disconnectBtn').hidden = !hasApiToken;
+}
+
+async function doRefresh() {
   const [status] = await Promise.all([request('GET_STATUS'), detectActiveTab()]);
   if (!status.ok) throw new Error(explain(status.reason));
   enabled = status.enabled;
+  hasApiToken = Boolean(status.paired);
+  lastServerDietMode = status.serverDietMode || null;
+
+  const optInBanner = $('optInBanner');
+  if (optInBanner) optInBanner.hidden = enabled;
 
   const orb = $('statusOrb');
   orb.className = !enabled ? 'orb' : (status.paired ? 'orb is-live' : 'orb is-unpaired');
@@ -193,8 +217,9 @@ async function refresh() {
   toggle.classList.toggle('is-active', enabled);
 
   const pairBadge = $('pairBadge');
-  pairBadge.textContent = status.paired ? '● 已连接本机' : '○ 待握手配对';
+  pairBadge.textContent = status.paired ? '● 已连接本机' : '待配对（本地暂存）';
   pairBadge.classList.toggle('is-paired', Boolean(status.paired));
+  renderTokenState();
 
   updateButtons();
   $('ackCount').textContent = status.stats.acknowledged || 0;
@@ -202,29 +227,52 @@ async function refresh() {
   $('blockedCount').textContent = status.blockedCount;
   $('blockedCount').classList.toggle('is-alert', status.blockedCount > 0);
 
+  const telemetryPending = (status.visitQueueSize || 0) + (status.feedQueueSize || 0);
   $('lastError').textContent = status.stats.lastError ? '提示：' + explain(status.stats.lastError) : '';
   $('queueState').textContent = !enabled
     ? (status.queueSize > 0 ? `已暂停采集；队列中保留 ${status.queueSize} 条待同步。` : '')
-    : !status.paired ? '尚未配对本机密钥，已采集记录暂存在扩展本地队列中。'
+    : !status.paired ? '待配对（本地暂存）：已采集记录暂存在扩展本地队列中。'
     : status.syncing ? '正在与本机工作台同步入库…'
-    : status.queueSize === 0 ? ''
+    : status.queueSize === 0 ? (telemetryPending > 0 ? `另有 ${telemetryPending} 条节律遥测等待下次同步。` : '')
     : status.blockedCount === status.queueSize ? '存在异常记录，请检查本机服务后点击「重试异常」。'
     : status.nextRetryAt > Date.now() ? `下次自动重试：${formatTime(status.nextRetryAt)}`
     : '';
 
-  renderDietModeBar(status.localDietMode || currentSettings.localDietMode, status.serverDietMode);
+  renderDietModeBar(status.localDietMode || currentSettings.localDietMode, lastServerDietMode);
   renderActiveSiteCard();
+}
+
+function refresh({ force = false } = {}) {
+  if (refreshInFlight) {
+    if (force) refreshPending = true;
+    return refreshInFlight;
+  }
+  const run = async () => {
+    try {
+      await doRefresh();
+    } finally {
+      if (refreshPending) {
+        refreshPending = false;
+        await doRefresh();
+      }
+    }
+  };
+  refreshInFlight = run().finally(() => { refreshInFlight = null; });
+  return refreshInFlight;
 }
 
 function populate(settings) {
   currentSettings = structuredClone(settings);
-  for (const key of ['endpoint', 'apiToken', 'flushIntervalMinutes', 'minTextLength']) {
-    if ($(key)) $(key).value = settings[key];
+  hasApiToken = Boolean(settings.hasApiToken);
+  for (const key of ['endpoint', 'flushIntervalMinutes', 'minTextLength']) {
+    if ($(key) && settings[key] !== undefined) $(key).value = settings[key];
   }
+  if ($('apiToken')) $('apiToken').value = '';
+  renderTokenState();
   if ($('smartFilter')) $('smartFilter').checked = settings.smartFilter !== false;
   if ($('ambientNudge')) $('ambientNudge').checked = settings.ambientNudge !== false;
-  $('blockedDomains').value = settings.blockedDomains.join('\n');
-  renderDietModeBar(settings.localDietMode, 'balanced');
+  $('blockedDomains').value = (settings.blockedDomains || []).join('\n');
+  renderDietModeBar(settings.localDietMode, lastServerDietMode);
   renderActiveSiteCard();
 }
 
@@ -236,7 +284,7 @@ async function action(task, group = 'settings') {
   finally {
     operations.delete(group);
     updateButtons();
-    await refresh().catch(error => { $('result').textContent = error.message; });
+    await refresh({ force: true }).catch(error => { $('result').textContent = error.message; });
   }
 }
 
@@ -278,7 +326,8 @@ $('toggleSiteBlockBtn').addEventListener('click', () => action(async () => {
   }
 }));
 
-for (const btn of document.querySelectorAll('#dietModeBar .mode-pill')) {
+const dietModeButtons = [...document.querySelectorAll('#dietModeBar .mode-pill')];
+for (const btn of dietModeButtons) {
   btn.addEventListener('click', () => action(async () => {
     const mode = btn.dataset.mode || 'sync';
     await update({ localDietMode: mode });
@@ -287,6 +336,22 @@ for (const btn of document.querySelectorAll('#dietModeBar .mode-pill')) {
       : `随身食谱已切换为「${btn.textContent}」。`;
   }));
 }
+
+$('dietModeBar').addEventListener('keydown', event => {
+  const keys = ['ArrowLeft', 'ArrowRight', 'Home', 'End'];
+  if (!keys.includes(event.key) || !dietModeButtons.length) return;
+  const currentIdx = Math.max(0, dietModeButtons.indexOf(document.activeElement));
+  let nextIdx = currentIdx;
+  if (event.key === 'ArrowRight') nextIdx = (currentIdx + 1) % dietModeButtons.length;
+  else if (event.key === 'ArrowLeft') nextIdx = (currentIdx - 1 + dietModeButtons.length) % dietModeButtons.length;
+  else if (event.key === 'Home') nextIdx = 0;
+  else if (event.key === 'End') nextIdx = dietModeButtons.length - 1;
+  event.preventDefault();
+  const target = dietModeButtons[nextIdx];
+  for (const btn of dietModeButtons) btn.tabIndex = btn === target ? 0 : -1;
+  target.focus();
+  if (!target.disabled) target.click();
+});
 
 $('smartFilter').addEventListener('change', () => action(async () => {
   const on = Boolean($('smartFilter').checked);
@@ -302,16 +367,26 @@ $('ambientNudge').addEventListener('change', () => action(async () => {
 
 $('saveBtn').addEventListener('click', () => action(async () => {
   pairingEpoch++;
-  await update({
+  const patch = {
     endpoint: $('endpoint').value.trim(),
-    apiToken: $('apiToken').value.trim(),
     flushIntervalMinutes: Number($('flushIntervalMinutes').value),
     minTextLength: Number($('minTextLength').value),
     smartFilter: Boolean($('smartFilter').checked),
     ambientNudge: Boolean($('ambientNudge').checked),
     blockedDomains: $('blockedDomains').value.split(/\r?\n/).map(value => value.trim()).filter(Boolean),
-  });
+  };
+  const tokenInput = $('apiToken').value.trim();
+  if (tokenInput) patch.apiToken = tokenInput;
+  await update(patch);
   $('result').textContent = '配置已保存。';
+}));
+
+$('disconnectBtn').addEventListener('click', () => action(async () => {
+  if (!window.confirm('确认断开本机配对并清除本地保存的采集密钥？待同步队列将保留。')) return;
+  pairingEpoch++;
+  await update({ apiToken: '' });
+  $('pairHint').textContent = '';
+  $('result').textContent = '已断开本机配对，采集密钥已清除；待同步队列保留。';
 }));
 
 $('pairBtn').addEventListener('click', () => action(async () => {
@@ -329,6 +404,7 @@ async function checkPendingPairing() {
   try {
     const st = await request('PAIRING_STATUS').catch(() => null);
     if (epoch !== pairingEpoch || !st?.ok || !st.pending) return;
+    if ($('settingsDetails')) $('settingsDetails').open = true;
     $('pairHint').textContent = '等待本机确认配对 · 校验码：' + st.verificationCode;
     const claim = await request('POLL_PAIRING').catch(() => null);
     if (epoch !== pairingEpoch || !claim) return;
@@ -338,7 +414,7 @@ async function checkPendingPairing() {
       updateButtons();
       $('pairHint').textContent = '已完成本机一键握手配对！';
       $('result').textContent = '配对成功，采集密钥已自动写入受限存储。';
-      await refresh();
+      await refresh({ force: true });
     } else if (!claim.ok && !['network_error', 'http_408', 'http_429'].includes(claim.reason) && !/^http_5\d\d$/.test(claim.reason || '')) {
       $('pairHint').textContent = '';
       $('result').textContent = explain(claim.reason);
@@ -381,5 +457,5 @@ $('clearBtn').addEventListener('click', () => action(async () => {
 
 setInterval(() => {
   checkPendingPairing().catch(() => {});
-  refresh().catch(error => { $('result').textContent = error.message; });
+  if (!refreshInFlight) refresh().catch(error => { $('result').textContent = error.message; });
 }, 2000);

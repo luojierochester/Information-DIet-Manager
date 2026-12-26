@@ -392,7 +392,7 @@ test('dual-ledger portal feed tracking reports rhythm sessions to /collect/feed 
   assert.equal(rec.ok, true);
   assert.equal(posted.length, 1);
   assert.equal(posted[0].url, 'http://127.0.0.1:8000/collect/feed');
-  assert.equal(posted[0].body.url, 'https://www.zhihu.com/hot');
+  assert.equal(posted[0].body.url, 'https://www.zhihu.com/');
   assert.equal(posted[0].body.active_dwell_ms, 195000);
   assert.equal(posted[0].body.scroll_bursts, 10);
 
@@ -407,4 +407,77 @@ test('dual-ledger portal feed tracking reports rhythm sessions to /collect/feed 
   assert.equal(nudge.show, true);
   assert.equal(nudge.kind, 'feed_snacking');
   assert.equal(nudge.minutes, 3);
+});
+
+test('serverDietMode defaults to null; visit/feed queues coalesce, persist in sessionStorage, flush, and clear', async () => {
+  const sessionStorage = memory();
+  const storage = memory();
+  let online = false;
+  const posted = [];
+  const f1 = fixture({
+    storage,
+    sessionStorage,
+    fetchImpl: async (url, init) => {
+      if (!online) throw new Error('offline');
+      posted.push({ url, body: JSON.parse(init.body) });
+      return response({ recorded: 1 });
+    },
+  });
+  await f1.collector.initialize();
+  await f1.collector.updateSettings({ enabled: true, apiToken: 'e'.repeat(43) });
+  assert.equal((await f1.collector.status()).serverDietMode, null);
+  assert.equal((await f1.collector.status()).activeDietMode, null);
+
+  // Offline visit and feed telemetry coalesce into separate bounded queues without altering article queueSize
+  const v1 = await f1.collector.recordVisit({ url: 'https://example.test/a', visitedAt: 1000, activeDwellMs: 5000, maxScrollPct: 20 });
+  const v2 = await f1.collector.recordVisit({ url: 'https://example.test/a', visitedAt: 1000, activeDwellMs: 18000, maxScrollPct: 75 });
+  const fs1 = await f1.collector.recordFeedSession({ url: 'https://www.zhihu.com/hot', channel: 'soc', startedAt: 2000, activeDwellMs: 4000, scrollBursts: 2 });
+  const fs2 = await f1.collector.recordFeedSession({ url: 'https://www.zhihu.com/explore', channel: 'soc', startedAt: 2000, activeDwellMs: 12000, scrollBursts: 6 });
+  assert.equal(v1.queued, true); assert.equal(v2.queued, true);
+  assert.equal(fs1.queued, true); assert.equal(fs2.queued, true);
+  f1.collector.snoozeNudge(15);
+  await new Promise(setImmediate);
+
+  const st1 = await f1.collector.status();
+  assert.equal(st1.queueSize, 0);
+  assert.equal(st1.visitQueueSize, 1);
+  assert.equal(st1.feedQueueSize, 1);
+
+  // Worker restart hydrates snoozedUntil, recentVisits, visitQueue, and feedQueue from sessionStorage
+  online = true;
+  const f2 = fixture({
+    storage,
+    sessionStorage,
+    fetchImpl: async (url, init) => {
+      posted.push({ url, body: JSON.parse(init.body) });
+      return response({ recorded: 1 });
+    },
+  });
+  await f2.collector.initialize();
+  assert.equal((await f2.collector.evaluateNudge({ channel: 'ent' })).show, false);
+  const st2 = await f2.collector.status();
+  assert.equal(st2.visitQueueSize, 1);
+  assert.equal(st2.feedQueueSize, 1);
+
+  await f2.collector.flush({ force: true });
+  assert.equal(posted.length, 2);
+  assert.equal(posted[0].body.active_dwell_ms, 18000);
+  assert.equal(posted[0].body.max_scroll_pct, 75);
+  assert.equal(posted[1].body.url, 'https://www.zhihu.com/');
+  assert.equal(posted[1].body.active_dwell_ms, 12000);
+  assert.equal(posted[1].body.scroll_bursts, 6);
+  assert.equal((await f2.collector.status()).visitQueueSize, 0);
+  assert.equal((await f2.collector.status()).feedQueueSize, 0);
+
+  // CLEAR_QUEUE clears pending visit/feed queues too
+  online = false;
+  const f3 = fixture({ storage, sessionStorage, fetchImpl: async () => { throw new Error('offline'); } });
+  await f3.collector.initialize();
+  await f3.collector.recordVisit({ url: 'https://example.test/b', visitedAt: 3000, activeDwellMs: 3000 });
+  await f3.collector.recordFeedSession({ url: 'https://www.weibo.com/', channel: 'soc', startedAt: 4000, activeDwellMs: 3000, scrollBursts: 1 });
+  assert.equal((await f3.collector.status()).visitQueueSize, 1);
+  assert.equal((await f3.collector.status()).feedQueueSize, 1);
+  await f3.collector.clear();
+  assert.equal((await f3.collector.status()).visitQueueSize, 0);
+  assert.equal((await f3.collector.status()).feedQueueSize, 0);
 });

@@ -456,3 +456,191 @@ def test_default_labels_url_rule_hardening_honest_empty_similarity_and_warning_l
     assert "pooling=mean" in fp
     assert any("Failed to parse idm_model_meta.json" in rec.message for rec in caplog.records)
     assert all("SECRET_CORRUPT_JSON" not in rec.message for rec in caplog.records)
+
+
+def test_dept3_acl_nameerror_fix_onnx_logits_sep_status_and_lexicon_fixes(
+    tmp_path, monkeypatch, caplog
+):
+    from src.hyh import taste_curation
+
+    # 1. Windows ACL helper uses protect_private_files (no NameError) and does not swallow errors
+    seen_paths = []
+
+    def fake_protect(paths):
+        seen_paths.extend(Path(p) for p in paths)
+
+    monkeypatch.setattr(search_engine.os, "name", "nt")
+    monkeypatch.setattr(taste_curation.os, "name", "nt")
+    monkeypatch.setattr(search_engine, "protect_private_files", fake_protect)
+    monkeypatch.setattr(taste_curation, "protect_private_files", fake_protect)
+    fts_file = tmp_path / "acl.sqlite3.fts5"
+    cur_file = tmp_path / "acl.sqlite3.curation.sqlite3"
+    search_engine._ensure_private_sqlite_file(fts_file)
+    taste_curation._ensure_private_file(cur_file)
+    assert fts_file in seen_paths and cur_file in seen_paths
+    assert fts_file.exists() and cur_file.exists()
+
+    def boom_protect(_paths):
+        raise RuntimeError("acl failed")
+
+    monkeypatch.setattr(search_engine, "protect_private_files", boom_protect)
+    monkeypatch.setattr(taste_curation, "protect_private_files", boom_protect)
+    with pytest.raises(RuntimeError, match="acl failed"):
+        search_engine._ensure_private_sqlite_file(fts_file)
+    with pytest.raises(RuntimeError, match="acl failed"):
+        taste_curation._ensure_private_file(cur_file)
+
+    # 2. LightweightTokenizer exposes sep_token cleanly and never defaults missing sep to 0 ([PAD])
+    no_sep_dir = tmp_path / "no_sep_tok"
+    no_sep_dir.mkdir()
+    (no_sep_dir / "vocab.txt").write_text("[PAD]\n[UNK]\n[CLS]\nhello\n", encoding="utf-8")
+    with caplog.at_level("WARNING", logger=local_inference.__name__):
+        tok_no_sep = local_inference.LightweightTokenizer(no_sep_dir, max_length=16)
+    assert tok_no_sep.sep_token is None
+    assert tok_no_sep.sep_id is None
+    enc_no_sep = tok_no_sep.encode_batch(["hello"])
+    assert enc_no_sep["input_ids"][0].tolist() == [2, 3]
+
+    xlmr_dir = tmp_path / "xlmr_tok"
+    xlmr_dir.mkdir()
+    (xlmr_dir / "vocab.txt").write_text("<pad>\n<unk>\n<s>\n</s>\nworld\n", encoding="utf-8")
+    tok_xlmr = local_inference.LightweightTokenizer(xlmr_dir, max_length=16)
+    assert tok_xlmr.sep_token == "</s>"
+    assert tok_xlmr.sep_id == 3
+
+    # 3. OnnxSequenceClassifier: return_logits, JSON guards, reject HF LABEL_*, width check
+    cls_dir = tmp_path / "cls_dept3"
+    write_synthetic_onnx_classifier_bundle(
+        cls_dir,
+        id2label=local_analysis_pipeline.DEFAULT_CLASSIFIER_ID2LABEL,
+        positive_tokens_by_class={1: ["rust"]},
+    )
+    # Overwrite config.json with HF default LABEL_0..LABEL_6; canonical fallback must win
+    (cls_dir / "config.json").write_text(
+        json.dumps({"id2label": {str(i): f"LABEL_{i}" for i in range(7)}}),
+        encoding="utf-8",
+    )
+    (cls_dir / "id2label.json").write_text("{CORRUPT_ID2LABEL", encoding="utf-8")
+
+    class FakeInput:
+        def __init__(self, name: str):
+            self.name = name
+
+    class FakeSessionOptions:
+        graph_optimization_level = None
+        intra_op_num_threads = 1
+        inter_op_num_threads = 1
+
+    class FakeGraphOpt:
+        ORT_ENABLE_ALL = 99
+
+    logits_width = {"n": 7}
+
+    class FakeInferenceSession:
+        def __init__(self, *_a, **_kw):
+            pass
+
+        def get_inputs(self):
+            return [FakeInput("input_ids"), FakeInput("attention_mask")]
+
+        def run(self, _out_names, feed):
+            ids = np.asarray(feed["input_ids"], dtype=np.int64)
+            rows = []
+            for b in range(ids.shape[0]):
+                vec = [0.0] * logits_width["n"]
+                vec[1 % logits_width["n"]] = 3.0
+                rows.append(vec)
+            return [np.asarray(rows, dtype=np.float32)]
+
+    monkeypatch.setattr(
+        local_inference,
+        "_ort",
+        types.SimpleNamespace(
+            SessionOptions=FakeSessionOptions,
+            GraphOptimizationLevel=FakeGraphOpt,
+            get_available_providers=lambda: ["CPUExecutionProvider"],
+            InferenceSession=FakeInferenceSession,
+        ),
+    )
+    caplog.clear()
+    with caplog.at_level("WARNING", logger=local_inference.__name__):
+        clf = local_inference.OnnxSequenceClassifier(
+            cls_dir,
+            default_id2label=local_analysis_pipeline.DEFAULT_CLASSIFIER_ID2LABEL,
+        )
+    assert clf.id2label == local_analysis_pipeline.DEFAULT_CLASSIFIER_ID2LABEL
+    assert any("LABEL_*" in rec.message for rec in caplog.records)
+    assert any("Failed to parse id2label.json" in rec.message for rec in caplog.records)
+    assert all("CORRUPT_ID2LABEL" not in rec.message for rec in caplog.records)
+
+    preds_only = clf.predict_batch(["hello"])
+    assert isinstance(preds_only, list) and len(preds_only) == 1 and len(preds_only[0]) == 3
+    preds_with_logits, raw_logits = clf.predict_batch(["hello"], return_logits=True)
+    assert preds_with_logits == preds_only
+    assert len(raw_logits) == 1 and len(raw_logits[0]) == 7 and raw_logits[0][1] == 3.0
+
+    logits_width["n"] = 3
+    with pytest.raises(RuntimeError, match="does not match logits width"):
+        clf.predict_batch(["hello"])
+
+    # 4. get_inference_status must NOT fall back to default subdir when explicit env path is broken
+    db_file = tmp_path / "status-check.sqlite3"
+    default_cls = tmp_path / "models" / "classifier"
+    default_sent = tmp_path / "models" / "sentiment"
+    default_cls.mkdir(parents=True)
+    default_sent.mkdir(parents=True)
+    (default_cls / "model.onnx").write_bytes(b"default")
+    (default_sent / "model.onnx").write_bytes(b"default")
+    monkeypatch.setenv("IDM_CLASSIFIER_MODEL_PATH", str(tmp_path / "missing_cls"))
+    monkeypatch.setenv("IDM_SENTIMENT_MODEL_PATH", str(tmp_path / "missing_sent"))
+    monkeypatch.setattr(db, "DB_PATH", db_file)
+    db.init_db(api._schema_path())
+    with db.get_conn() as conn:
+        status = local_inference.get_inference_status(conn, db_file)
+    assert status["analysis"]["classifier_backend"] == "rule-hybrid"
+    assert status["analysis"]["classifier_config_error"] is True
+    assert status["analysis"]["sentiment_backend"] == "lexicon-hybrid"
+    assert status["analysis"]["sentiment_config_error"] is True
+    monkeypatch.delenv("IDM_CLASSIFIER_MODEL_PATH", raising=False)
+    monkeypatch.delenv("IDM_SENTIMENT_MODEL_PATH", raising=False)
+
+    # 5. CJK negation handling + lexicon hit count provenance + zero-hit Neutral contract
+    assert local_analysis_pipeline._is_negated("不可推荐", 2) is True
+    assert local_analysis_pipeline._is_negated("不可能成功", 3) is True
+    assert local_analysis_pipeline._is_negated("不足以解决", 3) is True
+    assert local_analysis_pipeline._is_negated("无奈失败", 2) is False
+    assert local_analysis_pipeline._is_negated("无聊标题党", 2) is False
+    assert local_analysis_pipeline._is_negated("无关焦虑", 2) is False
+    assert local_analysis_pipeline._is_negated("不同创新", 2) is False
+    assert local_analysis_pipeline._is_negated("不均优化", 2) is False
+    assert local_analysis_pipeline._is_negated("不足优化", 2) is False
+    lbl0, pol0, val0, hits0 = local_analysis_pipeline._score_bilingual_sentiment_with_hits("普通中性文本")
+    assert (lbl0, pol0, val0, hits0) == ("Neutral", 0.0, True, 0)
+    lbl1, pol1, val1, hits1 = local_analysis_pipeline._score_bilingual_sentiment_with_hits("不可推荐")
+    assert lbl1 == "Negative" and pol1 < 0 and val1 is True and hits1 == 1
+
+    # 6. execute_local_lightweight_pipeline unifies default-subdir ONNX inference fallback
+    class _BoomOnnx:
+        sep_token = "</s>"
+
+        def __init__(self, *_a, **_kw):
+            pass
+
+        def predict_batch(self, _texts):
+            raise RuntimeError("boom")
+
+    monkeypatch.setattr(local_analysis_pipeline, "OnnxSequenceClassifier", _BoomOnnx)
+    rows = [
+        {"id": 1, "ts": BASE_TS, "title": "custom note", "text": "普通中性文本", "url": "https://unmatched.invalid/1", "channel": "web"},
+        {"id": 2, "ts": BASE_TS + 1000, "title": "another note", "text": "优秀优化", "url": "https://unmatched.invalid/2", "channel": "web"},
+    ]
+    caplog.clear()
+    with caplog.at_level("WARNING", logger=local_analysis_pipeline.__name__):
+        out = local_analysis_pipeline.execute_local_lightweight_pipeline(rows, db_path=db_file)
+    report = out["evaluator"].evaluate(out["df3"]).to_dict()
+    assert report["engine"]["classifier"] == "rules-domain-v2"
+    assert report["engine"]["sentiment"] == "bilingual-lexicon-v2"
+    assert report["sentiment"]["lexicon_hit_count"] == 2
+    assert report["sentiment"]["lexicon_zero_hit_count"] == 1
+    assert any("Default classifier ONNX inference failed" in rec.message for rec in caplog.records)
+    assert any("Default sentiment ONNX inference failed" in rec.message for rec in caplog.records)

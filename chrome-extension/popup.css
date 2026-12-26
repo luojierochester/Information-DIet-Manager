@@ -4,8 +4,8 @@
   --border-hairline: rgba(255, 255, 255, 0.085);
   --border-specular: rgba(255, 255, 255, 0.14);
   --text-primary: #f1f5f9;
-  --text-secondary: #94a3b8;
-  --text-muted: #64748b;
+  --text-secondary: #cbd5e1;
+  --text-muted: #94a3b8;
   --cyan: #38bdf8;
   --emerald: #34d399;
   --amber: #fbbf24;
@@ -39,18 +39,20 @@ button:disabled {
 
 button:focus-visible,
 input:focus-visible,
-textarea:focus-visible {
+textarea:focus-visible,
+summary:focus-visible,
+a:focus-visible {
   outline: 2px solid var(--cyan);
   outline-offset: 2px;
 }
 
 .wrap {
   width: 372px;
-  padding: 13px;
+  padding: 11px 12px;
   box-sizing: border-box;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 8px;
 }
 
 /* Top Wristband Header */
@@ -166,6 +168,55 @@ h1 {
     0 8px 24px -12px rgba(0, 0, 0, 0.65);
   border-radius: 14px;
   padding: 11px 12px;
+}
+
+/* First-Run Opt-In Disclosure Banner */
+.disclosure-card {
+  background: linear-gradient(135deg, rgba(251, 191, 36, 0.11) 0%, rgba(15, 23, 42, 0.92) 72%);
+  border-color: rgba(251, 191, 36, 0.34);
+  padding: 9px 11px;
+}
+
+.disclosure-card[hidden] {
+  display: none;
+}
+
+.disclosure-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+
+.disclosure-title {
+  font-size: 11px;
+  font-weight: 660;
+  color: #fde68a;
+}
+
+.disclosure-link {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--cyan);
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.disclosure-link:hover {
+  text-decoration: underline;
+}
+
+.disclosure-body {
+  margin: 0;
+  font-size: 10.5px;
+  line-height: 1.45;
+  color: #e2e8f0;
+}
+
+.disclosure-body strong {
+  color: #f8fafc;
+  font-weight: 640;
 }
 
 /* Active Webpage Ingredient Scanner Card */
@@ -428,6 +479,83 @@ h1 {
   border-color: rgba(244, 63, 94, 0.55);
 }
 
+/* Collapsible Advanced Settings & Pairing Drawer */
+.settings-details {
+  padding: 0;
+  overflow: hidden;
+}
+
+.settings-summary {
+  list-style: none;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  user-select: none;
+}
+
+.settings-summary::-webkit-details-marker {
+  display: none;
+}
+
+.summary-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.chevron {
+  display: inline-block;
+  font-size: 11px;
+  color: var(--text-muted);
+  transition: transform 0.18s ease;
+}
+
+.settings-details[open] .chevron {
+  transform: rotate(90deg);
+}
+
+.settings-body {
+  padding: 2px 12px 12px;
+  border-top: 1px solid var(--border-hairline);
+}
+
+.label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 3px;
+}
+
+.label-row label {
+  margin: 0;
+}
+
+.inline-danger-btn {
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  background: rgba(244, 63, 94, 0.12);
+  border: 1px solid rgba(244, 63, 94, 0.36);
+  color: #fda4af;
+  white-space: nowrap;
+}
+
+.inline-danger-btn:hover:not(:disabled) {
+  background: rgba(244, 63, 94, 0.24);
+  border-color: rgba(244, 63, 94, 0.6);
+  color: #ffe4e6;
+}
+
+.inline-danger-btn[hidden] {
+  display: none;
+}
+
 /* Guardrails & Local Pairing */
 .pair-badge {
   font-size: 10.5px;
@@ -562,6 +690,12 @@ textarea {
   color: var(--text-primary);
   font: inherit;
   font-size: 11.5px;
+}
+
+input:not([type="checkbox"])::placeholder,
+textarea::placeholder {
+  color: var(--text-muted);
+  opacity: 1;
 }
 
 textarea {

@@ -18,18 +18,66 @@ EXPORT_CSV_COLUMNS = {
             "author", "tags", "meta", "created_at"),
 }
 TRAINING_CSV_COLUMNS = ("input", "label", "ts", "url", "title", "source")
+TRAINING_RESEARCH_CSV_COLUMNS = TRAINING_CSV_COLUMNS + (
+    "item_id",
+    "domain_group",
+    "url_hash",
+    "content_hash",
+    "is_title_only",
+    "label_provenance",
+    "digestion_override",
+    "active_dwell_ms",
+    "max_scroll_pct",
+)
 
 
 _INTERNAL_HOST_SUFFIXES = (".localhost", ".local", ".internal", ".lan", ".home.arpa", ".corp")
+_MULTIPART_PUBLIC_SUFFIXES = frozenset({
+    "co.uk", "org.uk", "ac.uk", "gov.uk",
+    "com.cn", "net.cn", "org.cn", "edu.cn", "gov.cn",
+    "co.jp", "ne.jp", "or.jp", "ac.jp",
+    "com.au", "net.au", "org.au",
+    "co.kr", "com.tw", "org.tw", "com.hk",
+    "co.in", "com.br", "com.sg", "co.nz", "com.mx",
+})
 _CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
 _IPV4_NUM_LABEL_RE = re.compile(r"(?:0[xX][0-9a-fA-F]*|[0-9]+)\Z")
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 _CONTROL_OR_WS_RE = re.compile(r"[\s\x00-\x1f\x7f]")
-_AUTH_ASCII_RE = re.compile(
-    r"(?<![a-z0-9])(?:"
+# Anchor auth URL matching to hostname labels, path segments, and query keys so
+# CS/engineering essays mentioning "register", "verify", "callback", or "auth"
+# in titles or article slugs are not falsely dropped.
+_AUTH_HOST_RE = re.compile(
+    r"(?:^|\.)(?:"
+    r"login|signin|sign[-_]?in|signup|sign[-_]?up|oauth2?|sso|"
+    r"auth|authn|authz|billing|saml|passwd"
+    r")(?:\.|$)",
+    re.IGNORECASE,
+)
+_AUTH_PATH_RE = re.compile(
+    r"(?:^|/)(?:"
     r"login|signin|sign[-_]?in|signup|sign[-_]?up|oauth2?|authorize|sso|"
     r"callback|logout|sign[-_]?out|register|captcha|verify|auth|authn|authz|"
-    r"2fa|mfa|otp|billing|saml|password|passwd"
+    r"2fa|mfa|otp|billing|saml|password|passwd|"
+    r"reset[-_]?password|forgot[-_]?password|verify[-_]?email|auth[-_]?callback|oauth[-_]?callback"
+    r")(?:/|\.(?:html?|php|aspx?|jsp|cgi)|$)",
+    re.IGNORECASE,
+)
+_AUTH_QUERY_KEY_RE = re.compile(
+    r"^(?:"
+    r"login|signin|sign[-_]?in|signup|sign[-_]?up|oauth2?|authorize|sso|"
+    r"callback|logout|sign[-_]?out|register|captcha|verify|verify[-_]?token|verification[-_]?token|"
+    r"auth|authn|authz|auth[-_]?token|id[-_]?token|access[-_]?token|refresh[-_]?token|"
+    r"2fa|mfa|otp|billing|saml|samlrequest|samlresponse|password|passwd|reset[-_]?token"
+    r")$",
+    re.IGNORECASE,
+)
+_AUTH_TITLE_ASCII_RE = re.compile(
+    r"(?<![a-z0-9])(?:"
+    r"login|signin|sign[-_\s]+in|signup|sign[-_\s]+up|logout|sign[-_\s]+out|"
+    r"log[-_\s]+in|log[-_\s]+out|captcha|two[- ]factor\s+authentication|"
+    r"reset\s+password|forgot\s+password|enter\s+password|"
+    r"verify\s+your\s+(?:email|account)|please\s+verify"
     r")(?![a-z0-9])",
     re.IGNORECASE,
 )
@@ -185,33 +233,79 @@ def _unquote_twice(value: str) -> str:
 
 
 def _is_auth_like(url: str, title: Optional[str] = None) -> bool:
-    pieces = []
     if isinstance(url, str) and url:
         try:
             u = urlsplit(url)
-            if u.hostname:
-                pieces.append(u.hostname.lower())
-            pieces.append(_unquote_twice(u.path).lower())
+            host = (u.hostname or "").strip().lower().rstrip(".")
+            if host and _AUTH_HOST_RE.search(host):
+                return True
+            path = _unquote_twice(u.path).lower()
+            if path and (_AUTH_PATH_RE.search(path) or any(k in path for k in _AUTH_CJK_KEYWORDS)):
+                return True
+            query_sources = [u.query]
             frag = _unquote_twice(u.fragment).lower()
             if frag:
-                frag_path, _, frag_query = frag.partition("?")
-                pieces.append(frag_path)
-                for k, v in parse_qsl(frag_query, keep_blank_values=True):
-                    pieces.append(_unquote_twice(k).lower())
-                    pieces.append(_unquote_twice(v).lower())
-            for k, v in parse_qsl(u.query, keep_blank_values=True):
-                pieces.append(_unquote_twice(k).lower())
-                pieces.append(_unquote_twice(v).lower())
+                frag_path, sep, frag_query = frag.partition("?")
+                if frag_path and (
+                    _AUTH_PATH_RE.search(frag_path)
+                    or any(k in frag_path for k in _AUTH_CJK_KEYWORDS)
+                ):
+                    return True
+                if sep and frag_query:
+                    query_sources.append(frag_query)
+            for qs in query_sources:
+                for k, v in parse_qsl(qs, keep_blank_values=True):
+                    k_norm = _unquote_twice(k).strip().lower()
+                    v_norm = _unquote_twice(v).strip().lower()
+                    if _AUTH_QUERY_KEY_RE.fullmatch(k_norm):
+                        return True
+                    if any(kw in k_norm or kw in v_norm for kw in _AUTH_CJK_KEYWORDS):
+                        return True
+                    if v_norm.startswith(("/", "http://", "https://")):
+                        try:
+                            vu = urlsplit(v_norm)
+                            v_host = (vu.hostname or "").strip().lower().rstrip(".")
+                            if (v_host and _AUTH_HOST_RE.search(v_host)) or _AUTH_PATH_RE.search(
+                                _unquote_twice(vu.path).lower()
+                            ):
+                                return True
+                        except Exception:
+                            pass
         except Exception:
-            pieces.append(_unquote_twice(url).lower())
+            raw = _unquote_twice(url).lower()
+            if _AUTH_PATH_RE.search(raw) or any(k in raw for k in _AUTH_CJK_KEYWORDS):
+                return True
     if title:
-        pieces.append(_unquote_twice(title).lower())
-    for piece in pieces:
-        if not piece:
-            continue
-        if _AUTH_ASCII_RE.search(piece) or any(k in piece for k in _AUTH_CJK_KEYWORDS):
+        t_norm = _unquote_twice(title).lower()
+        if _AUTH_TITLE_ASCII_RE.search(t_norm) or any(k in t_norm for k in _AUTH_CJK_KEYWORDS):
             return True
     return False
+
+
+def _extract_domain_group(url: str) -> str:
+    """Return lowercased registrable host (eTLD+1 heuristic, IP literals preserved)."""
+    if not isinstance(url, str) or not url.strip():
+        return ""
+    try:
+        host = (urlsplit(url.strip()).hostname or "").strip().lower().rstrip(".")
+    except Exception:
+        return ""
+    if not host:
+        return ""
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]
+    try:
+        return str(ipaddress.ip_address(host))
+    except ValueError:
+        pass
+    if host.startswith("www."):
+        host = host[4:]
+    labels = [lbl for lbl in host.split(".") if lbl]
+    if len(labels) <= 2:
+        return ".".join(labels)
+    if ".".join(labels[-2:]) in _MULTIPART_PUBLIC_SUFFIXES and len(labels) >= 3:
+        return ".".join(labels[-3:])
+    return ".".join(labels[-2:])
 
 
 def _is_search_like(url: str, title: Optional[str] = None) -> bool:
@@ -265,9 +359,13 @@ def prepare_training_rows(
     dedup_by_input: bool,
     max_input_len: int,
     curated_labels: Optional[Dict[int, str]] = None,
+    include_research_meta: bool = False,
+    curation_meta: Optional[Dict[int, Dict[str, Any]]] = None,
+    attention_meta: Optional[Dict[int, Dict[str, Any]]] = None,
 ) -> Iterable[Dict[str, Any]]:
     for r in rows:
-        row_id = int(r["id"]) if r.get("id") is not None else -1
+        has_id = r.get("id") is not None
+        row_id = int(r["id"]) if has_id else -1
         if label_field == "curated":
             if not curated_labels or row_id not in curated_labels:
                 continue
@@ -277,7 +375,8 @@ def prepare_training_rows(
 
         url = str(r.get("url") or "")
         title = _clean_optional_str(r.get("title")) or ""
-        text = _clean_optional_str(r.get("text")) or title
+        raw_text = _clean_optional_str(r.get("text"))
+        text = raw_text or title
 
         if exclude_internal and _is_internal_url(url):
             continue
@@ -299,7 +398,7 @@ def prepare_training_rows(
             if budget.duplicate(key):
                 continue
 
-        yield {
+        out_row: Dict[str, Any] = {
             "input": input_text,
             "label": label,
             "ts": r.get("ts"),
@@ -307,3 +406,33 @@ def prepare_training_rows(
             "title": title,
             "source": r.get("source"),
         }
+        if include_research_meta:
+            c_info = (curation_meta or {}).get(row_id) if has_id else None
+            a_info = (attention_meta or {}).get(row_id) if has_id else None
+            digestion_override = (
+                c_info.get("digestion_override")
+                if isinstance(c_info, dict)
+                else r.get("digestion_override")
+            )
+            active_dwell_ms = (
+                a_info.get("active_dwell_ms")
+                if isinstance(a_info, dict) and "active_dwell_ms" in a_info
+                else r.get("active_dwell_ms")
+            )
+            max_scroll_pct = (
+                a_info.get("max_scroll_pct")
+                if isinstance(a_info, dict) and "max_scroll_pct" in a_info
+                else r.get("max_scroll_pct")
+            )
+            out_row.update({
+                "item_id": row_id if has_id else None,
+                "domain_group": _extract_domain_group(url),
+                "url_hash": r.get("url_hash"),
+                "content_hash": r.get("content_hash"),
+                "is_title_only": (raw_text is None) or (_compress_ws(raw_text) == _compress_ws(title)),
+                "label_provenance": "curated" if label_field == "curated" else f"field:{label_field}",
+                "digestion_override": digestion_override,
+                "active_dwell_ms": active_dwell_ms,
+                "max_scroll_pct": max_scroll_pct,
+            })
+        yield out_row

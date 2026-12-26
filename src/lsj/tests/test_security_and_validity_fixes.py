@@ -1329,3 +1329,271 @@ def test_hit_stopwords_qa1_residual_semantic_and_ocr_garbage_removed():
     assert not (token_set & banned_garbage)
     footnote_re = re.compile(r"[①②③④⑤⑥⑦⑧⑨⑩]|［.+］|［.|.］")
     assert not [tok for tok in lines if footnote_re.search(tok)]
+
+
+def test_similarity_portable_json_npz_persistence_and_legacy_deprecation(monkeypatch, tmp_path):
+    class _FakeCSR:
+        def __init__(self, data_tuple, shape):
+            data, indices, indptr = data_tuple
+            self.data = np.asarray(data, dtype=np.float32)
+            self.indices = np.asarray(indices, dtype=np.int32)
+            self.indptr = np.asarray(indptr, dtype=np.int32)
+            self.shape = tuple(int(x) for x in shape)
+
+        def tocsr(self):
+            return self
+
+        def toarray(self):
+            mat = np.zeros(self.shape, dtype=self.data.dtype)
+            for r in range(self.shape[0]):
+                start, end = int(self.indptr[r]), int(self.indptr[r + 1])
+                for pos in range(start, end):
+                    mat[r, int(self.indices[pos])] = self.data[pos]
+            return mat
+
+    class _FakeTfidf:
+        def __init__(self):
+            self.idf_ = None
+            self._idf_diag = None
+            self.use_idf = True
+            self.smooth_idf = True
+            self.sublinear_tf = True
+            self.norm = "l2"
+
+    class _FakeVectorizer:
+        def __init__(
+            self,
+            max_features=5000,
+            tokenizer=None,
+            token_pattern=None,
+            lowercase=True,
+            ngram_range=(1, 4),
+            dtype=np.float32,
+            sublinear_tf=True,
+            norm="l2",
+            use_idf=True,
+            smooth_idf=True,
+            min_df=1,
+            max_df=1.0,
+            vocabulary=None,
+        ):
+            self.max_features = max_features
+            self.tokenizer = tokenizer
+            self.token_pattern = token_pattern
+            self.lowercase = lowercase
+            self.ngram_range = ngram_range
+            self.dtype = dtype
+            self.sublinear_tf = sublinear_tf
+            self.norm = norm
+            self.use_idf = use_idf
+            self.smooth_idf = smooth_idf
+            self.min_df = min_df
+            self.max_df = max_df
+            self.vocabulary_ = dict(vocabulary) if vocabulary else {}
+            self.fixed_vocabulary_ = vocabulary is not None
+            self._tfidf = _FakeTfidf()
+
+        @property
+        def idf_(self):
+            return self._tfidf.idf_
+
+        def fit_transform(self, docs):
+            vocab = {}
+            tokenized = []
+            for d in docs:
+                toks = self.tokenizer(d)
+                tokenized.append(toks)
+                for t in toks:
+                    if t not in vocab:
+                        vocab[t] = len(vocab)
+            self.vocabulary_ = vocab
+            n_docs = len(docs)
+            df = np.zeros(len(vocab), dtype=np.float64)
+            for toks in tokenized:
+                for idx in {vocab[t] for t in toks}:
+                    df[idx] += 1.0
+            idf = np.log((1.0 + n_docs) / (1.0 + df)) + 1.0
+            self._tfidf.idf_ = idf
+            self._tfidf._idf_diag = np.diag(idf)
+            return self.transform(docs)
+
+        def transform(self, docs):
+            rows, cols, vals = [], [], []
+            indptr = [0]
+            for d in docs:
+                counts = {}
+                for t in self.tokenizer(d):
+                    if t in self.vocabulary_:
+                        idx = self.vocabulary_[t]
+                        counts[idx] = counts.get(idx, 0) + 1
+                vec = np.zeros(len(self.vocabulary_), dtype=self.dtype)
+                for idx, cnt in counts.items():
+                    tf = 1.0 + np.log(cnt) if self.sublinear_tf else float(cnt)
+                    vec[idx] = tf * self._tfidf.idf_[idx]
+                norm = np.linalg.norm(vec)
+                if norm > 0:
+                    vec /= norm
+                for idx in sorted(counts.keys()):
+                    cols.append(idx)
+                    vals.append(float(vec[idx]))
+                indptr.append(len(cols))
+            return _FakeCSR((vals, cols, indptr), shape=(len(docs), len(self.vocabulary_)))
+
+    def _fake_linear_kernel(a, b):
+        return a.toarray() @ b.toarray().T
+
+    sp_sparse_stub = types.SimpleNamespace(
+        csr_matrix=_FakeCSR,
+        diags=lambda arr, format="csr": np.diag(arr),
+    )
+    scipy_stub = types.ModuleType("scipy")
+    scipy_stub.sparse = sp_sparse_stub
+    monkeypatch.setitem(sys.modules, "scipy", scipy_stub)
+    monkeypatch.setitem(sys.modules, "scipy.sparse", sp_sparse_stub)
+
+    captured_log = {}
+    _stub(monkeypatch, "jieba", lcut=lambda text: text.lower().split())
+    _stub(
+        monkeypatch,
+        "utils",
+        __path__=[str(ALGORITHMS / "utils")],
+    )
+    _stub(
+        monkeypatch,
+        "utils.logger",
+        setup_logger=lambda name, log_file=None, **_kw: captured_log.setdefault("log_file", log_file)
+        and logging.getLogger(name),
+    )
+    _stub(monkeypatch, "sklearn")
+    _stub(monkeypatch, "sklearn.feature_extraction")
+    _stub(monkeypatch, "sklearn.feature_extraction.text", TfidfVectorizer=_FakeVectorizer)
+    _stub(monkeypatch, "sklearn.metrics")
+    _stub(monkeypatch, "sklearn.metrics.pairwise", linear_kernel=_fake_linear_kernel)
+    _stub(monkeypatch, "sklearn.cluster", KMeans=object, DBSCAN=object, MiniBatchKMeans=object)
+    sim_mod = _load_mod(monkeypatch, "_dept3_similarity", "similarity.py")
+    assert captured_log["log_file"] == "similarity.log"
+
+    sw = tmp_path / "sw.txt"
+    sw.write_text("the\n", encoding="utf-8")
+    analyzer = sim_mod.SimilarityAnalyzer(stopwords_path=str(sw), max_features=100)
+    secret_docs = [
+        "private alpha compiler optimization secret",
+        "",
+        "private beta database index secret",
+    ]
+    analyzer.fit(secret_docs)
+    base = tmp_path / "portable_sim"
+    meta_path, arrays_path = analyzer.save_portable_model(base)
+    assert meta_path.is_file() and arrays_path.is_file()
+
+    # Raw browsing documents MUST NOT appear in persisted JSON metadata or NPZ arrays
+    meta_text = meta_path.read_text(encoding="utf-8")
+    assert "private alpha compiler" not in meta_text
+    assert "documents" not in json.loads(meta_text)
+    assert "private alpha compiler" not in arrays_path.read_bytes().decode("latin-1", errors="ignore")
+
+    restored = sim_mod.SimilarityAnalyzer(stopwords_path=str(sw))
+    assert restored.load_portable_model(base) is True
+    assert restored.documents == []
+    sim_orig = analyzer.calculate_cosine_similarity("alpha compiler", "alpha optimization")
+    sim_rest = restored.calculate_cosine_similarity("alpha compiler", "alpha optimization")
+    assert math.isclose(sim_orig, sim_rest, rel_tol=1e-5, abs_tol=1e-6)
+    hits_orig = analyzer.find_similar_texts("database index", top_k=2, threshold=0.1)
+    hits_rest = restored.find_similar_texts("database index", top_k=2, threshold=0.1)
+    assert hits_orig == hits_rest and hits_rest[0][0] == 2
+
+    # Tampered format version rejected cleanly without mutating state
+    bad_meta = tmp_path / "bad_sim.json"
+    bad_npz = tmp_path / "bad_sim.npz"
+    bad_meta.write_text(json.dumps({"format": "wrong", "version": 99}), encoding="utf-8")
+    bad_npz.write_bytes(arrays_path.read_bytes())
+    assert restored.load_portable_model(tmp_path / "bad_sim") is False
+
+    # Pickle object-dtype payload inside NPZ must be rejected by allow_pickle=False
+    obj_npz = tmp_path / "obj_sim.npz"
+    obj_meta = tmp_path / "obj_sim.json"
+    obj_meta.write_text(meta_text, encoding="utf-8")
+    np.savez(obj_npz, idf=np.array([{"evil": 1}], dtype=object), doc_indices=np.array([0], dtype=np.int64))
+    assert restored.load_portable_model(tmp_path / "obj_sim") is False
+
+    # Legacy pickle methods remain functional for top-level picklable state and emit DeprecationWarning
+    # (Skip real pickle.dump of local stub class; verify warning directly via monkeypatch)
+    pkl_path = tmp_path / "legacy_sim.pkl"
+    orig_dump = sim_mod.pickle.dump
+    orig_load = sim_mod.pickle.load
+    monkeypatch.setattr(sim_mod.pickle, "dump", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        sim_mod.pickle,
+        "load",
+        lambda *_a, **_kw: {
+            "vectorizer": analyzer.vectorizer,
+            "tfidf_matrix": analyzer.tfidf_matrix,
+            "documents": analyzer.documents,
+            "stopwords": analyzer.stopwords,
+            "_doc_indices": analyzer._doc_indices,
+        },
+    )
+    with pytest.warns(DeprecationWarning, match="deprecated"):
+        analyzer.save_model(str(pkl_path))
+    pkl_path.write_bytes(b"stub")
+    with pytest.warns(DeprecationWarning, match="deprecated"):
+        assert restored.load_model(str(pkl_path)) is True
+    assert orig_dump is not None and orig_load is not None
+
+
+def test_classifier_reuses_adaptive_routing_sep_token_and_validates_id2label(monkeypatch, tmp_path):
+    module = _load_classifier_module(monkeypatch)
+    clf = module.ContentClassifier()
+    clf._onnx_classifier = types.SimpleNamespace(sep_token="</s>")
+    formatted = clf._prepare_text_for_model("Rust Guide", "https://example.com/rust")
+    assert "[SEP]" not in formatted
+    assert "</s>" in formatted
+
+    captured = {}
+
+    class FakeOnnx:
+        sep_token = "</s>"
+
+        def __init__(self, _path, default_id2label=None, max_length=128):
+            captured["default_id2label"] = dict(default_id2label or {})
+            self.id2label = dict(default_id2label or {})
+
+    li_stub = types.ModuleType("_idm_local_inference")
+    li_stub.OnnxSequenceClassifier = FakeOnnx
+    orig_spec = importlib.util.spec_from_file_location
+    orig_mod = importlib.util.module_from_spec
+    monkeypatch.setattr(
+        importlib.util,
+        "spec_from_file_location",
+        lambda name, path, *a, **k: types.SimpleNamespace(
+            name=name, loader=types.SimpleNamespace(exec_module=lambda m: None)
+        )
+        if name == "_idm_local_inference"
+        else orig_spec(name, path, *a, **k),
+    )
+    monkeypatch.setattr(
+        importlib.util,
+        "module_from_spec",
+        lambda spec: li_stub if getattr(spec, "name", None) == "_idm_local_inference" else orig_mod(spec),
+    )
+
+    onnx_dir = tmp_path / "bad_id2label_onnx"
+    onnx_dir.mkdir()
+    (onnx_dir / "model.onnx").write_bytes(b"synthetic")
+    (onnx_dir / "id2label.json").write_text('["not-a-dict"]', encoding="utf-8")
+    assert clf.load_model(str(onnx_dir)) is True
+    assert captured["default_id2label"] == {
+        0: "Entertainment",
+        1: "Learning",
+        2: "News",
+        3: "Other",
+        4: "Shopping",
+        5: "Social",
+        6: "Tools",
+    }
+
+    (onnx_dir / "id2label.json").write_text(
+        json.dumps({str(i): f"LABEL_{i}" for i in range(7)}), encoding="utf-8"
+    )
+    assert clf.load_model(str(onnx_dir)) is True
+    assert captured["default_id2label"][1] == "Learning"

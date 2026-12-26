@@ -18,6 +18,7 @@ from __future__ import annotations
 import atexit
 import ipaddress
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -69,6 +70,7 @@ _HOST_RE = re.compile(
 _DB_LOCK = threading.RLock()
 _CURATION_CONNS: Dict[str, sqlite3.Connection] = {}
 _MUTATION_SEQ = 0
+logger = logging.getLogger(__name__)
 
 
 class CurationValidationError(ValueError):
@@ -94,20 +96,25 @@ def _is_memory_db(db_path: Path | str) -> bool:
 
 def _ensure_private_file(path: Path) -> None:
     if os.name == "nt":
-        try:
-            protect_credential_file(path)
-        except Exception:
-            pass
-        return
+        if not path.exists():
+            fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+            os.close(fd)
+        return  # NTFS ACL is applied in one batched call right after WAL + empty schema init.
     try:
         fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
         os.close(fd)
-    except OSError:
-        pass
+    except OSError as exc:
+        logger.warning(
+            "Failed to pre-create private curation sidecar (%s)",
+            type(exc).__name__,
+        )
     try:
         path.chmod(0o600)
-    except OSError:
-        pass
+    except OSError as exc:
+        logger.warning(
+            "Failed to chmod private curation sidecar (%s)",
+            type(exc).__name__,
+        )
 
 
 def _harden_sidecar_files(base: Path) -> None:
@@ -119,8 +126,11 @@ def _harden_sidecar_files(base: Path) -> None:
             try:
                 if candidate.exists():
                     candidate.chmod(0o600)
-            except OSError:
-                pass
+            except OSError as exc:
+                logger.warning(
+                    "Failed to chmod curation sidecar file (%s)",
+                    type(exc).__name__,
+                )
 
 
 def close_curation_sidecar(db_path: Path | str) -> None:

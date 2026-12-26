@@ -146,14 +146,16 @@ class LightweightTokenizer:
         self.vocab: Dict[str, int] = {}
         self.do_lower_case = True
         self.cls_id = 101
-        self.sep_id = 102
+        self.sep_id: Optional[int] = 102
+        self.sep_token: Optional[str] = None
         self.pad_id = 0
         self.unk_id = 100
         self._load()
 
-    def _read_pad_metadata(self) -> Tuple[Optional[int], Optional[str]]:
+    def _read_special_token_metadata(self) -> Tuple[Optional[int], Optional[str], Optional[str]]:
         pad_id: Optional[int] = None
         pad_token: Optional[str] = None
+        sep_token: Optional[str] = None
         for fname in ("tokenizer_config.json", "config.json"):
             p = self.model_dir / fname
             if not p.is_file():
@@ -168,15 +170,24 @@ class LightweightTokenizer:
                 raw_pid = data.get("pad_token_id")
                 if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) and raw_pid >= 0:
                     pad_id = raw_pid
-            if pad_token is None and fname == "tokenizer_config.json":
-                raw_pt = data.get("pad_token")
-                if isinstance(raw_pt, str) and raw_pt:
-                    pad_token = raw_pt
-                elif isinstance(raw_pt, dict):
-                    content = raw_pt.get("content")
-                    if isinstance(content, str) and content:
-                        pad_token = content
-        return pad_id, pad_token
+            if fname == "tokenizer_config.json":
+                if pad_token is None:
+                    raw_pt = data.get("pad_token")
+                    if isinstance(raw_pt, str) and raw_pt:
+                        pad_token = raw_pt
+                    elif isinstance(raw_pt, dict):
+                        content = raw_pt.get("content")
+                        if isinstance(content, str) and content:
+                            pad_token = content
+                if sep_token is None:
+                    raw_st = data.get("sep_token")
+                    if isinstance(raw_st, str) and raw_st:
+                        sep_token = raw_st
+                    elif isinstance(raw_st, dict):
+                        content = raw_st.get("content")
+                        if isinstance(content, str) and content:
+                            sep_token = content
+        return pad_id, pad_token, sep_token
 
     def _load(self) -> None:
         tok_cfg_path = self.model_dir / "tokenizer_config.json"
@@ -193,7 +204,13 @@ class LightweightTokenizer:
                     type(exc).__name__,
                 )
 
-        cfg_pad_id, cfg_pad_token = self._read_pad_metadata()
+        cfg_pad_id, cfg_pad_token, cfg_sep_token = self._read_special_token_metadata()
+        sep_candidates: List[str] = []
+        if cfg_sep_token is not None:
+            sep_candidates.append(cfg_sep_token)
+        for candidate in ("[SEP]", "</s>"):
+            if candidate not in sep_candidates:
+                sep_candidates.append(candidate)
 
         tok_json = self.model_dir / "tokenizer.json"
         if _FastTokenizer is not None and tok_json.is_file():
@@ -210,6 +227,18 @@ class LightweightTokenizer:
                         resolved_pad = int(cand_id)
                         break
             self.pad_id = int(resolved_pad) if resolved_pad is not None else 0
+            resolved_sep_token: Optional[str] = None
+            resolved_sep_id: Optional[int] = None
+            for candidate in sep_candidates:
+                cand_id = self._fast.token_to_id(candidate)
+                if cand_id is not None:
+                    resolved_sep_token = candidate
+                    resolved_sep_id = int(cand_id)
+                    break
+            self.sep_token = resolved_sep_token
+            self.sep_id = resolved_sep_id
+            if self.sep_id is None:
+                logger.warning("Fast tokenizer has no [SEP]/</s> separator token")
             return
 
         if tok_json.is_file():
@@ -237,7 +266,17 @@ class LightweightTokenizer:
             raise RuntimeError("Empty tokenizer vocabulary")
 
         self.cls_id = self.vocab.get("[CLS]", self.vocab.get("<s>", 0))
-        self.sep_id = self.vocab.get("[SEP]", self.vocab.get("</s>", 0))
+        resolved_sep_token = None
+        resolved_sep_id = None
+        for candidate in sep_candidates:
+            if candidate in self.vocab:
+                resolved_sep_token = candidate
+                resolved_sep_id = self.vocab[candidate]
+                break
+        self.sep_token = resolved_sep_token
+        self.sep_id = resolved_sep_id
+        if self.sep_id is None:
+            logger.warning("Tokenizer vocabulary has no [SEP]/</s> separator token")
         if cfg_pad_id is not None:
             self.pad_id = cfg_pad_id
         elif cfg_pad_token is not None and cfg_pad_token in self.vocab:
@@ -316,7 +355,7 @@ class LightweightTokenizer:
                 type_rows.append(tids)
         else:
             raw_ids: List[List[int]] = []
-            body_budget = max(1, cap - 2)
+            body_budget = max(1, cap - (1 + (1 if self.sep_id is not None else 0)))
             for text in texts:
                 pieces: List[int] = []
                 for word in self._basic_tokens(str(text or "")):
@@ -324,7 +363,10 @@ class LightweightTokenizer:
                     if len(pieces) >= body_budget:
                         pieces = pieces[:body_budget]
                         break
-                raw_ids.append([self.cls_id, *pieces, self.sep_id])
+                row_ids = [self.cls_id, *pieces]
+                if self.sep_id is not None:
+                    row_ids.append(self.sep_id)
+                raw_ids.append(row_ids)
             seq_len = max(1, max((len(r) for r in raw_ids), default=2))
             ids_rows = []
             mask_rows = []
@@ -457,6 +499,37 @@ class OnnxTextEmbedder:
         return results
 
 
+_HF_DEFAULT_LABEL_RE = re.compile(r"^LABEL_\d+$", re.IGNORECASE)
+
+
+def _is_hf_default_label_map(label_map: Dict[int, str]) -> bool:
+    return bool(label_map) and all(_HF_DEFAULT_LABEL_RE.fullmatch(v.strip()) for v in label_map.values())
+
+
+def _parse_id2label_dict(raw_map: Any, *, source_name: str) -> Optional[Dict[int, str]]:
+    if not isinstance(raw_map, dict) or not raw_map:
+        return None
+    parsed: Dict[int, str] = {}
+    for k, v in raw_map.items():
+        if isinstance(k, bool):
+            logger.warning("Ignoring boolean label id in %s", source_name)
+            return None
+        try:
+            idx = int(str(k).strip())
+        except (ValueError, TypeError):
+            logger.warning("Ignoring non-integer label id in %s", source_name)
+            return None
+        if idx < 0:
+            logger.warning("Ignoring negative label id in %s", source_name)
+            return None
+        label = str(v).strip()
+        if not label:
+            logger.warning("Ignoring empty label value in %s", source_name)
+            return None
+        parsed[idx] = label
+    return parsed
+
+
 class OnnxSequenceClassifier:
     """Local ONNX Runtime multi-class text classifier (categories or sentiment)."""
 
@@ -479,27 +552,65 @@ class OnnxSequenceClassifier:
         self.session = _create_ort_session(onnx_file)
         self.input_names = [inp.name for inp in self.session.get_inputs()]
         self.tokenizer = LightweightTokenizer(model_dir, max_length=max_length)
+        self.sep_token: Optional[str] = self.tokenizer.sep_token
 
         id2label: Dict[int, str] = dict(default_id2label or {})
+        has_canonical_fallback = bool(id2label) and not _is_hf_default_label_map(id2label)
+
         cfg_path = model_dir / "config.json"
         if cfg_path.is_file():
-            raw_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
-            raw_map = raw_cfg.get("id2label")
-            if isinstance(raw_map, dict) and raw_map:
-                id2label = {int(k): str(v) for k, v in raw_map.items()}
+            try:
+                raw_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+                if isinstance(raw_cfg, dict):
+                    parsed_cfg = _parse_id2label_dict(raw_cfg.get("id2label"), source_name="config.json")
+                    if parsed_cfg is not None:
+                        if has_canonical_fallback and _is_hf_default_label_map(parsed_cfg):
+                            logger.warning(
+                                "Ignoring default LABEL_* id2label from config.json; keeping canonical fallback"
+                            )
+                        else:
+                            id2label = parsed_cfg
+                            has_canonical_fallback = not _is_hf_default_label_map(id2label)
+                else:
+                    logger.warning("Ignoring non-object config.json in ONNX classifier")
+            except Exception as exc:
+                logger.warning(
+                    "Failed to parse config.json in ONNX classifier (%s)",
+                    type(exc).__name__,
+                )
+
         id2label_path = model_dir / "id2label.json"
         if id2label_path.is_file():
-            raw_id2label = json.loads(id2label_path.read_text(encoding="utf-8"))
-            if isinstance(raw_id2label, dict) and raw_id2label:
-                id2label = {int(k): str(v) for k, v in raw_id2label.items()}
+            try:
+                raw_id2label = json.loads(id2label_path.read_text(encoding="utf-8"))
+                parsed_id2label = _parse_id2label_dict(raw_id2label, source_name="id2label.json")
+                if parsed_id2label is not None:
+                    if has_canonical_fallback and _is_hf_default_label_map(parsed_id2label):
+                        logger.warning(
+                            "Ignoring default LABEL_* id2label from id2label.json; keeping canonical fallback"
+                        )
+                    else:
+                        id2label = parsed_id2label
+                else:
+                    logger.warning("Ignoring invalid id2label.json in ONNX classifier")
+            except Exception as exc:
+                logger.warning(
+                    "Failed to parse id2label.json in ONNX classifier (%s)",
+                    type(exc).__name__,
+                )
         self.id2label = id2label
 
     def predict_batch(
-        self, texts: Sequence[str], *, batch_size: int = 32
-    ) -> List[Tuple[str, float, Dict[str, float]]]:
+        self,
+        texts: Sequence[str],
+        *,
+        batch_size: int = 32,
+        return_logits: bool = False,
+    ) -> Any:
         if not texts:
-            return []
+            return ([], []) if return_logits else []
         out: List[Tuple[str, float, Dict[str, float]]] = []
+        raw_logits: List[List[float]] = []
         step = max(1, int(batch_size))
         for start in range(0, len(texts), step):
             chunk = texts[start : start + step]
@@ -508,6 +619,13 @@ class OnnxSequenceClassifier:
             logits = _np.asarray(self.session.run(None, feed)[0], dtype=_np.float64)
             if logits.ndim != 2 or logits.shape[1] == 0:
                 raise RuntimeError("Unsupported ONNX classifier logits shape")
+            if self.id2label and (
+                len(self.id2label) != logits.shape[1]
+                or any(i not in self.id2label for i in range(logits.shape[1]))
+            ):
+                raise RuntimeError(
+                    f"ONNX classifier label map ({len(self.id2label)}) does not match logits width ({logits.shape[1]})"
+                )
             if not bool(_np.all(_np.isfinite(logits))):
                 raise RuntimeError("Non-finite values in ONNX classifier logits")
             shifted = logits - _np.max(logits, axis=1, keepdims=True)
@@ -515,7 +633,7 @@ class OnnxSequenceClassifier:
             probs = exp_scores / _np.maximum(exp_scores.sum(axis=1, keepdims=True), 1e-12)
             if not bool(_np.all(_np.isfinite(probs))):
                 raise RuntimeError("Non-finite values in ONNX classifier probabilities")
-            for row in probs:
+            for logit_row, row in zip(logits, probs):
                 best_idx = int(_np.argmax(row))
                 best_conf = float(row[best_idx])
                 best_label = self.id2label.get(best_idx, str(best_idx))
@@ -524,7 +642,9 @@ class OnnxSequenceClassifier:
                     for i, p in enumerate(row)
                 }
                 out.append((best_label, best_conf, dist))
-        return out
+                if return_logits:
+                    raw_logits.append([float(x) for x in logit_row.tolist()])
+        return (out, raw_logits) if return_logits else out
 
 
 _CJK_STOP_UNIGRAMS = frozenset("的了在是和与及或着被把让给向从对等个中上下来去到说要会可也就都而及于")
@@ -743,19 +863,23 @@ def get_inference_status(conn: Any, db_path: Path) -> Dict[str, Any]:
 
     cls_env = (os.environ.get("IDM_CLASSIFIER_MODEL_PATH") or "").strip()
     cls_default = _default_models_root(db_path) / "classifier"
-    cls_onnx = (
-        (Path(cls_env).expanduser() if cls_env else None)
-        if cls_env and resolve_onnx_file(Path(cls_env).expanduser()) is not None
-        else (cls_default if resolve_onnx_file(cls_default) is not None else None)
-    )
+    if cls_env:
+        cls_cand = Path(cls_env).expanduser()
+        cls_onnx = cls_cand if resolve_onnx_file(cls_cand) is not None else None
+        cls_config_error = cls_onnx is None or not onnx_available
+    else:
+        cls_onnx = cls_default if resolve_onnx_file(cls_default) is not None else None
+        cls_config_error = False
 
     sent_env = (os.environ.get("IDM_SENTIMENT_MODEL_PATH") or "").strip()
     sent_default = _default_models_root(db_path) / "sentiment"
-    sent_onnx = (
-        (Path(sent_env).expanduser() if sent_env else None)
-        if sent_env and resolve_onnx_file(Path(sent_env).expanduser()) is not None
-        else (sent_default if resolve_onnx_file(sent_default) is not None else None)
-    )
+    if sent_env:
+        sent_cand = Path(sent_env).expanduser()
+        sent_onnx = sent_cand if resolve_onnx_file(sent_cand) is not None else None
+        sent_config_error = sent_onnx is None or not onnx_available
+    else:
+        sent_onnx = sent_default if resolve_onnx_file(sent_default) is not None else None
+        sent_config_error = False
 
     total_items = int(conn.execute("SELECT COUNT(*) FROM items").fetchone()[0])
     active_embeddings = int(
@@ -780,7 +904,9 @@ def get_inference_status(conn: Any, db_path: Path) -> Dict[str, Any]:
         },
         "analysis": {
             "classifier_backend": "onnxruntime" if (onnx_available and cls_onnx is not None) else "rule-hybrid",
+            "classifier_config_error": cls_config_error,
             "sentiment_backend": "onnxruntime" if (onnx_available and sent_onnx is not None) else "lexicon-hybrid",
+            "sentiment_config_error": sent_config_error,
             "experimental": True,
         },
     }

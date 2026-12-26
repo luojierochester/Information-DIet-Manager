@@ -4,7 +4,7 @@
   "version": "0.5.0",
   "minimum_chrome_version": "120",
   "incognito": "not_allowed",
-  "description": "经用户开启后，在本机静默提纯网页净菜摘要、度量阅读消化节律与瀑布流零嘴时长，零数据上云。",
+  "description": "经用户开启后，在本机提纯网页净菜摘要、度量阅读消化节律与瀑布流零嘴时长，零数据上云。",
   "icons": {
     "16": "icons/icon-16.png",
     "32": "icons/icon-32.png",
@@ -19,6 +19,9 @@
     "http://*/*",
     "https://*/*"
   ],
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; connect-src http://127.0.0.1:* http://localhost:* http://[::1]:* https://127.0.0.1:* https://localhost:* https://[::1]:*;"
+  },
   "background": {
     "service_worker": "background.js"
   },
@@ -35,6 +38,18 @@
   "content_scripts": [
     {
       "matches": ["http://*/*", "https://*/*"],
+      "exclude_matches": [
+        "http://localhost/*",
+        "https://localhost/*",
+        "http://*.localhost/*",
+        "https://*.localhost/*",
+        "http://127.0.0.1/*",
+        "https://127.0.0.1/*",
+        "http://[::1]/*",
+        "https://[::1]/*",
+        "http://0.0.0.0/*",
+        "https://0.0.0.0/*"
+      ],
       "js": ["readability.js", "content.js"],
       "run_at": "document_idle"
     }

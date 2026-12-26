@@ -16,32 +16,15 @@
         aria-modal="true"
         :aria-label="t.spotlightTitle"
         tabindex="-1"
+        @scroll.passive="updateBottomFade"
         @keydown.esc.stop.prevent="$emit('close')"
         @keydown.down="onArrowKey($event, 1)"
         @keydown.up="onArrowKey($event, -1)"
         data-testid="spotlight-modal"
       >
-        <!-- Whisper-Clean Dismiss Row (Chanel restraint: zero redundant header text) -->
-        <div class="curtain-nav-strip">
-          <div class="curtain-nav-inner">
-            <span></span>
-            <button
-              type="button"
-              class="curtain-dismiss-btn"
-              @click="$emit('close')"
-              :aria-label="t.close"
-              data-testid="spotlight-close"
-            >
-              <svg viewBox="0 0 24 24" width="17" height="17" stroke="currentColor" stroke-width="1.8" fill="none">
-                <path d="M18 6L6 18M6 6l12 12" />
-              </svg>
-            </button>
-          </div>
-        </div>
-
         <!-- Centered Generous Apple Editorial Container -->
         <div class="curtain-stage">
-          <!-- Layer 1: Monumental 30px Frameless Display Input -->
+          <!-- Layer 1: Monumental 30px Frameless Display Input with inline Close -->
           <div class="curtain-input-row">
             <svg
               class="curtain-magnifier"
@@ -97,12 +80,27 @@
                 <span>{{ rankedLoading || recordsLoading ? t.loading : t.filterBtn }}</span>
                 <span class="return-glyph" aria-hidden="true">↵</span>
               </button>
+
+              <span class="curtain-inline-sep" aria-hidden="true"></span>
+
+              <button
+                type="button"
+                class="curtain-dismiss-btn"
+                @click="$emit('close')"
+                :aria-label="t.close"
+                data-testid="spotlight-close"
+              >
+                <svg viewBox="0 0 24 24" width="17" height="17" stroke="currentColor" stroke-width="1.8" fill="none">
+                  <path d="M18 6L6 18M6 6l12 12" />
+                </svg>
+              </button>
             </div>
           </div>
 
-          <!-- Layer 2: Whisper-Quiet Typographic Mode & Source Underline Bar (Zero Select Chrome) -->
+          <!-- Layer 2: Crisp Subtle Hairline Pill Housings for Mode & Source Scopes -->
           <div class="curtain-scope-strip">
             <div class="scope-group">
+              <span class="scope-group-label" aria-hidden="true">{{ t.spotlightScopeModeLabel }}</span>
               <select
                 class="sr-select-proxy"
                 :value="filterDraft.mode"
@@ -130,9 +128,8 @@
               </button>
             </div>
 
-            <span class="scope-divider" aria-hidden="true"></span>
-
             <div class="scope-group">
+              <span class="scope-group-label" aria-hidden="true">{{ t.spotlightScopeSourceLabel }}</span>
               <select
                 class="sr-select-proxy"
                 :value="filterDraft.source"
@@ -309,14 +306,18 @@
               </div>
             </div>
           </div>
+
+          <p class="curtain-shortcut-legend" aria-hidden="true">{{ t.spotlightShortcutLegend }}</p>
         </div>
+
+        <div class="curtain-bottom-fade" :class="{ 'is-visible': hasOverflowBelow }" aria-hidden="true"></div>
       </section>
     </div>
   </transition>
 </template>
 
 <script setup>
-import { ref, computed, watch, nextTick } from 'vue'
+import { ref, computed, watch, nextTick, onUnmounted } from 'vue'
 import { safeHttpUrl } from '../dashboard-data.js'
 
 const props = defineProps({
@@ -351,6 +352,28 @@ const emit = defineEmits([
 const queryInputRef = ref(null)
 const dialogRef = ref(null)
 const activeRowIndex = ref(-1)
+const hasOverflowBelow = ref(false)
+let overflowObserver = null
+
+function updateBottomFade() {
+  const el = dialogRef.value
+  if (!el) {
+    hasOverflowBelow.value = false
+    return
+  }
+  hasOverflowBelow.value = el.scrollHeight - el.scrollTop - el.clientHeight > 4
+}
+
+function teardownOverflowObserver() {
+  if (overflowObserver) {
+    overflowObserver.disconnect()
+    overflowObserver = null
+  }
+}
+
+onUnmounted(() => {
+  teardownOverflowObserver()
+})
 
 const recentPreviewItems = computed(() => (props.items || []).slice(0, 5))
 const navigableItems = computed(() => {
@@ -378,7 +401,13 @@ function moveSelection(delta) {
     activeRowIndex.value = 0
   } else {
     activeRowIndex.value = next
-    if (next === -1) queryInputRef.value?.focus()
+    if (next === -1) {
+      queryInputRef.value?.focus()
+    } else {
+      nextTick(() => {
+        dialogRef.value?.querySelector('[data-key-selected="true"]')?.scrollIntoView?.({ block: 'nearest' })
+      })
+    }
   }
 }
 
@@ -438,12 +467,32 @@ function hostnameOf(value) {
 }
 
 watch(
+  [() => props.rankedData, () => props.similarData, () => props.items.length, () => props.searchError],
+  async () => {
+    if (props.open) {
+      await nextTick()
+      updateBottomFade()
+    }
+  }
+)
+
+watch(
   () => props.open,
   async isOpen => {
+    teardownOverflowObserver()
     if (isOpen) {
       await nextTick()
       if (props.connected && queryInputRef.value) queryInputRef.value.focus()
       else dialogRef.value?.focus()
+      updateBottomFade()
+      if (typeof ResizeObserver === 'function' && dialogRef.value) {
+        overflowObserver = new ResizeObserver(updateBottomFade)
+        overflowObserver.observe(dialogRef.value)
+        const stage = dialogRef.value.querySelector('.curtain-stage')
+        if (stage) overflowObserver.observe(stage)
+      }
+    } else {
+      hasOverflowBelow.value = false
     }
   }
 )
@@ -481,6 +530,7 @@ watch(
   --curtain-hairline: rgba(255, 255, 255, 0.08);
   --curtain-shadow: 0 28px 60px -16px rgba(0, 0, 0, 0.65);
 
+  position: relative;
   width: 100%;
   max-height: 78dvh;
   overflow-y: auto;
@@ -525,25 +575,13 @@ watch(
   --curtain-shadow: 0 24px 48px -18px rgba(15, 23, 42, 0.09);
 }
 
-/* Seamless Top Bar inside Curtain */
-.curtain-nav-strip {
-  width: 100%;
-}
-
-.curtain-nav-inner {
-  max-width: 980px;
-  margin: 0 auto;
-  padding: 16px 32px 0;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-}
-
-.curtain-wordmark {
-  font-size: 0.78rem;
-  font-weight: 560;
-  letter-spacing: -0.01em;
-  color: var(--curtain-muted);
+/* Seamless Inline Dismiss Control */
+.curtain-inline-sep {
+  width: 1px;
+  height: 16px;
+  background: var(--curtain-hairline);
+  margin: 0 2px;
+  flex-shrink: 0;
 }
 
 .curtain-dismiss-btn {
@@ -557,6 +595,7 @@ watch(
   align-items: center;
   justify-content: center;
   cursor: pointer;
+  flex-shrink: 0;
   transition: background-color 0.18s ease, color 0.18s ease;
 }
 .curtain-dismiss-btn:hover {
@@ -568,7 +607,7 @@ watch(
 .curtain-stage {
   max-width: 980px;
   margin: 0 auto;
-  padding: 14px 32px 48px;
+  padding: 20px 32px 24px;
   display: flex;
   flex-direction: column;
 }
@@ -682,23 +721,37 @@ watch(
   opacity: 0.72;
 }
 
-/* Layer 2: Whisper-Quiet Typographic Scope Strip (Aligned to input text start: 23px + 14px = 37px) */
+/* Layer 2: Crisp Subtle Hairline Pill Housings for Scopes (Aligned to input text start: 23px + 14px = 37px) */
 .curtain-scope-strip {
   position: relative;
-  margin-top: 10px;
+  margin-top: 12px;
   padding-left: 37px;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 14px;
+  gap: 10px;
 }
 
 .scope-group {
   position: relative;
   display: inline-flex;
   align-items: center;
-  gap: 14px;
+  gap: 8px;
   flex-wrap: wrap;
+  padding: 3px 10px 3px 11px;
+  border-radius: 999px;
+  border: 1px solid var(--curtain-hairline);
+  background: color-mix(in srgb, var(--curtain-hover-bg) 72%, transparent);
+}
+
+.scope-group-label {
+  font-size: 0.67rem;
+  font-weight: 580;
+  letter-spacing: 0.02em;
+  color: var(--curtain-muted);
+  padding-right: 7px;
+  border-right: 1px solid var(--curtain-hairline);
+  user-select: none;
 }
 
 .sr-select-proxy {
@@ -714,15 +767,16 @@ watch(
 
 .scope-tab {
   position: relative;
-  padding: 3px 0;
+  padding: 2.5px 6px;
+  border-radius: 999px;
   border: none;
   background: none;
   color: var(--curtain-muted);
   font: inherit;
-  font-size: 0.77rem;
+  font-size: 0.76rem;
   font-weight: 480;
   cursor: pointer;
-  transition: color 0.18s ease;
+  transition: color 0.16s ease, background-color 0.16s ease;
 }
 
 .scope-tab:hover:not(:disabled) {
@@ -732,27 +786,11 @@ watch(
 .scope-tab.active {
   color: var(--curtain-ink);
   font-weight: 600;
-}
-
-.scope-tab.active::after {
-  content: '';
-  position: absolute;
-  left: 0;
-  right: 0;
-  bottom: -2px;
-  height: 1.5px;
-  border-radius: 2px;
-  background: currentColor;
+  background: color-mix(in srgb, var(--curtain-ink) 8%, transparent);
 }
 
 .scope-tab:disabled {
   cursor: default;
-}
-
-.scope-divider {
-  width: 1px;
-  height: 11px;
-  background: var(--curtain-hairline);
 }
 
 /* Layer 3: Frameless Staggered Apple Quick-Link Columns */
@@ -873,6 +911,17 @@ watch(
   color: var(--primary-color);
 }
 
+.arrow-row-btn.is-key-selected::after,
+.arrow-row-link.is-key-selected::after {
+  content: '↵';
+  font-size: 0.74rem;
+  line-height: 1;
+  color: var(--primary-color);
+  opacity: 0.8;
+  margin-left: 2px;
+  flex-shrink: 0;
+}
+
 .arrow-row-btn.is-accent .arrow-row-title,
 .arrow-row-btn.is-accent .arrow-glyph {
   color: var(--primary-color);
@@ -975,6 +1024,36 @@ watch(
   cursor: default;
 }
 
+/* Whisper-quiet 1-line keyboard legend & sticky overflow bottom fade */
+.curtain-shortcut-legend {
+  margin: 22px 0 0;
+  padding: 12px 0 0 37px;
+  border-top: 1px solid var(--curtain-hairline);
+  font-size: 0.71rem;
+  font-weight: 480;
+  letter-spacing: 0.015em;
+  color: var(--curtain-muted);
+  opacity: 0.82;
+  user-select: none;
+}
+
+.curtain-bottom-fade {
+  position: sticky;
+  bottom: 0;
+  left: 0;
+  right: 0;
+  height: 34px;
+  margin-top: -34px;
+  pointer-events: none;
+  background: linear-gradient(to bottom, transparent, var(--curtain-bg));
+  opacity: 0;
+  transition: opacity 0.2s ease;
+}
+
+.curtain-bottom-fade.is-visible {
+  opacity: 1;
+}
+
 /* Top-Down Apple Curtain Reveal Choreography */
 .curtain-reveal-enter-active,
 .curtain-reveal-leave-active {
@@ -1008,14 +1087,12 @@ watch(
 }
 
 @media (max-width: 720px) {
-  .curtain-nav-inner {
-    padding: 14px 20px 0;
-  }
   .curtain-stage {
-    padding: 22px 20px 36px;
+    padding: 18px 20px 22px;
   }
   .curtain-scope-strip,
-  .curtain-columns-area {
+  .curtain-columns-area,
+  .curtain-shortcut-legend {
     padding-left: 0;
   }
   .curtain-dual-columns.has-secondary {

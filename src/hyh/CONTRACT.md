@@ -89,7 +89,7 @@ Backend normalization:
   - returns `{"recorded": 1, "matched": true}` when matched, or `{"recorded": 0, "matched": false}` without creating orphan rows when the URL is absent
 
 - `POST /collect/feed`
-  - body: `{"url_or_host": str, "channel": str | null, "started_at": int, "active_dwell_ms": int, "scroll_bursts": int}` (`2 KiB` body limit; `active_dwell_ms` in `0..86400000`, `scroll_bursts` in `0..10000`)
+  - body: `{"url": HttpUrl, "channel"?: str | null, "started_at": int, "active_dwell_ms": int, "scroll_bursts"?: int}` (`2 KiB` body limit; `url` at most `2048` chars; `channel` defaults to `"soc"`, at most `32` chars; `active_dwell_ms` in `0..86400000`; `scroll_bursts` defaults to `0`, in `0..10000`; extra fields forbidden)
   - accessible to both **collector** and **admin** keys
   - strips paths, queries, fragments and userinfo at the service boundary so only the sanitized public domain (`host`) plus foreground dwell and scroll bursts are persisted in `<db>.curation.sqlite3` (`feed_sessions`), never creating archive records in `items`
   - returns `{"recorded": 1 | 0, "host": "<sanitized-host>"}`
@@ -111,6 +111,10 @@ Backend normalization:
 - `GET /items?pagination=cursor&page_size=50&cursor=...&q=&source=&channel=&from_ts=&to_ts=&include_attention=false&include_nutrition=false&include_curation=false`
   - omit `cursor` for the first page; return `page`, `page_size`, `total`, `items`, `pagination: "cursor"`, `snapshot_at`, `has_more` and nullable `next_cursor`
   - optional filters (`q` escaped substring across `title`/`url`/`text` pre-filtered via a derived `<db>.fts5` trigram/bigram index, `source` in `plugin|import`, `channel`, `from_ts`, `to_ts`) apply consistently to both cursor and legacy offset modes; active filters are cryptographically bound into the cursor and changing filters mid-cursor returns `400`
+  - `total` and `snapshot_at` stay fixed for the traversal; later inserts are outside its initial maximum ID and appear after refresh
+  - deletion, update or restore invalidates the cursor with `409 items_snapshot_expired`; rollbacks preserve it
+  - cursors are signed metadata, not credentials; restart invalidates outstanding cursors and access still requires the admin key
+  - keep page size and active filters unchanged; do not mix cursor and legacy page/limit parameters
   - when `include_attention=true`, each returned item includes `attention: {visit_count, total_dwell_ms, max_scroll_pct, last_visited_at}` aggregated from `page_visits`
   - when `include_nutrition=true`, each returned item includes `nutrition` (either the cached experimental Nutrition Facts Label from `<db>.nutrition.sqlite3` or `null` when unanalyzed)
   - when `include_curation=true`, each returned item includes `curation` (`{item_id, starred, digestion_override, custom_category, custom_tags, updated_at}` from `<db>.curation.sqlite3` or `null`)
@@ -135,10 +139,6 @@ Backend normalization:
   - `POST /nutrition/analyze/{item_id}` and `POST /nutrition/analyze_batch` (`1..20` items) persist validated experimental Nutrition Facts Labels (`diet_quality`, `sodium_level`, `category`, `refined_tags`, `one_line_essence`, `digestion_tip`, `experimental: true`) in `<db>.nutrition.sqlite3`, automatically evicted on single-item delete, full clear, and replace-mode restore
 - `GET /dashboard/attention?days=7&from_ts=&to_ts=&tz_offset_minutes=`
   - aggregates `page_visits` joined with `items` over the requested window: `unique_pages`, `total_visits`, `revisit_pages`, `total_dwell_ms`, `measured_visits`, nullable `avg_dwell_ms`, `deep_visits` (`>= 120000 ms`), `skim_visits` (`< 15000 ms`), nullable `deep_visit_ratio`, `rapid_switch_pairs` (`< 20000 ms` gap), nullable `rapid_switch_ratio`, `channel_dwell_ms`, `channel_visits`, `hourly_visits`, and `top_pages`
-  - `total` and `snapshot_at` stay fixed for the traversal; later inserts are outside its initial maximum ID and appear after refresh
-  - deletion, update or restore invalidates the cursor with `409 items_snapshot_expired`; rollbacks preserve it
-  - cursors are signed metadata, not credentials; restart invalidates outstanding cursors and access still requires the admin key
-  - keep page size and active filters unchanged; do not mix cursor and legacy page/limit parameters
 
 Both pagination modes preserve legitimate stored `tags`/`meta` JSON values, including SQL NULL, JSON null, zero and older valid shapes. Malformed JSON, non-finite numbers (including exponent overflow), invalid UTF-8 text and more than 64 nested containers return `409` with `detail.code: "stored_item_invalid"`. A returned page fails as a whole without disclosing the invalid value or rewriting records/revisions. This is distinct from cursor expiry; a valid earlier page remains readable when only a later page contains invalid JSON. These checks do not enforce the current ingestion business schema on older records or impose a byte/RSS budget.
 
@@ -181,7 +181,7 @@ Both pagination modes preserve legitimate stored `tags`/`meta` JSON values, incl
       - `ready`: chart data was produced; this does not certify model accuracy
       - non-ready responses contain empty chart collections, never invented neutral/zero measurements
     - `minimum_records`: currently 5, an implementation guard; not a scientifically validated sample-size requirement
-    - `date_timezone`: currently `UTC`; a rolling seven-day window can intersect eight calendar dates
+    - `date_timezone`: `"UTC"` when `tz_offset_minutes` is omitted or `0`, otherwise `"UTC+HH:MM"` / `"UTC-HH:MM"` matching `tz_offset_minutes` (`-840..840`); a rolling seven-day window can intersect eight calendar dates in that timezone
     - `category_counts`: absolute counts of valid categories; missing similarity or sentiment does not drop a record's category
       - retains `shopping` and `tools` as separate categories
     - `global`
@@ -256,10 +256,11 @@ Historical job/result/history reads return `409` with `detail.code: "stored_anal
   - preparation has a 15-second cooperative deadline covering SQLite progress, remaining lock-wait time and processing stages. Expiry or database unavailability returns safe `503` with `Retry-After: 5`, before successful download headers. Connections and unfinished buffers are closed on failure. Blocking OS/extension calls are not forcibly terminated, and the 20 MiB file limit is not a process-memory limit
   - the fully encoded backup closes its DB snapshot before delivery and releases the data-operation lock at successful response start. It shares the two-download admission limit with exports, sends at most 64 KiB per chunk with exact Content-Length, and has a 30-second delivery deadline. Cancelling preparation retains admission until the worker finishes and closes its unconsumed buffer. The 20 MiB backup format/restore limit is unchanged
 - `DELETE /items/{item_id}` with `X-IDM-Confirm: delete-record`
-  - deletes the page and its embedding; clears all derived analysis history/jobs/stats in the same transaction
+  - deletes the page, its `page_visits` rows, and its embedding; clears all derived analysis history/jobs/stats in the same transaction
+  - after commit, surgically evicts `item_id` from the derived `<db>.fts5` index (keeping the sidecar warm) and from `<db>.nutrition.sqlite3` and `<db>.curation.sqlite3`, then checkpoints WAL when active
   - returns `{"deleted":1,"analysis_cleared":true}`, or `404` when absent/outside the positive SQLite integer range
 - `DELETE /data` with `X-IDM-Confirm: delete-all`
-  - deletes all page records, embeddings and derived analysis atomically; returns `{"deleted":n,"analysis_cleared":true}`
+  - deletes all page records, embeddings, `page_visits` and derived analysis atomically, then removes the `.fts5`, `.nutrition.sqlite3`, `.curation.sqlite3` and diet-mode sidecars and checkpoints WAL when active; returns `{"deleted":n,"analysis_cleared":true}`
 - `POST /data/restore?mode=replace|merge`
   - `mode=replace` (default) requires `X-IDM-Confirm: replace-records`; `mode=merge` requires `X-IDM-Confirm: merge-records`
   - body is the complete backup JSON, not multipart upload. The explicit confirmation header is also required for an empty backup
@@ -275,7 +276,19 @@ Historical job/result/history reads return `409` with `detail.code: "stored_anal
 
 ### 3.5 Programmatic data export (admin only)
 - `GET /export/lsj?view=analysis|raw&fmt=json|jsonl|csv` exports the selected saved-page fields without the training privacy filter.
-- `GET /export/lsj/training?fmt=json|jsonl|csv&label_field=channel|curated` returns training rows with `input,label,ts,url,title,source`; when `label_field=curated`, only records with an explicit human-verified `custom_category` in `<db>.curation.sqlite3` are exported as gold-standard fine-tuning labels; existing whitespace normalization, maximum input length and deduplication remain in effect.
+- `GET /export/lsj/training?from_ts=&to_ts=&limit_rows=5000&label_field=channel&fmt=json&bare=true&exclude_internal=true&exclude_auth_pages=true&exclude_search_pages=false&dedup_by_input=true&max_input_len=1000`
+  - returns training rows with `input,label,ts,url,title,source`:
+    - `from_ts` / `to_ts`: optional Unix epoch ms (`0..253402300799999`; `400` if `from_ts > to_ts`)
+    - `limit_rows`: `1..200000` (default `5000`), applied before filtering and deduplication
+    - `label_field`: `channel | source | curated` (default `channel`). When `curated`, only records with an explicit human-verified `custom_category` in `<db>.curation.sqlite3` are exported as gold-standard fine-tuning labels
+    - `fmt`: `json | jsonl | csv` (default `json`)
+    - `bare`: boolean (default `true`); when `true` and `fmt=json`, returns a bare JSON array; when `false`, wraps results with `{label_field, from_ts, to_ts}` metadata
+    - `exclude_internal`: boolean (default `true`); excludes local domain names and non-public, multicast, reserved or site-local IP literals
+    - `exclude_auth_pages`: boolean (default `true`); excludes auth-like host labels, URL path segments, query keys, redirect target paths/hosts, unambiguous auth page titles, and CJK auth keywords
+    - `exclude_search_pages`: boolean (default `false`); excludes search result paths, search query keys (`q`, `query`, `wd`, `kw`, `search_query`), and search page titles
+    - `dedup_by_input`: boolean (default `true`); deduplicates normalized `input` strings within the 32 MiB accounting budget
+    - `max_input_len`: `50..5000` (default `1000`); truncates whitespace-compressed `input` to at most this length
+  - programmatic note: `training_export.prepare_training_rows` also supports opt-in `include_research_meta=True` (adding `TRAINING_RESEARCH_CSV_COLUMNS`: `item_id`, `domain_group`, `url_hash`, `content_hash`, `is_title_only`, `label_provenance`, `digestion_override`, `active_dwell_ms`, `max_scroll_pct`); it defaults to `False` and is not yet exposed as an HTTP query parameter on this endpoint
 - Training defaults to `exclude_internal=true`: local domain names and non-public, multicast, reserved or site-local IP literals are excluded. IPv4-mapped IPv6 addresses use the embedded IPv4 classification; trailing domain dots are normalized. Disabling the option preserves those records.
 - This filter performs no DNS lookup or network request. It is not anonymization and does not detect private content in a public URL's path, query or text.
 - CSV column order is fixed for each view; zero-row results include the same header as nonempty results. CSV escaping preserves original values, including text beginning with formula characters; these exports target programmatic readers, not execution as spreadsheet formulas.

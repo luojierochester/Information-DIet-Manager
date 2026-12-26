@@ -5,19 +5,21 @@
 ## 已交付里程碑（当前主分支基线）
 
 - **本地零信任底座与事务生命周期**：回环单进程文件锁、Windows NTFS 私有凭证 DACL、`admin`/`collector` 最小权限双令牌分离、HMAC 签名快照分页游标、带 SHA-256 校验的全量/时间窗备份与事务性替换/合并恢复、物理级单条与全库擦除。
-- **净菜采集、标签提纯与随身信息饮食表（Chrome MV3）**：默认跳过搜索结果页、登录结算页与纯流首页的净菜门禁（`smartFilter`）；毫秒级多信号页面标签与作者提纯；可见停留时长与滚动完读深度 30s 增量心跳遥测；支持当前站点一键免录、五档随身食谱切换与工作台直达的弹窗，以及网页右上角 Shadow DOM 温和饮食节律胶囊。
+- **净菜采集、标签提纯与随身信息饮食表（Chrome MV3）**：默认跳过搜索结果页、登录结算页与纯流首页的净菜门禁（`smartFilter`）；毫秒级多信号页面标签与作者提纯；可见停留时长与滚动完读深度 30s 增量心跳遥测；支持当前站点一键免录、四档随身食谱切换（`balanced` / `deep_work` / `exploration` / `detox`，另有扩展端 `sync` 跟随工作台联动）与工作台直达的弹窗，以及网页右上角 Shadow DOM 温和饮食节律胶囊。
 - **毫秒级混合检索与端侧推理底座**：派生 `.fts5` 词法索引与 256 维中英双语概念向量（`hybrid-concept-v2` + 可选本地 INT8 `.onnx` 模型）RRF 混合检索，支持单条删除 `O(1)` 精准索引驱逐。
 - **Spatial Liquid Glass 工作台与信息饮食回执**：深空黑曜/晨光浅色双主题光学玻璃界面、认知代谢三环、支持逐小时悬停读数的 24H 阅读节律光谱、信息饮食简报回执（含半截长文一键续读与高清分享签导出）、精修四维 Bento 图表（双环结构图 / 256D 语义星图与跨界桥 / 自适应量程回声曲线 / 光谱柱情绪图）、`Ctrl+K` 顶部搜索幕布与 `840px` 双列阅读消化画廊。
 - **可选 AI 信息营养师旁路精析**：默认关闭确保 100% 离线零外发；支持一键连接本机离线 Ollama 或用户显式授权的 HTTPS 兼容接口（BYOK），在独立 NTFS 保护旁路库中生成「信息营养成分表」（食材成色、情绪盐分、一句话精粹、消化建议与提纯标签）。
-- **零门槛 Windows 自举与免安装便携分发**：双击 `Start-IDM-Desktop.bat` 首次运行自动完成环境自举与健康自检；Windows 64 位高分屏系统托盘支持免密窗口解锁、食谱快切与一键打开扩展目录；提供 `scripts/build_portable_windows.py` 组装内置嵌入式 Python 3.12 的免安装便携包。
+- **零门槛 Windows 自举、便携分发与 CWS 打包就绪**：双击 `Start-IDM-Desktop.bat` 首次运行自动完成环境自举与健康自检；Windows 64 位高分屏系统托盘支持免密窗口解锁、四档食谱快切与一键打开扩展目录；提供 `scripts/build_portable_windows.py` 组装内置嵌入式 Python 3.12 的免安装便携包，并提供 `scripts/build_extension_cws.py`（含确定性白名单 `.zip`/`.sha256` 输出、CSP/回环隔离/Readability SHA-256 门禁及 `NOTICE`、`Readability-Apache-2.0.txt`、`PRIVACY.md`、`STORE_LISTING.md` 等合规文件；**尚未提交商店上架**）。
+- **Route B 学术标注与可复现实验工具链（合成烟雾验证）**：交付 `scripts/paper_annotation_tools.py`（盲标导出、一致性统计、冻结 SHA-256 `gold.jsonl`、零泄漏分组切分）、`scripts/run_paper_experiments.py`（输出 `provenance.json` 与 CSV/LaTeX `booktabs` 表，合成烟雾运行强制打标 `SYNTHETIC_SMOKE_ONLY`）以及 `docs/research/ANNOTATION_MANUAL.md` 与 `docs/research/PAPER_PROTOCOL.md`。**诚实边界**：当前仅通过合成数据流程校验，尚未采集真实人工标注集，也未附带或验证真实 ML/ONNX 模型权重。
 
 ## 下一阶段规划（长期演进方向）
 
 ### 阶段 1：中英双语真实评测基准与去实验化校准
-- 构建人工标注的中英双语真实网页分类、情绪光谱与食材成色评测基准集，量化对比规则词表、本地 INT8 ONNX 模型与本地/云端大模型的准确率、宏平均 F1 与校准误差，将通过验证的实验指标逐步升级为正式校准指标。
+- 按 `docs/research/PAPER_PROTOCOL.md` 与 `ANNOTATION_MANUAL.md` 执行真实双盲人工标注（目标 1,500–2,000 条）与零泄漏分组切分，接入真实训练/微调模型权重与公开数据集对照实验，量化对比规则词表、本地 INT8 ONNX 模型与本地/云端大模型的准确率、宏平均 F1 与校准误差，将通过验证的实验指标逐步升级为正式校准指标。
 
-### 阶段 2：代码签名安装程序与商店级扩展分发
-- 在现有免安装便携包基础上接入 Windows 代码签名证书与 Inno Setup / MSI 安装向导（支持可选开机自启注册与平滑覆盖升级），并推进 Chrome Web Store 扩展打包上架以省去开发者模式手动加载步骤。
+### 阶段 2：代码签名安装程序与商店正式提交上架
+- 在现有免安装便携包基础上接入 Windows 代码签名证书与 Inno Setup / MSI 安装向导（支持可选开机自启注册与平滑覆盖升级）。
+- 基于已就绪的 `scripts/build_extension_cws.py` 打包门禁补齐发布前置项：选定仓库根目录 `LICENSE`、托管公开 HTTPS 版 `PRIVACY.md`、制作商店宣传图/截图，并推进 Chrome Web Store 审核上架以省去开发者模式手动加载步骤。
 
 ### 阶段 3：逐站细粒度授权与百万级近似向量索引
 - 将 Chrome 扩展主机权限进一步演进为 `optional_host_permissions` 按需逐站授权模式，并引入可选的基于 Windows DPAPI 密钥保护的数据库静态透明加密。

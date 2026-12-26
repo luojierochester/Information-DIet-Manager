@@ -20,6 +20,7 @@ import re
 from typing import Any, Dict, List, Optional, Pattern, Sequence, Tuple
 from urllib.parse import urlsplit
 
+from .adaptive_routing import format_classifier_input
 from .ingestion_parsers import _embedding_input_text
 from .local_inference import (
     OnnxSequenceClassifier,
@@ -90,13 +91,23 @@ _CLAUSE_SPLIT_RE = re.compile(r"[，。！？；：,.!?;:\n]")
 _ASCII_NEGATION_PREFIX_RE = re.compile(r"(?<![a-z])(?:not|never|no|without)\s+$")
 _CJK_NON_NEGATION_COMPOUNDS = (
     "不错", "不少", "不过", "不断", "不愧", "不赖", "不凡", "不仅", "不止", "不妨",
+    "不同", "不均",
     "未来", "未必", "未尝",
     "无人机", "无限", "无缝", "无损", "无论", "无疑", "无数", "无敌", "无忧", "无妨",
-    "无条件", "无偿", "无障碍",
+    "无条件", "无偿", "无障碍", "无聊", "无关", "无奈",
     "没事", "没错",
 )
-_CJK_NON_NEGATION_RE = re.compile("|".join(re.escape(w) for w in _CJK_NON_NEGATION_COMPOUNDS))
-_CJK_NEGATION_PREFIX_RE = re.compile(r"(?:并非|毫无|不|没|未|无)(?:没有|太|够|很|算|真|特别|明显|容易|能|会|再|再也)?$")
+_CJK_NON_NEGATION_RE = re.compile(
+    r"不足(?!以)|" + "|".join(re.escape(w) for w in _CJK_NON_NEGATION_COMPOUNDS)
+)
+_CJK_NEGATION_PREFIX_RE = re.compile(
+    r"(?:并非|毫无|不足以|不|没|未|无)(?:没有|太|够|很|算|真|特别|明显|容易|可能|可|能|会|再|再也)?$"
+)
+_DISALLOWED_MODEL_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\ud800-\udfff]")
+
+
+def _sanitize_model_text(value: str) -> str:
+    return _DISALLOWED_MODEL_CTRL_RE.sub("", value or "")
 
 _COMPILED_DEFAULT_RULES: Optional[
     Tuple[List[Tuple[str, str, str, Pattern[str]]], List[Tuple[str, Pattern[str]]]]
@@ -240,16 +251,18 @@ def _is_negated(lowered: str, idx: int) -> bool:
     return bool(_CJK_NEGATION_PREFIX_RE.search(cleaned_cjk))
 
 
-def _score_bilingual_sentiment(text: str) -> Tuple[Optional[str], Optional[float], bool]:
+def _score_bilingual_sentiment_with_hits(text: str) -> Tuple[Optional[str], Optional[float], bool, int]:
     cleaned = (text or "").strip()
     if not cleaned:
-        return (None, None, False)
+        return (None, None, False, 0)
     lowered = cleaned.lower()
     pos_score = 0.0
     neg_score = 0.0
+    hit_count = 0
 
     for term in _POS_TERMS:
         for idx in _term_match_spans(lowered, term):
+            hit_count += 1
             if _is_negated(lowered, idx):
                 neg_score += 1.0
             else:
@@ -257,6 +270,7 @@ def _score_bilingual_sentiment(text: str) -> Tuple[Optional[str], Optional[float
 
     for term in _NEG_TERMS:
         for idx in _term_match_spans(lowered, term):
+            hit_count += 1
             if _is_negated(lowered, idx):
                 pos_score += 0.7
             else:
@@ -265,16 +279,21 @@ def _score_bilingual_sentiment(text: str) -> Tuple[Optional[str], Optional[float
     total = pos_score + neg_score
     if total == 0.0:
         # Preserve Neutral/valid contract for zero-hit lexicon entries (locked by test_step2_onnx_and_inference.py).
-        return ("Neutral", 0.0, True)
+        return ("Neutral", 0.0, True, 0)
     raw_polarity = (pos_score - neg_score) / (total + 1.0)
     if not math.isfinite(raw_polarity):
-        return (None, None, False)
+        return (None, None, False, hit_count)
     polarity = round(max(-1.0, min(1.0, raw_polarity)), 6)
     if polarity > 0.12:
-        return ("Positive", polarity, True)
+        return ("Positive", polarity, True, hit_count)
     if polarity < -0.12:
-        return ("Negative", polarity, True)
-    return ("Neutral", polarity, True)
+        return ("Negative", polarity, True, hit_count)
+    return ("Neutral", polarity, True, hit_count)
+
+
+def _score_bilingual_sentiment(text: str) -> Tuple[Optional[str], Optional[float], bool]:
+    label, polarity, is_valid, _hit_count = _score_bilingual_sentiment_with_hits(text)
+    return (label, polarity, is_valid)
 
 
 class _ColumnView:
@@ -395,6 +414,15 @@ class _LocalDietEvaluator:
         neu_cnt = len(valid_sents) - neg_cnt - pos_cnt
         neg_ratio = round(neg_cnt / len(valid_sents), 4)
         sent_health = round(max(0.0, min(1.0, 1.0 - neg_ratio * 0.8)), 4)
+        hit_counts = [
+            int(r["lexicon_hit_count"])
+            for r in records
+            if isinstance(r.get("lexicon_hit_count"), int) and not isinstance(r.get("lexicon_hit_count"), bool)
+        ]
+        lexicon_hit_total: Optional[int] = sum(hit_counts) if hit_counts else None
+        lexicon_zero_hit_count: Optional[int] = (
+            sum(1 for c in hit_counts if c == 0) if hit_counts else None
+        )
 
         if content_div is not None and dup_ratio is not None:
             novelty_score = round(max(0.0, min(1.0, 1.0 - dup_ratio)), 4)
@@ -438,6 +466,8 @@ class _LocalDietEvaluator:
                 "neutral_count": neu_cnt,
                 "negative_count": neg_cnt,
                 "negative_ratio": neg_ratio,
+                "lexicon_hit_count": lexicon_hit_total,
+                "lexicon_zero_hit_count": lexicon_zero_hit_count,
             },
             "content_quality": {
                 "content_quality_score": quality_score,
@@ -495,11 +525,47 @@ _CANONICAL_CATEGORY_KEYS = {
 }
 
 
+def _run_onnx_predict_batch(
+    model: OnnxSequenceClassifier,
+    inputs: Sequence[str],
+    *,
+    env_var: str,
+    model_label: str,
+) -> Optional[List[Tuple[str, float, Dict[str, float]]]]:
+    """Run ONNX batch inference; re-raise for explicit config, warn & return None for default subdir."""
+    explicit = bool((os.environ.get(env_var) or "").strip())
+    try:
+        return model.predict_batch(inputs)
+    except Exception as exc:
+        if explicit:
+            logger.warning(
+                "Configured %s ONNX inference failed (%s)",
+                model_label,
+                type(exc).__name__,
+            )
+            raise
+        logger.warning(
+            "Default %s ONNX inference failed (%s); falling back to rules/lexicon",
+            model_label,
+            type(exc).__name__,
+        )
+        return None
+
+
+def _format_onnx_classifier_input(model: OnnxSequenceClassifier, title: str, url: str) -> str:
+    sep_token = getattr(model, "sep_token", None)
+    return format_classifier_input(
+        _sanitize_model_text(title),
+        _sanitize_model_text(url),
+        mode="title_url",
+        sep_token=sep_token,
+    )
+
+
 def classify_items_categories(rows: Sequence[Dict[str, Any]], *, db_path: Path) -> List[str]:
     """Classify item rows into the 7 canonical lowercase dashboard category keys."""
     if not rows:
         return []
-    explicit_cls = bool((os.environ.get("IDM_CLASSIFIER_MODEL_PATH") or "").strip())
     cls_onnx = _load_optional_onnx_classifier(
         "IDM_CLASSIFIER_MODEL_PATH",
         "classifier",
@@ -530,30 +596,22 @@ def classify_items_categories(rows: Sequence[Dict[str, Any]], *, db_path: Path) 
         rule_cat = _classify_by_rules(url, title, analysis_text)
         if rule_cat is None and cls_onnx is not None:
             unmatched_indices.append(idx)
-            unmatched_inputs.append(
-                f"标题: {title.strip()} [SEP] URL: {url.strip()}" if url.strip() else title.strip()
-            )
+            unmatched_inputs.append(_format_onnx_classifier_input(cls_onnx, title, url))
         fallback_cat = rule_cat or _CHANNEL_CATEGORY_FALLBACK.get(channel.strip().lower(), "Other")
         results.append(_CANONICAL_CATEGORY_KEYS.get(fallback_cat.strip().lower(), "other"))
 
     if cls_onnx is not None and unmatched_indices:
-        try:
-            preds = cls_onnx.predict_batch(unmatched_inputs)
+        preds = _run_onnx_predict_batch(
+            cls_onnx,
+            unmatched_inputs,
+            env_var="IDM_CLASSIFIER_MODEL_PATH",
+            model_label="classifier",
+        )
+        if preds is not None:
             for row_idx, (pred_label, _pred_conf, _dist) in zip(unmatched_indices, preds):
                 results[row_idx] = _CANONICAL_CATEGORY_KEYS.get(
                     str(pred_label or "").strip().lower(), "other"
                 )
-        except Exception as exc:
-            if explicit_cls:
-                logger.warning(
-                    "Configured classifier ONNX inference failed (%s)",
-                    type(exc).__name__,
-                )
-                raise
-            logger.warning(
-                "Default classifier ONNX inference failed (%s); falling back to channel/other",
-                type(exc).__name__,
-            )
 
     return results
 
@@ -601,7 +659,7 @@ def execute_local_lightweight_pipeline(
         rule_cat = human_cat or _classify_by_rules(url, title, analysis_text)
         if rule_cat is None and cls_onnx is not None:
             unmatched_indices.append(idx)
-            unmatched_inputs.append(f"标题: {title.strip()} [SEP] URL: {url.strip()}" if url.strip() else title.strip())
+            unmatched_inputs.append(_format_onnx_classifier_input(cls_onnx, title, url))
 
         fallback_cat = rule_cat or _CHANNEL_CATEGORY_FALLBACK.get(channel.strip().lower(), "Other")
         analysis_texts.append(analysis_text)
@@ -615,8 +673,10 @@ def execute_local_lightweight_pipeline(
             "analysis_text": analysis_text,
             "category": fallback_cat,
             "confidence": 1.0 if rule_cat else 0.6,
+            "lexicon_hit_count": None,
         })
 
+    active_cls_engine = "rules-domain-v2"
     if cls_onnx is not None and unmatched_indices:
         canonical_map = {
             "news": "News",
@@ -630,16 +690,39 @@ def execute_local_lightweight_pipeline(
             "edu": "Learning",
             "soc": "Social",
         }
-        preds = cls_onnx.predict_batch(unmatched_inputs)
-        for row_idx, (pred_label, pred_conf, _dist) in zip(unmatched_indices, preds):
-            norm_cat = canonical_map.get(str(pred_label or "").strip().lower(), str(pred_label or "Other"))
-            prepared[row_idx]["category"] = norm_cat
-            prepared[row_idx]["confidence"] = float(pred_conf)
+        preds = _run_onnx_predict_batch(
+            cls_onnx,
+            unmatched_inputs,
+            env_var="IDM_CLASSIFIER_MODEL_PATH",
+            model_label="classifier",
+        )
+        if preds is not None:
+            active_cls_engine = "onnxruntime"
+            for row_idx, (pred_label, pred_conf, _dist) in zip(unmatched_indices, preds):
+                norm_cat = canonical_map.get(str(pred_label or "").strip().lower(), str(pred_label or "Other"))
+                prepared[row_idx]["category"] = norm_cat
+                prepared[row_idx]["confidence"] = float(pred_conf)
+    elif cls_onnx is not None:
+        active_cls_engine = "onnxruntime"
 
+    active_sent_engine = "bilingual-lexicon-v2"
+    sent_preds: Optional[List[Tuple[str, float, Dict[str, float]]]] = None
+    non_empty_indices: List[int] = []
     if sent_onnx is not None:
         non_empty_indices = [i for i, t in enumerate(analysis_texts) if t.strip()]
         non_empty_texts = [analysis_texts[i] for i in non_empty_indices]
-        sent_preds = sent_onnx.predict_batch(non_empty_texts) if non_empty_texts else []
+        if non_empty_texts:
+            sent_preds = _run_onnx_predict_batch(
+                sent_onnx,
+                non_empty_texts,
+                env_var="IDM_SENTIMENT_MODEL_PATH",
+                model_label="sentiment",
+            )
+        else:
+            sent_preds = []
+
+    if sent_onnx is not None and sent_preds is not None:
+        active_sent_engine = "onnxruntime"
         by_idx = dict(zip(non_empty_indices, sent_preds))
         for i in range(len(prepared)):
             if i not in by_idx:
@@ -683,10 +766,11 @@ def execute_local_lightweight_pipeline(
                         prepared[i]["sentiment_valid"] = True
     else:
         for i, txt in enumerate(analysis_texts):
-            lbl, pol, is_valid = _score_bilingual_sentiment(txt)
+            lbl, pol, is_valid, hit_count = _score_bilingual_sentiment_with_hits(txt)
             prepared[i]["sentiment"] = lbl
             prepared[i]["polarity"] = pol
             prepared[i]["sentiment_valid"] = is_valid
+            prepared[i]["lexicon_hit_count"] = hit_count
 
     vectors, embed_model_id, _dim = embed_texts(embed_inputs, db_path=db_path)
     for i in range(len(prepared)):
@@ -720,8 +804,8 @@ def execute_local_lightweight_pipeline(
 
     frame = _pd.DataFrame(prepared) if _pd is not None else _LightweightFrame(prepared)
     evaluator = _LocalDietEvaluator(
-        classifier_engine="onnxruntime" if cls_onnx is not None else "rules-domain-v2",
-        sentiment_engine="onnxruntime" if sent_onnx is not None else "bilingual-lexicon-v2",
+        classifier_engine=active_cls_engine,
+        sentiment_engine=active_sent_engine,
         embedding_model=embed_model_id,
     )
     return {

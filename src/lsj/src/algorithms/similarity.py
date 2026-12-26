@@ -11,9 +11,12 @@
     - 为上层评估模块提供多样性与相似度特征。
 """
 
+import json
+import os
 import pickle
+import warnings
 from pathlib import Path
-from typing import List, Dict, Optional, Tuple, Any, Set
+from typing import List, Dict, Optional, Tuple, Any, Set, Union
 
 import jieba
 import numpy as np
@@ -25,8 +28,9 @@ from sklearn.cluster import KMeans, DBSCAN, MiniBatchKMeans
 from utils.logger import setup_logger
 
 
-logger = setup_logger(__name__, "../../logs/similarity.log")
+logger = setup_logger(__name__, "similarity.log")
 _STOPWORDS_FILE_CACHE: Dict[str, Set[str]] = {}
+_PORTABLE_FORMAT = "idm-similarity-tfidf-v1"
 
 
 class SimilarityAnalyzer:
@@ -589,8 +593,221 @@ class SimilarityAnalyzer:
 
     # ==================== 模型持久化 ====================
 
+    @staticmethod
+    def _portable_paths(path: Union[str, Path]) -> Tuple[Path, Path]:
+        base = Path(path)
+        if base.suffix.lower() in {".json", ".npz"}:
+            base = base.with_suffix("")
+        return base.with_suffix(".json"), base.with_suffix(".npz")
+
+    def save_portable_model(self, path: Union[str, Path]) -> Tuple[Path, Path]:
+        """Save portable JSON metadata + NPZ numeric arrays (no pickle, no raw documents)."""
+        meta_path, arrays_path = self._portable_paths(path)
+        meta_path.parent.mkdir(parents=True, exist_ok=True)
+
+        vocab_raw = getattr(self.vectorizer, "vocabulary_", None)
+        if not isinstance(vocab_raw, dict) or not vocab_raw:
+            raise ValueError("Model is not fitted; call fit() before save_portable_model().")
+        vocabulary = {str(k): int(v) for k, v in vocab_raw.items()}
+
+        idf_arr = np.asarray(self.vectorizer.idf_, dtype=np.float64)
+        if idf_arr.ndim != 1 or idf_arr.shape[0] != len(vocabulary) or not np.all(np.isfinite(idf_arr)):
+            raise ValueError("Invalid IDF array state.")
+
+        arrays: Dict[str, np.ndarray] = {
+            "idf": idf_arr,
+            "doc_indices": np.asarray(self._doc_indices, dtype=np.int64),
+        }
+        has_matrix = self.tfidf_matrix is not None
+        if has_matrix:
+            csr = self.tfidf_matrix.tocsr()
+            data_arr = np.asarray(csr.data, dtype=np.float32)
+            if not np.all(np.isfinite(data_arr)):
+                raise ValueError("TF-IDF matrix contains non-finite values.")
+            arrays["tfidf_data"] = data_arr
+            arrays["tfidf_indices"] = np.asarray(csr.indices, dtype=np.int32)
+            arrays["tfidf_indptr"] = np.asarray(csr.indptr, dtype=np.int32)
+            arrays["tfidf_shape"] = np.asarray(csr.shape, dtype=np.int64)
+
+        for key, arr in arrays.items():
+            if arr.dtype == object:
+                raise ValueError(f"Refusing to persist object-dtype array: {key}")
+
+        ngram_range = getattr(self.vectorizer, "ngram_range", (1, 4))
+        dtype_val = getattr(self.vectorizer, "dtype", np.float32)
+        dtype_name = "float32" if np.dtype(dtype_val) == np.float32 else "float64"
+
+        meta = {
+            "format": _PORTABLE_FORMAT,
+            "version": 1,
+            "stopwords": sorted(self.stopwords),
+            "doc_count": len(self._doc_indices),
+            "has_tfidf_matrix": has_matrix,
+            "vectorizer_params": {
+                "max_features": getattr(self.vectorizer, "max_features", 5000),
+                "lowercase": bool(getattr(self.vectorizer, "lowercase", True)),
+                "ngram_range": [int(ngram_range[0]), int(ngram_range[1])],
+                "dtype": dtype_name,
+                "sublinear_tf": bool(getattr(self.vectorizer, "sublinear_tf", True)),
+                "norm": getattr(self.vectorizer, "norm", "l2"),
+                "use_idf": bool(getattr(self.vectorizer, "use_idf", True)),
+                "smooth_idf": bool(getattr(self.vectorizer, "smooth_idf", True)),
+                "min_df": getattr(self.vectorizer, "min_df", 1),
+                "max_df": getattr(self.vectorizer, "max_df", 1.0),
+            },
+            "vocabulary": vocabulary,
+        }
+
+        tmp_arrays = arrays_path.with_name(arrays_path.name + ".tmp")
+        tmp_meta = meta_path.with_name(meta_path.name + ".tmp")
+        try:
+            with open(tmp_arrays, "wb") as af:
+                np.savez(af, **arrays)
+            with open(tmp_meta, "w", encoding="utf-8") as mf:
+                json.dump(meta, mf, ensure_ascii=False, allow_nan=False)
+            os.replace(tmp_arrays, arrays_path)
+            os.replace(tmp_meta, meta_path)
+        finally:
+            for leftover in (tmp_arrays, tmp_meta):
+                if leftover.exists():
+                    try:
+                        leftover.unlink()
+                    except OSError:
+                        pass
+
+        logger.info("Portable similarity model saved to %s (.json + .npz)", meta_path.stem)
+        return meta_path, arrays_path
+
+    def load_portable_model(self, path: Union[str, Path]) -> bool:
+        """Load portable JSON + NPZ similarity model strictly without pickle."""
+        meta_path, arrays_path = self._portable_paths(path)
+        if not meta_path.is_file() or not arrays_path.is_file():
+            logger.error("Portable similarity model files not found: %s", meta_path.name)
+            return False
+
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            if not isinstance(meta, dict) or meta.get("format") != _PORTABLE_FORMAT or meta.get("version") != 1:
+                raise ValueError("Unsupported portable similarity model format/version")
+
+            raw_vocab = meta.get("vocabulary")
+            if not isinstance(raw_vocab, dict) or not raw_vocab:
+                raise ValueError("Invalid vocabulary in portable similarity model")
+            vocabulary: Dict[str, int] = {}
+            for tok, idx in raw_vocab.items():
+                if not isinstance(tok, str) or isinstance(idx, bool) or not isinstance(idx, int) or idx < 0:
+                    raise ValueError("Invalid vocabulary entry")
+                vocabulary[tok] = idx
+            if set(vocabulary.values()) != set(range(len(vocabulary))):
+                raise ValueError("Vocabulary indices must be contiguous starting at 0")
+
+            params = meta.get("vectorizer_params")
+            if not isinstance(params, dict):
+                raise ValueError("Invalid vectorizer_params")
+            ngram_raw = params.get("ngram_range", [1, 4])
+            if (
+                not isinstance(ngram_raw, list)
+                or len(ngram_raw) != 2
+                or any(isinstance(x, bool) or not isinstance(x, int) or x < 1 for x in ngram_raw)
+                or ngram_raw[0] > ngram_raw[1]
+            ):
+                raise ValueError("Invalid ngram_range")
+            dtype_name = params.get("dtype", "float32")
+            if dtype_name not in ("float32", "float64"):
+                raise ValueError("Unsupported dtype")
+            dtype_obj = np.float32 if dtype_name == "float32" else np.float64
+
+            raw_stopwords = meta.get("stopwords", [])
+            if not isinstance(raw_stopwords, list) or any(not isinstance(s, str) for s in raw_stopwords):
+                raise ValueError("Invalid stopwords")
+
+            from scipy import sparse as sp
+
+            with np.load(arrays_path, allow_pickle=False) as loaded:
+                if "idf" not in loaded or "doc_indices" not in loaded:
+                    raise ValueError("Missing required arrays in NPZ")
+                idf_arr = np.asarray(loaded["idf"], dtype=np.float64)
+                if idf_arr.ndim != 1 or idf_arr.shape[0] != len(vocabulary) or not np.all(np.isfinite(idf_arr)):
+                    raise ValueError("Invalid IDF array")
+                doc_indices_arr = np.asarray(loaded["doc_indices"], dtype=np.int64)
+                if doc_indices_arr.ndim != 1:
+                    raise ValueError("Invalid doc_indices array")
+
+                has_matrix = bool(meta.get("has_tfidf_matrix", False))
+                new_matrix = None
+                if has_matrix:
+                    for key in ("tfidf_data", "tfidf_indices", "tfidf_indptr", "tfidf_shape"):
+                        if key not in loaded:
+                            raise ValueError(f"Missing {key} in NPZ")
+                    shape_arr = np.asarray(loaded["tfidf_shape"], dtype=np.int64)
+                    if shape_arr.shape != (2,) or shape_arr[0] < 0 or shape_arr[1] != len(vocabulary):
+                        raise ValueError("Invalid tfidf_shape")
+                    data_arr = np.asarray(loaded["tfidf_data"], dtype=dtype_obj)
+                    indices_arr = np.asarray(loaded["tfidf_indices"], dtype=np.int32)
+                    indptr_arr = np.asarray(loaded["tfidf_indptr"], dtype=np.int32)
+                    if data_arr.ndim != 1 or not np.all(np.isfinite(data_arr)):
+                        raise ValueError("Invalid or non-finite TF-IDF matrix data")
+                    if indices_arr.ndim != 1 or indices_arr.shape[0] != data_arr.shape[0]:
+                        raise ValueError("Invalid TF-IDF indices shape")
+                    if indices_arr.size > 0 and (int(indices_arr.min()) < 0 or int(indices_arr.max()) >= len(vocabulary)):
+                        raise ValueError("TF-IDF column index out of bounds")
+                    if indptr_arr.ndim != 1 or indptr_arr.shape[0] != shape_arr[0] + 1:
+                        raise ValueError("Invalid indptr shape")
+                    if int(indptr_arr[0]) != 0 or int(indptr_arr[-1]) != data_arr.shape[0]:
+                        raise ValueError("Invalid CSR indptr endpoints")
+                    if indptr_arr.shape[0] > 1 and np.any(indptr_arr[1:] < indptr_arr[:-1]):
+                        raise ValueError("Non-monotonic CSR indptr")
+                    new_matrix = sp.csr_matrix(
+                        (data_arr, indices_arr, indptr_arr),
+                        shape=(int(shape_arr[0]), int(shape_arr[1])),
+                    )
+                    if doc_indices_arr.shape[0] != int(shape_arr[0]):
+                        raise ValueError("doc_indices length mismatch with TF-IDF rows")
+
+            new_vectorizer = TfidfVectorizer(
+                max_features=params.get("max_features", 5000),
+                tokenizer=self._tokenize,
+                token_pattern=None,
+                lowercase=bool(params.get("lowercase", True)),
+                ngram_range=(ngram_raw[0], ngram_raw[1]),
+                dtype=dtype_obj,
+                sublinear_tf=bool(params.get("sublinear_tf", True)),
+                norm=params.get("norm", "l2"),
+                use_idf=bool(params.get("use_idf", True)),
+                smooth_idf=bool(params.get("smooth_idf", True)),
+                min_df=params.get("min_df", 1),
+                max_df=params.get("max_df", 1.0),
+                vocabulary=vocabulary,
+            )
+            new_vectorizer.vocabulary_ = vocabulary
+            new_vectorizer.fixed_vocabulary_ = True
+            new_vectorizer._tfidf.idf_ = idf_arr
+            new_vectorizer._tfidf._idf_diag = sp.diags(idf_arr, format="csr")
+            new_vectorizer._tfidf.use_idf = bool(params.get("use_idf", True))
+            new_vectorizer._tfidf.smooth_idf = bool(params.get("smooth_idf", True))
+            new_vectorizer._tfidf.sublinear_tf = bool(params.get("sublinear_tf", True))
+            new_vectorizer._tfidf.norm = params.get("norm", "l2")
+
+            # Commit state atomically; raw documents are intentionally never persisted.
+            self.stopwords = set(raw_stopwords)
+            self.vectorizer = new_vectorizer
+            self.tfidf_matrix = new_matrix
+            self.documents = []
+            self._doc_indices = [int(x) for x in doc_indices_arr.tolist()]
+            logger.info("Portable similarity model loaded from %s", meta_path.name)
+            return True
+        except Exception as e:
+            logger.error("Failed to load portable similarity model (%s)", type(e).__name__)
+            return False
+
     def save_model(self, path: str) -> None:
-        """保存当前向量化器、语料状态与索引映射。"""
+        """[DEPRECATED] 保存当前向量化器、语料状态与索引映射（请改用 save_portable_model）。"""
+        warnings.warn(
+            "SimilarityAnalyzer.save_model() uses pickle and persists raw documents; "
+            "it is deprecated. Use save_portable_model() instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         try:
             save_path = Path(path)
             save_path.parent.mkdir(parents=True, exist_ok=True)
@@ -612,7 +829,13 @@ class SimilarityAnalyzer:
             logger.error(f"保存模型失败: {e}")
 
     def load_model(self, path: str) -> bool:
-        """加载已保存的相似度分析模型及其内部状态。"""
+        """[DEPRECATED] 加载已保存的相似度分析模型及其内部状态（请改用 load_portable_model）。"""
+        warnings.warn(
+            "SimilarityAnalyzer.load_model() uses unsafe pickle; "
+            "it is deprecated. Use load_portable_model() instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         if not Path(path).exists():
             logger.error(f"模型文件不存在: {path}")
             return False

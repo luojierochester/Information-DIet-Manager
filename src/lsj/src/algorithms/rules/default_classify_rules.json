@@ -24,7 +24,7 @@
                     "网易云", "QQ音乐", "爱奇艺", "腾讯视频", "优酷", "steam", "anime",
                     "播客", "纪录片", "影评", "交响乐", "爵士", "cinema", "film", "podcast", "documentary"],
   "News": ["新闻", "日报", "头条", "央视", "资讯", "时政", "国际", "财经", "科技", "社会", "军事",
-           "热点", "突发", "早报", "晚报", "新浪", "澎湃", "今日头条", "bbc", "cnn", "环球时报",
+           "热点", "突发", "早报", "晚报", "新浪", "澎湃", "今日头条", "bbc", "bbc.com", "cnn", "环球时报",
            "参考消息", "社论", "财报", "宏观经济", "reuters.com", "ft.com", "economist.com", "breaking news", "inflation"],
   "Tools": ["google.com/search", "baidu.com", "bing.com", "translate.google.com",
             "gmail.com", "mail.google.com", "outlook.live.com", "mail.qq.com", "mail.163.com",

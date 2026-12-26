@@ -10,7 +10,7 @@
   <main class="wrap">
     <header class="top-bar">
       <div class="brand">
-        <span id="statusOrb" class="orb"></span>
+        <span id="statusOrb" class="orb" aria-hidden="true"></span>
         <div>
           <h1>信息饮食管家</h1>
           <span class="sub">随身信息饮食表 · 本地零上云</span>
@@ -21,6 +21,16 @@
         <button id="toggleBtn" type="button" class="pill-toggle" disabled>加载中</button>
       </div>
     </header>
+
+    <section id="optInBanner" class="card disclosure-card" role="region" aria-label="首次开启隐私告知">
+      <div class="disclosure-head">
+        <span class="disclosure-title">首次开启前请确认 · 默认关闭</span>
+        <a id="privacyLink" class="disclosure-link" href="PRIVACY.md" target="_blank" rel="noopener noreferrer">隐私说明 ↗</a>
+      </div>
+      <p class="disclosure-body">
+        开启后仅在允许的网页读取<strong>文章摘录、视听元信息、前台停留/滚动</strong>及<strong>门户瀑布流节律</strong>（不抓信息流正文）；跳过密码页、无痕窗口与免录域名，数据<strong>仅发往本机回环</strong>（零上云）。
+      </p>
+    </section>
 
     <section id="activeSiteCard" class="card site-card" aria-label="当前网页食材状态">
       <div class="site-head">
@@ -41,12 +51,12 @@
         <span class="section-title">当前食谱节律</span>
         <span id="dietModeHint" class="section-sub">跟随本地工作台联动</span>
       </div>
-      <div id="dietModeBar" class="mode-bar" role="radiogroup" aria-label="随身信息食谱模式">
-        <button type="button" class="mode-pill is-active" data-mode="sync">跟随</button>
-        <button type="button" class="mode-pill" data-mode="balanced">均衡</button>
-        <button type="button" class="mode-pill" data-mode="deep_work">原切深读</button>
-        <button type="button" class="mode-pill" data-mode="exploration">漫游</button>
-        <button type="button" class="mode-pill" data-mode="detox">低钠清淡</button>
+      <div id="dietModeBar" class="mode-bar" role="radiogroup" aria-label="随身信息食谱模式（四档与跟随）">
+        <button type="button" class="mode-pill is-active" role="radio" aria-checked="true" tabindex="0" data-mode="sync">跟随</button>
+        <button type="button" class="mode-pill" role="radio" aria-checked="false" tabindex="-1" data-mode="balanced">均衡</button>
+        <button type="button" class="mode-pill" role="radio" aria-checked="false" tabindex="-1" data-mode="deep_work">原切深读</button>
+        <button type="button" class="mode-pill" role="radio" aria-checked="false" tabindex="-1" data-mode="exploration">漫游</button>
+        <button type="button" class="mode-pill" role="radio" aria-checked="false" tabindex="-1" data-mode="detox">低钠清淡</button>
       </div>
 
       <div class="pulse-strip">
@@ -75,58 +85,66 @@
       <div id="result" class="result" role="status" aria-live="polite"></div>
     </section>
 
-    <section class="card settings-card" aria-label="净菜规则与本机配对">
-      <div class="section-head">
-        <span class="section-title">净菜过滤与本机连接</span>
-        <span id="pairBadge" class="pair-badge">待配对</span>
-      </div>
+    <details id="settingsDetails" class="card settings-card settings-details">
+      <summary class="settings-summary">
+        <span class="summary-left">
+          <span class="chevron" aria-hidden="true">▸</span>
+          <span class="section-title">净菜过滤、配对与高级设置</span>
+        </span>
+        <span id="pairBadge" class="pair-badge">待配对（本地暂存）</span>
+      </summary>
 
-      <label class="check-row" for="smartFilter">
-        <div class="check-copy">
-          <span class="check-title">净菜过滤（自动免录噪音页）</span>
-          <span class="check-sub">跳过搜索引擎结果页、登录结算页与纯推荐流首页</span>
-        </div>
-        <input id="smartFilter" type="checkbox" checked>
-      </label>
+      <div class="settings-body">
+        <label class="check-row" for="smartFilter">
+          <div class="check-copy">
+            <span class="check-title">净菜过滤（自动免录噪音页）</span>
+            <span class="check-sub">跳过搜索引擎结果页、登录结算页与纯推荐流首页</span>
+          </div>
+          <input id="smartFilter" type="checkbox" checked>
+        </label>
 
-      <label class="check-row" for="ambientNudge">
-        <div class="check-copy">
-          <span class="check-title">网页端饮食节律轻提醒</span>
-          <span class="check-sub">连续短促快刷或偏离食谱时浮现灵动胶囊</span>
-        </div>
-        <input id="ambientNudge" type="checkbox" checked>
-      </label>
+        <label class="check-row" for="ambientNudge">
+          <div class="check-copy">
+            <span class="check-title">网页端饮食节律轻提醒</span>
+            <span class="check-sub">连续短促快刷或偏离食谱时浮现灵动胶囊</span>
+          </div>
+          <input id="ambientNudge" type="checkbox" checked>
+        </label>
 
-      <button id="pairBtn" type="button" class="accent-btn">一键握手配对本机工作台</button>
-      <p id="pairHint" class="hint accent-hint"></p>
+        <button id="pairBtn" type="button" class="accent-btn">一键握手配对本机工作台</button>
+        <p id="pairHint" class="hint accent-hint"></p>
 
-      <div class="field-stack">
-        <div>
-          <label for="apiToken">采集密钥（只写凭证 collector_token）</label>
-          <input id="apiToken" type="password" autocomplete="off" spellcheck="false" placeholder="点击上方一键配对，或粘贴采集密钥">
-        </div>
-        <div>
-          <label for="endpoint">本机回环接口</label>
-          <input id="endpoint" type="url" placeholder="http://127.0.0.1:8000/collect">
-        </div>
-        <div class="grid-2">
+        <div class="field-stack">
           <div>
-            <label for="flushIntervalMinutes">同步间隔（1–30m）</label>
-            <input id="flushIntervalMinutes" type="number" min="1" max="30">
+            <div class="label-row">
+              <label for="apiToken">采集密钥（只写凭证 collector_token）</label>
+              <button id="disconnectBtn" type="button" class="inline-danger-btn" hidden>断开配对</button>
+            </div>
+            <input id="apiToken" type="password" autocomplete="off" spellcheck="false" placeholder="点击上方一键配对，或粘贴采集密钥">
           </div>
           <div>
-            <label for="minTextLength">起收正文（20–500字）</label>
-            <input id="minTextLength" type="number" min="20" max="500">
+            <label for="endpoint">本机回环接口</label>
+            <input id="endpoint" type="url" placeholder="http://127.0.0.1:8000/collect">
+          </div>
+          <div class="grid-2">
+            <div>
+              <label for="flushIntervalMinutes">同步间隔（1–30m）</label>
+              <input id="flushIntervalMinutes" type="number" min="1" max="30">
+            </div>
+            <div>
+              <label for="minTextLength">起收正文（20–500字）</label>
+              <input id="minTextLength" type="number" min="20" max="500">
+            </div>
+          </div>
+          <div>
+            <label for="blockedDomains">不记录域名（每行一个，含子域名）</label>
+            <textarea id="blockedDomains" rows="2" placeholder="mail.example.com"></textarea>
           </div>
         </div>
-        <div>
-          <label for="blockedDomains">不记录域名（每行一个，含子域名）</label>
-          <textarea id="blockedDomains" rows="2" placeholder="mail.example.com"></textarea>
-        </div>
-      </div>
 
-      <button id="saveBtn" type="button" class="save-btn" disabled>保存配置</button>
-    </section>
+        <button id="saveBtn" type="button" class="save-btn" disabled>保存配置</button>
+      </div>
+    </details>
   </main>
   <script src="collector-core.js"></script>
   <script src="popup.js"></script>

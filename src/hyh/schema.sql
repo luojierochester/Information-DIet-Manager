@@ -61,6 +61,11 @@ CREATE TABLE IF NOT EXISTS embeddings (
     FOREIGN KEY (item_id) REFERENCES items(id) ON DELETE CASCADE
 );
 
+-- Covering partial index so _read_embedding_state avoids full-table BLOB scans.
+CREATE INDEX IF NOT EXISTS idx_embeddings_state
+ON embeddings (model, dim, id, item_id, created_at)
+WHERE vector IS NOT NULL;
+
 -- Daily aggregated stats (store analysis results to avoid recompute)
 CREATE TABLE IF NOT EXISTS stats_daily (
     day TEXT PRIMARY KEY, -- YYYY-MM-DD

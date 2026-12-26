@@ -1,9 +1,9 @@
 """Reproducible Golden Retrieval, Classification & 10k-Scale Benchmark Suite.
 
 Evaluates Information Diet Manager's out-of-the-box local intelligence & storage engine:
-1. Retrieval Quality (Recall@5, Recall@10, MRR@10, Cross-Lingual ZH<->EN Recall@5) across:
+1. Retrieval Quality (true Recall@5/10, Hit@5/10, MRR@10, Cross-Lingual ZH<->EN) across:
    - SQLite FTS5 BM25 lexical search (``fts``)
-   - Legacy 128-D hashed chargram cosine baseline (``chargram-v1``)
+   - Legacy 128-D hashed chargram cosine baseline (``chargram-v1`` via ``search_items``)
    - 256-D 64-concept bilingual subspace embedder (``semantic`` / ``hybrid-concept-v2``)
    - Reciprocal Rank Fusion FTS5 + 256-D Vector (``hybrid``)
 2. 7-Category Classification & Bilingual Sentiment Macro-F1 / Accuracy on a balanced
@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+import contextlib
 import ctypes
 from ctypes import wintypes
 import json
@@ -27,6 +28,7 @@ import os
 from pathlib import Path
 import platform
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import time
@@ -52,6 +54,7 @@ def _decode_json(raw: Any) -> Any:
         return None
 from src.hyh.ingestion_parsers import (  # noqa: E402
     EMBEDDING_DIM,
+    EMBEDDING_MODEL,
     _embedding_input_text,
     _hashed_chargram_embedding,
     _vector_to_blob,
@@ -66,6 +69,7 @@ from src.hyh.local_inference import (  # noqa: E402
     compute_concept_embedding,
 )
 from src.hyh.models import IngestItem  # noqa: E402
+from scripts import paper_retrieval_eval as _ret_eval  # noqa: E402
 
 
 def current_rss_mb() -> float:
@@ -126,7 +130,9 @@ def percentile(sorted_vals: Sequence[float], pct: float) -> float:
 
 
 # ---------------------------------------------------------------------------
-# Golden Corpus: 42 Balanced Bilingual Items across 7 Canonical Categories
+# Golden Corpus: 48 Balanced Bilingual Items across 7 Canonical Categories
+# (Learning/Entertainment/News/Social/Shopping/Tools: 7 each, Other: 6;
+#  Sentiment: Neutral 25, Positive 15, Negative 8)
 # (slug, url, title, text, channel, gold_category, gold_sentiment)
 # ---------------------------------------------------------------------------
 GOLDEN_CORPUS: Tuple[Tuple[str, str, str, str, str, str, str], ...] = (
@@ -640,10 +646,108 @@ def _compute_classification_metrics(
     }
 
 
+def _git_provenance() -> Dict[str, Any]:
+    sha: Optional[str] = None
+    dirty: Optional[bool] = None
+    try:
+        sha_res = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if sha_res.returncode == 0 and sha_res.stdout.strip():
+            sha = sha_res.stdout.strip()
+        st_res = subprocess.run(
+            ["git", "status", "--porcelain"],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if st_res.returncode == 0:
+            dirty = bool(st_res.stdout.strip())
+    except Exception:
+        pass
+    return {"git_sha": sha, "git_dirty": dirty}
+
+
+def _audit_cross_lingual_url_overlaps() -> Dict[str, Any]:
+    """Audit cross-lingual queries via scripts.paper_retrieval_eval.validate_zero_overlap."""
+    by_slug = {row[0]: row for row in GOLDEN_CORPUS}
+    text_overlaps: List[Dict[str, Any]] = []
+    url_overlaps: List[Dict[str, Any]] = []
+    checked = 0
+    for q_text, target_slugs, is_cross in GOLDEN_QUERIES:
+        if not is_cross:
+            continue
+        for slug in target_slugs:
+            _s, url, title, text, *_rest = by_slug[slug]
+            audit = _ret_eval.validate_zero_overlap(
+                q_text, {"title": title, "text": text, "url": url}
+            )
+            checked += 1
+            if not audit["is_clean"]:
+                for field in ("title", "text"):
+                    ov = audit["overlaps"][field]
+                    if any(ov.values()):
+                        text_overlaps.append({"query": q_text, "slug": slug, "field": field, "matches": ov})
+                url_ov = audit["overlaps"]["url"]
+                if any(url_ov.values()):
+                    url_overlaps.append(
+                        {"query": q_text, "slug": slug, "url": url, "matches": url_ov}
+                    )
+    return {
+        "validator": "scripts.paper_retrieval_eval.validate_zero_overlap",
+        "pairs_checked": checked,
+        "text_overlap_count": len(text_overlaps),
+        "url_overlap_count": len(url_overlaps),
+        "text_overlaps": text_overlaps,
+        "url_overlaps": url_overlaps,
+    }
+
+
+def _populate_chargram_v1_db(cg_db_file: Path, ingest_batch: Sequence[IngestItem]) -> None:
+    """Create an isolated DB populated with legacy 128-D chargram-v1 vectors for unified search_items."""
+    prev_db = db.DB_PATH
+    db.DB_PATH = cg_db_file
+    try:
+        db.init_db(SCHEMA_PATH)
+        insert_items(list(ingest_batch))
+        with db.get_conn() as conn:
+            rows = conn.execute("SELECT id, title, text, ts FROM items ORDER BY id ASC").fetchall()
+            conn.execute("DELETE FROM embeddings")
+            conn.executemany(
+                "INSERT INTO embeddings(item_id, vector, model, dim, created_at) VALUES (?, ?, ?, ?, ?)",
+                [
+                    (
+                        int(r["id"]),
+                        _vector_to_blob(
+                            _hashed_chargram_embedding(
+                                _embedding_input_text(r["title"], r["text"]),
+                                dim=EMBEDDING_DIM,
+                            )
+                        ),
+                        EMBEDDING_MODEL,
+                        EMBEDDING_DIM,
+                        int(r["ts"] or 0),
+                    )
+                    for r in rows
+                ],
+            )
+            conn.commit()
+    finally:
+        db.DB_PATH = prev_db
+
+
 def run_golden_quality_benchmarks() -> Dict[str, Any]:
     """Run deterministic retrieval, 7-category classification, and sentiment benchmarks."""
     with tempfile.TemporaryDirectory(prefix="idm-bench-golden-") as tmp:
         db_file = Path(tmp) / "golden_bench.sqlite3"
+        cg_db_file = Path(tmp) / "chargram_v1_bench.sqlite3"
         prev_db = db.DB_PATH
         db.DB_PATH = db_file
         try:
@@ -661,8 +765,12 @@ def run_golden_quality_benchmarks() -> Dict[str, Any]:
                 for idx, (_slug, url, title, text, channel, _cat, _sent) in enumerate(GOLDEN_CORPUS)
             ]
             insert_items(ingest_batch)
+            _populate_chargram_v1_db(cg_db_file, ingest_batch)
+            db.DB_PATH = db_file
 
-            with db.get_conn() as conn:
+            with db.get_conn() as conn, contextlib.closing(sqlite3.connect(cg_db_file)) as cg_conn:
+                cg_conn.row_factory = sqlite3.Row
+                golden_journal_mode = str(conn.execute("PRAGMA journal_mode").fetchone()[0]).lower()
                 rows = conn.execute(
                     "SELECT id, url, title, text, channel FROM items ORDER BY id ASC"
                 ).fetchall()
@@ -671,41 +779,42 @@ def run_golden_quality_benchmarks() -> Dict[str, Any]:
                     slug: url_to_id[url]
                     for slug, url, *_rest in GOLDEN_CORPUS
                 }
-
-                # Precompute legacy 128-D chargram vectors for baseline comparison
-                chargram_vecs: Dict[int, List[float]] = {
-                    int(r["id"]): _hashed_chargram_embedding(
-                        _embedding_input_text(r["title"], r["text"]), dim=EMBEDDING_DIM
-                    )
-                    for r in rows
+                cg_rows = cg_conn.execute("SELECT id, url FROM items ORDER BY id ASC").fetchall()
+                cg_url_to_id = {str(r["url"]): int(r["id"]) for r in cg_rows}
+                cg_slug_to_id = {
+                    slug: cg_url_to_id[url]
+                    for slug, url, *_rest in GOLDEN_CORPUS
                 }
 
                 modes = ("fts", "chargram-v1", "semantic", "hybrid")
                 retrieval_summary: Dict[str, Dict[str, float]] = {}
 
                 for mode in modes:
-                    r5_hits = 0.0
-                    r10_hits = 0.0
+                    r5_sum = 0.0
+                    r10_sum = 0.0
+                    h5_sum = 0.0
+                    h10_sum = 0.0
                     mrr10_sum = 0.0
-                    cross_hits = 0.0
+                    cross_r5_sum = 0.0
+                    cross_h5_sum = 0.0
                     cross_total = 0
-                    mono_hits = 0.0
+                    mono_r5_sum = 0.0
+                    mono_h5_sum = 0.0
                     mono_total = 0
 
                     for q_text, target_slugs, is_cross in GOLDEN_QUERIES:
-                        target_ids = {slug_to_id[s] for s in target_slugs}
                         if mode == "chargram-v1":
-                            qv = _hashed_chargram_embedding(
-                                _embedding_input_text(None, q_text), dim=EMBEDDING_DIM
+                            target_ids = {cg_slug_to_id[s] for s in target_slugs}
+                            res = search_engine.search_items(
+                                cg_conn,
+                                cg_db_file,
+                                query=q_text,
+                                mode="semantic",
+                                limit=10,
+                                decode_json_fn=_decode_json,
                             )
-                            scored = [
-                                (item_id, _cosine_dot(qv, vec))
-                                for item_id, vec in chargram_vecs.items()
-                            ]
-                            scored = [kv for kv in scored if kv[1] >= 0.08]
-                            scored.sort(key=lambda kv: (-kv[1], -kv[0]))
-                            ranked_ids = [kv[0] for kv in scored[:10]]
                         else:
+                            target_ids = {slug_to_id[s] for s in target_slugs}
                             res = search_engine.search_items(
                                 conn,
                                 db_file,
@@ -714,34 +823,39 @@ def run_golden_quality_benchmarks() -> Dict[str, Any]:
                                 limit=10,
                                 decode_json_fn=_decode_json,
                             )
-                            ranked_ids = [int(it["id"]) for it in res["items"]]
+                        ranked_ids = [int(it["id"]) for it in res["items"]]
+                        rec5 = float(_ret_eval.true_recall_at_k(ranked_ids, target_ids, 5) or 0.0)
+                        rec10 = float(_ret_eval.true_recall_at_k(ranked_ids, target_ids, 10) or 0.0)
+                        hit5 = float(_ret_eval.hit_at_k(ranked_ids, target_ids, 5) or 0.0)
+                        hit10 = float(_ret_eval.hit_at_k(ranked_ids, target_ids, 10) or 0.0)
+                        rr = float(_ret_eval.mrr_at_k(ranked_ids, target_ids, 10) or 0.0)
 
-                        hit5 = 1.0 if any(rid in target_ids for rid in ranked_ids[:5]) else 0.0
-                        hit10 = 1.0 if any(rid in target_ids for rid in ranked_ids[:10]) else 0.0
-                        rr = 0.0
-                        for rank_idx, rid in enumerate(ranked_ids[:10], start=1):
-                            if rid in target_ids:
-                                rr = 1.0 / rank_idx
-                                break
-
-                        r5_hits += hit5
-                        r10_hits += hit10
+                        r5_sum += rec5
+                        r10_sum += rec10
+                        h5_sum += hit5
+                        h10_sum += hit10
                         mrr10_sum += rr
                         if is_cross:
                             cross_total += 1
-                            cross_hits += hit5
+                            cross_r5_sum += rec5
+                            cross_h5_sum += hit5
                         else:
                             mono_total += 1
-                            mono_hits += hit5
+                            mono_r5_sum += rec5
+                            mono_h5_sum += hit5
 
                     nq = len(GOLDEN_QUERIES)
                     retrieval_summary[mode] = {
                         "queries": nq,
-                        "recall_at_5": round(r5_hits / nq, 4),
-                        "recall_at_10": round(r10_hits / nq, 4),
+                        "recall_at_5": round(r5_sum / nq, 4),
+                        "recall_at_10": round(r10_sum / nq, 4),
+                        "hit_at_5": round(h5_sum / nq, 4),
+                        "hit_at_10": round(h10_sum / nq, 4),
                         "mrr_at_10": round(mrr10_sum / nq, 4),
-                        "cross_lingual_recall_at_5": round(cross_hits / max(1, cross_total), 4),
-                        "monolingual_recall_at_5": round(mono_hits / max(1, mono_total), 4),
+                        "cross_lingual_recall_at_5": round(cross_r5_sum / max(1, cross_total), 4),
+                        "cross_lingual_hit_at_5": round(cross_h5_sum / max(1, cross_total), 4),
+                        "monolingual_recall_at_5": round(mono_r5_sum / max(1, mono_total), 4),
+                        "monolingual_hit_at_5": round(mono_h5_sum / max(1, mono_total), 4),
                     }
 
                 # Classification & Sentiment evaluation (blind channel='unknown' to prevent channel label leakage!)
@@ -777,15 +891,24 @@ def run_golden_quality_benchmarks() -> Dict[str, Any]:
 
                 return {
                     "corpus_size": len(GOLDEN_CORPUS),
+                    "category_counts": dict(Counter(row[5] for row in GOLDEN_CORPUS)),
+                    "sentiment_counts": dict(Counter(row[6] for row in GOLDEN_CORPUS)),
                     "query_count": len(GOLDEN_QUERIES),
                     "cross_lingual_query_count": sum(1 for _q, _s, c in GOLDEN_QUERIES if c),
+                    "multi_relevant_query_count": sum(1 for _q, s, _c in GOLDEN_QUERIES if len(s) > 1),
+                    "chargram_v1_via_search_items": True,
+                    "wal_mode": golden_journal_mode == "wal",
+                    "journal_mode": golden_journal_mode,
                     "embedding_model": DEFAULT_CONCEPT_EMBEDDING_MODEL,
                     "embedding_dim": DEFAULT_CONCEPT_EMBEDDING_DIM,
+                    "cross_lingual_overlap_audit": _audit_cross_lingual_url_overlaps(),
                     "retrieval": retrieval_summary,
                     "classification": cls_metrics,
                     "sentiment": sent_metrics,
                 }
         finally:
+            search_engine.remove_search_index(cg_db_file)
+            taste_curation.remove_curation_sidecar(cg_db_file)
             search_engine.remove_search_index(db_file)
             taste_curation.remove_curation_sidecar(db_file)
             db.DB_PATH = prev_db
@@ -834,6 +957,7 @@ def run_scale_benchmark(scale_items: int = 10_000, query_iterations: int = 50) -
             t_ingest_start = time.perf_counter()
             with db.get_conn() as conn:
                 conn.execute("PRAGMA journal_mode = WAL")
+                scale_journal_mode = str(conn.execute("PRAGMA journal_mode").fetchone()[0]).lower()
                 conn.execute("PRAGMA synchronous = NORMAL")
                 item_rows = []
                 embed_rows = []
@@ -1009,6 +1133,8 @@ def run_scale_benchmark(scale_items: int = 10_000, query_iterations: int = 50) -
                 "items": n_items,
                 "visits": n_items * 4,
                 "query_iterations": n_queries,
+                "wal_mode": scale_journal_mode == "wal",
+                "journal_mode": scale_journal_mode,
                 "ingest_total_ms": ingest_ms,
                 "ingest_items_per_sec": round(n_items / max(0.001, ingest_ms / 1000.0), 1),
                 "fts5_cold_build_ms": fts_build_ms,
@@ -1048,14 +1174,25 @@ def run_scale_benchmark(scale_items: int = 10_000, query_iterations: int = 50) -
 
 
 def run_all_benchmarks(*, scale_items: int = 10_000, query_iterations: int = 50) -> Dict[str, Any]:
+    git_meta = _git_provenance()
+    scale_res = run_scale_benchmark(scale_items=scale_items, query_iterations=query_iterations)
     return {
         "environment": {
             "python": sys.version.split()[0],
-            "platform": platform.platform(),
+            "sqlite": sqlite3.sqlite_version,
+            "numpy_version": getattr(search_engine._np, "__version__", None) if search_engine._np is not None else None,
             "numpy_accelerated": search_engine._np is not None,
+            "platform": platform.platform(),
+            "cpu": platform.processor() or platform.machine(),
+            "cpu_count": os.cpu_count(),
+            "scale_items": int(scale_items),
+            "query_iterations": int(query_iterations),
+            "wal_mode": bool(scale_res.get("wal_mode")),
+            "git_sha": git_meta["git_sha"],
+            "git_dirty": git_meta["git_dirty"],
         },
         "golden": run_golden_quality_benchmarks(),
-        "scale": run_scale_benchmark(scale_items=scale_items, query_iterations=query_iterations),
+        "scale": scale_res,
     }
 
 
@@ -1074,11 +1211,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     g = report["golden"]
     s = report["scale"]
     print(f"=== Information Diet Manager Benchmark Report ({report['environment']['platform']}) ===")
-    print(f"\n[1] Golden Bilingual Retrieval ({g['corpus_size']} docs, {g['query_count']} queries / {g['cross_lingual_query_count']} ZH<->EN)")
+    print(f"\n[1] Golden Bilingual Retrieval ({g['corpus_size']} docs, {g['query_count']} queries / {g['cross_lingual_query_count']} ZH<->EN, {g['multi_relevant_query_count']} multi-rel)")
     for mode, m in g["retrieval"].items():
         print(
-            f"  - {mode:12s} | Recall@5={m['recall_at_5']:.3f} | Recall@10={m['recall_at_10']:.3f} "
-            f"| MRR@10={m['mrr_at_10']:.3f} | CrossLingual@5={m['cross_lingual_recall_at_5']:.3f}"
+            f"  - {mode:12s} | Recall@5={m['recall_at_5']:.3f} (Hit@5={m['hit_at_5']:.3f}) "
+            f"| Recall@10={m['recall_at_10']:.3f} (Hit@10={m['hit_at_10']:.3f}) "
+            f"| MRR@10={m['mrr_at_10']:.3f} | CrossLingual R@5={m['cross_lingual_recall_at_5']:.3f}"
         )
 
     cls = g["classification"]

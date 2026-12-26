@@ -8,7 +8,7 @@
       class="drawer-panel liquid-glass"
       :class="{ 'is-gallery-wide': isGalleryWide }"
       v-if="open"
-      :style="{ borderLeftColor: themeColor, '--active-accent-ink': activeAccentInk }"
+      :style="{ '--tag-accent': themeColor, '--active-accent-ink': activeAccentInk }"
       role="dialog"
       aria-modal="true"
       aria-labelledby="drawer-title"
@@ -123,12 +123,12 @@
             </button>
 
             <button
-              v-if="tagStats.length > 12"
+              v-if="tagStats.length > 6"
               type="button"
               class="tag-more-btn"
               @click="showAllTags = !showAllTags"
             >
-              {{ showAllTags ? t.tagsCollapse : t.tagsExpandMore.replace('{n}', tagStats.length - 12) }}
+              {{ showAllTags ? t.tagsCollapse : t.tagsExpandMore.replace('{n}', tagStats.length - 6) }}
             </button>
           </div>
         </div>
@@ -786,7 +786,7 @@ watch(activeLens, () => {
 })
 
 const displayedTags = computed(() => (
-  showAllTags.value ? tagStats.value : tagStats.value.slice(0, 12)
+  showAllTags.value ? tagStats.value : tagStats.value.slice(0, 6)
 ))
 
 function toggleTag(name) {
@@ -814,18 +814,11 @@ function contrastInkForHex(hex) {
 const activeAccentInk = computed(() => contrastInkForHex(props.themeColor))
 
 function tagStyle(name) {
-  const active = selectedTags.value.includes(name)
-  if (active) {
-    return {
-      color: activeAccentInk.value,
-      borderColor: props.themeColor,
-      backgroundColor: props.themeColor,
-    }
-  }
+  if (!selectedTags.value.includes(name)) return {}
   return {
-    color: `color-mix(in srgb, ${props.themeColor} 78%, var(--text-primary))`,
-    borderColor: `color-mix(in srgb, ${props.themeColor} 32%, var(--hairline))`,
-    backgroundColor: `color-mix(in srgb, ${props.themeColor} 9%, transparent)`,
+    color: activeAccentInk.value,
+    borderColor: props.themeColor,
+    backgroundColor: props.themeColor,
   }
 }
 
@@ -932,8 +925,7 @@ function onKeydown(event) {
   box-sizing: border-box;
   z-index: 1001;
   border-radius: 22px 0 0 22px;
-  border-left-width: 2px;
-  border-left-style: solid;
+  border-left: 1px solid var(--hairline-strong);
   padding: 22px 22px 26px;
   overflow-x: hidden;
   overflow-y: auto;
@@ -1152,7 +1144,9 @@ function onKeydown(event) {
   gap: 5px;
   padding: 4px 10px;
   border-radius: 8px;
-  border: 1px solid;
+  border: 1px solid var(--hairline);
+  background: var(--glass-bg-subtle);
+  color: var(--text-secondary);
   font: inherit;
   font-size: 0.76rem;
   font-weight: 560;
@@ -1162,15 +1156,17 @@ function onKeydown(event) {
   overflow-wrap: anywhere;
   text-align: left;
   cursor: pointer;
-  transition: transform 0.15s ease, box-shadow 0.18s ease, background-color 0.18s ease;
+  transition: color 0.16s ease, border-color 0.16s ease, background-color 0.16s ease, box-shadow 0.18s ease;
 }
 
-.cyber-tag:hover {
-  box-shadow: 0 4px 12px -4px rgba(56, 189, 248, 0.35);
+.cyber-tag:hover:not(.is-selected) {
+  color: color-mix(in srgb, var(--tag-accent, var(--primary-color)) 84%, var(--text-primary));
+  border-color: color-mix(in srgb, var(--tag-accent, var(--primary-color)) 44%, var(--hairline));
+  background: color-mix(in srgb, var(--tag-accent, var(--primary-color)) 10%, transparent);
 }
 
 .cyber-tag.is-selected {
-  box-shadow: 0 4px 14px -3px rgba(56, 189, 248, 0.48);
+  box-shadow: 0 4px 14px -3px color-mix(in srgb, var(--tag-accent, var(--primary-color)) 42%, transparent);
 }
 
 .tag-label-text {
@@ -1514,6 +1510,11 @@ a.title:hover {
   border-radius: 5px;
   color: var(--text-tertiary);
   background: var(--glass-bg-subtle);
+  max-width: 100%;
+  box-sizing: border-box;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .mini-item-tag.matched {
   color: var(--primary-color);

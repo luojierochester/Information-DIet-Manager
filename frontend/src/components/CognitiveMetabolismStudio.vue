@@ -770,16 +770,23 @@ const serendipity = computed(() => props.metabolism?.serendipity || [])
 .gems-row {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 12px;
+  gap: 0;
 }
 .gem-item {
-  padding: 12px 14px;
-  border-radius: 12px;
-  background: var(--glass-bg-subtle);
-  border: 1px solid var(--hairline);
+  padding: 12px 16px;
+  border: none;
+  border-radius: 0;
+  background: transparent;
   display: flex;
   flex-direction: column;
   gap: 6px;
+  transition: background-color 0.16s ease;
+}
+.gem-item + .gem-item {
+  border-left: 1px solid var(--hairline);
+}
+.gem-item:hover {
+  background: color-mix(in srgb, var(--primary-color) 5%, transparent);
 }
 .gem-meta-top {
   display: flex;
@@ -852,6 +859,13 @@ const serendipity = computed(() => props.metabolism?.serendipity || [])
   }
   .gems-row {
     grid-template-columns: minmax(0, 1fr);
+  }
+  .gem-item + .gem-item {
+    border-left: none;
+    border-top: 1px solid var(--hairline);
+  }
+  .gem-item {
+    padding: 12px 4px;
   }
 }
 @media (max-width: 560px) {

@@ -947,33 +947,35 @@ function exportShareCardPng() {
 }
 
 .receipt-stubs-grid {
-  padding-top: 13px;
+  padding-top: 2px;
   border-top: 1px dashed var(--hairline-strong, var(--hairline));
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 12px;
+  gap: 0;
 }
 
 .receipt-stub {
   font: inherit;
   text-align: left;
-  padding: 10px 13px;
-  border-radius: 12px;
-  border: 1px solid var(--hairline);
-  background: var(--glass-bg-subtle);
+  padding: 13px 16px 6px;
+  border: none;
+  border-radius: 0;
+  background: transparent;
   display: flex;
   flex-direction: column;
   gap: 4px;
   min-width: 0;
   color: var(--text-primary);
 }
+.receipt-stub + .receipt-stub {
+  border-left: 1px solid var(--hairline);
+}
 .interactive-stub {
   cursor: pointer;
-  transition: border-color 0.18s ease, background-color 0.18s ease;
+  transition: background-color 0.18s ease;
 }
 .interactive-stub:hover {
-  border-color: color-mix(in srgb, var(--primary-color) 48%, var(--hairline));
-  background: color-mix(in srgb, var(--primary-color) 6%, var(--glass-bg-subtle));
+  background: color-mix(in srgb, var(--primary-color) 5.5%, transparent);
 }
 .receipt-stub:disabled {
   opacity: 0.72;
@@ -1153,10 +1155,23 @@ function exportShareCardPng() {
   .receipt-stubs-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
+  .receipt-stub:nth-child(odd) {
+    border-left: none;
+  }
+  .receipt-stub:nth-child(n + 3) {
+    border-top: 1px solid var(--hairline);
+  }
 }
 @media (max-width: 640px) {
   .receipt-stubs-grid {
     grid-template-columns: 1fr;
+  }
+  .receipt-stub + .receipt-stub {
+    border-left: none;
+    border-top: 1px solid var(--hairline);
+  }
+  .receipt-stub {
+    padding: 12px 2px;
   }
 }
 </style>

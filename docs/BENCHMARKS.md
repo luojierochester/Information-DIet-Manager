@@ -4,49 +4,67 @@
 >
 > These figures are produced from an internal **synthetic 48-document fixture**, **not** an independent human-annotated real-world evaluation set. Do not treat them as production accuracy guarantees:
 > - **Lexicon / rule circularity**: the 64-concept bilingual projection (`hybrid-concept-v2`) and rule-based classifier were designed alongside the same domain vocabulary as the synthetic fixture, so recall/F1 scores primarily check deterministic regression stability rather than out-of-distribution generalization.
-> - **Known `MRR@10` trade-off**: `hybrid` RRF currently scores **`0.8646`** vs `semantic` **`0.9583`** (**`-0.0937` drop**) because partial lexical collisions can still outrank semantic hits inside the top-10.
-> - **CI scope vs. table below**: [`scripts/tests/test_benchmarks.py`](../scripts/tests/test_benchmarks.py) runs **`scale_items=240, query_iterations=12`** with floor/monotonicity assertions — it does **not** verify the exact `10,000`-item / `50`-iteration latency figures reported in Section 3.
+> - **Disclosed URL token overlaps (2 of 12 cross-lingual pairs)**: [`scripts/paper_retrieval_eval.py`](../scripts/paper_retrieval_eval.py) `validate_zero_overlap` confirms **0 `title`/`text` overlaps** across all 12 cross-lingual pairs, but flags **2 URL-segment overlaps** (`coffee-pourover` / `66coffee01` → `coffee`, and `bauhaus-arch` / `Bauhaus_Architecture` → `architecture`). See Section 1.1 below.
+> - **Known `MRR@10` trade-off**: `hybrid` RRF currently scores **`0.8854`** vs `semantic` **`0.9583`** (**`-0.0729` drop**) because partial lexical collisions can still outrank semantic hits inside the top-10 (4 cross-lingual queries shift rank `1→2` or `2→4`).
+> - **CI scope vs. table below**: [`scripts/tests/test_benchmarks.py`](../scripts/tests/test_benchmarks.py) runs **`scale_items=240, query_iterations=12`** with floor/monotonicity assertions — it does **not** assert the exact `10,000`-item / `50`-iteration latency figures reported in Section 3.
+> - **Provenance (this run)**: base commit `7e4d8f70542ade70ebf32aae94cd006f056426c0` (`git_dirty=true`, uncommitted Dept 2 changes), Python `3.12.5`, SQLite `3.45.3`, NumPy `2.5.3` (`numpy_accelerated=true`), `Windows-11-10.0.26300-SP0`, `Intel64 Family 6 Model 183 Stepping 1, GenuineIntel` (`32` logical CPUs), `scale_items=10000`, `query_iterations=50`, `wal_mode=true` (scale DB) / `journal_mode=delete` (golden DB).
 >
 > Reproduce full 10,000-item / 40,000-visit report locally (no network or personal browsing data):
 > ```powershell
-> .\.venv\Scripts\python.exe scripts/run_benchmarks.py --scale 10000 --iterations 50
+> .\.venv\Scripts\python.exe scripts/run_benchmarks.py --scale 10000 --iterations 50 --json
 > ```
 
 ---
 
-## 1. Golden Bilingual Retrieval Evaluation (`48` Docs / `24` Queries)
+## 1. Golden Bilingual Retrieval Evaluation (`48` Docs / `24` Queries / `2` Multi-Relevant)
 
-Evaluated over a balanced 48-document bilingual (`ZH` / `EN`) corpus spanning all 7 canonical categories (systems engineering, cinema & film aesthetics, specialty coffee & culinary science, cognitive psychology, circadian health, architecture, outdoor hiking, macroeconomics, hardware reviews, productivity workflows, and boundary edge cases), queried with **12 strict cross-script `ZH ↔ EN` queries** (zero shared surface tokens) and **12 monolingual/synonym queries**.
+Evaluated over a synthetic 48-document bilingual (`ZH` / `EN`) corpus across all 7 canonical categories (`Learning`, `Entertainment`, `News`, `Social`, `Shopping`, `Tools`: `7` each; `Other`: `6`; Sentiment: `Neutral: 25, Positive: 15, Negative: 8`), queried with **12 cross-script `ZH ↔ EN` queries** and **12 monolingual/synonym queries** (including **2 multi-relevant monolingual queries**, each having `2` target docs).
 
-| Retrieval Engine | `Recall@5` | `Recall@10` | `MRR@10` | `Cross-Lingual Recall@5` (`ZH ↔ EN`) | `Monolingual Recall@5` |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| **`fts`** (SQLite FTS5 BM25 `fts_lexical` + `fts_trigram`) | `0.5417` | `0.5417` | `0.5104` | `0.0833` | `1.0000` |
-| **`chargram-v1`** (Legacy 128-D hashed chargram cosine) | `0.5417` | `0.6250` | `0.4997` | `0.0833` | `1.0000` |
-| **`semantic`** (`hybrid-concept-v2` 256-D: 64 bilingual concepts + 192 lexical projections) | **`1.0000`** | **`1.0000`** | **`0.9583`** | **`1.0000`** | **`1.0000`** |
-| **`hybrid`** (Calibrated RRF: `FTS5 BM25` + `256-D Vector`) | **`1.0000`** | **`1.0000`** | **`0.8646`** | **`1.0000`** | **`1.0000`** |
+**Metric definitions** (computed via `scripts.paper_retrieval_eval`, fixing the prior script bug that conflated `Hit@k` with `Recall@k`):
+- **`Recall@k`**: mean fraction `|top_k ∩ rel| / |rel|` per query (penalizes retrieving only 1 of 2 relevant docs).
+- **`Hit@k`**: mean indicator `1` if `|top_k ∩ rel| ≥ 1`, else `0`.
+- **`chargram-v1` parity**: executed through the unified `search_engine.search_items(mode="semantic")` path over an isolated temporary DB populated with legacy 128-D `EMBEDDING_MODEL` vectors (`chargram_v1_via_search_items=true`).
 
-### Architectural Takeaways
-- **How `hybrid-concept-v2` (256-D) addresses cold-start cross-lingual recall (experimental)**: Pure lexical FTS5 (`8.33%`) and character n-gram hashing (`8.33%`) fail when a user searches in Chinese (`"电影长镜头蒙太奇与配乐声学设计"` or `"大模型量化与端侧低延迟推理"`) for an English essay (`"Auteur Cinematography..."` or `"INT8 Quantization..."`), or vice versa. Projecting 64 curated bilingual (`ZH ↔ EN`) concept dimensions (`dims 0..63`, scaled `0.60`) orthogonally alongside 192 sublinear-TF word/CJK-bigram projections (`dims 64..255`, scaled `0.80`) improves cross-lingual recall on the synthetic fixture above with zero model download.
-- **Calibrated RRF Fusion (`src/hyh/search_engine.py`)**: Standard unweighted RRF gives equal rank-1 credit to weak single-token `OR` lexical matches and strong semantic matches. Attenuating partial `OR`-only FTS hits (`0.65x`) relative to exact `AND` lexical matches (`1.08x`) and high-confidence semantic matches (`1.05x`) helps reduce incidental stopword/bigram overlap displacing cross-lingual hits (with the `-0.0937` `MRR@10` trade-off vs pure `semantic` noted above).
+| Retrieval Engine | `Recall@5` | `Hit@5` | `Recall@10` | `Hit@10` | `MRR@10` | `X-Ling Recall@5` (`Hit@5`) | `Mono Recall@5` (`Hit@5`) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`fts`** (SQLite FTS5 BM25 `fts_lexical` + `fts_trigram`) | `0.5208` | `0.5417` | `0.5208` | `0.5417` | `0.5104` | `0.0833` (`0.0833`) | `0.9583` (`1.0000`) |
+| **`chargram-v1`** (Legacy 128-D hashed chargram via `search_items`) | `0.4583` | `0.5000` | `0.4792` | `0.5000` | `0.5000` | `0.0000` (`0.0000`) | `0.9167` (`1.0000`) |
+| **`semantic`** (`hybrid-concept-v2` 256-D: 64 bilingual concepts + 192 lexical projections) | `0.9583` | **`1.0000`** | `0.9583` | **`1.0000`** | **`0.9583`** | **`1.0000`** (`1.0000`) | `0.9167` (`1.0000`) |
+| **`hybrid`** (Calibrated RRF: `FTS5 BM25` + `256-D Vector`) | **`0.9792`** | **`1.0000`** | **`0.9792`** | **`1.0000`** | `0.8854` | **`1.0000`** (`1.0000`) | **`0.9583`** (`1.0000`) |
+
+### 1.1 Disclosed Cross-Lingual Overlap Audit (`validate_zero_overlap`)
+Checked `12` cross-lingual `(query, target_doc)` pairs with `scripts.paper_retrieval_eval.validate_zero_overlap`:
+- **`title` / `text` overlaps**: **`0`**
+- **`url` segment overlaps**: **`2`**
+  1. Query `"pour-over coffee extraction and oolong tea roasting"` → `coffee-pourover` (`https://www.xiaoyuzhoufm.com/episode/66coffee01`): matched ASCII segment **`coffee`**.
+  2. Query `"modernism architecture urbanism and museum spatial design"` → `bauhaus-arch` (`https://zh.wikipedia.org/wiki/Bauhaus_Architecture`): matched ASCII segment **`architecture`**.
+
+Because `fts_lexical` indexes tokenized URLs whereas `chargram-v1` embeds `title + text` only, this URL overlap helps explain why `fts` achieved `0.0833` (1/12) while `chargram-v1` achieved `0.0000` (0/12) on the cross-lingual slice. Real-world evaluations in [`docs/research/PAPER_PROTOCOL.md`](./research/PAPER_PROTOCOL.md) run `validate_zero_overlap` strictly on every cross-lingual evaluation pair.
+
+### 1.2 Architectural Takeaways
+- **Cold-start cross-lingual recall**: Pure lexical FTS5 (`0.0833`) and chargram hashing (`0.0000`) fail when querying in Chinese for English essays or vice versa. Projecting 64 curated bilingual (`ZH ↔ EN`) concept dimensions (`dims 0..63`) alongside 192 sublinear-TF word/CJK-bigram projections (`dims 64..255`) recovers all 12 fixture targets with zero model download.
+- **Calibrated RRF trade-off (`src/hyh/search_engine.py`)**: On the 2 multi-relevant monolingual queries, `hybrid` improves true `Recall@5` over pure `semantic` (`0.9792` vs `0.9583`) by surfacing the second relevant item on `"离线本地优先双链笔记与信息食谱"`, while trading `-0.0729` on `MRR@10` (`0.8854` vs `0.9583`) because partial `OR` lexical matches push 4 cross-lingual hits down slightly.
 
 ---
 
 ## 2. Zero-Download 7-Category Classification & Sentiment (`48` Docs, Blind Channel)
 
-Evaluated with `channel="unknown"` (preventing ingestion channel metadata from leaking ground-truth labels) across 42 canonical documents + 6 intentionally ambiguous real-world boundary cases (e.g., domain-agnostic newsletters, enthusiast forum threads without ecommerce URLs, GitHub maintainer burnout discussions, and mixed-praise ironic film criticism).
+Evaluated with `channel="unknown"` (preventing ingestion channel metadata from leaking ground-truth labels) across 42 canonical documents + 6 intentionally ambiguous boundary cases (domain-agnostic newsletters, enthusiast forum threads without ecommerce URLs, GitHub maintainer burnout discussions, and mixed-praise ironic film criticism).
 
-### 7-Category Classification (`Accuracy = 89.58%`, `Macro-F1 = 0.8999`)
+### 7-Category Classification (`Accuracy = 87.50%`, `Macro-F1 = 0.8789`)
 
 | Category | Precision | Recall | F1 | Support |
 | :--- | :---: | :---: | :---: | :---: |
-| `Learning` | `0.8571` | `0.8571` | `0.8571` | 7 |
+| `Learning` | `0.7500` | `0.8571` | `0.8000` | 7 |
 | `Entertainment` | `1.0000` | `1.0000` | `1.0000` | 7 |
 | `News` | `1.0000` | `0.8571` | `0.9231` | 7 |
 | `Social` | `1.0000` | `0.8571` | `0.9231` | 7 |
 | `Shopping` | `1.0000` | `0.8571` | `0.9231` | 7 |
-| `Tools` | `1.0000` | `0.8571` | `0.9231` | 7 |
+| `Tools` | `1.0000` | `0.7143` | `0.8333` | 7 |
 | `Other` | `0.6000` | `1.0000` | `0.7500` | 6 |
-| **Overall (`Macro`)** | — | — | **`0.8999`** | **48** |
+| **Overall (`Macro`)** | — | — | **`0.8789`** | **48** |
+
+*Observed misses (`6 / 48`)*: `pdf-ocr` (`Tools→Learning`), `hard-indie-essay` (`Learning→Other`), `hard-substack-macro` (`News→Other`), `hard-forum-mech` (`Shopping→Other`), `hard-cli-dotfile` (`Tools→Other`), `hard-gh-rant` (`Social→Learning`). *(Added `"bbc.com"` alongside `"bbc"` in `default_classify_rules.json` to fix the real BBC news URL miss without overfitting the 6 boundary cases.)*
 
 ### Bilingual Sentiment Polarity (`Accuracy = 93.75%`, `Macro-F1 = 0.9351`)
 
@@ -57,31 +75,33 @@ Evaluated with `channel="unknown"` (preventing ingestion channel metadata from l
 | `Negative` | `1.0000` | `0.8750` | `0.9333` | 8 |
 | **Overall (`Macro`)** | — | — | **`0.9351`** | **48** |
 
+*Observed misses (`3 / 48`)*: `hard-indie-essay` (`Positive→Neutral`), `hard-cli-dotfile` (`Positive→Neutral`), `hard-gh-rant` (`Negative→Neutral`).
+
 ### Known Failure Modes & Layered Defense
-1. **Conservative `Other` fallback (`Precision = 0.60` on `Other`)**: Domain-agnostic essays without explicit category markers (e.g., an independent shipping memo or minimalist shell dotfile note) conservatively fall back to `Other` rather than guessing false categories.
-2. **URL-vs-Intent conflict**: A social burnout discussion hosted on `github.com/.../discussions` matches the `github.com -> Learning` rule before body inspection.
-3. **Closed-loop resolution**:
-   - **Priority 0 Human Taste Curation (`POST /curation/item`)**: 1-click inline category calibration in `RecordsDrawer` overrides rule/model predictions across `/dashboard/visualization`, 256-D Constellation, and `GET /export/lsj/training?label_field=curated` gold training exports.
-   - **Tier 1 Local ONNX / Optional Ollama Nutritionist Sidecar**: Drops in quantized sequence classifiers (`<db_dir>/models/classifier/`) or local LLM nutrition analysis without changing API contracts.
+1. **Conservative `Other` fallback (`Precision = 0.6000` on `Other`)**: Domain-agnostic essays without explicit category markers conservatively fall back to `Other` rather than guessing false categories.
+2. **URL-vs-Intent conflict**: `hard-gh-rant` (`github.com/.../discussions`) matches `github.com → Learning` before body inspection.
+3. **Closed-loop resolution**: Priority 0 human taste curation (`POST /curation/item`) overrides rule/model predictions, while the local ONNX / adaptive routing protocol is documented in [`docs/research/PAPER_PROTOCOL.md`](./research/PAPER_PROTOCOL.md).
 
 ---
 
 ## 3. Scale & Latency Benchmark (`10,000` Items / `40,000` Attention Visits)
 
-Measured on Windows 11 (`Windows-11-10.0.26300-SP0`, CPython `3.12.5` AMD64, SQLite WAL mode + disposable `.fts5` sidecar + warm float32 `10,000 × 256` vector cache, `50` diverse bilingual query iterations):
+Measured in this exact run on Windows 11 (`Windows-11-10.0.26300-SP0`, CPython `3.12.5` AMD64, SQLite `3.45.3` WAL mode + disposable `.fts5` sidecar, NumPy `2.5.3`, `50` diverse bilingual query iterations; wall-clock timings reflect host load during execution and are not isolated-machine microbenchmark guarantees):
 
 ### Throughput & Resource Footprint
-- **Bulk Archive Write (`10,000` items + `10,000` 256-D vectors + `40,000` visits)**: `379.1 ms` (`26,380 items/s`)
-- **Cold FTS5 Sidecar Index Build (`fts_lexical` + `fts_trigram`)**: `1,469.9 ms` (one-time build; subsequent single-item deletes use `O(1)` surgical eviction without full rebuild)
-- **7-Day Cognitive Metabolism + 120-Node Constellation Projection**: `96.7 ms`
-- **Total Disk Footprint (`.sqlite3` + `.fts5` sidecar)**: `52.52 MiB`
-- **Warm Vector Cache RSS Delta**: `+63.28 MiB` (`94.06 MiB` baseline → `157.34 MiB` warm)
+- **Bulk Archive Write (`10,000` items + `10,000` 256-D vectors + `40,000` visits)**: `450.09 ms` (`22,217.8 items/s`)
+- **Cold FTS5 Sidecar Index Build (`fts_lexical` + `fts_trigram`)**: `1,072.16 ms` (one-time build; single-item deletes use surgical eviction)
+- **7-Day Cognitive Metabolism + `120`-Node Constellation Projection**: `135.32 ms`
+- **Total Disk Footprint (`.sqlite3` + `-wal` + `.fts5` + `.fts5-wal`)**: `53.00 MiB` (incl. covering partial index `idx_embeddings_state`)
+- **Warm Vector Cache RSS Delta**: `+66.30 MiB` (`88.90 MiB` baseline → `155.20 MiB` warm)
 
 ### Steady-State Query Latency (`ms`)
 
 | Operation (`10,000` items / `40,000` visits) | `P50` | `P95` | `P99` |
 | :--- | :---: | :---: | :---: |
-| **Keyset Cursor Page (`50` items + `page_visits` aggregate join)** | **`0.10 ms`** | **`0.11 ms`** | **`0.18 ms`** |
-| **FTS5 BM25 Lexical Search (`mode=fts`, top-20)** | **`2.06 ms`** | **`2.72 ms`** | **`2.76 ms`** |
-| **256-D Semantic Vector Search (`mode=semantic`, top-20)** | **`1.77 ms`** | **`2.13 ms`** | **`2.20 ms`** |
-| **Calibrated Hybrid RRF Search (`mode=hybrid`, top-20)** | **`3.61 ms`** | **`4.32 ms`** | **`4.45 ms`** |
+| **Keyset Cursor Page (`50` items + `page_visits` aggregate join)** | `0.12 ms` | `0.18 ms` | `0.24 ms` |
+| **FTS5 BM25 Lexical Search (`mode=fts`, top-20)** | `2.72 ms` | `3.41 ms` | `3.54 ms` |
+| **256-D Semantic Vector Search (`mode=semantic`, top-20)** | `4.67 ms` | `5.24 ms` | `5.33 ms` |
+| **Calibrated Hybrid RRF Search (`mode=hybrid`, top-20)** | `6.19 ms` | `7.14 ms` | `7.59 ms` |
+
+*(Adding the covering partial index `idx_embeddings_state` on `embeddings(model, dim, id, item_id, created_at) WHERE vector IS NOT NULL` eliminated per-query full-table BLOB scans in `_read_embedding_state`, cutting `semantic` P95 from `45.26 ms` / `29.00 ms` down to `5.24 ms` and `hybrid` P95 from `48.21 ms` down to `7.14 ms`.)*

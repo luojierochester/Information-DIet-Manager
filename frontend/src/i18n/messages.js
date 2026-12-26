@@ -31,6 +31,9 @@ export const MESSAGES = {
     spotlightEmptyArchiveNote: '暂无归档页面，通过扩展采集或导入记录后即可在此检索。',
     recentPagesTitle: '最近收录',
     searchResultsTitle: '检索结果',
+    spotlightScopeModeLabel: '检索',
+    spotlightScopeSourceLabel: '来源',
+    spotlightShortcutLegend: '↑↓ 选择 · ↵ 打开 · Esc 关闭',
 
     prefTitle: '偏好设置',
     prefTabs: {
@@ -359,6 +362,9 @@ export const MESSAGES = {
     spotlightEmptyArchiveNote: 'No archived pages yet. Capture via extension or import records to search here.',
     recentPagesTitle: 'Recent Archive',
     searchResultsTitle: 'Search Results',
+    spotlightScopeModeLabel: 'Mode',
+    spotlightScopeSourceLabel: 'Source',
+    spotlightShortcutLegend: '↑↓ Navigate · ↵ Open · Esc Close',
 
     prefTitle: 'Preferences',
     prefTabs: {

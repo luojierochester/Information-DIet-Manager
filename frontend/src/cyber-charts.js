@@ -141,8 +141,8 @@ function formatDwellBrief(ms) {
   return `${Math.floor(sec / 60)}m ${sec % 60}s`
 }
 
-function selectClusterLandmarks(stars, edges) {
-  if (!Array.isArray(stars) || stars.length <= 16) {
+function selectClusterLandmarks(stars, edges, cap = 6) {
+  if (!Array.isArray(stars) || stars.length <= cap) {
     return new Set((stars || []).map(s => s.id))
   }
   const degree = new Map()
@@ -159,19 +159,29 @@ function selectClusterLandmarks(stars, edges) {
     .sort((a, b) => b.score - a.score)
 
   const picked = []
+  const pickedIds = new Set()
   const seenCats = new Set()
   for (const item of scored) {
-    if (picked.length >= 5) break
+    if (picked.length >= cap) break
     const sx = Number(item.star.x || 0)
     const sy = Number(item.star.y || 0)
     const minDist = seenCats.has(item.cat) ? 0.42 : 0.28
     const farEnough = picked.every(p => Math.hypot(sx - Number(p.x || 0), sy - Number(p.y || 0)) >= minDist)
     if (farEnough) {
       picked.push(item.star)
+      pickedIds.add(item.star.id)
       seenCats.add(item.cat)
     }
   }
-  return new Set(picked.map(s => s.id))
+  const minLandmarks = Math.min(3, scored.length, cap)
+  for (const item of scored) {
+    if (picked.length >= minLandmarks) break
+    if (!pickedIds.has(item.star.id)) {
+      picked.push(item.star)
+      pickedIds.add(item.star.id)
+    }
+  }
+  return pickedIds
 }
 
 function buildConstellationSeries(constellation, category, settings, ui, labels, bridgeOnly = false) {
@@ -210,10 +220,12 @@ function buildConstellationSeries(constellation, category, settings, ui, labels,
     }
   }
 
-  const landmarkIds = selectClusterLandmarks(constellation.nodes, constellation.edges)
-  const showFocusedLabels = isFiltered
-    ? matchedIds.size <= 22
-    : constellation.nodes.length <= 16
+  const landmarkIds = selectClusterLandmarks(constellation.nodes, constellation.edges, 6)
+  const matchedStars = constellation.nodes.filter(star => matchedIds.has(star.id))
+  const bridgeStars = constellation.nodes.filter(star => activeBridgeEndpointIds.has(star.id))
+  const matchedLandmarkIds = isFiltered ? selectClusterLandmarks(matchedStars, constellation.edges, 6) : landmarkIds
+  const bridgeLandmarkIds = bridgeOnly ? selectClusterLandmarks(bridgeStars, constellation.edges, 6) : landmarkIds
+  const smallGraph = constellation.nodes.length <= 6
 
   const nodes = constellation.nodes.map(star => {
     const starCat = starCatMap.get(star.id) || 'other'
@@ -239,7 +251,7 @@ function buildConstellationSeries(constellation, category, settings, ui, labels,
         shadowBlur = settings.isLightMode ? 0 : 16
         borderWidth = 1.8
         z = 4
-        showLabel = activeBridgeEndpointIds.size <= 20 || isLandmark
+        showLabel = smallGraph ? true : bridgeLandmarkIds.has(star.id)
       } else {
         symbolSize = Math.max(7, Math.round(baseSize * 0.7))
         opacity = 0.13
@@ -255,7 +267,7 @@ function buildConstellationSeries(constellation, category, settings, ui, labels,
         shadowBlur = settings.isLightMode ? 0 : 18
         borderWidth = 1.7
         z = 4
-        showLabel = showFocusedLabels || isLandmark
+        showLabel = smallGraph ? true : matchedLandmarkIds.has(star.id)
       } else if (isNeighbor) {
         symbolSize = Math.max(9, baseSize - 1)
         opacity = 0.62
@@ -278,7 +290,7 @@ function buildConstellationSeries(constellation, category, settings, ui, labels,
         borderWidth = 2.0
         z = 3
       }
-      showLabel = showFocusedLabels || isLandmark
+      showLabel = smallGraph || isLandmark
     }
 
     return {
@@ -291,7 +303,7 @@ function buildConstellationSeries(constellation, category, settings, ui, labels,
       name: star.title || star.domain || `#${star.id}`,
       value: [Number(star.x || 0) * 100, Number(star.y || 0) * 100, Number(star.dwell_ms || 0)],
       x: Number(star.x || 0) * 160,
-      y: Number(star.y || 0) * 105,
+      y: Number(star.y || 0) * 122,
       symbolSize,
       z,
       itemStyle: {
@@ -314,11 +326,12 @@ function buildConstellationSeries(constellation, category, settings, ui, labels,
         fontSize: 10.5,
         fontWeight: (isFiltered || isLandmark || bridgeOnly) ? '600' : '500',
         fontFamily: ui.fontFamily,
-        backgroundColor: settings.isLightMode ? 'rgba(255,255,255,0.88)' : 'rgba(11,16,29,0.84)',
-        borderColor: settings.isLightMode ? 'rgba(15,23,42,0.09)' : 'rgba(148,163,184,0.20)',
-        borderWidth: 1,
-        borderRadius: 5,
-        padding: [2.5, 6],
+        backgroundColor: 'transparent',
+        borderColor: 'transparent',
+        borderWidth: 0,
+        textBorderColor: settings.isLightMode ? 'rgba(255,255,255,0.88)' : 'rgba(9,13,22,0.88)',
+        textBorderWidth: 2.5,
+        padding: [1, 2],
       },
     }
   })
@@ -444,6 +457,17 @@ function buildConstellationSeries(constellation, category, settings, ui, labels,
     emphasis: {
       focus: 'adjacency',
       scale: true,
+      label: {
+        show: true,
+        color: settings.isLightMode ? '#0f172a' : '#f8fafc',
+        fontWeight: '600',
+        backgroundColor: settings.isLightMode ? 'rgba(255,255,255,0.94)' : 'rgba(11,16,29,0.9)',
+        borderColor: settings.isLightMode ? 'rgba(15,23,42,0.12)' : 'rgba(148,163,184,0.28)',
+        borderWidth: 1,
+        borderRadius: 5,
+        padding: [2.5, 6],
+        textBorderWidth: 0,
+      },
       lineStyle: { width: 2.6, opacity: 0.95 },
     },
   }

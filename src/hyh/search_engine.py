@@ -9,6 +9,7 @@ purge stale index entries — including O(1) surgical single-record eviction.
 from __future__ import annotations
 
 import atexit
+import logging
 import math
 import os
 from pathlib import Path
@@ -38,6 +39,7 @@ _FTS_MAX_LIMIT = 500
 _IN_CHUNK_SIZE = 500
 
 _SIDECAR_CONNS: Dict[str, sqlite3.Connection] = {}
+logger = logging.getLogger(__name__)
 
 
 def fts_sidecar_path(db_path: Path) -> Path:
@@ -63,20 +65,25 @@ def _is_corrupt_sqlite_error(exc: sqlite3.Error) -> bool:
 
 def _ensure_private_sqlite_file(path: Path) -> None:
     if os.name == "nt":
-        try:
-            protect_credential_file(path)
-        except Exception:
-            pass
-        return
+        if not path.exists():
+            fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+            os.close(fd)
+        return  # NTFS ACL is applied in one batched call right after WAL + empty schema init.
     try:
         fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
         os.close(fd)
-    except OSError:
-        pass
+    except OSError as exc:
+        logger.warning(
+            "Failed to pre-create private SQLite sidecar (%s)",
+            type(exc).__name__,
+        )
     try:
         path.chmod(0o600)
-    except OSError:
-        pass
+    except OSError as exc:
+        logger.warning(
+            "Failed to chmod private SQLite sidecar (%s)",
+            type(exc).__name__,
+        )
 
 
 def _harden_sqlite_sidecars(path: Path) -> None:
@@ -88,8 +95,11 @@ def _harden_sqlite_sidecars(path: Path) -> None:
             try:
                 if candidate.exists():
                     candidate.chmod(0o600)
-            except OSError:
-                pass
+            except OSError as exc:
+                logger.warning(
+                    "Failed to chmod SQLite sidecar file (%s)",
+                    type(exc).__name__,
+                )
 
 
 def _reset_sidecar_files(db_path: Path) -> None:

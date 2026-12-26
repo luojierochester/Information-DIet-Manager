@@ -1,0 +1,482 @@
+"""Build a reproducible, allowlist-only Chrome Web Store (CWS) zip package.
+
+Outputs:
+  output/cws/information-diet-manager-<version>.zip
+  output/cws/information-diet-manager-<version>.zip.sha256
+
+Never writes inside ``chrome-extension/``. All pre-flight security, CSP, MV3,
+version-parity, PNG, Readability provenance, license, secret, and remote-eval
+gates must pass before an archive is written.
+"""
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
+import hashlib
+import json
+from pathlib import Path
+import re
+import struct
+import sys
+from typing import Dict, List, Sequence
+import zipfile
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_SOURCE_DIR = PROJECT_ROOT / "chrome-extension"
+DEFAULT_OUTPUT_DIR = PROJECT_ROOT / "output" / "cws"
+
+FIXED_ZIP_TIME = (2026, 1, 1, 0, 0, 0)
+FIXED_FILE_MODE = 0o100644
+
+CWS_ALLOWLIST: tuple[str, ...] = tuple(sorted((
+    "manifest.json",
+    "background.js",
+    "collector-core.js",
+    "content.js",
+    "popup.html",
+    "popup.css",
+    "popup.js",
+    "readability.js",
+    "readability.provenance.json",
+    "NOTICE",
+    "THIRD_PARTY_LICENSES/Readability-Apache-2.0.txt",
+    "PRIVACY.md",
+    "icons/icon-16.png",
+    "icons/icon-32.png",
+    "icons/icon-48.png",
+    "icons/icon-128.png",
+)))
+
+ALLOWED_PERMISSIONS = frozenset({"storage", "alarms"})
+DANGEROUS_PERMISSIONS = frozenset({
+    "bookmarks", "clipboardRead", "cookies", "debugger", "downloads",
+    "history", "management", "nativeMessaging", "privacy", "proxy",
+    "tabCapture", "topSites", "webRequest", "webRequestBlocking",
+})
+REQUIRED_LOOPBACK_EXCLUDES = frozenset({
+    "http://localhost/*",
+    "https://localhost/*",
+    "http://*.localhost/*",
+    "https://*.localhost/*",
+    "http://127.0.0.1/*",
+    "https://127.0.0.1/*",
+    "http://[::1]/*",
+    "https://[::1]/*",
+    "http://0.0.0.0/*",
+    "https://0.0.0.0/*",
+})
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+LOOPBACK_CONNECT_TOKEN = re.compile(
+    r"^https?://(?:127\.0\.0\.1|localhost|\[::1\]):(?:\*|\d{1,5})$"
+)
+VERSION_PATTERN = re.compile(r"^\d+(?:\.\d+){1,3}$")
+
+SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("private_key", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
+    ("github_token", re.compile(r"\b(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b")),
+    ("openai_key", re.compile(r"\bsk-[A-Za-z0-9]{20,}\b")),
+    ("aws_access_key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    ("slack_token", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{16,}\b")),
+    (
+        "hardcoded_collector_token",
+        re.compile(r"""(?:apiToken|collector_token)\s*[:=]\s*['"][A-Za-z0-9_-]{43,128}['"]"""),
+    ),
+    (
+        "env_token_assignment",
+        re.compile(r"\bIDM_(?:ADMIN|COLLECTOR)_TOKEN\s*=\s*['\"]?[A-Za-z0-9_-]{16,}"),
+    ),
+)
+
+FIRST_PARTY_CODE_FILES = (
+    "background.js",
+    "collector-core.js",
+    "content.js",
+    "popup.js",
+    "popup.html",
+    "popup.css",
+)
+REMOTE_EVAL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("eval_call", re.compile(r"\beval\s*\(")),
+    ("new_function", re.compile(r"\bnew\s+Function\s*\(")),
+    ("document_write", re.compile(r"\bdocument\.write(?:ln)?\s*\(")),
+    ("inner_html_assign", re.compile(r"\.(?:innerHTML|outerHTML)\s*=")),
+    ("remote_script_tag", re.compile(r"""<script\b[^>]*\bsrc\s*=\s*['"]https?://""", re.IGNORECASE)),
+    ("remote_import_scripts", re.compile(r"""\bimportScripts\s*\(\s*['"]https?://""")),
+    (
+        "hardcoded_remote_fetch",
+        re.compile(r"""\bfetch\s*\(\s*['"]https?://(?!(?:127\.0\.0\.1|localhost|\[::1\])[:/])"""),
+    ),
+)
+VENDOR_EVAL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("eval_call", re.compile(r"\beval\s*\(")),
+    ("new_function", re.compile(r"\bnew\s+Function\s*\(")),
+    ("remote_script_tag", re.compile(r"""<script\b[^>]*\bsrc\s*=\s*['"]https?://""", re.IGNORECASE)),
+    ("remote_import_scripts", re.compile(r"""\bimportScripts\s*\(\s*['"]https?://""")),
+)
+
+
+class BuildGateError(RuntimeError):
+    """Raised when one or more CWS pre-flight or post-write gates fail."""
+
+    def __init__(self, errors: Sequence[str]) -> None:
+        self.errors = list(errors)
+        super().__init__("CWS packaging failed:\n- " + "\n- ".join(self.errors))
+
+
+@dataclass(frozen=True)
+class BuildResult:
+    zip_path: Path
+    sha256_path: Path
+    sha256: str
+    version: str
+    file_count: int
+    size_bytes: int
+    normalized_readability_lf: bool
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _parse_csp(csp_value: str) -> Dict[str, List[str]]:
+    directives: Dict[str, List[str]] = {}
+    for raw_part in csp_value.split(";"):
+        part = raw_part.strip()
+        if not part:
+            continue
+        tokens = part.split()
+        directives[tokens[0].lower()] = tokens[1:]
+    return directives
+
+
+def _validate_png_bytes(rel_path: str, data: bytes, expected_size: int | None, errors: List[str]) -> None:
+    if len(data) < 24 or data[:8] != PNG_SIGNATURE:
+        errors.append(f"{rel_path}: invalid PNG signature")
+        return
+    ihdr_len = struct.unpack(">I", data[8:12])[0]
+    chunk_type = data[12:16]
+    if chunk_type != b"IHDR" or ihdr_len < 13:
+        errors.append(f"{rel_path}: missing or malformed PNG IHDR chunk")
+        return
+    width, height = struct.unpack(">II", data[16:24])
+    if width <= 0 or height <= 0:
+        errors.append(f"{rel_path}: invalid PNG dimensions {width}x{height}")
+    elif expected_size is not None and (width != expected_size or height != expected_size):
+        errors.append(f"{rel_path}: PNG dimensions {width}x{height} != declared {expected_size}x{expected_size}")
+
+
+def _validate_manifest_and_csp(
+    source_dir: Path,
+    payloads: Dict[str, bytes],
+    errors: List[str],
+) -> str:
+    try:
+        manifest = json.loads(payloads["manifest.json"].decode("utf-8"))
+    except Exception as exc:
+        errors.append(f"manifest.json: invalid JSON ({exc})")
+        return "0.0.0"
+
+    if not isinstance(manifest, dict):
+        errors.append("manifest.json: root must be an object")
+        return "0.0.0"
+
+    if manifest.get("manifest_version") != 3:
+        errors.append(f"manifest.json: manifest_version must be 3, got {manifest.get('manifest_version')!r}")
+
+    version = manifest.get("version")
+    if not isinstance(version, str) or not VERSION_PATTERN.match(version):
+        errors.append(f"manifest.json: invalid version {version!r}")
+        version = "0.0.0"
+
+    pkg_path = source_dir / "package.json"
+    if pkg_path.is_file():
+        try:
+            pkg = json.loads(pkg_path.read_text(encoding="utf-8"))
+            if pkg.get("version") != version:
+                errors.append(
+                    f"version mismatch: manifest.json={version!r} vs package.json={pkg.get('version')!r}"
+                )
+        except Exception as exc:
+            errors.append(f"package.json: invalid JSON ({exc})")
+
+    if manifest.get("incognito") != "not_allowed":
+        errors.append(f"manifest.json: incognito must be 'not_allowed', got {manifest.get('incognito')!r}")
+
+    if not manifest.get("minimum_chrome_version"):
+        errors.append("manifest.json: minimum_chrome_version must be set")
+
+    permissions = manifest.get("permissions", [])
+    if not isinstance(permissions, list) or not all(isinstance(p, str) for p in permissions):
+        errors.append("manifest.json: permissions must be a list of strings")
+    else:
+        for perm in permissions:
+            if perm in DANGEROUS_PERMISSIONS:
+                errors.append(f"manifest.json: dangerous permission forbidden: {perm}")
+            elif perm not in ALLOWED_PERMISSIONS:
+                errors.append(f"manifest.json: unexpected permission not in allowlist: {perm}")
+
+    csp_obj = manifest.get("content_security_policy")
+    if not isinstance(csp_obj, dict) or not isinstance(csp_obj.get("extension_pages"), str):
+        errors.append("manifest.json: explicit content_security_policy.extension_pages is required")
+    else:
+        directives = _parse_csp(csp_obj["extension_pages"])
+        if directives.get("script-src") != ["'self'"]:
+            errors.append(f"CSP: script-src must be exactly [\"'self'\"], got {directives.get('script-src')!r}")
+        if directives.get("object-src") != ["'none'"]:
+            errors.append(f"CSP: object-src must be [\"'none'\"], got {directives.get('object-src')!r}")
+        if directives.get("base-uri") != ["'none'"]:
+            errors.append(f"CSP: base-uri must be [\"'none'\"], got {directives.get('base-uri')!r}")
+        if directives.get("form-action") != ["'none'"]:
+            errors.append(f"CSP: form-action must be [\"'none'\"], got {directives.get('form-action')!r}")
+        connect_tokens = directives.get("connect-src")
+        if not connect_tokens:
+            errors.append("CSP: connect-src directive must be present and loopback-only")
+        else:
+            for token in connect_tokens:
+                if not LOOPBACK_CONNECT_TOKEN.match(token):
+                    errors.append(f"CSP: non-loopback or invalid connect-src token: {token!r}")
+
+    content_scripts = manifest.get("content_scripts")
+    if not isinstance(content_scripts, list) or not content_scripts:
+        errors.append("manifest.json: content_scripts must be a non-empty list")
+    else:
+        for idx, entry in enumerate(content_scripts):
+            excludes = set(entry.get("exclude_matches") or [])
+            missing = sorted(REQUIRED_LOOPBACK_EXCLUDES - excludes)
+            if missing:
+                errors.append(
+                    f"manifest.json: content_scripts[{idx}] missing loopback exclude_matches: {missing}"
+                )
+
+    icon_maps: List[tuple[str, object]] = [("icons", manifest.get("icons"))]
+    action = manifest.get("action")
+    if isinstance(action, dict):
+        icon_maps.append(("action.default_icon", action.get("default_icon")))
+    for label, icon_map in icon_maps:
+        if not isinstance(icon_map, dict) or not icon_map:
+            errors.append(f"manifest.json: {label} must declare PNG icons")
+            continue
+        for size_key, rel in icon_map.items():
+            try:
+                expected_size = int(size_key)
+            except (TypeError, ValueError):
+                errors.append(f"manifest.json: {label} has non-numeric icon size {size_key!r}")
+                continue
+            if rel not in payloads:
+                errors.append(f"manifest.json: {label}[{size_key}]={rel!r} is not in CWS allowlist")
+                continue
+            _validate_png_bytes(rel, payloads[rel], expected_size, errors)
+
+    return version
+
+
+def _validate_readability_and_licenses(
+    payloads: Dict[str, bytes],
+    *,
+    normalize_readability_lf: bool,
+    errors: List[str],
+) -> None:
+    try:
+        prov = json.loads(payloads["readability.provenance.json"].decode("utf-8"))
+    except Exception as exc:
+        errors.append(f"readability.provenance.json: invalid JSON ({exc})")
+        return
+
+    raw_bytes = payloads["readability.js"]
+    digest = _sha256_bytes(raw_bytes)
+    size = len(raw_bytes)
+    files_meta = prov.get("files") if isinstance(prov, dict) else None
+    if not isinstance(files_meta, dict):
+        errors.append("readability.provenance.json: missing 'files' map")
+        return
+
+    if normalize_readability_lf:
+        lf_meta = files_meta.get("lf") or {}
+        if digest != lf_meta.get("sha256") or size != lf_meta.get("size_bytes"):
+            errors.append(
+                f"readability.js (LF-normalized): hash/size mismatch "
+                f"(got {digest} / {size}B, expected {lf_meta.get('sha256')} / {lf_meta.get('size_bytes')}B)"
+            )
+    else:
+        matched = any(
+            isinstance(meta, dict)
+            and digest == meta.get("sha256")
+            and size == meta.get("size_bytes")
+            for meta in (files_meta.get("lf"), files_meta.get("crlf"))
+        )
+        if not matched:
+            errors.append(
+                f"readability.js: hash/size {digest} ({size}B) does not match provenance LF or CRLF entry"
+            )
+
+    notice_text = payloads["NOTICE"].decode("utf-8", errors="replace")
+    if "Readability" not in notice_text or "Apache" not in notice_text:
+        errors.append("NOTICE: must attribute Mozilla Readability and Apache License")
+
+    license_text = payloads["THIRD_PARTY_LICENSES/Readability-Apache-2.0.txt"].decode("utf-8", errors="replace")
+    if "Apache License" not in license_text or "Version 2.0, January 2004" not in license_text:
+        errors.append("THIRD_PARTY_LICENSES/Readability-Apache-2.0.txt: missing official Apache 2.0 header")
+
+    privacy_text = payloads["PRIVACY.md"].decode("utf-8", errors="replace")
+    if "Limited Use" not in privacy_text or "loopback" not in privacy_text.casefold():
+        errors.append("PRIVACY.md: must include CWS Limited Use and loopback-only disclosures")
+
+
+def _scan_secrets_and_eval(payloads: Dict[str, bytes], errors: List[str]) -> None:
+    text_skip = {"THIRD_PARTY_LICENSES/Readability-Apache-2.0.txt"}
+    for rel, data in payloads.items():
+        if rel.endswith(".png") or rel in text_skip:
+            continue
+        content = data.decode("utf-8", errors="replace")
+        for label, pattern in SECRET_PATTERNS:
+            if pattern.search(content):
+                errors.append(f"{rel}: potential secret detected ({label})")
+        if rel in FIRST_PARTY_CODE_FILES:
+            for label, pattern in REMOTE_EVAL_PATTERNS:
+                if pattern.search(content):
+                    errors.append(f"{rel}: forbidden dynamic/remote pattern ({label})")
+        elif rel == "readability.js":
+            for label, pattern in VENDOR_EVAL_PATTERNS:
+                if pattern.search(content):
+                    errors.append(f"{rel}: forbidden remote/eval pattern ({label})")
+
+
+def _collect_payloads(
+    source_dir: Path,
+    *,
+    normalize_readability_lf: bool,
+    errors: List[str],
+) -> Dict[str, bytes]:
+    resolved_source = source_dir.resolve()
+    payloads: Dict[str, bytes] = {}
+    for rel in CWS_ALLOWLIST:
+        target = source_dir / rel
+        if not target.exists():
+            errors.append(f"missing allowlisted file: {rel}")
+            continue
+        if target.is_symlink():
+            errors.append(f"symlink not permitted in CWS package: {rel}")
+            continue
+        resolved_target = target.resolve()
+        try:
+            resolved_target.relative_to(resolved_source)
+        except ValueError:
+            errors.append(f"allowlisted file escapes source directory: {rel}")
+            continue
+        if not target.is_file():
+            errors.append(f"allowlisted path is not a regular file: {rel}")
+            continue
+        data = target.read_bytes()
+        if rel == "readability.js" and normalize_readability_lf:
+            data = data.replace(b"\r\n", b"\n")
+        payloads[rel] = data
+    return payloads
+
+
+def build_cws_package(
+    source_dir: Path = DEFAULT_SOURCE_DIR,
+    output_dir: Path = DEFAULT_OUTPUT_DIR,
+    *,
+    normalize_readability_lf: bool = False,
+) -> BuildResult:
+    resolved_source = source_dir.resolve()
+    resolved_output = output_dir.resolve()
+    try:
+        resolved_output.relative_to(resolved_source)
+    except ValueError:
+        pass
+    else:
+        raise BuildGateError([
+            f"output directory {resolved_output} must NOT be inside extension source {resolved_source}"
+        ])
+
+    errors: List[str] = []
+    payloads = _collect_payloads(
+        resolved_source,
+        normalize_readability_lf=normalize_readability_lf,
+        errors=errors,
+    )
+    if errors:
+        raise BuildGateError(errors)
+
+    version = _validate_manifest_and_csp(resolved_source, payloads, errors)
+    _validate_readability_and_licenses(
+        payloads,
+        normalize_readability_lf=normalize_readability_lf,
+        errors=errors,
+    )
+    _scan_secrets_and_eval(payloads, errors)
+    if errors:
+        raise BuildGateError(errors)
+
+    resolved_output.mkdir(parents=True, exist_ok=True)
+    zip_name = f"information-diet-manager-{version}.zip"
+    zip_path = resolved_output / zip_name
+    sha_path = resolved_output / f"{zip_name}.sha256"
+
+    with zipfile.ZipFile(zip_path, mode="w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+        for rel in sorted(CWS_ALLOWLIST):
+            info = zipfile.ZipInfo(filename=rel, date_time=FIXED_ZIP_TIME)
+            info.compress_type = zipfile.ZIP_DEFLATED
+            info.create_system = 3
+            info.external_attr = FIXED_FILE_MODE << 16
+            zf.writestr(info, payloads[rel])
+
+    # Post-write integrity verification
+    with zipfile.ZipFile(zip_path, mode="r") as zf:
+        bad_member = zf.testzip()
+        if bad_member is not None:
+            zip_path.unlink(missing_ok=True)
+            raise BuildGateError([f"zip CRC check failed on member: {bad_member}"])
+        names = zf.namelist()
+        if set(names) != set(CWS_ALLOWLIST) or names != sorted(CWS_ALLOWLIST):
+            zip_path.unlink(missing_ok=True)
+            raise BuildGateError([
+                f"zip entries do not strictly match sorted CWS allowlist: {names!r}"
+            ])
+
+    archive_bytes = zip_path.read_bytes()
+    digest = _sha256_bytes(archive_bytes)
+    sha_path.write_text(f"{digest}  {zip_name}\n", encoding="utf-8", newline="\n")
+
+    return BuildResult(
+        zip_path=zip_path,
+        sha256_path=sha_path,
+        sha256=digest,
+        version=version,
+        file_count=len(CWS_ALLOWLIST),
+        size_bytes=len(archive_bytes),
+        normalized_readability_lf=normalize_readability_lf,
+    )
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--source", type=Path, default=DEFAULT_SOURCE_DIR)
+    parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
+    parser.add_argument(
+        "--normalize-readability-lf",
+        action="store_true",
+        help="Normalize CRLF to LF for readability.js inside the zip (does not alter source).",
+    )
+    args = parser.parse_args(argv)
+    try:
+        result = build_cws_package(
+            args.source,
+            args.output_dir,
+            normalize_readability_lf=args.normalize_readability_lf,
+        )
+    except BuildGateError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+
+    print(
+        f"CWS package built: {result.zip_path} "
+        f"({result.file_count} files, {result.size_bytes} bytes, sha256={result.sha256})"
+    )
+    print(f"Checksum sidecar : {result.sha256_path}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

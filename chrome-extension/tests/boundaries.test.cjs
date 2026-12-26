@@ -8,32 +8,53 @@ const source = file => fs.readFileSync(path.join(__dirname, '..', file), 'utf8')
 const tick = () => new Promise(setImmediate);
 
 async function worker() {
-  let listener, accessLevel, stored = {};
+  let listener, accessLevel, sessionAccessLevel, queryFilter, stored = {}, sessionStored = {};
   const chrome = {
     runtime: { id: 'id', getURL: name => `chrome-extension://id/${name}`, getManifest: () => ({ version: 'test' }),
       onMessage: { addListener: value => { listener = value; } }, onInstalled: { addListener() {} }, onStartup: { addListener() {} } },
     alarms: { get: async () => null, create: async () => {}, onAlarm: { addListener() {} } },
-    storage: { local: {
-      get: async keys => structuredClone(Object.fromEntries(keys.map(key => [key, stored[key]]))),
-      set: async value => Object.assign(stored, structuredClone(value)), remove: async keys => keys.forEach(key => delete stored[key]),
-      setAccessLevel: async value => { accessLevel = value.accessLevel; },
-    } },
-    tabs: { get: async () => ({ url: 'https://example.test/article', incognito: false }), query: async () => [], sendMessage: async () => {} },
+    storage: {
+      local: {
+        get: async keys => structuredClone(Object.fromEntries(keys.map(key => [key, stored[key]]))),
+        set: async value => Object.assign(stored, structuredClone(value)), remove: async keys => keys.forEach(key => delete stored[key]),
+        setAccessLevel: async value => { accessLevel = value.accessLevel; },
+      },
+      session: {
+        get: async keys => structuredClone(Object.fromEntries(keys.map(key => [key, sessionStored[key]]))),
+        set: async value => Object.assign(sessionStored, structuredClone(value)), remove: async keys => keys.forEach(key => delete sessionStored[key]),
+        setAccessLevel: async value => { sessionAccessLevel = value.accessLevel; },
+      },
+    },
+    tabs: { get: async () => ({ url: 'https://example.test/article', incognito: false }), query: async filter => { queryFilter = filter; return []; }, sendMessage: async () => {} },
   };
   vm.runInNewContext(source('background.js'), { chrome, IDMCollector: core, importScripts() {}, fetch, URL });
   const send = (message, sender) => new Promise(resolve => { assert.equal(listener(message, sender, resolve), true); });
   const popup = { id: 'id', url: chrome.runtime.getURL('popup.html') };
   const content = { id: 'id', tab: { id: 1, incognito: false }, frameId: 0, url: 'https://example.test/article' };
   await send({ type: 'GET_STATUS' }, popup);
-  return { send, popup, content, accessLevel, setTabUrl: url => { chrome.tabs.get = async () => ({ url, incognito: false }); } };
+  return { send, popup, content, accessLevel, sessionAccessLevel, getQueryFilter: () => queryFilter, setTabUrl: url => { chrome.tabs.get = async () => ({ url, incognito: false }); } };
 }
 test('worker storage is trusted-only; content gets policy but cannot read/control queue', async () => {
   const w = await worker(); assert.equal(w.accessLevel, 'TRUSTED_CONTEXTS');
+  assert.equal(w.sessionAccessLevel, 'TRUSTED_CONTEXTS');
   for (const type of ['GET_STATUS', 'GET_SETTINGS', 'UPDATE_SETTINGS', 'CLEAR_QUEUE', 'FLUSH_NOW', 'RETRY_BLOCKED']) {
     assert.equal((await w.send({ type }, w.content)).reason, 'unauthorized');
   }
   const policy = await w.send({ type: 'CAN_COLLECT' }, w.content);
   assert.deepEqual(Object.keys(policy).sort(), ['allowed', 'enabled', 'feedMode', 'minTextLength', 'ok']);
+});
+test('worker redacts apiToken in settings responses and scopes notifyContent to HTTP(S) tabs', async () => {
+  const w = await worker();
+  const secretToken = 's'.repeat(43);
+  const updated = await w.send({ type: 'UPDATE_SETTINGS', payload: { apiToken: secretToken } }, w.popup);
+  assert.equal(updated.ok, true);
+  assert.equal(updated.settings.hasApiToken, true);
+  assert.equal('apiToken' in updated.settings, false);
+  assert.deepEqual(structuredClone(w.getQueryFilter()), { url: ['http://*/*', 'https://*/*'] });
+  const fetched = await w.send({ type: 'GET_SETTINGS' }, w.popup);
+  assert.equal(fetched.ok, true);
+  assert.equal(fetched.settings.hasApiToken, true);
+  assert.equal('apiToken' in fetched.settings, false);
 });
 test('foreign sender, subframe and incognito cannot ingest', async () => {
   const w = await worker();
@@ -63,7 +84,7 @@ function contentFixture(reply) {
   const cloned = { querySelectorAll: () => [], querySelector: () => ({ textContent: 'Synthetic article. '.repeat(20) }) };
   const document = { visibilityState: 'visible', title: 'Synthetic title', documentElement: { lang: 'en' },
     querySelector: () => null, cloneNode: () => { clones++; return cloned; }, addEventListener: (name, fn) => { listeners[name] = fn; } };
-  const chrome = { runtime: { onMessage: { addListener: fn => { listeners.settings = fn; } },
+  const chrome = { runtime: { id: 'id', onMessage: { addListener: fn => { listeners.settings = fn; } },
     sendMessage: (message, callback) => { requests.push(message); reply(message, callback); } } };
   class Clock extends Date { static now() { return now; } }
   vm.runInNewContext(source('content.js'), {
@@ -136,6 +157,7 @@ test('Readability extraction clones DOM only once, infers domain channels, and s
   }
   const chrome = {
     runtime: {
+      id: 'id',
       onMessage: { addListener() {} },
       sendMessage: (msg, cb) => {
         requests.push(msg);
@@ -186,6 +208,7 @@ test('content script reports active dwell and scroll depth on visibility hide af
   };
   const chrome = {
     runtime: {
+      id: 'id',
       onMessage: { addListener() {} },
       sendMessage: (msg, cb) => {
         requests.push(msg);
@@ -249,6 +272,7 @@ test('content script distills clean page nutrition tags and author while rejecti
   };
   const chrome = {
     runtime: {
+      id: 'id',
       onMessage: { addListener() {} },
       sendMessage: (msg, cb) => {
         requests.push(msg);
@@ -296,11 +320,12 @@ test('content script extracts clean synopsis and creator on video watch pages in
   };
   const chrome = {
     runtime: {
+      id: 'id',
       onMessage: { addListener() {} },
       sendMessage: (msg, cb) => {
         requests.push(msg);
         cb(msg.type === 'CAN_COLLECT'
-          ? { ok: true, enabled: true, allowed: true, minTextLength: 80 }
+          ? { ok: true, enabled: true, allowed: true, minTextLength: 40 }
           : { ok: true, reason: 'queued' });
       },
     },
@@ -317,10 +342,12 @@ test('content script extracts clean synopsis and creator on video watch pages in
   for (const [id, timer] of [...timers]) if (timer.due <= now) { timers.delete(id); timer.fn(); }
   await tick();
   const ingest = requests.find(r => r.type === 'INGEST_ITEM');
-  assert.ok(ingest, 'video watch page with short clean synopsis still meets minTextLength via structured composition');
+  assert.ok(ingest, 'video watch page with real metadata and synopsis ingests cleanly without boilerplate padding');
   assert.equal(ingest.payload.title, '【天文科普】韦伯望远镜是如何看穿星际尘埃的？');
   assert.equal(ingest.payload.author, '深空观测站');
   assert.equal(ingest.payload.text.includes('无关推荐流噪音'), false);
+  assert.equal(ingest.payload.text.includes('视听节目：'), false);
+  assert.equal(ingest.payload.text.includes('已过滤侧栏与弹幕杂音'), false);
   assert.equal(ingest.payload.text.includes('中红外波段制冷'), true);
   assert.deepEqual([...ingest.payload.tags], ['天文科普', '天体物理']);
 });
@@ -345,6 +372,7 @@ test('content script in feedMode never clones or scrapes DOM text and reports fo
   };
   const chrome = {
     runtime: {
+      id: 'id',
       onMessage: { addListener() {} },
       sendMessage: (msg, cb) => {
         requests.push(msg);
@@ -381,4 +409,171 @@ test('content script in feedMode never clones or scrapes DOM text and reports fo
   assert.equal(feedMsg.payload.channel, 'soc');
   assert.equal(feedMsg.payload.activeDwellMs, 45000);
   assert.equal(feedMsg.payload.scrollBursts, 2);
+});
+
+test('content script skips sensitive inputs inside open Shadow DOM and avoids /watchlater false positive', async () => {
+  let now = 600000, nextId = 0;
+  const timers = new Map(), requests = [];
+  const shadowRoot = {
+    querySelector: sel => sel.includes('one-time-code') ? {} : null,
+    querySelectorAll: () => [],
+  };
+  const location = { href: 'https://www.youtube.com/watchlater' };
+  const cloned = {
+    querySelectorAll: () => [],
+    querySelector: () => ({ textContent: 'Regular YouTube playlist text content. '.repeat(6) }),
+  };
+  const document = {
+    visibilityState: 'visible',
+    title: 'Watch Later',
+    documentElement: { lang: 'en' },
+    querySelector: () => null,
+    querySelectorAll: () => [{ shadowRoot }],
+    cloneNode: () => cloned,
+    addEventListener() {},
+  };
+  const chrome = {
+    runtime: {
+      id: 'id',
+      onMessage: { addListener() {} },
+      sendMessage: (msg, cb) => {
+        requests.push(msg);
+        cb(msg.type === 'CAN_COLLECT'
+          ? { ok: true, enabled: true, allowed: true, minTextLength: 40 }
+          : { ok: true, reason: 'queued' });
+      },
+    },
+  };
+  class Clock extends Date { static now() { return now; } }
+  vm.runInNewContext(source('content.js'), {
+    chrome, location, document, navigator: { language: 'en' }, Date: Clock, URL,
+    window: { addEventListener() {} },
+    MutationObserver: class { observe() {} },
+    setTimeout: (fn, delay) => { const id = ++nextId; timers.set(id, { fn, due: now + delay }); return id; },
+    clearTimeout: id => timers.delete(id), setInterval() {},
+  });
+  now += 301;
+  for (const [id, timer] of [...timers]) if (timer.due <= now) { timers.delete(id); timer.fn(); }
+  await tick();
+  assert.equal(requests.some(r => r.type === 'INGEST_ITEM'), false);
+});
+
+test('content script uses closed Shadow DOM without innerHTML and sends snooze message cleanly', async () => {
+  let now = 700000, nextId = 0, closedRoot = null, innerHtmlTouched = false;
+  const timers = new Map(), requests = [];
+  function makeEl(tag) {
+    const el = {
+      tagName: tag.toUpperCase(),
+      id: '', className: '', textContent: '', type: '',
+      attrs: {}, children: [], listeners: {}, removed: false,
+      setAttribute(k, v) { this.attrs[k] = v; },
+      appendChild(child) { this.children.push(child); return child; },
+      addEventListener(ev, fn) { this.listeners[ev] = fn; },
+      remove() { this.removed = true; },
+      attachShadow(opts) {
+        assert.equal(opts.mode, 'closed');
+        closedRoot = {
+          children: [],
+          appendChild(child) { this.children.push(child); return child; },
+        };
+        Object.defineProperty(closedRoot, 'innerHTML', {
+          set() { innerHtmlTouched = true; throw new Error('innerHTML forbidden'); },
+          get() { return ''; },
+        });
+        return closedRoot;
+      },
+    };
+    Object.defineProperty(el, 'innerHTML', {
+      set() { innerHtmlTouched = true; throw new Error('innerHTML forbidden'); },
+      get() { return ''; },
+    });
+    return el;
+  }
+  const docEl = { lang: 'zh-CN', children: [], appendChild(c) { this.children.push(c); } };
+  const location = { href: 'https://www.bilibili.com/video/BV1xx411c7mD/' };
+  const domNodes = [
+    { tagName: 'DIV', id: 'v_desc', className: 'basic-desc-info', textContent: '深度天文科普视频简介内容足够长以通过最小字数限制校验。'.repeat(2) },
+  ];
+  const cloned = {
+    querySelectorAll: selector => selector.includes('#v_desc') ? domNodes : [],
+    querySelector: () => ({ textContent: 'ignored sidebar noise' }),
+  };
+  const document = {
+    visibilityState: 'visible', title: '韦伯望远镜深度天文科普解析',
+    documentElement: docEl,
+    querySelector: () => null,
+    cloneNode: () => cloned,
+    createElement: makeEl,
+    addEventListener() {},
+  };
+  const chrome = {
+    runtime: {
+      id: 'id',
+      onMessage: { addListener() {} },
+      sendMessage: (msg, cb) => {
+        requests.push(msg);
+        if (msg.type === 'CAN_COLLECT') cb({ ok: true, enabled: true, allowed: true, minTextLength: 40 });
+        else if (msg.type === 'INGEST_ITEM') cb({ ok: true, reason: 'queued' });
+        else if (msg.type === 'CHECK_AMBIENT_NUDGE') cb({ ok: true, show: true, kind: 'diet_drift', mode: 'deep_work' });
+        else cb({ ok: true });
+      },
+    },
+  };
+  class Clock extends Date { static now() { return now; } }
+  vm.runInNewContext(source('content.js'), {
+    chrome, location, document, navigator: { language: 'zh-CN' }, Date: Clock, URL,
+    HTMLElement: function FakeHTMLElement() {},
+    window: { addEventListener() {} },
+    MutationObserver: class { observe() {} },
+    setTimeout: (fn, delay) => { const id = ++nextId; timers.set(id, { fn, due: now + delay }); return id; },
+    clearTimeout: id => timers.delete(id), setInterval() {},
+  });
+  now += 301;
+  for (const [id, timer] of [...timers]) if (timer.due <= now) { timers.delete(id); timer.fn(); }
+  await tick(); await tick();
+  assert.equal(innerHtmlTouched, false);
+  assert.ok(closedRoot);
+  const host = docEl.children[0];
+  assert.equal(host.id, 'idm-ambient-focus-host');
+  assert.equal(host.attrs['data-idm-capsule'], 'diet_drift');
+  const island = closedRoot.children.find(c => c.className === 'island');
+  const msgEl = island.children.find(c => c.className === 'msg');
+  assert.ok(msgEl.textContent.includes('原切深读食谱'));
+  const snoozeBtn = island.children.find(c => c.id === 'idm-nudge-snooze');
+  snoozeBtn.listeners.click();
+  assert.equal(host.removed, true);
+  const snoozeMsg = requests.find(r => r.type === 'SNOOZE_AMBIENT_NUDGE');
+  assert.deepEqual(structuredClone(snoozeMsg?.payload), { minutes: 25 });
+});
+
+test('content script tears down observers, intervals, and listeners when runtime id disappears', async () => {
+  let disconnected = false, intervalCleared = false, removedDoc = false, removedWin = 0;
+  let intervalFn = null;
+  const chrome = {
+    runtime: {
+      id: 'id',
+      onMessage: { addListener() {}, removeListener() {} },
+      sendMessage: (_msg, cb) => cb({ ok: true, enabled: false, allowed: true }),
+    },
+  };
+  const document = {
+    visibilityState: 'visible', title: 'T', documentElement: { lang: 'en' },
+    querySelector: () => null, cloneNode: () => ({ querySelectorAll: () => [], querySelector: () => null }),
+    addEventListener() {},
+    removeEventListener() { removedDoc = true; },
+  };
+  vm.runInNewContext(source('content.js'), {
+    chrome, location: { href: 'https://example.test/x' }, document, navigator: { language: 'en' },
+    window: { addEventListener() {}, removeEventListener() { removedWin++; } },
+    MutationObserver: class { observe() {} disconnect() { disconnected = true; } },
+    setTimeout: () => 1, clearTimeout() {},
+    setInterval: fn => { intervalFn = fn; return 77; },
+    clearInterval: id => { if (id === 77) intervalCleared = true; },
+  });
+  delete chrome.runtime.id;
+  intervalFn();
+  assert.equal(disconnected, true);
+  assert.equal(intervalCleared, true);
+  assert.equal(removedDoc, true);
+  assert.ok(removedWin >= 4);
 });

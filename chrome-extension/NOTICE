@@ -1,0 +1,37 @@
+Information Diet Manager · Chrome Extension — Third-Party Notices
+================================================================
+
+This NOTICE file provides attribution for third-party software bundled inside
+the Information Diet Manager Chrome extension package. It does NOT define or
+override the license of the repository owner's own source code.
+
+Note for publishers: Before publishing to the Chrome Web Store, the repository
+owner must confirm and add a top-level LICENSE file for the first-party
+Information Diet Manager codebase.
+
+----------------------------------------------------------------
+Mozilla Readability (chrome-extension/readability.js)
+----------------------------------------------------------------
+Upstream repository : https://github.com/mozilla/readability
+Upstream file       : Readability.js
+Upstream commit     : d7949dc47dd9ed9ee1d3b34ffdcf3bce28cde435
+Upstream version    : 0.6.0
+Copyright           : Copyright (c) 2010 Arc90 Inc; Mozilla Readability contributors
+License             : Apache License, Version 2.0
+Full license text   : THIRD_PARTY_LICENSES/Readability-Apache-2.0.txt
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+
+Provenance & integrity hashes (LF / CRLF) are recorded in
+chrome-extension/readability.provenance.json. No functional modifications were
+made to the vendored Readability.js file.

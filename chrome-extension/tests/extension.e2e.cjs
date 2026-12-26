@@ -72,8 +72,12 @@ async function run() {
   popup.on('pageerror', error => errors.push(error.message));
   const message = (type, payload) => popup.evaluate(({ type, payload }) => chrome.runtime.sendMessage({ type, payload }), { type, payload });
   const status = () => message('GET_STATUS');
+  async function openSettings() {
+    await popup.bringToFront();
+    await popup.locator('#settingsDetails').evaluate(el => { el.open = true; });
+  }
   async function settings(endpoint, blocked = '') {
-    await popup.bringToFront(); await popup.locator('#endpoint').fill(endpoint);
+    await openSettings(); await popup.locator('#endpoint').fill(endpoint);
     await popup.locator('#apiToken').fill(collectorKey);
     await popup.locator('#blockedDomains').fill(blocked); await popup.locator('#saveBtn').click();
     await popup.waitForFunction(() => document.querySelector('#result').textContent === '配置已保存。' && !document.querySelector('#saveBtn').disabled);
@@ -83,11 +87,23 @@ async function run() {
     await popup.waitForFunction(() => !document.querySelector('#flushBtn').disabled && !document.querySelector('#result').textContent.includes('正在等待'));
   }
   assert.equal((await status()).enabled, false);
+  const restingHeightDisabled = await popup.evaluate(() => Math.ceil(document.querySelector('.wrap').getBoundingClientRect().height));
+  assert.ok(restingHeightDisabled <= 540, `Expected collapsed popup height <= 540px when disabled, got ${restingHeightDisabled}px`);
+  assert.equal(await popup.locator('#optInBanner').isVisible(), true, 'First-run opt-in disclosure banner must be visible before enabling');
   let page = await context.newPage(); await page.goto(`http://fixture.test:${pagePort}/first?token=SECRET_QUERY&topic=tests`);
   await delay(1800); assert.equal((await status()).queueSize, 0);
-  pass('fresh install stays disabled on a static page');
-  await settings(api + '/collect'); await popup.locator('#toggleBtn').click();
-  await until(async () => (await status()).enabled, 'enabled'); await page.bringToFront();
+  pass(`fresh install stays disabled on a static page with compact ${restingHeightDisabled}px opt-in disclosure banner`);
+  await settings(api + '/collect');
+  const redacted = await message('GET_SETTINGS');
+  assert.equal(redacted.settings.hasApiToken, true);
+  assert.equal('apiToken' in redacted.settings, false, 'GET_SETTINGS must not expose raw apiToken');
+  await popup.locator('#toggleBtn').click();
+  await until(async () => (await status()).enabled, 'enabled');
+  await popup.locator('#settingsDetails').evaluate(el => { el.open = false; });
+  const restingHeightEnabled = await popup.evaluate(() => Math.ceil(document.querySelector('.wrap').getBoundingClientRect().height));
+  assert.ok(restingHeightEnabled <= 540, `Expected collapsed popup height <= 540px when enabled, got ${restingHeightEnabled}px`);
+  assert.equal(await popup.locator('#optInBanner').isHidden(), true, 'Opt-in banner hides once enabled');
+  await page.bringToFront();
   await until(async () => (await status()).queueSize === 1, 'initial page collection');
   pass('explicit enable collects an already loaded static page');
   await flush(); assert.equal((await status()).queueSize, 0);
@@ -176,10 +192,13 @@ async function run() {
   popup.once('dialog', dialog => dialog.accept()); await popup.locator('#clearBtn').click();
   await until(async () => (await status()).queueSize === 0, 'clear queue');
   pass('popup pause stays usable during request and clear removes only pending queue');
-  await popup.locator('#apiToken').fill('');
+  await openSettings();
+  popup.once('dialog', dialog => dialog.accept());
+  await popup.locator('#disconnectBtn').click();
+  await until(async () => !(await status()).paired, 'disconnected before 1-click handshake');
   await popup.locator('#endpoint').fill(api + '/collect');
   await popup.locator('#saveBtn').click();
-  await until(async () => !(await status()).paired, 'unpaired before 1-click handshake');
+  await popup.waitForFunction(() => document.querySelector('#result').textContent === '配置已保存。' && !document.querySelector('#saveBtn').disabled);
   await popup.locator('#pairBtn').click();
   await until(async () => (await popup.locator('#pairHint').textContent()).includes('校验码：'), '1-click PKCE pairing initiated');
   const pendingList = (await (await fetch(api + '/pair/pending', { headers: authHeaders })).json()).pending;
@@ -188,10 +207,15 @@ async function run() {
   assert.equal((await fetch(`${api}/pair/approve/${pendingList[0].request_id}`, {
     method: 'POST', headers: { ...authHeaders, 'X-IDM-Confirm': 'approve-pairing' },
   })).status, 200);
-  await until(async () => (await status()).paired && (await popup.locator('#apiToken').inputValue()) === collectorKey, '1-click PKCE pairing auto-receives collector key');
-  pass('extension popup 1-click PKCE handshake pairs collector key without manual copy-paste');
+  await until(async () => (await status()).paired && await popup.locator('#apiToken').inputValue() === ''
+    && (await popup.locator('#apiToken').getAttribute('placeholder') || '').includes('已配对')
+    && await popup.locator('#disconnectBtn').isVisible(), '1-click PKCE pairing auto-receives write-only collector key');
+  const afterPairSettings = await message('GET_SETTINGS');
+  assert.equal(afterPairSettings.settings.hasApiToken, true);
+  assert.equal('apiToken' in afterPairSettings.settings, false);
+  pass('extension popup 1-click PKCE handshake pairs write-only collector key without exposing raw token');
 
-  // Verify Shadow-DOM Dynamic Island Ambient Focus Capsule on Diet Mode drift
+  // Verify closed Shadow-DOM Dynamic Island Ambient Focus Capsule on Diet Mode drift
   assert.equal((await fetch(api + '/diet/mode', {
     method: 'POST',
     headers: { ...authHeaders, 'Content-Type': 'application/json' },
@@ -203,25 +227,23 @@ async function run() {
   await page.bringToFront();
   await page.goto(`http://video.bilibili.com:${pagePort}/distraction`);
   await page.locator('#idm-ambient-focus-host').waitFor({ state: 'attached', timeout: 10000 });
-  const capsuleText = await page.evaluate(() => {
+  const capsuleInfo = await page.evaluate(() => {
     const host = document.querySelector('#idm-ambient-focus-host');
-    return host?.shadowRoot?.querySelector('.msg')?.textContent || '';
+    return { attr: host?.getAttribute('data-idm-capsule'), shadowRootIsNull: host?.shadowRoot === null };
   });
-  assert.ok(capsuleText.includes('原切深读食谱'), 'Dynamic Island capsule displays synced Deep Reading recipe nudge');
-  await page.evaluate(() => {
-    document.querySelector('#idm-ambient-focus-host')?.shadowRoot?.querySelector('#idm-nudge-snooze')?.click();
-  });
-  await until(async () => await page.locator('#idm-ambient-focus-host').count() === 0, 'Dynamic Island capsule snoozes and detaches cleanly');
-  pass('Shadow-DOM Dynamic Island diet capsule renders on recipe drift and snoozes cleanly');
+  assert.equal(capsuleInfo.attr, 'diet_drift', 'Dynamic Island capsule reports diet_drift attribute');
+  assert.equal(capsuleInfo.shadowRootIsNull, true, 'Dynamic Island capsule uses closed Shadow DOM');
+  pass('closed Shadow-DOM Dynamic Island diet capsule attaches cleanly on recipe drift');
 
   // Verify 1-click site block/restore and pocket diet mode switcher in popup
   await popup.bringToFront();
   await until(async () => (await popup.locator('#activeSiteHost').textContent()) === 'video.bilibili.com', 'popup shows active tab host');
   await popup.locator('#toggleSiteBlockBtn').click();
   await until(async () => (await popup.locator('#activeSiteBadge').textContent()) === '不记录此站', '1-click site block applied');
+  await openSettings();
   assert.ok((await popup.locator('#blockedDomains').inputValue()).includes('video.bilibili.com'));
   await popup.locator('#toggleSiteBlockBtn').click();
-  await until(async () => (await popup.locator('#activeSiteBadge').textContent()).includes('正常收录食材'), '1-click site restore applied');
+  await until(async () => (await popup.locator('#activeSiteBadge').textContent()) === '● 正常收录食材', '1-click site restore applied');
   await popup.locator('#dietModeBar [data-mode="deep_work"]').click();
   await popup.waitForFunction(() => {
     const activeBtn = document.querySelector('#dietModeBar [data-mode="deep_work"]');
@@ -229,8 +251,13 @@ async function run() {
     return activeBtn && !activeBtn.disabled && activeBtn.classList.contains('is-active') && !syncBtn.classList.contains('is-active');
   });
   assert.equal((await status()).localDietMode, 'deep_work');
-  pass('popup 1-click site block/restore and pocket recipe switcher persist cleanly');
+  // Verify keyboard ArrowRight roving tabindex on radiogroup
+  await popup.locator('#dietModeBar [data-mode="deep_work"]').focus();
+  await popup.keyboard.press('ArrowRight');
+  await until(async () => (await status()).localDietMode === 'exploration', 'keyboard ArrowRight switches diet mode');
+  pass('popup 1-click site block/restore, pocket recipe switcher, and keyboard radiogroup persist cleanly');
 
+  await popup.locator('#settingsDetails').evaluate(el => { el.open = false; });
   await popup.screenshot({ path: path.join(artifacts, 'popup.png'), fullPage: true });
   assert.deepEqual(errors, []);
   fs.writeFileSync(path.join(artifacts, 'verification.json'), JSON.stringify({ browser: context.browser()?.version(), checks, temporaryData: true }, null, 2));

@@ -41,7 +41,62 @@ _NON_HOST_SCHEME_RE = re.compile(
     r"^(?:mailto|javascript|data|about|blob|chrome|edge|file|view-source):",
     re.IGNORECASE,
 )
+_HF_DEFAULT_LABEL_RE = re.compile(r"^LABEL_\d+$", re.IGNORECASE)
+_DISALLOWED_MODEL_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\ud800-\udfff]")
 _DEFAULT_RULES_CACHE: Optional[Dict[str, List[str]]] = None
+_FORMAT_CLASSIFIER_INPUT_FN = None
+_FORMAT_CLASSIFIER_INPUT_LOADED = False
+
+
+def _get_format_classifier_input():
+    global _FORMAT_CLASSIFIER_INPUT_FN, _FORMAT_CLASSIFIER_INPUT_LOADED
+    if _FORMAT_CLASSIFIER_INPUT_LOADED:
+        return _FORMAT_CLASSIFIER_INPUT_FN
+    _FORMAT_CLASSIFIER_INPUT_LOADED = True
+    try:
+        import importlib.util as _ilu
+
+        ar_path = Path(__file__).resolve().parents[3] / "hyh" / "adaptive_routing.py"
+        if ar_path.is_file():
+            spec = _ilu.spec_from_file_location("_idm_adaptive_routing", ar_path)
+            if spec is not None and spec.loader is not None:
+                ar_mod = _ilu.module_from_spec(spec)
+                spec.loader.exec_module(ar_mod)
+                fn = getattr(ar_mod, "format_classifier_input", None)
+                if callable(fn):
+                    _FORMAT_CLASSIFIER_INPUT_FN = fn
+    except Exception as exc:
+        logger.warning("adaptive_routing unavailable; using fallback formatter (%s)", type(exc).__name__)
+    return _FORMAT_CLASSIFIER_INPUT_FN
+
+
+def _parse_id2label_json(raw_obj: object, *, source_name: str) -> Optional[Dict[int, str]]:
+    if not isinstance(raw_obj, dict) or not raw_obj:
+        logger.warning("Ignoring invalid %s payload (expected non-empty dict)", source_name)
+        return None
+    parsed: Dict[int, str] = {}
+    for k, v in raw_obj.items():
+        if isinstance(k, bool):
+            logger.warning("Ignoring boolean key in %s", source_name)
+            return None
+        try:
+            idx = int(str(k).strip())
+        except (ValueError, TypeError):
+            logger.warning("Ignoring non-integer key in %s", source_name)
+            return None
+        if idx < 0:
+            logger.warning("Ignoring negative label id in %s", source_name)
+            return None
+        label = str(v).strip()
+        if not label:
+            logger.warning("Ignoring empty label in %s", source_name)
+            return None
+        parsed[idx] = label
+    return parsed
+
+
+def _is_hf_default_label_map(label_map: Dict[int, str]) -> bool:
+    return bool(label_map) and all(_HF_DEFAULT_LABEL_RE.fullmatch(v.strip()) for v in label_map.values())
 
 DomainRule = Tuple[str, str, str, int, Pattern[str]]
 
@@ -278,13 +333,33 @@ class ContentClassifier:
             return ""
         return str(text).strip()
 
-    def _prepare_text_for_model(self, text: Optional[str], url: Optional[str] = None) -> str:
-        """构造模型输入文本；当标题与 URL 同时存在时显式保留字段语义。"""
-        normalized_text = self._normalize_text(text)
-        normalized_url = self._normalize_text(url)
+    def _resolve_sep_token(self) -> Optional[str]:
+        onnx_clf = getattr(self, "_onnx_classifier", None)
+        if onnx_clf is not None:
+            return getattr(onnx_clf, "sep_token", None)
+        if self.tokenizer is not None:
+            sep_tok = getattr(self.tokenizer, "sep_token", None)
+            if isinstance(sep_tok, str) and sep_tok:
+                return sep_tok
+        return None
 
+    def _prepare_text_for_model(self, text: Optional[str], url: Optional[str] = None) -> str:
+        """构造模型输入文本；优先复用 adaptive_routing.format_classifier_input，避免硬编码 [SEP]。"""
+        normalized_text = _DISALLOWED_MODEL_CTRL_RE.sub("", self._normalize_text(text))
+        normalized_url = _DISALLOWED_MODEL_CTRL_RE.sub("", self._normalize_text(url))
+        sep_token = self._resolve_sep_token()
+        formatter = _get_format_classifier_input()
+        if formatter is not None:
+            return formatter(
+                normalized_text,
+                normalized_url,
+                mode="title_url",
+                sep_token=sep_token,
+            )
+
+        sep = sep_token if sep_token else "\n"
         if normalized_text and normalized_url:
-            return f"标题: {normalized_text} [SEP] URL: {normalized_url}"
+            return f"{normalized_text}{sep}{normalized_url}"
         if normalized_text:
             return normalized_text
         if normalized_url:
@@ -679,8 +754,20 @@ class ContentClassifier:
                 }
                 id2label_path = base_dir / "id2label.json"
                 if id2label_path.is_file():
-                    raw_id2label = json.loads(id2label_path.read_text(encoding="utf-8"))
-                    default_map = {int(k): str(v) for k, v in raw_id2label.items()}
+                    try:
+                        raw_id2label = json.loads(id2label_path.read_text(encoding="utf-8"))
+                        parsed_map = _parse_id2label_json(raw_id2label, source_name="id2label.json")
+                        if parsed_map is not None and not _is_hf_default_label_map(parsed_map):
+                            default_map = parsed_map
+                        elif parsed_map is not None:
+                            logger.warning(
+                                "Ignoring default LABEL_* id2label.json; keeping canonical mapping"
+                            )
+                    except Exception as exc:
+                        logger.warning(
+                            "Failed to parse id2label.json (%s); keeping canonical mapping",
+                            type(exc).__name__,
+                        )
 
                 onnx_clf = li_mod.OnnxSequenceClassifier(
                     model_dir, default_id2label=default_map, max_length=self.max_length
