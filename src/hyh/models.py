@@ -210,5 +210,14 @@ class ItemCurationPayload(BaseModel):
     def validate_custom_category(cls, value: Optional[str]) -> Optional[str]:
         return _reject_optional_bad_chars(value)
 
+    @field_validator("custom_tags")
+    @classmethod
+    def validate_custom_tags(cls, value: Optional[List[str]]) -> Optional[List[str]]:
+        if value is None:
+            return value
+        if any(not entry.strip() for entry in value):
+            raise ValueError("custom_tags must not contain blank or whitespace-only entries")
+        return value
+
 
 

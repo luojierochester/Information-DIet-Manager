@@ -14,9 +14,9 @@
 ## Listing Copy
 
 ### English
-- **Name:** `Information Diet Manager · 随身信息饮食表`
+- **Name:** `Information Diet Manager`
 - **Short description (<=132 chars):**
-  `Opt-in local-only reading nutrition companion: distill article excerpts, track digestion rhythm & feed dwell. Zero cloud.`
+  `Manage daily info like a diet. Opt-in only: sends excerpts, reading rhythm & feed dwell to your local loopback. Zero cloud.`
 - **Category:** **`Productivity → Tools`** *(alternative: `Lifestyle → Well-being`)*
 - **Detailed Description:**
   Manage the information you take in every day just like you manage your diet.
@@ -35,7 +35,7 @@
 ### 中文
 - **名称：** `Information Diet Manager · 随身信息饮食表`
 - **一句话简介（≤132 字）：**
-  `经用户开启后，在本机提纯网页净菜摘要、度量阅读消化节律与瀑布流零嘴时长，零数据上云。`
+  `像管理日常饮食一样管理每天摄入的信息。经用户开启后，在本机提纯网页净菜摘要、度量阅读消化节律与瀑布流零嘴时长，仅限回环、零上云。`
 - **分类：** `Productivity → Tools`（备选：`Lifestyle → Well-being`）
 - **详细介绍：**
   像管理日常饮食一样管理你每天摄入的信息。
@@ -59,7 +59,7 @@
 ### 2. Permission Justifications & Remote Code
 | Field | Paste-Ready Answer |
 |---|---|
-| `storage` | Persist the user's opt-in toggle, loopback endpoint, write-only pairing token (`collector_token`), blocked domains, and pending offline retry queues in `TRUSTED_CONTEXTS`-restricted `chrome.storage.local` and `chrome.storage.session`. |
+| `storage` | Persist the user's opt-in toggle, loopback endpoint, write-only pairing token (`collector_token`), blocked domains, and pending article retry queue in `TRUSTED_CONTEXTS`-restricted `chrome.storage.local`; store ephemeral session state (nudge snooze deadline, recent 10-minute visits, cached diet pulse, pending PKCE pairing state, and bounded visit/feed telemetry retry queues) in `TRUSTED_CONTEXTS`-restricted `chrome.storage.session`. |
 | `alarms` | Schedule periodic background flush retries (1–30 min, user-configurable) for queued items when the user's local loopback workbench is temporarily offline. |
 | `host_permissions` (`http://*/*`, `https://*/*`) + `content_scripts` | Extract sanitized article metadata and measure active reading dwell/scroll depth on regular HTTP/HTTPS pages the user visits after explicitly enabling collection in the popup. Loopback addresses (`localhost`, `*.localhost`, `127.0.0.1`, `[::1]`, `0.0.0.0`) are excluded via `exclude_matches`, and JS guards additionally block `^127\.` and `^::ffff:7f[0-9a-f]{2}:`. Incognito is disabled (`"incognito": "not_allowed"`). Network transmission is hard-restricted by CSP `connect-src` to loopback origins only. |
 | **Are you using remote code?** | **No — I am not using remote code.** All JavaScript (including vendored Mozilla Readability v0.6.0, Apache-2.0) is bundled locally inside the zip, with `script-src 'self'`, zero `eval`, zero `new Function`, zero inline `<script>`, and zero `innerHTML`. |
@@ -100,10 +100,10 @@ Check all 3 certifications in the CWS Developer Dashboard:
 
 1. Load the packaged `.zip` (from `output/cws/information-diet-manager-0.5.0.zip`). Note that the extension starts **disabled** (`开启` button visible, Apple App Privacy Label style First-Run Opt-In Disclosure banner displayed prominently).
 2. Confirm no network requests or DOM extraction occur while disabled.
-3. Click the extension toolbar icon: verify popup resting height is compact (≤ 600px; target ≤ 540px) with advanced settings collapsed under `净菜过滤、配对与高级设置`. Click `隐私说明 ↗` to inspect the bundled local formatted policy (`privacy.html`).
+3. Click the extension toolbar icon: verify popup resting height is compact (≤ 600px; target ≤ 540px) with advanced settings collapsed under `过滤与连接设置`. Click `隐私说明 ↗` to inspect the bundled local formatted policy (`privacy.html`).
 4. To test end-to-end collection locally without personal data:
    - Start the open-source companion FastAPI backend on `http://127.0.0.1:8000` with a temporary synthetic `IDM_DB_PATH` and freshly generated tokens (or run `npm --prefix chrome-extension run test:e2e` with `IDM_TEST_PYTHON` pointing to the isolated Python venv).
-   - Expand `净菜过滤、配对与高级设置` → click `一键握手配对本机工作台` (or enter a synthetic `collector_token`) → note the token input is write-only and displays `已配对（留空保持不变）` once saved, with a `断开配对` button to clear it.
+   - Expand `过滤与连接设置` → click `一键握手配对本机工作台` (or enter a synthetic `collector_token`) → note the token input is write-only and displays `已配对（留空保持不变）` once saved, with a `断开配对` button to clear it.
    - Click `开启` in the popup header and visit any non-loopback HTTP/HTTPS article page (no password input). Confirm the item appears in the pending queue (`待同步`) and syncs strictly to `http://127.0.0.1:<port>/collect`.
    - Visit a major portal homepage (e.g., `zhihu.com/hot`): confirm the popup badge shows `瀑布流仅计节律` and only origin-level dwell/scroll telemetry posts to `/collect/feed`.
    - Confirm `chrome://extensions` shows zero CSP or manifest errors and incognito mode is disallowed.

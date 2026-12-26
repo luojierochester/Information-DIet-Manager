@@ -3,23 +3,36 @@ export const CATEGORY_KEYS = ['entertainment', 'learning', 'news', 'social', 'sh
 export const CHANNEL_KEYS = ['ent', 'edu', 'news', 'soc', 'other']
 export const SIMILARITY_BINS = ['0.0-0.2', '0.2-0.4', '0.4-0.6', '0.6-0.8', '0.8-1.0']
 
+const UNSAFE_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
+
+function isPlainObject(value) {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false
+  const proto = Object.getPrototypeOf(value)
+  return proto === Object.prototype || proto === null
+}
+
+function isValidTimezoneLabel(label) {
+  if (label === 'UTC') return true
+  if (typeof label !== 'string') return false
+  const match = /^UTC([+-])(\d{2}):(\d{2})$/.exec(label)
+  if (!match) return false
+  const hours = Number(match[2])
+  const minutes = Number(match[3])
+  return minutes <= 59 && hours <= 14 && (hours * 60 + minutes) <= 840
+}
+
 export function ratioPercent(value) {
-  return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1
-    ? Math.round(value * 1000000) / 10000
-    : null
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > 1) return null
+  const result = Math.round(value * 1000000) / 10000
+  return result === 0 ? 0 : result
 }
 
 export function parseTimezoneOffsetMinutes(label = 'UTC') {
   if (label === 'UTC' || label === undefined || label === null) return 0
-  if (typeof label !== 'string') return 0
+  if (!isValidTimezoneLabel(label)) return 0
   const match = /^UTC([+-])(\d{2}):(\d{2})$/.exec(label)
-  if (!match) return 0
   const sign = match[1] === '+' ? 1 : -1
-  const hours = Number(match[2])
-  const minutes = Number(match[3])
-  if (minutes >= 60) return 0
-  const total = hours * 60 + minutes
-  return total <= 840 ? sign * total : 0
+  return sign * (Number(match[2]) * 60 + Number(match[3]))
 }
 
 function shiftedIsoDate(epochMs, offsetMinutes = 0) {
@@ -41,7 +54,7 @@ function dateNumber(value) {
 
 export function dailySeries(rows = [], window = {}, dateTimezone = 'UTC') {
   const offsetMinutes = parseTimezoneOffsetMinutes(dateTimezone)
-  const byDate = new Map(rows.filter(row => dateNumber(row.date) !== null).map(row => [row.date, row]))
+  const byDate = new Map(rows.filter(row => row && typeof row === 'object' && dateNumber(row.date) !== null).map(row => [row.date, row]))
   const suppliedDates = [...byDate.keys()].sort()
   const start = Number.isFinite(window.from_ts) ? dateNumber(shiftedIsoDate(window.from_ts, offsetMinutes)) : dateNumber(suppliedDates[0])
   const end = Number.isFinite(window.to_ts) ? dateNumber(shiftedIsoDate(window.to_ts, offsetMinutes)) : dateNumber(suppliedDates.at(-1))
@@ -74,11 +87,10 @@ export function emptyAnalysis(status = 'not_requested') {
 
 export function analysisSnapshot(payload) {
   const statuses = ['empty', 'insufficient_data', 'unavailable', 'failed', 'ready']
-  if (!payload || !statuses.includes(payload.analysis_status) || !payload.window) {
+  if (!payload || !statuses.includes(payload.analysis_status) || !isPlainObject(payload.window)) {
     throw new Error('Unsupported analysis response')
   }
-  const dateTimezone = typeof payload.date_timezone === 'string' && /^UTC([+-]\d{2}:\d{2})?$/.test(payload.date_timezone)
-    ? payload.date_timezone : 'UTC'
+  const dateTimezone = isValidTimezoneLabel(payload.date_timezone) ? payload.date_timezone : 'UTC'
   const snapshot = {
     ...emptyAnalysis(payload.analysis_status), window: { ...payload.window },
     generatedAt: payload.generated_at, minimumRecords: payload.minimum_records,
@@ -100,18 +112,24 @@ export function analysisSnapshot(payload) {
   // A warning must never become a successful-looking measurement.
   if (snapshot.warning && snapshot.status === 'ready') snapshot.status = 'failed'
   if (snapshot.status !== 'ready') return snapshot
-  if (!payload.category_counts || !Array.isArray(payload.global?.time_series)) {
+  if (!isPlainObject(payload.category_counts) || !Array.isArray(payload.global?.time_series)) {
     throw new Error('Incomplete analysis response')
   }
+  if (payload.categories !== undefined && !isPlainObject(payload.categories)) {
+    throw new Error('Invalid analysis categories')
+  }
   for (const [key, count] of Object.entries(payload.category_counts)) {
+    if (UNSAFE_KEYS.has(key)) continue
     if (!Number.isInteger(count) || count < 0) throw new Error('Invalid category count')
     snapshot.counts[key] = count
   }
   snapshot.series.global = dailySeries(payload.global.time_series, payload.window, dateTimezone)
   for (const [key, category] of Object.entries(payload.categories || {})) {
+    if (UNSAFE_KEYS.has(key) || key === 'global') continue
+    if (!isPlainObject(category) || !Array.isArray(category.time_series)) continue
     snapshot.series[key] = dailySeries(category.time_series, payload.window, dateTimezone)
   }
-  if (payload.global?.hourly_distribution && typeof payload.global.hourly_distribution === 'object' && !Array.isArray(payload.global.hourly_distribution)) {
+  if (isPlainObject(payload.global?.hourly_distribution)) {
     for (const [hourKey, count] of Object.entries(payload.global.hourly_distribution)) {
       const hour = Number(hourKey)
       if (Number.isInteger(hour) && hour >= 0 && hour <= 23 && Number.isSafeInteger(count) && count >= 0) {
@@ -119,14 +137,16 @@ export function analysisSnapshot(payload) {
       }
     }
   }
-  if (payload.global?.similarity_histogram && typeof payload.global.similarity_histogram === 'object' && !Array.isArray(payload.global.similarity_histogram)) {
+  if (isPlainObject(payload.global?.similarity_histogram)) {
     for (const bin of SIMILARITY_BINS) {
+      if (!Object.hasOwn(payload.global.similarity_histogram, bin)) continue
       const count = payload.global.similarity_histogram[bin]
       if (Number.isSafeInteger(count) && count >= 0) snapshot.similarityHistogram[bin] = count
     }
   }
-  if (payload.global?.sentiment_distribution && typeof payload.global.sentiment_distribution === 'object' && !Array.isArray(payload.global.sentiment_distribution)) {
+  if (isPlainObject(payload.global?.sentiment_distribution)) {
     for (const key of ['positive', 'neutral', 'negative']) {
+      if (!Object.hasOwn(payload.global.sentiment_distribution, key)) continue
       const pct = ratioPercent(payload.global.sentiment_distribution[key])
       if (pct !== null) snapshot.sentimentDistribution[key] = pct
     }
@@ -144,7 +164,7 @@ export function librarySummary(payload) {
   }
   const channels = {}
   for (const key of CHANNEL_KEYS) {
-    const count = payload.channel_counts[key] ?? 0
+    const count = Object.hasOwn(payload.channel_counts, key) ? (payload.channel_counts[key] ?? 0) : 0
     if (!Number.isSafeInteger(count) || count < 0) throw new Error('Invalid channel count')
     channels[key] = count
   }
@@ -227,7 +247,9 @@ export function mergeRecordsPage(current, incoming) {
 export function safeHttpUrl(value) {
   try {
     const url = new URL(value)
-    return ['http:', 'https:'].includes(url.protocol) ? url.href : null
+    if (!['http:', 'https:'].includes(url.protocol)) return null
+    if (url.username || url.password) return null
+    return url.href
   } catch {
     return null
   }
@@ -457,7 +479,7 @@ export function cognitiveMetabolismSnapshot(payload) {
 
 const MEDIA_WATCH_RULES = [
   ['bilibili.com', /^\/(video|bangumi\/play|festival)\/[A-Za-z0-9_-]+/i],
-  ['youtube.com', /^\/(watch|shorts\/[A-Za-z0-9_-]+|live\/[A-Za-z0-9_-]+)/i],
+  ['youtube.com', /^\/(watch\/?(\?|$)|shorts\/[A-Za-z0-9_-]+|live\/[A-Za-z0-9_-]+)/i],
   ['youtu.be', /^\/[A-Za-z0-9_-]{4,}/i],
   ['xiaoyuzhoufm.com', /^\/episode\/[A-Za-z0-9_-]+/i],
   ['podcasts.apple.com', /\/podcast\//i],
@@ -475,11 +497,13 @@ export function isMediaConsumptionUrl(rawUrl) {
   if (typeof rawUrl !== 'string' || !rawUrl) return false
   try {
     const parsed = new URL(rawUrl)
+    if (!['http:', 'https:'].includes(parsed.protocol)) return false
     const host = parsed.hostname.toLowerCase().replace(/\.$/, '')
+    const lowerPath = (parsed.pathname || '/').toLowerCase()
     const pathAndQuery = (parsed.pathname || '/') + (parsed.search || '')
     for (const [domain, re] of MEDIA_WATCH_RULES) {
       if ((host === domain || host.endsWith('.' + domain)) && re.test(pathAndQuery)) {
-        if (domain === 'youtube.com' && parsed.pathname === '/watch' && !parsed.searchParams.has('v')) return false
+        if (domain === 'youtube.com' && (lowerPath === '/watch' || lowerPath === '/watch/') && !parsed.searchParams.get('v')?.trim()) return false
         return true
       }
     }

@@ -415,3 +415,65 @@ def test_http_training_export_include_research_meta_and_snapshot_curation(client
     assert by_id[2]["active_dwell_ms"] is None
     assert by_id[2]["max_scroll_pct"] is None
     taste_curation.remove_curation_sidecar(db.DB_PATH)
+
+
+def test_r11_1_jsonl_line_separators_csv_triggers_filename_and_symlink_safety(client, monkeypatch, tmp_path):
+    from src.hyh import export_io
+
+    # P1-5a: Extended CSV formula neutralization for leading |, NUL, and zero-width prefixes.
+    for trig in (
+        "|cmd",
+        "\x00=1+1",
+        "\u200b=1+1",
+        "\u200c+SUM(A1)",
+        "\u200d-cmd",
+        "\ufeff@SUM(1)",
+        "\u200b|calc",
+        " \x00\u200b=1",
+    ):
+        assert export_io._neutralize_csv_cell(trig) == "'" + trig
+    assert export_io._neutralize_csv_cell("foo|bar") == "foo|bar"
+    assert export_io._neutralize_csv_cell("normal") == "normal"
+
+    # P1-5b: JSONL escapes \u2028, \u2029, and \u0085 so splitlines() keeps 1 line per record.
+    seps_text = "alpha\u2028beta\u2029gamma\u0085delta"
+    collect(client, 0, title="Line sep 0", text=seps_text)
+    collect(client, 1, title="Line sep 1", text="plain")
+    res = client.get("/export/lsj", params={"view": "raw", "fmt": "jsonl"})
+    assert res.status_code == 200
+    assert "\u2028" not in res.text
+    assert "\u2029" not in res.text
+    assert "\u0085" not in res.text
+    lines = res.text.splitlines()
+    assert len(lines) == 2
+    assert json.loads(lines[0])["text"] == seps_text
+    assert json.loads(lines[1])["text"] == "plain"
+
+    # P2: PreparedExportResponse sanitizes Content-Disposition filename while preserving safe names.
+    buf = io.BytesIO(b"a,b\n")
+    normal_resp = export_io.PreparedExportResponse(buf, 4, fmt="csv", filename="lsj_export_raw")
+    assert normal_resp.headers["content-disposition"] == 'attachment; filename="lsj_export_raw.csv"'
+    evil_resp = export_io.PreparedExportResponse(buf, 4, fmt="csv", filename='evil"\r\nX-Injected: 1')
+    cd = evil_resp.headers["content-disposition"]
+    assert "\r" not in cd and "\n" not in cd
+    assert cd == 'attachment; filename="evil_X-Injected_1.csv"'
+    fallback_resp = export_io.PreparedExportResponse(buf, 4, fmt="jsonl", filename='"""')
+    assert fallback_resp.headers["content-disposition"] == 'attachment; filename="export.jsonl"'
+
+    # P2: _ensure_private_export_dir rejects symlink or junction and resets cached path.
+    fake_dir = tmp_path / "stage_link"
+    fake_dir.mkdir()
+    monkeypatch.setattr(export_io, "_private_export_dir", fake_dir)
+    monkeypatch.setattr(export_io.os.path, "islink", lambda p: str(p) == str(fake_dir))
+    with pytest.raises(OSError, match="symlink or junction"):
+        export_io._ensure_private_export_dir()
+    assert export_io._private_export_dir is None
+    assert fake_dir.is_dir()
+
+    monkeypatch.setattr(export_io.os.path, "islink", lambda _p: False)
+    if hasattr(export_io.os.path, "isjunction"):
+        monkeypatch.setattr(export_io, "_private_export_dir", fake_dir)
+        monkeypatch.setattr(export_io.os.path, "isjunction", lambda p: str(p) == str(fake_dir))
+        with pytest.raises(OSError, match="symlink or junction"):
+            export_io._ensure_private_export_dir()
+        assert export_io._private_export_dir is None

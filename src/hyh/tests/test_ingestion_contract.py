@@ -314,3 +314,20 @@ def test_null_bytes_and_surrogates_rejected_and_meta_node_budget_bounded():
         "https://example.invalid/p?auth_token=1&phpsessid=2&x-amz-signature=3&email=a@b.com&keep=ok"
     )
     assert scrubbed == "https://example.invalid/p?keep=ok"
+
+
+def test_curation_custom_tags_reject_blank_or_whitespace_only_entries(client):
+    from src.hyh.models import ItemCurationPayload
+
+    assert ItemCurationPayload(item_id=1, custom_tags=None).custom_tags is None
+    assert ItemCurationPayload(item_id=1, custom_tags=[]).custom_tags == []
+    assert ItemCurationPayload(item_id=1, custom_tags=["film", "设计"]).custom_tags == ["film", "设计"]
+    for bad_tags in ([""], ["   "], ["\t\n"], ["ok", " "]):
+        with pytest.raises(ValidationError):
+            ItemCurationPayload(item_id=1, custom_tags=bad_tags)
+    res = client.post(
+        "/curation/item",
+        headers={"X-IDM-Confirm": "update-curation"},
+        json={"item_id": 1, "custom_tags": ["   "]},
+    )
+    assert res.status_code == 422

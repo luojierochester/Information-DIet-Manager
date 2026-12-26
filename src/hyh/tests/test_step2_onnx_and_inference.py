@@ -1060,3 +1060,108 @@ def test_last_token_float_mask_and_strict_parse_id2label_dict(tmp_path, monkeypa
     for bad in bad_maps:
         assert local_inference._parse_id2label_dict(bad, source_name="test") is None, f"Should reject {bad!r}"
 
+
+def test_r11_1_cjk_meiyou_negation_sentiment_sanitization_and_warnings(tmp_path, monkeypatch, caplog):
+    # P1-3: '没有' in leading alternation negates both positive and negative terms accurately.
+    assert local_analysis_pipeline._is_negated("系统没有漏洞", 4) is True
+    assert local_analysis_pipeline._is_negated("研究没有突破", 4) is True
+    assert local_analysis_pipeline._is_negated("完全没有安全", 4) is True
+    assert local_analysis_pipeline._is_negated("系统没有故障", 4) is True
+    assert local_analysis_pipeline._is_negated("没有明显漏洞", 4) is True
+    assert local_analysis_pipeline._is_negated("无奈失败", 2) is False
+    assert local_analysis_pipeline._is_negated("没事故障", 2) is False
+    assert local_analysis_pipeline._is_negated("没错成功", 2) is False
+
+    lbl, pol, valid = local_analysis_pipeline._score_bilingual_sentiment("系统没有漏洞")
+    assert lbl == "Positive" and pol is not None and pol > 0 and valid is True
+    lbl, pol, valid = local_analysis_pipeline._score_bilingual_sentiment("研究没有突破")
+    assert lbl == "Negative" and pol is not None and pol < 0 and valid is True
+    lbl, pol, valid = local_analysis_pipeline._score_bilingual_sentiment("完全没有安全")
+    assert lbl == "Negative" and pol is not None and pol < 0 and valid is True
+    lbl, pol, valid = local_analysis_pipeline._score_bilingual_sentiment("系统没有故障")
+    assert lbl == "Positive" and pol is not None and pol > 0 and valid is True
+
+    # P1-4: Sentiment ONNX path sanitizes control chars / surrogates and skips control-char-only text.
+    db_file = tmp_path / "r11-1-sent.sqlite3"
+    default_sent = tmp_path / "models" / "sentiment"
+    default_sent.mkdir(parents=True)
+    (default_sent / "model.onnx").write_bytes(b"onnx")
+    monkeypatch.delenv("IDM_CLASSIFIER_MODEL_PATH", raising=False)
+    monkeypatch.delenv("IDM_SENTIMENT_MODEL_PATH", raising=False)
+
+    seen_inputs = []
+
+    class _SpySentOnnx:
+        sep_token = "</s>"
+
+        def __init__(self, *_a, **_kw):
+            pass
+
+        def predict_batch(self, texts):
+            seen_inputs.append(list(texts))
+            return [("Positive", 0.9, {"Positive": 0.9, "Neutral": 0.05, "Negative": 0.05}) for _ in texts]
+
+    monkeypatch.setattr(local_analysis_pipeline, "OnnxSequenceClassifier", _SpySentOnnx)
+
+    # All control-char-only batch must skip ONNX inference completely and mark sentiment invalid/empty.
+    ctrl_only_rows = [
+        {"id": 1, "ts": BASE_TS, "title": "\x01\x02", "text": "\x01\x02", "url": "https://unmatched.invalid/1", "channel": "web"},
+    ]
+    out_ctrl = local_analysis_pipeline.execute_local_lightweight_pipeline(ctrl_only_rows, db_path=db_file)
+    assert seen_inputs == []
+    rec_ctrl = out_ctrl["df3"].to_dict("records")[0]
+    assert rec_ctrl["sentiment"] is None
+    assert rec_ctrl["polarity"] is None
+    assert rec_ctrl["sentiment_valid"] is False
+
+    # Mixed batch strips control chars & lone surrogates before ONNX and skips control-char-only row.
+    mixed_rows = [
+        {"id": 1, "ts": BASE_TS, "title": "\x01\x02", "text": "\x01\x02", "url": "https://unmatched.invalid/1", "channel": "web"},
+        {"id": 2, "ts": BASE_TS + 1000, "title": "Clean", "text": "优秀\x00\x01\ud800内容", "url": "https://unmatched.invalid/2", "channel": "web"},
+    ]
+    out_mixed = local_analysis_pipeline.execute_local_lightweight_pipeline(mixed_rows, db_path=db_file)
+    assert seen_inputs == [["优秀内容"]]
+    recs_mixed = out_mixed["df3"].to_dict("records")
+    assert recs_mixed[0]["sentiment"] is None and recs_mixed[0]["sentiment_valid"] is False
+    assert recs_mixed[1]["sentiment"] == "Positive" and recs_mixed[1]["sentiment_valid"] is True
+
+    # P2: classify_items_categories logs warning on unknown ONNX label and normalizes to 'other'.
+    default_cls = tmp_path / "models" / "classifier"
+    default_cls.mkdir(parents=True)
+    (default_cls / "model.onnx").write_bytes(b"onnx")
+
+    class _UnknownClsOnnx:
+        sep_token = "</s>"
+
+        def __init__(self, *_a, **_kw):
+            pass
+
+        def predict_batch(self, texts):
+            return [("CustomUnknown", 0.8, {"CustomUnknown": 0.8}) for _ in texts]
+
+    monkeypatch.setattr(local_analysis_pipeline, "OnnxSequenceClassifier", _UnknownClsOnnx)
+    caplog.clear()
+    with caplog.at_level("WARNING", logger=local_analysis_pipeline.__name__):
+        cats = local_analysis_pipeline.classify_items_categories(
+            [{"id": 1, "ts": BASE_TS, "title": "unmatched", "text": "plain", "url": "https://unmatched.invalid/x", "channel": "web"}],
+            db_path=db_file,
+        )
+    assert cats == ["other"]
+    assert any("unknown label" in rec.message for rec in caplog.records)
+
+    # P2: _load_compiled_default_rules warns when default_classify_rules.json is missing.
+    monkeypatch.setattr(local_analysis_pipeline, "_COMPILED_DEFAULT_RULES", None)
+    real_is_file = Path.is_file
+
+    def missing_rules_is_file(self: Path) -> bool:
+        if self.name == "default_classify_rules.json":
+            return False
+        return real_is_file(self)
+
+    monkeypatch.setattr(Path, "is_file", missing_rules_is_file)
+    caplog.clear()
+    with caplog.at_level("WARNING", logger=local_analysis_pipeline.__name__):
+        dom_rules, txt_rules = local_analysis_pipeline._load_compiled_default_rules()
+    assert dom_rules == [] and txt_rules == []
+    assert any("default_classify_rules.json" in rec.message for rec in caplog.records)
+

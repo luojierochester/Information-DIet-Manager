@@ -8,7 +8,7 @@
 无论是硬核文章、深度影评、兴趣攻略还是日常资讯——不以“是不是在学习”论高低，<br/>只帮你看清吃进脑子里的是**细嚼慢咽的原切好内容**，还是刷完只剩空虚烦躁的**超加工碎片零食与情绪高盐垃圾**。
 
 [![Platform](https://img.shields.io/badge/平台-Windows%2010%2F11-0078D6?style=flat-square)](#3-分钟装好跑起来)
-[![Browser](https://img.shields.io/badge/扩展-Chrome%20MV3-10B981?style=flat-square)](#3-分钟装好跑起来)
+[![Browser](https://img.shields.io/badge/扩展-Chrome%20MV3%200.5.0-10B981?style=flat-square)](#3-分钟装好跑起来)
 [![Privacy](https://img.shields.io/badge/隐私-100%25%20本地运行-38BDF8?style=flat-square)](#隐私与统计边界)
 [![Search](https://img.shields.io/badge/检索-SQLite%20FTS5%20%2B%20256D%20向量-818CF8?style=flat-square)](#它能帮你做什么)
 
@@ -18,7 +18,7 @@
 
 <br/>
 
-![Information Diet Manager 主舞台与 256 维语义共鸣星图](docs/assets/showcase-observatory-dark.png)
+![Information Diet Manager 深色主舞台（认知代谢三环、24 小时阅读节律与历史共鸣回顾）](docs/assets/showcase-observatory-dark.png)
 
 ---
 
@@ -51,7 +51,7 @@
 
 ### 4. 旧文自动唤醒 & `Ctrl+K` 即输即搜
 - **历史共鸣回顾**：今天读到一篇新文章，主页会自动从几天前的旧归档里翻出内容呼应的旧文——哪怕一篇是中文博客、一篇是英文文档，也能靠双语向量对上。
-- **顶部搜索幕布**：在任何界面按下 `Ctrl+K`（或 `⌘K`）拉下顶部通栏搜索框，支持精确筛选、BM25 全文匹配、256 维语义相近检索以及 RRF 混合排序，输入满两个字即实时预览结果。
+- **Spotlight 命令面板**：在任何界面按下 `Ctrl+K`（或 `⌘K`）呼出居中命令面板（带毛玻璃折射与关键词高亮），支持精确筛选、BM25 全文匹配、256 维语义相近检索以及 RRF 混合排序，输入满两个字即实时预览结果。
 
 ### 5. 随身信息饮食表、瀑布流双账本与可选 AI 信息营养师
 - **净菜自动免录 & 瀑布流零嘴双账本**：扩展默认跳过搜索引擎结果页与登录结算页；遇到微博、知乎首页、B 站推荐页或 X 时间线等无限下拉信息流时，**绝不抓取网页正文塞进归档库**，而是仅将脱敏域名、前台停留时长与连刷次数记入独立的「零嘴节律账本」；对 Bilibili、YouTube、小宇宙等音视频节目页则专门提纯视频简介与创作者元信息，并按实测观看时长识别「视听深看」。
@@ -62,13 +62,13 @@
 
 ## 界面速览
 
-> 以下截图均由本地合成测试数据渲染，不含任何真实个人浏览记录。支持「深空黑曜」与「晨光浅色」双主题切换。
+> 以下截图均由本地合成测试数据渲染，不含任何真实个人浏览记录。界面采用 Quiet Tech Observatory v2 双主题配色：「深空黑曜」（Calm Graphite `#0b0c0e`）与「晨光浅色」（Warm Alabaster `#f6f5f2`）。
 
 | 晨光浅色 · 信息饮食回执与精修四图总览 | 单主题 256 维星群聚焦与跨界共鸣桥 |
 | :---: | :---: |
 | ![晨光浅色总览与饮食回执](docs/assets/showcase-receipt-light.png) | ![单主题星群聚焦](docs/assets/showcase-constellation-light.png) |
-| **`840px` 双列消化画廊 · 完读进度与动态标签联动** | **`Ctrl+K` 顶部搜索幕布 · 混合检索实时预览** |
-| ![双列消化画廊](docs/assets/showcase-digestion-gallery.png) | ![顶部搜索幕布](docs/assets/showcase-curtain-search.png) |
+| **`840px` 双列消化画廊 · 完读进度与动态标签联动** | **`Ctrl+K` 居中 Spotlight 命令面板 · 混合检索实时预览** |
+| ![双列消化画廊](docs/assets/showcase-digestion-gallery.png) | ![居中 Spotlight 命令面板](docs/assets/showcase-curtain-search.png) |
 
 ---
 
@@ -93,11 +93,11 @@ py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe scripts/run_desktop.py
 ```
 
-### 第二步：挂上 Chrome 随身信息饮食表扩展
+### 第二步：挂上 Chrome 随身信息饮食表扩展（`0.5.0`）
 
 1. 在 Chrome 地址栏输入 `chrome://extensions/`，打开右上角**开发者模式**；
-2. 点击**加载已解压的扩展程序**，选中项目下的 `chrome-extension` 文件夹（也可右键右下角托盘图标 → 点击**「打开浏览器扩展目录」**直接定位）；
-3. 点击浏览器右上角扩展图标，点一下**「一键握手配对本机工作台」**并在弹出的系统确认框点「是」，再点右上角「开启」即可。
+2. 点击**加载已解压的扩展程序**，选中项目下的 `chrome-extension` 文件夹（也可右键右下角托盘图标 → 点击**「打开浏览器扩展目录」**直接定位；内置 `zh_CN` / `en` 双语 `_locales`，确定性 CWS 允许列表共 `19` 个文件）；
+3. 点击浏览器右上角扩展图标，展开「过滤与连接设置」，点击**「一键握手配对本机工作台」**并在弹出的系统确认框点「是」，再点右上角「开启」即可。
 
 ---
 
@@ -117,14 +117,14 @@ flowchart LR
     Ext -->|"PKCE 配对 · collector_token\n127.0.0.1 回环写入"| API["FastAPI 本机服务\n(src/hyh/, 127.0.0.1)"]
     API --> DB[("SQLite WAL\nidm.sqlite3")]
     API --> Sidecars["隔离侧车文件\n.fts5 / .curation / .nutrition / .diet_mode"]
-    UI["Vue 工作台 (Spatial Liquid Glass)\nadmin_token 仅驻留内存"] <-->|"Bearer 鉴权\n127.0.0.1 回环"| API
+    UI["Vue 工作台 (Quiet Tech Observatory v2 · Liquid Glass)\nadmin_token 仅驻留内存"] <-->|"Bearer 鉴权\n127.0.0.1 回环"| API
 ```
 
 ---
 
 ## 开发者与进阶文档
 
-当前版本处于本地开发预览阶段（Windows + Chrome 首要支持，跨平台兼容、逐站细粒度授权与真实模型准确率验收仍在持续完善中）。
+当前版本处于本地开发预览阶段（Windows + Chrome 首要支持，顶层第一方代码 `LICENSE` 待权利人补齐；跨平台兼容、逐站细粒度授权与真实模型准确率验收仍在持续完善中）。最近一次本地验证快照（详见[最新质量状态](docs/quality-status-2026-12-27.md)）：Python `2,098+` 通过（基线 `5347f09`，Round 10 定向 `42/42`）、前端单测 `43/43` / 真实 Chromium E2E `36/36` / 中英键对称 `352/352`、扩展 `0.5.0` 单测 `59/59` / E2E `17/17` / CWS `19` 文件可复现打包。上述结果仅代表本地合成与端到端回归，不含真实人工双标语料模型准确率或远端 CI 结论。
 
 <details>
 <summary><strong>🛠️ 我想改代码、单独联调前后端或跑自动化测试（点击展开）</strong></summary>

@@ -277,7 +277,8 @@ def _write_text(path: Path, content: str) -> Path:
 
 
 def _lookup_ece_summary(results: Mapping[str, Any], model_name: Optional[str]) -> Tuple[Optional[float], Optional[float]]:
-    cal_summary = results.get("calibrators", {}).get("summary")
+    cal_section = results.get("calibrators")
+    cal_summary = cal_section.get("summary") if isinstance(cal_section, Mapping) else None
     if not isinstance(cal_summary, Sequence):
         return None, None
     raw_ece: Optional[float] = None

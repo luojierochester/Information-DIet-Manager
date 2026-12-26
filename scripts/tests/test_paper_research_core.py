@@ -73,6 +73,7 @@ from scripts.paper_retrieval_eval import (
     fuse_cc_tmm,
     fusion_tax_pct,
     hit_at_k,
+    hurt_query_rate,
     map_at_k,
     mrr_at_k,
     ndcg_at_k,
@@ -1047,6 +1048,128 @@ def test_fusion_tax_pct() -> None:
     assert fusion_tax_pct(0.5, float("inf")) is None
     with pytest.raises(ValueError):
         fusion_tax_pct(True, 0.5)  # type: ignore[arg-type]
+
+
+def test_hurt_query_rate() -> None:
+    # Mapping mode: fused mapping + mapping of named single retrievers.
+    # q1: fused=0.80, best_single=max(0.70, 0.90)=0.90 -> hurt (-0.10)
+    # q2: fused=0.75, best_single=max(0.50, 0.60)=0.60 -> helped (+0.15)
+    # q3: fused=0.50, best_single=max(0.50, 0.20)=0.50 -> tied (0.00)
+    # q4: fused=0.40, best_single=max(None, 0.30)=0.30 -> helped (+0.10) (partial single valid!)
+    # q5: fused=None, singles valid -> skipped
+    # q6: fused=0.60, all singles None/NaN/Inf -> skipped
+    # q7: fused=0.60, missing from all single maps -> skipped
+    # q8: missing from fused map, present in bm25 -> skipped
+    fused_map = {
+        "q1": 0.80,
+        "q2": 0.75,
+        "q3": 0.50,
+        "q4": 0.40,
+        "q5": None,
+        "q6": 0.60,
+        "q7": 0.60,
+    }
+    singles_map = {
+        "bm25": {"q1": 0.70, "q2": 0.50, "q3": 0.50, "q4": None, "q5": 0.90, "q6": float("nan"), "q8": 0.80},
+        "chargram": {"q1": 0.90, "q2": 0.60, "q3": 0.20, "q4": 0.30, "q5": 0.40, "q6": float("inf")},
+    }
+    res = hurt_query_rate(fused_map, singles_map)
+    assert set(res.keys()) == {
+        "hurt_rate",
+        "helped_rate",
+        "tied_rate",
+        "n_valid",
+        "n_skipped",
+        "hurt_count",
+        "helped_count",
+        "tied_count",
+        "mean_delta",
+    }
+    assert res["n_valid"] == 4
+    assert res["n_skipped"] == 4
+    assert res["hurt_count"] == 1
+    assert res["helped_count"] == 2
+    assert res["tied_count"] == 1
+    assert math.isclose(res["hurt_rate"] or 0.0, 0.25, abs_tol=1e-12)
+    assert math.isclose(res["helped_rate"] or 0.0, 0.50, abs_tol=1e-12)
+    assert math.isclose(res["tied_rate"] or 0.0, 0.25, abs_tol=1e-12)
+    assert math.isclose(res["mean_delta"] or 0.0, (-0.10 + 0.15 + 0.0 + 0.10) / 4.0, abs_tol=1e-12)
+
+    # Mapping mode with sequence of single-retriever mappings gives identical output.
+    res_seq_maps = hurt_query_rate(fused_map, [singles_map["bm25"], singles_map["chargram"]])
+    assert res_seq_maps == res
+
+    # Sequence mode with sequence of sequences + tie_tol boundary.
+    res_seq = hurt_query_rate(
+        [0.50 - 5e-13, 0.50 + 5e-13, 0.40, float("nan"), 0.80],
+        [
+            [0.50, 0.50, 0.50, 0.30, float("-inf")],
+            [0.20, 0.30, 0.45, 0.20, None],
+        ],
+    )
+    assert res_seq["n_valid"] == 3
+    assert res_seq["n_skipped"] == 2
+    assert res_seq["tied_count"] == 2
+    assert res_seq["hurt_count"] == 1
+    assert res_seq["helped_count"] == 0
+    assert math.isclose(res_seq["mean_delta"] or 0.0, -0.10 / 3.0, abs_tol=1e-11)
+
+    # Sequence mode with mapping of named sequences + custom tie_tol.
+    res_named_seq = hurt_query_rate(
+        [0.52, 0.48, 0.60],
+        {"bm25": [0.50, 0.50, 0.50], "dense": [0.40, 0.40, 0.50]},
+        tie_tol=0.05,
+    )
+    assert res_named_seq["n_valid"] == 3
+    assert res_named_seq["tied_count"] == 2
+    assert res_named_seq["helped_count"] == 1
+    assert res_named_seq["hurt_count"] == 0
+
+    # Zero valid queries -> None for all rates and mean_delta (never 0.0).
+    empty_res = hurt_query_rate({}, {"bm25": {}})
+    assert empty_res == {
+        "hurt_rate": None,
+        "helped_rate": None,
+        "tied_rate": None,
+        "n_valid": 0,
+        "n_skipped": 0,
+        "hurt_count": 0,
+        "helped_count": 0,
+        "tied_count": 0,
+        "mean_delta": None,
+    }
+    all_skipped = hurt_query_rate(
+        [None, float("nan"), float("inf"), 0.5],
+        [[0.2, 0.3, 0.4, None], [0.1, 0.2, 0.3, float("nan")]],
+    )
+    assert all_skipped["n_valid"] == 0
+    assert all_skipped["n_skipped"] == 4
+    assert all_skipped["hurt_rate"] is None
+    assert all_skipped["helped_rate"] is None
+    assert all_skipped["tied_rate"] is None
+    assert all_skipped["mean_delta"] is None
+
+    # Strict validation checks.
+    with pytest.raises(ValueError, match="non-empty"):
+        hurt_query_rate({"q1": 0.5}, {})
+    with pytest.raises(ValueError, match="non-empty"):
+        hurt_query_rate([0.5], [])
+    with pytest.raises(ValueError, match="tie_tol"):
+        hurt_query_rate([0.5], [[0.5]], tie_tol=-1e-6)
+    with pytest.raises(ValueError, match="tie_tol"):
+        hurt_query_rate([0.5], [[0.5]], tie_tol=float("nan"))
+    with pytest.raises(ValueError, match="length"):
+        hurt_query_rate([0.5, 0.6], [[0.5]])
+    with pytest.raises(ValueError):
+        hurt_query_rate({"q1": 0.5}, [[0.5]])  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        hurt_query_rate([0.5], [{"q1": 0.5}])  # type: ignore[list-item]
+    with pytest.raises(ValueError):
+        hurt_query_rate([True], [[0.5]])  # type: ignore[list-item]
+    with pytest.raises(ValueError):
+        hurt_query_rate([0.5], [[True]])  # type: ignore[list-item]
+    with pytest.raises(ValueError):
+        hurt_query_rate("abc", [["a", "b", "c"]])  # type: ignore[arg-type]
 
 
 def test_pgr_apgr_cpt_and_delta_ibc() -> None:

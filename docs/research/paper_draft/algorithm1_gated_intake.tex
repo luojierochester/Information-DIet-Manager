@@ -1,0 +1,70 @@
+% Standalone Algorithm 1 snippet for \input{algorithm1_gated_intake} or copy-paste.
+% Unified collision-free notation matches TOP_VENUE_WRITING_BLUEPRINT.md (Sections 5 & 6.2)
+% and the pure-stdlib implementations in:
+%   - src/hyh/adaptive_routing.py (route_sample, softmax_temperature, energy_score)
+%   - scripts/paper_calibration.py (fit_tier0_rule_priors, fit_temperature_scaling,
+%       fit_crc_threshold, fit_ltt_conditional_risk_threshold, fit_cascade_router_gain,
+%       should_defer_cascade)
+%   - scripts/paper_retrieval_eval.py (compute_reading_depth_prior, compute_curation_prior,
+%       compute_temporal_decay_prior, compute_weighted_rrf)
+%
+% Required preamble packages in host document:
+%   \usepackage{amsmath,amssymb}
+%   \usepackage[ruled,vlined,linesnumbered]{algorithm2e}
+%
+% Implementation fidelity notes:
+%   - Extraction-status set Q = {ok, boilerplate, js_shell, paywall, truncated}.
+%   - Current code fits pooled scalar temperature T (with optional affine scales a, b)
+%     and pooled PAV gain g_hat(s); slice-conditional T_q and g_hat(s,q) denote optional
+%     extraction-conditioned ablations with shrinkage/pooled fallback for sparse slices.
+%   - In Phase III, expected reading time t_exp defaults to 240 s when doc_char_len is
+%     absent; otherwise clamp(doc_char_len / speed, 15, 600) s (CJK: 400/60 chars/s,
+%     Latin/default: 1200/60 chars/s). Because 0.6 + 0.4 = 1.0, the additive revisit
+%     term differentiates bounces and partial reads while saturating at +1.0 for fully
+%     read 100%-scrolled items.
+%   - Zero empirical metrics, zero TBD placeholders, and zero identifying paths appear.
+
+\begin{algorithm}[t]
+\DontPrintSemicolon
+\SetAlgoSkip{}
+\SetAlgoInsideSkip{}
+\SetAlCapSkip{0.3ex}
+\SetInd{0.35em}{0.7em}
+\SetAlFnt{\scriptsize\linespread{0.92}\selectfont}
+\SetAlCapFnt{\footnotesize}
+\SetAlCapNameFnt{\footnotesize}
+\SetKwInput{KwIn}{In}
+\SetKwInput{KwOut}{Out}
+\caption{\textup{\textsc{Cal-Gate}}: Extraction-Aware Calibrated Intake and Leakage-Safe Re-Finding}
+\label{alg:cal_gate}
+\KwIn{$\mathcal{D}_{\mathrm{cal}}{=}\{(x_i,\mathbf{z}_i,q_i,y_i,\hat{y}_{T_2,i})\}_{i=1}^{n_{\mathrm{cal}}}$ ($K{=}7$, $q_i{\in}\mathcal{Q}$); item $x{=}(\text{title},\text{url},\text{text},q)$; $\alpha_{\mathrm{risk}},\delta{\in}(0,1)$, bound $B$ ($1$ for $0$--$1$ err.), $\tau_{\mathrm{rule}}$, $\lambda_{\mathrm{cost}},\kappa_2{\ge}0$, $m_{\mathrm{ctrl}}{\in}\{\mathrm{CRC},\mathrm{LTT},\mathrm{PAV}\}$, $B_{\mathrm{bin}}$; query $t_q$, lists $\{\pi_j\}_{j=1}^{M_{\mathrm{ret}}}$, $\omega_j{\ge}0$, $k_{\mathrm{RRF}}{>}0$, $(w_d,w_u,w_{\rho})$, $H_{\mathrm{days}}{>}0$, mode ${\in}\{\mathrm{mult},\mathrm{add}\}$.}
+\KwOut{Decision $(\hat{y},\text{tier},s,\mathbf{p},\text{reason})$ and ranked list $\hat{\pi}$.}
+\tcp*[h]{Phase I: Offline Calibration ($\mathcal{D}_{\mathrm{cal}}$ only; never inspect $\mathcal{D}_{\mathrm{test}}$)}\;
+$\hat{\pi}_{r_{\mathrm{key}}}{\leftarrow}(\mathrm{hits}_{r_{\mathrm{key}}}{+}a_0)/(\mathrm{cnt}_{r_{\mathrm{key}}}{+}a_0{+}b_0)$ ($a_0{=}b_0{=}2$); fit NLL calibrator (pooled $T$, opt.\ $\mathbf{a},\mathbf{b}$, or shrunk $T_q$)\;
+$\tilde{\mathbf{z}}_i{=}\mathbf{a}{\odot}\mathbf{z}_i{+}\mathbf{b}$, $\tilde{z}_{\max}{=}\max_c\tilde{z}_{i,c}$, $p_{i,c}{\propto}e^{(\tilde{z}_{i,c}-\tilde{z}_{\max})/T_{q_i}}$; score $s_i{\in}\{\mathrm{MSP},\mathrm{margin},1{-}\frac{H(\mathbf{p}_i)}{\ln K},s_{\mathrm{energy}}\}$, $s_{\mathrm{energy}}{=}\tilde{z}_{\max}{+}T\ln\!\sum_c e^{(\tilde{z}_c-\tilde{z}_{\max})/T}$\;
+\If{$m_{\mathrm{ctrl}}{=}\mathrm{CRC}$}{
+  Scan unique $\tau$ downward from $+\infty$ (risk $B/(n_{\mathrm{cal}}{+}1)$); keep smallest $\tau^*$ with $\frac{n_{\mathrm{cal}}}{n_{\mathrm{cal}}+1}\frac{e_{\mathrm{acc}}}{n_{\mathrm{cal}}}{+}\frac{B}{n_{\mathrm{cal}}+1}{\le}\alpha_{\mathrm{risk}}$, else halt ($\tau^*{=}+\infty$ if infeasible)\;
+}
+\ElseIf{$m_{\mathrm{ctrl}}{=}\mathrm{LTT}$}{
+  $n_{\min}{\leftarrow}\lceil\ln\delta/\ln(1{-}\alpha_{\mathrm{risk}})\rceil$ ($n_{\mathrm{cal}}{+}1$ at $0$, $1$ at $1$); $\tau^*{\leftarrow}+\infty$; scan $\tau$ downward; for $n_{\mathrm{acc}}{\ge}n_{\min}$, update $\tau^*{\leftarrow}\tau$ while $U_{\mathrm{CP}}(e_{\mathrm{acc}},n_{\mathrm{acc}};\delta){\le}\alpha_{\mathrm{risk}}$, else halt\;
+}
+\lElse{Sort $\mathcal{D}_{\mathrm{cal}}$ into $\min(B_{\mathrm{bin}},n_{\mathrm{cal}})$ equal-mass bins, merge ties, run antitonic PAV on $\mathbf{1}[\hat{y}_{T_2,i}{=}y_i]{-}\mathbf{1}[\hat{y}_{T_1,i}{=}y_i]$ ($\hat{g}_{m-1}{<}\hat{g}_m$) $\Rightarrow$ $\hat{g}(s)$ (opt.\ $\hat{g}(s,q)$)}
+\tcp*[h]{Phase II: Online Single-Item Intake Gating}\;
+Sanitize and join $(\text{title},\text{url},\text{text})$ to $L_{\max}{=}1{,}000$ chars\;
+\lIf{Tier-0 hit $r_{\mathrm{key}}$, no conflict, $y_0{\neq}\mathrm{None}$, $\hat{\pi}_{r_{\mathrm{key}}}{\ge}\tau_{\mathrm{rule}}$}{\Return $(y_0,\mathrm{Tier\text{-}0},\hat{\pi}_{r_{\mathrm{key}}},\varnothing,\mathrm{rule\_accept})$}
+Query Tier-1 CPU for logits $\mathbf{z}(x){\in}\mathbb{R}^{K}$; \textbf{if} $\mathbf{z}(x){=}\mathrm{None}$ \textbf{then return} $\mathrm{Tier\text{-}2}(x)$ if on, else $(\mathrm{None},\mathrm{Abstain},\mathrm{None},\varnothing,\mathrm{tier1\_unavailable})$\;
+Compute $\mathbf{p},s$ from $\tilde{\mathbf{z}}{=}\mathbf{a}{\odot}\mathbf{z}(x){+}\mathbf{b}$ with $T_q$; $\hat{y}{\leftarrow}\arg\max_c p_c$ (tie: smallest $c$); $\mathrm{acc}{\leftarrow}(\hat{g}(s,q){\le}\lambda_{\mathrm{cost}}\kappa_2)$ if $\mathrm{PAV}$ else $(s{\ge}\tau^*)$\;
+\lIf{$\mathrm{acc}$}{\Return $(\hat{y},\mathrm{Tier\text{-}1},s,\mathbf{p},\mathrm{calibrated\_accept})$}
+\Return $\mathrm{Tier\text{-}2}(x)$ if enabled, else $(\mathrm{None},\mathrm{Abstain},s,\mathbf{p},\mathrm{low\_confidence\_no\_t2})$\;
+\tcp*[h]{Phase III: Leakage-Safe Pre-Query Personal Re-Finding}\;
+Reject duplicate IDs per $\pi_j$; $\mathrm{RRF}(i){\leftarrow}\sum_{j:i\in\pi_j}\omega_j/(k_{\mathrm{RRF}}{+}\mathrm{rank}_j(i))$ (1-based rank)\;
+\ForEach{unique $i{\in}\bigcup_{j=1}^{M_{\mathrm{ret}}}\pi_j$ with pre-query $(t_i,t_d,q_s,v_i,\mathrm{starred}_i,\mathrm{override}_i)$}{
+  \lIf{$t_i{\neq}\mathrm{None}$ \textbf{and} $t_i{>}t_q$}{\textbf{raise} temporal-leakage error}
+  $\rho(i,t_q){\leftarrow}0$ if $t_i{=}\mathrm{None}$, else $\mathrm{clip}_{[0,1]}\!\big(\exp(-\ln 2{\cdot}(t_q{-}t_i)/(86{,}400{,}000\,H_{\mathrm{days}}))\big)$\;
+  \lIf{$t_d{=}\mathrm{None}$ \textbf{or} $q_s{=}\mathrm{None}$}{$d(i){\leftarrow}0$}
+  \lElse{$\tilde{t}_d{\leftarrow}2\min\!\big(1,\frac{\ln(1+t_d/1000)}{\ln(1+t_{\mathrm{exp}})}\big){-}1$; $\tilde{q}_s{\leftarrow}\frac{2q_s}{100}{-}1$; $d(i){\leftarrow}\mathrm{clip}_{[-1,1]}\!\big(0.6\tilde{t}_d{+}0.4\tilde{q}_s{+}\min(0.25,0.10\ln(1{+}v_i))\big)$}
+  $u(i){\leftarrow}{-}1$ if $\mathrm{override}_i{=}\mathrm{dismissed}$, else ${+}1$ if $(\mathrm{starred}_i\text{ or }\mathrm{override}_i{=}\mathrm{deep})$, else $0$\;
+  $\psi(i){\leftarrow}w_d d(i){+}w_u u(i){+}w_{\rho}\rho(i,t_q)$;\; $S_{\mathrm{wRRF}}(i){\leftarrow}\mathrm{RRF}(i){\cdot}\max(0,1{+}\psi(i))$ if $\mathrm{mult}$, else $\max(0,\mathrm{RRF}(i){+}\psi(i))$\;
+}
+\Return $\hat{\pi}$ sorted by $\big({-}S_{\mathrm{wRRF}}(i),\,\mathrm{id}(i)\big)$\;
+\end{algorithm}

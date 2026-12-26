@@ -46,10 +46,25 @@ export function createLocalApi(base, fetchImpl = fetch) {
     try {
       const isFormData = typeof FormData !== 'undefined' && data instanceof FormData
       const body = (isFormData || data instanceof Blob) ? data : data === undefined ? undefined : JSON.stringify(data)
-      const defaultHeaders = (body !== undefined && !isFormData) ? { 'Content-Type': 'application/json' } : {}
+      const setJsonContentType = body !== undefined && !isFormData
+      const headers = {}
+      const rawHeaders = options.headers
+      const entries = rawHeaders instanceof Headers
+        ? [...rawHeaders.entries()]
+        : Array.isArray(rawHeaders)
+          ? rawHeaders.filter(entry => Array.isArray(entry) && entry.length >= 2).map(([k, v]) => [String(k), String(v)])
+          : (rawHeaders && typeof rawHeaders === 'object' ? Object.entries(rawHeaders) : [])
+      for (const [key, value] of entries) {
+        const lower = key.toLowerCase()
+        if (lower === 'authorization' || (setJsonContentType && lower === 'content-type')) continue
+        if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue
+        headers[key] = value
+      }
+      if (setJsonContentType) headers['Content-Type'] = 'application/json'
+      headers.Authorization = 'Bearer ' + candidate
       const response = await fetchImpl(url.href, {
         method, body, signal: AbortSignal.any(signals), redirect: 'error', credentials: 'omit', cache: 'no-store',
-        headers: { ...defaultHeaders, ...options.headers, Authorization: 'Bearer ' + candidate },
+        headers,
       })
       if (!response.ok) {
         if (response.status === 401 && epoch === generation) disconnect()
@@ -67,16 +82,17 @@ export function createLocalApi(base, fetchImpl = fetch) {
       return { data: result }
     } finally { controllers.delete(controller) }
   }
+  async function pair(candidate) {
+    disconnect()
+    if (!/^[A-Za-z0-9_-]{43,128}$/.test(candidate)) throw new Error('INVALID_KEY')
+    const response = await request('GET', '/session', undefined, {}, candidate)
+    if (response.data?.role !== 'admin') throw new Error('ADMIN_KEY_REQUIRED')
+    token = candidate
+  }
   return {
     disconnect,
     health,
-    async pair(candidate) {
-      disconnect()
-      if (!/^[A-Za-z0-9_-]{43,128}$/.test(candidate)) throw new Error('INVALID_KEY')
-      const response = await request('GET', '/session', undefined, {}, candidate)
-      if (response.data?.role !== 'admin') throw new Error('ADMIN_KEY_REQUIRED')
-      token = candidate
-    },
+    pair,
     async exchangeDesktopBootstrap(bootstrapCode) {
       disconnect()
       if (!/^[A-Za-z0-9_-]{43,128}$/.test(bootstrapCode)) throw new Error('INVALID_BOOTSTRAP')
@@ -103,7 +119,7 @@ export function createLocalApi(base, fetchImpl = fetch) {
           throw new DOMException('Session changed', 'AbortError')
         }
         if (typeof payload?.admin_token !== 'string') throw new Error('INVALID_BOOTSTRAP_RESPONSE')
-        await this.pair(payload.admin_token)
+        await pair(payload.admin_token)
       } finally {
         controllers.delete(controller)
       }

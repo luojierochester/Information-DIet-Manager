@@ -7,6 +7,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Added
+- `docs/research/paper_draft/algorithm1_gated_intake.tex`: standalone `algorithm2e` pseudocode (`Cal-Gate`, TeX Live 2025 `llncs` + `pdflatex` test-compiled to `1` page with `0` errors and `0` Overfull hboxes; `main_lncs.tex` and `references.bib` untouched).
+- `scripts/paper_retrieval_eval.py`: `hurt_query_rate` (per-query Chauhan & Agarwal 2026 metric, Mapping + Sequence modes, strict `None`/`NaN`/`±Inf` skipping) and pure-stdlib `paper_figures.py` SVG verification (`calibrators=None` crash fixed).
 - `docs/research/paper_draft/fig1_teaser_concept.svg`: standalone Okabe-Ito 3-panel conceptual teaser architecture diagram (`viewBox="0 0 960 320"`, zero fabricated metrics, explicitly labeled `Conceptual Architecture (no empirical curves plotted)`; `main_lncs.tex` and `references.bib` untouched).
 - `scripts/paper_retrieval_eval.py`: `normalize_tmm`, `fuse_cc_tmm` (Bruch et al., *ACM TOIS* 2024), and `fusion_tax_pct` (Chauhan & Agarwal 2026) in pure stdlib.
 - `scripts/paper_calibration.py`: `performance_gap_recovered`, `apgr`, `cpt` (RouteLLM, *ICLR* 2025), and `delta_ibc` (AutoMix, *NeurIPS* 2024) in pure stdlib with IEEE-754 boundary tolerance.
@@ -16,6 +18,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - `chrome-extension/_locales/{zh_CN,en}/messages.json` & `manifest.json` (`default_locale: "zh_CN"`): native bilingual ZH/EN Chrome Web Store metadata with strict duplicate-key & UTF-16 length validation in `scripts/build_extension_cws.py` (`CWS_ALLOWLIST` and `build_portable_windows.py` expanded from 17 to **19 files**).
 - `chrome-extension/OPTIONAL_HOST_PERMISSIONS_MIGRATION.md`: concrete `v0.6.0` RFC for migrating static host permissions to runtime per-site/all-sites grants.
 - `scripts/paper_ml_baseline_runner.py` & `docs/research/paper_draft/CIKM_2027_PORTING_GUIDE.md`: zero-leakage baseline runner (`tier0_rules`, pure-stdlib bilingual `tier1_mnb_chargram`, fail-closed ONNX & loopback-only Ollama hooks) and 9-page ACM `sigconf` porting guide.
+
+### Fixed (Round 11 Deep Core Audit Closure)
+- `src/hyh/local_analysis_pipeline.py`: fixed `_CJK_NEGATION_PREFIX_RE` to include `没有` in the leading alternation (stopping polarity flips on `'系统没有漏洞'`, `'研究没有突破'`, `'完全没有安全'`, `'系统没有故障'`), sanitized texts entering the sentiment ONNX path, and added missing-rules & unknown-ONNX-label warnings.
+- `src/hyh/export_io.py` & `src/hyh/models.py`: escaped `\u2028`, `\u2029`, and `\u0085` in JSONL output; extended `_CSV_FORMULA_RE` (`|`, `\x00`, zero-width chars); sanitized `Content-Disposition` filename; checked Windows symlink/junction safety; rejected blank/whitespace-only `ItemCurationPayload.custom_tags` (preserving forward-compat `future_client_field` & backup round-trip contract tests).
+- `frontend/src/dashboard-data.js` & `frontend/src/local-api.js`: blocked `__proto__` prototype pollution & `global` overwrite in `analysisSnapshot`, guarded `Object.hasOwn`, added `http:`/`https:` protocol allowlist & YouTube `?v=` check in `isMediaConsumptionUrl`, normalized `-0`, bounded `date_timezone` offsets (`<= 14:00`), rejected embedded URL credentials, stripped caller `Authorization`/`Content-Type` headers case-insensitively, and removed `this.pair` coupling.
+- `chrome-extension/STORE_LISTING.md`, `manifest.json`, `README.md`, `README.en.md`: synced `action.default_title` (`__MSG_extName__`), bilingual store listing copy, `过滤与连接设置` label, accurate `storage.local` vs `storage.session` disclosure, centered Spotlight description, Quiet Tech Observatory v2 palette, and `19`-file CWS `0.5.0` snapshot; rebuilt deterministic CWS zip (**`110,771` bytes**, SHA-256 `0cb0c63fa1b1b700be3ffbd898149ff62de648808bc3e8a02ae8b0ee67b6abcb`).
 
 ### Fixed (Round 10 QA Gatekeeper Closure)
 - `frontend/src/components/RecordsDrawer.vue`: gated resting `.row-action-secondary` with `pointer-events: none; visibility: hidden;` and stopped `.meta-right:has(.active)` from permanently overlapping gallery card metadata at rest.

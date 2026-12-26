@@ -279,3 +279,131 @@ test('cognitiveMetabolismSnapshot preserves dual-ledger feed_snacking and window
   assert.equal(snap.window_delta.deep_pct_delta, 12.4)
   assert.equal(snap.window_delta.focus_calm_delta, -3.2)
 })
+
+test('P1-1: analysisSnapshot and librarySummary harden categories, prototype keys, global override, and own-property reads', () => {
+  for (const invalidCategories of [null, [], 'tools', 42, new Date()]) {
+    assert.throws(() => analysisSnapshot({ ...ready(), categories: invalidCategories }), /Invalid analysis categories/)
+  }
+
+  const poisonedCategories = JSON.parse(
+    '{"__proto__":{"time_series":[{"date":"2026-09-24","count":5,"repeat_ratio":0.9,"positive_ratio":0,"neutral_ratio":0,"negative_ratio":1}]},"constructor":{"time_series":[]},"prototype":{"time_series":[]},"global":{"time_series":[{"date":"2026-09-24","count":5,"repeat_ratio":0.9,"positive_ratio":0,"neutral_ratio":0,"negative_ratio":1}]},"badNull":null,"badStr":"x","badArr":[],"missingSeries":{},"tools":{"time_series":[{"date":"2026-09-24","count":5,"repeat_ratio":0.2,"positive_ratio":0.5,"neutral_ratio":0.5,"negative_ratio":0}]}}'
+  )
+  const poisonedCounts = JSON.parse('{"__proto__":99,"constructor":1,"prototype":2,"tools":3}')
+  const snap = analysisSnapshot({ ...ready(), category_counts: poisonedCounts, categories: poisonedCategories })
+
+  assert.deepEqual(snap.counts, { tools: 3 })
+  assert.equal(Object.hasOwn(snap.counts, '__proto__'), false)
+  assert.equal(Object.hasOwn(snap.series, '__proto__'), false)
+  assert.equal(Object.hasOwn(snap.series, 'constructor'), false)
+  assert.equal(Object.hasOwn(snap.series, 'prototype'), false)
+  assert.equal(snap.series.badNull, undefined)
+  assert.equal(snap.series.badStr, undefined)
+  assert.equal(snap.series.badArr, undefined)
+  assert.equal(snap.series.missingSeries, undefined)
+  assert.deepEqual(snap.series.global.repeat, [0])
+  assert.deepEqual(snap.series.global.positive, [100])
+  assert.deepEqual(snap.series.tools.repeat, [20])
+  assert.equal(({}).polluted, undefined)
+
+  const customProtoHist = Object.create({ '0.0-0.2': 99 })
+  customProtoHist['0.2-0.4'] = 4
+  const customProtoSent = Object.create({ positive: 0.99 })
+  customProtoSent.neutral = 0.5
+  const customProtoSnap = analysisSnapshot({
+    ...ready(),
+    global: {
+      time_series: [day('2026-09-24')],
+      similarity_histogram: customProtoHist,
+      sentiment_distribution: customProtoSent,
+    },
+  })
+  assert.deepEqual(customProtoSnap.similarityHistogram, {})
+  assert.deepEqual(customProtoSnap.sentimentDistribution, {})
+
+  Object.defineProperty(Object.prototype, '0.0-0.2', { value: 99, configurable: true, writable: true })
+  Object.defineProperty(Object.prototype, 'positive', { value: 0.99, configurable: true, writable: true })
+  Object.defineProperty(Object.prototype, 'edu', { value: 999, configurable: true, writable: true })
+  try {
+    const plainProtoSnap = analysisSnapshot({
+      ...ready(),
+      global: {
+        time_series: [day('2026-09-24')],
+        similarity_histogram: { '0.2-0.4': 4 },
+        sentiment_distribution: { neutral: 0.5 },
+      },
+    })
+    assert.deepEqual(plainProtoSnap.similarityHistogram, { '0.2-0.4': 4 })
+    assert.deepEqual(plainProtoSnap.sentimentDistribution, { neutral: 50 })
+
+    const sum = librarySummary({
+      total_count: 2, repeat_sample_count: 2, repeat_ratio: 0,
+      channel_counts: { news: 2 }, cached: false, generated_at: 1000,
+    })
+    assert.deepEqual(sum.channels, { ent: 0, edu: 0, news: 2, soc: 0, other: 0 })
+  } finally {
+    delete Object.prototype['0.0-0.2']
+    delete Object.prototype.positive
+    delete Object.prototype.edu
+  }
+
+  const inheritedChannels = Object.create({ edu: 999, ent: 888 })
+  inheritedChannels.news = 2
+  const sumInherited = librarySummary({
+    total_count: 2, repeat_sample_count: 2, repeat_ratio: 0,
+    channel_counts: inheritedChannels, cached: false, generated_at: 1000,
+  })
+  assert.deepEqual(sumInherited.channels, { ent: 0, edu: 0, news: 2, soc: 0, other: 0 })
+})
+
+test('P1-6: isMediaConsumptionUrl enforces HTTP(S) and strict YouTube /watch?v= parsing', () => {
+  for (const rejected of [
+    'javascript://bilibili.com/%0a/video/BV1xx411c7mD',
+    'ftp://bilibili.com/video/BV1xx411c7mD',
+    'data:text/html,https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+    'https://www.youtube.com/watch',
+    'https://www.youtube.com/watch/',
+    'https://www.youtube.com/watch?v=',
+    'https://www.youtube.com/watch/?v=%20%20',
+    'https://www.youtube.com/watch?list=PL1234',
+    'https://www.youtube.com/watchlater',
+    'https://www.youtube.com/watch/extra?v=abc',
+  ]) {
+    assert.equal(isMediaConsumptionUrl(rejected), false, `expected false for ${rejected}`)
+  }
+  for (const accepted of [
+    'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+    'https://www.youtube.com/watch/?v=dQw4w9WgXcQ',
+    'http://www.youtube.com/WATCH/?v=abc123',
+    'https://www.youtube.com/shorts/abc123',
+    'https://www.bilibili.com/video/BV1xx411c7mD',
+  ]) {
+    assert.equal(isMediaConsumptionUrl(accepted), true, `expected true for ${accepted}`)
+  }
+})
+
+test('P2: ratioPercent(-0), dailySeries null rows, timezone bounds, array window/counts, and URL credentials', () => {
+  assert.equal(Object.is(ratioPercent(-0), 0), true)
+  assert.equal(ratioPercent(-1e-9), null)
+
+  const ds = dailySeries([null, undefined, 'bad', 123, day('2026-09-24')])
+  assert.deepEqual(ds.dates, ['2026-09-24'])
+  assert.deepEqual(ds.positive, [100])
+
+  for (const badTz of ['UTC+99:99', 'UTC+14:30', 'UTC+14:01', 'UTC+08:60', 'UTC-15:00']) {
+    assert.equal(analysisSnapshot({ ...ready(), date_timezone: badTz }).dateTimezone, 'UTC')
+    assert.equal(parseTimezoneOffsetMinutes(badTz), 0)
+  }
+  assert.equal(analysisSnapshot({ ...ready(), date_timezone: 'UTC+14:00' }).dateTimezone, 'UTC+14:00')
+  assert.equal(analysisSnapshot({ ...ready(), date_timezone: 'UTC-05:30' }).dateTimezone, 'UTC-05:30')
+
+  assert.throws(() => analysisSnapshot({ ...ready(), window: [] }), /Unsupported analysis response/)
+  assert.throws(() => analysisSnapshot({ ...ready(), category_counts: [] }), /Incomplete analysis response/)
+
+  for (const credUrl of [
+    'https://user:pass@example.invalid/page',
+    'https://user@example.invalid/page',
+    'https://:pass@example.invalid/page',
+  ]) {
+    assert.equal(safeHttpUrl(credUrl), null)
+  }
+})

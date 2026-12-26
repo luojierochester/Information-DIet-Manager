@@ -509,6 +509,182 @@ def fusion_tax_pct(
     return ((best_val - fused_val) / best_val) * 100.0
 
 
+def hurt_query_rate(
+    per_query_fused: Mapping[Any, Optional[float]] | Sequence[Optional[float]],
+    per_query_single_lists: (
+        Mapping[Any, Mapping[Any, Optional[float]]]
+        | Sequence[Mapping[Any, Optional[float]]]
+        | Mapping[Any, Sequence[Optional[float]]]
+        | Sequence[Sequence[Optional[float]]]
+    ),
+    *,
+    tie_tol: float = 1e-12,
+) -> Dict[str, Any]:
+    """Compute per-query win/tie/loss ("hurt-query") diagnostics vs. best single retriever.
+
+    Aligned with Chauhan & Agarwal (2026, ``arXiv:2610.30612``) per-query fusion
+    diagnostics. For each query ``q`` with a valid finite fused score and at least
+    one valid finite single-retriever score:
+
+    - ``best_single(q) = max(valid single scores for q)``
+    - ``delta(q) = fused(q) - best_single(q)`` (positive = fusion improved over best
+      single; negative = fusion degraded; note the opposite sign from
+      :func:`fusion_tax_pct`, where positive values denote a loss/tax)
+    - ``hurt`` if ``fused(q) < best_single(q) - tie_tol``
+    - ``helped`` if ``fused(q) > best_single(q) + tie_tol``
+    - ``tied`` otherwise
+
+    Supports either:
+    - Mapping mode: ``per_query_fused`` is ``{qid: score}`` and
+      ``per_query_single_lists`` is a non-empty mapping or sequence of ``{qid: score}``
+      maps aligned by query ID (evaluated over the union of query IDs so queries
+      absent from ``per_query_fused`` or all single maps are counted in ``n_skipped``).
+    - Sequence mode: ``per_query_fused`` is a sequence of scores and
+      ``per_query_single_lists`` is a non-empty mapping or sequence of equal-length
+      score sequences.
+
+    Missing-data semantics: queries missing a valid finite fused score or all valid
+    finite single-retriever scores (``None``, ``NaN``, ``+Inf``, ``-Inf``) are skipped
+    and counted in ``n_skipped`` without imputing zeros. If ``n_valid == 0``, rates
+    and ``mean_delta`` are ``None``.
+    """
+    tol = _require_real(tie_tol, "tie_tol")
+    if tol < 0.0:
+        raise ValueError(f"tie_tol must be >= 0, got {tol}")
+
+    if isinstance(per_query_single_lists, Mapping):
+        if not per_query_single_lists:
+            raise ValueError("per_query_single_lists must be non-empty")
+        single_items: List[Tuple[str, Any]] = [
+            (repr(name), val) for name, val in per_query_single_lists.items()
+        ]
+    elif _is_seq(per_query_single_lists):
+        if len(per_query_single_lists) == 0:
+            raise ValueError("per_query_single_lists must be non-empty")
+        single_items = [
+            (str(idx), per_query_single_lists[idx])
+            for idx in range(len(per_query_single_lists))
+        ]
+    else:
+        raise ValueError("per_query_single_lists must be a non-empty mapping or sequence")
+
+    hurt_count = 0
+    helped_count = 0
+    tied_count = 0
+    n_skipped = 0
+    deltas: List[float] = []
+
+    if isinstance(per_query_fused, Mapping):
+        single_maps: List[Tuple[str, Mapping[Any, Optional[float]]]] = []
+        ordered_qids: List[Any] = list(per_query_fused.keys())
+        seen_qids: Set[Any] = set(ordered_qids)
+        for label, s_obj in single_items:
+            if not isinstance(s_obj, Mapping):
+                raise ValueError(
+                    f"per_query_single_lists[{label}] must be a mapping when per_query_fused is a mapping"
+                )
+            single_maps.append((label, s_obj))
+            for qid in s_obj.keys():
+                if qid not in seen_qids:
+                    seen_qids.add(qid)
+                    ordered_qids.append(qid)
+
+        for qid in ordered_qids:
+            f_val = (
+                _require_optional_finite_or_drop(
+                    per_query_fused[qid], f"per_query_fused[{qid!r}]"
+                )
+                if qid in per_query_fused
+                else None
+            )
+            single_vals: List[float] = []
+            for label, s_map in single_maps:
+                if qid not in s_map:
+                    continue
+                sv = _require_optional_finite_or_drop(
+                    s_map[qid], f"per_query_single_lists[{label}][{qid!r}]"
+                )
+                if sv is not None:
+                    single_vals.append(sv)
+            if f_val is None or not single_vals:
+                n_skipped += 1
+                continue
+            best_s = max(single_vals)
+            delta = f_val - best_s
+            deltas.append(delta)
+            if f_val < best_s - tol:
+                hurt_count += 1
+            elif f_val > best_s + tol:
+                helped_count += 1
+            else:
+                tied_count += 1
+    elif _is_seq(per_query_fused):
+        n_q = len(per_query_fused)
+        single_seqs: List[Tuple[str, Sequence[Optional[float]]]] = []
+        for label, s_obj in single_items:
+            if not _is_seq(s_obj):
+                raise ValueError(
+                    f"per_query_single_lists[{label}] must be a sequence when per_query_fused is a sequence"
+                )
+            if len(s_obj) != n_q:
+                raise ValueError(
+                    f"per_query_single_lists[{label}] length ({len(s_obj)}) must match per_query_fused length ({n_q})"
+                )
+            single_seqs.append((label, s_obj))
+
+        for idx in range(n_q):
+            f_val = _require_optional_finite_or_drop(
+                per_query_fused[idx], f"per_query_fused[{idx}]"
+            )
+            single_vals = []
+            for label, s_seq in single_seqs:
+                sv = _require_optional_finite_or_drop(
+                    s_seq[idx], f"per_query_single_lists[{label}][{idx}]"
+                )
+                if sv is not None:
+                    single_vals.append(sv)
+            if f_val is None or not single_vals:
+                n_skipped += 1
+                continue
+            best_s = max(single_vals)
+            delta = f_val - best_s
+            deltas.append(delta)
+            if f_val < best_s - tol:
+                hurt_count += 1
+            elif f_val > best_s + tol:
+                helped_count += 1
+            else:
+                tied_count += 1
+    else:
+        raise ValueError("per_query_fused must be a mapping or sequence")
+
+    n_valid = len(deltas)
+    if n_valid == 0:
+        return {
+            "hurt_rate": None,
+            "helped_rate": None,
+            "tied_rate": None,
+            "n_valid": 0,
+            "n_skipped": n_skipped,
+            "hurt_count": 0,
+            "helped_count": 0,
+            "tied_count": 0,
+            "mean_delta": None,
+        }
+
+    return {
+        "hurt_rate": hurt_count / n_valid,
+        "helped_rate": helped_count / n_valid,
+        "tied_rate": tied_count / n_valid,
+        "n_valid": n_valid,
+        "n_skipped": n_skipped,
+        "hurt_count": hurt_count,
+        "helped_count": helped_count,
+        "tied_count": tied_count,
+        "mean_delta": math.fsum(deltas) / n_valid,
+    }
+
+
 def ablate_rrf_grid(
     dev_queries: Mapping[Any, Sequence[Sequence[Any]]],
     dev_relevances: Mapping[Any, Collection[Any]],
@@ -967,6 +1143,7 @@ __all__ = [
     "fuse_cc_tmm",
     "fusion_tax_pct",
     "hit_at_k",
+    "hurt_query_rate",
     "map_at_k",
     "mrr_at_k",
     "ndcg_at_k",

@@ -84,3 +84,39 @@ test('health probe checks /health without credentials and FormData uploads omit 
   assert.equal(seen[2].options.headers['Content-Type'], undefined)
   assert.equal(seen[2].options.headers.Authorization, 'Bearer ' + key)
 })
+
+test('P1-2: strips caller authorization and JSON content-type case-insensitively and supports destructured bootstrap exchange', async () => {
+  const seen = []
+  const bootstrapCode = 'b'.repeat(43)
+  const adminToken = 'm'.repeat(43)
+  const api = createLocalApi('http://localhost:8000', async (url, options) => {
+    seen.push({ url, options })
+    if (url.endsWith('/desktop/exchange')) return ok({ admin_token: adminToken })
+    if (url.endsWith('/session')) return ok({ role: 'admin' })
+    return ok({ saved: true })
+  })
+  const { exchangeDesktopBootstrap, post, get } = api
+  await exchangeDesktopBootstrap(bootstrapCode)
+  assert.equal(seen[0].url, 'http://localhost:8000/desktop/exchange')
+  assert.equal(new Headers(seen[1].options.headers).get('authorization'), 'Bearer ' + adminToken)
+
+  await post('/items', { title: 'x' }, {
+    headers: { authorization: 'Bearer attacker', AUTHORIZATION: 'Bearer evil2', 'content-type': 'text/plain', 'X-Custom': 'ok' },
+  })
+  const h1 = new Headers(seen[2].options.headers)
+  assert.equal(h1.get('authorization'), 'Bearer ' + adminToken)
+  assert.equal(h1.get('content-type'), 'application/json')
+  assert.equal(h1.get('x-custom'), 'ok')
+  assert.deepEqual(Object.keys(seen[2].options.headers).filter(k => k.toLowerCase() === 'authorization'), ['Authorization'])
+  assert.deepEqual(Object.keys(seen[2].options.headers).filter(k => k.toLowerCase() === 'content-type'), ['Content-Type'])
+
+  await get('/items', { headers: new Headers({ authorization: 'Bearer spoof', 'X-From-Headers': 'yes' }) })
+  const h2 = new Headers(seen[3].options.headers)
+  assert.equal(h2.get('authorization'), 'Bearer ' + adminToken)
+  assert.equal(h2.get('x-from-headers'), 'yes')
+
+  await get('/items', { headers: [['AuThOrIzAtIoN', 'Bearer tuple-spoof'], ['X-Tuple', '1']] })
+  const h3 = new Headers(seen[4].options.headers)
+  assert.equal(h3.get('authorization'), 'Bearer ' + adminToken)
+  assert.equal(h3.get('x-tuple'), '1')
+})

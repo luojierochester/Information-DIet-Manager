@@ -33,7 +33,7 @@ PREPARE_SECONDS = 15
 DOWNLOAD_SECONDS = 30
 CHUNK_BYTES = 64 * 1024
 _clock = time.monotonic
-_CSV_FORMULA_RE = re.compile(r"^[\s\ufeff]*[=+\-@\t\r\n]")
+_CSV_FORMULA_RE = re.compile(r"^[\s\x00\u200b-\u200d\ufeff]*[=+\-@\t\r\n|]")
 FIELDS = ("id", "url", "title", "text", "ts", "source", "lang", "channel",
           "author", "tags", "meta", "created_at")
 _FIELDS_SQL = ", ".join(FIELDS)
@@ -50,26 +50,42 @@ _private_export_dir_lock = threading.Lock()
 _atexit_registered = False
 
 
+def _is_link_or_junction(path: Path) -> bool:
+    if os.path.islink(path):
+        return True
+    isjunction = getattr(os.path, "isjunction", None)
+    if isjunction is not None and isjunction(path):
+        return True
+    return False
+
+
 def _cleanup_private_export_dir() -> None:
     global _private_export_dir
     with _private_export_dir_lock:
         target = _private_export_dir
         _private_export_dir = None
-    if target is not None:
+    if target is not None and not _is_link_or_junction(target):
         shutil.rmtree(target, ignore_errors=True)
 
 
 def _ensure_private_export_dir() -> Path:
     global _private_export_dir, _atexit_registered
     with _private_export_dir_lock:
-        if _private_export_dir is not None and _private_export_dir.is_dir():
-            return _private_export_dir
+        if _private_export_dir is not None:
+            if _is_link_or_junction(_private_export_dir):
+                _private_export_dir = None
+                raise OSError("Private export staging directory cannot be a symlink or junction")
+            if _private_export_dir.is_dir():
+                return _private_export_dir
         candidate = Path(tempfile.gettempdir()) / f"idm-export-stage-{os.getpid()}-{secrets.token_hex(6)}"
         os.mkdir(candidate, 0o700)
         try:
+            if _is_link_or_junction(candidate):
+                raise OSError("Private export staging directory cannot be a symlink or junction")
             protect_private_directory(candidate)
         except BaseException:
-            shutil.rmtree(candidate, ignore_errors=True)
+            if not _is_link_or_junction(candidate):
+                shutil.rmtree(candidate, ignore_errors=True)
             raise
         if not _atexit_registered:
             atexit.register(_cleanup_private_export_dir)
@@ -180,6 +196,15 @@ def _json(value):
     return json.dumps(value, ensure_ascii=False, allow_nan=False)
 
 
+def _jsonl(value):
+    return (
+        _json(value)
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+        .replace("\u0085", "\\u0085")
+    )
+
+
 def _encode(stream, budget, rows, fmt, columns, metadata):
     writer = _Writer(stream, budget)
     count = 0
@@ -209,7 +234,7 @@ def _encode(stream, budget, rows, fmt, columns, metadata):
         else:
             if count:
                 writer.write("," if fmt == "json" else "\n")
-            writer.write(_json(row))
+            writer.write(_jsonl(row) if fmt == "jsonl" else _json(row))
         count += 1
     if fmt == "json":
         writer.write("]")
@@ -231,7 +256,8 @@ class PreparedExportResponse(StreamingResponse):
                       "csv": "text/csv; charset=utf-8"}[fmt]
         headers = {"Content-Length": str(size)}
         if fmt != "json":
-            headers["Content-Disposition"] = f'attachment; filename="{filename}.{fmt}"'
+            safe_filename = re.sub(r"[^A-Za-z0-9._-]+", "_", str(filename)).strip("._") or "export"
+            headers["Content-Disposition"] = f'attachment; filename="{safe_filename}.{fmt}"'
         super().__init__(self._chunks(), media_type=media_type, headers=headers)
 
     def _chunks(self):

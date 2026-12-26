@@ -17,20 +17,20 @@ Read a deep film essay, hobby guide, or technical paper with unhurried focus —
 
 ---
 
-![Information Diet Manager dark Spatial Liquid Glass workbench](docs/assets/showcase-observatory-dark.png)
+![Information Diet Manager Quiet Tech Observatory v2 dark workbench (Calm Graphite)](docs/assets/showcase-observatory-dark.png)
 
 ## Why This Exists
 
 Smartwatches track steps, sleep, and heart rate — yet we have almost no honest mirror for what we feed our minds each day. Browser history is a flat wall of timestamps that treats a three-second bounce the same as a forty-minute deep read, and read-it-later queues quietly pile up unread.
 
-**Information Diet Manager** is an open-source, local-first desktop workbench (Windows tray app + Chrome MV3 companion extension) with zero accounts and zero cloud uploads. After explicit opt-in, the extension quietly measures foreground dwell time and reading depth; the Spatial Liquid Glass workbench turns it into calm nutrition telemetry, a 256-D semantic constellation, and a searchable digestion drawer.
+**Information Diet Manager** is an open-source, local-first desktop workbench (Windows tray app + Chrome MV3 companion extension) with zero accounts and zero cloud uploads. After explicit opt-in, the extension quietly measures foreground dwell time and reading depth; the Quiet Tech Observatory v2 workbench (Spatial Liquid Glass in Calm Graphite `#0b0c0e` and Warm Alabaster `#f6f5f2`) turns it into calm nutrition telemetry, a 256-D semantic constellation, and a searchable digestion drawer.
 
 ## What It Does
 
 - **Cognitive Metabolism Rings & 24h Rhythm Spectrum**: Summarizes foreground reading dwell, rapid-bounce share, and topic mix across three concentric rings alongside an hourly circadian spectrum and a compact **Information Diet Receipt** (unfinished deep reads, cross-domain resonance bridges, primary sites, and feed dwell).
 - **256-D Bilingual Semantic Resonance Constellation**: Projects every archived page onto a 256-D bilingual (`ZH` / `EN`) vector space (`hybrid-concept-v2`), revealing dashed cross-domain resonance bridges and letting you click any sector or star to inspect provenance in the right-side drawer.
 - **Digestion Drawer & Taste Curation Loop**: Organizes archived pages into deep reads, unfinished reads, shallow skims, and starred favorites (`★`). Correct misclassified pages inline to override experimental stats and export human-curated golden sets for optional local fine-tuning.
-- **Instant `Ctrl+K` / `⌘K` Hybrid Search**: Combines exact filters, SQLite FTS5 BM25 lexical matching, 256-D vector similarity, and calibrated Reciprocal Rank Fusion (RRF) with live preview.
+- **Instant `Ctrl+K` / `⌘K` Spotlight Command Palette**: Opens a centered Liquid Glass command palette with keyword highlighting, exact filters, SQLite FTS5 BM25 lexical matching, 256-D vector similarity, and calibrated Reciprocal Rank Fusion (RRF) with live preview.
 - **Dual-Ledger Feed Mode & Four-Tier Recipes**: Defaults to skipping search result pages, incognito windows, password pages, and loopback addresses. On major portal infinite-scroll feeds, it logs **origin-only dwell and scroll bursts** without scraping feed text. Switch between four recipe modes (`Balanced Diet`, `Whole-Food Read`, `Flavor Roam`, `Low-Sodium Calm`) from the popup or workbench.
 - **Optional AI Nutritionist (Off by Default)**: Optionally connect a local offline **Ollama** instance or your own compatible API key in *Preferences → Analysis & Engine* to generate structured nutrition facts cards for deep/unfinished reads.
 
@@ -55,8 +55,8 @@ py -3.12 -m venv .venv
 
 ### Pair the Chrome Extension (`0.5.0`)
 
-1. Open `chrome://extensions/`, enable **Developer mode**, and click **Load unpacked** → select `chrome-extension/`.
-2. Open the extension popup, expand advanced settings, click **One-click pair with local workbench**, approve the confirmation dialog, and toggle collection **ON** (it starts disabled by default).
+1. Open `chrome://extensions/`, enable **Developer mode**, and click **Load unpacked** → select `chrome-extension/` (bilingual `_locales/{zh_CN,en}` metadata; deterministic `19`-file CWS allowlist).
+2. Open the extension popup, expand **Filter & connection settings**, click **One-click pair with local workbench**, approve the confirmation dialog, and toggle collection **ON** (it starts disabled by default).
 
 ## Architecture
 
@@ -66,7 +66,7 @@ flowchart LR
     Ext -->|"PKCE pairing · collector_token\n127.0.0.1 write-scoped"| API["FastAPI Loopback API\n(src/hyh/, 127.0.0.1)"]
     API --> DB[("SQLite WAL\nidm.sqlite3")]
     API --> Sidecars["Isolated Sidecars\n.fts5 / .curation / .nutrition / .diet_mode"]
-    UI["Vue Workbench (Spatial Liquid Glass)\nadmin_token in memory only"] <-->|"Bearer auth\n127.0.0.1 loopback"| API
+    UI["Vue Workbench (Quiet Tech Observatory v2 · Liquid Glass)\nadmin_token in memory only"] <-->|"Bearer auth\n127.0.0.1 loopback"| API
 ```
 
 ## Privacy and Statistical Honesty
@@ -74,6 +74,7 @@ flowchart LR
 - **100% local storage**: Data and credentials reside under `%LOCALAPPDATA%\InformationDietManager\`. The API binds strictly to `127.0.0.1`, validates peer IP, `Host`, `Origin`, and Bearer tokens, and isolates write-only `collector_token` from in-memory `admin_token`.
 - **No silent backfilling or invented accuracy**: Dwell time and scroll depth come directly from browser telemetry. Classifications, sentiment scores, homogeneity indices, and 256-D embeddings are explicitly labeled **experimental**. Missing days or samples under threshold remain blank (`null`), never plotted as fake zeros.
 - **Reproducible benchmarks vs. real-world evaluation**: Current figures in [docs/BENCHMARKS.md](docs/BENCHMARKS.md) come from an internal **48-document synthetic regression fixture** (disclosing **2 URL-segment overlaps** among 12 cross-lingual pairs) plus a **10,000-item latency benchmark** — not an independent human-annotated accuracy claim. The Route B paper evaluation toolkit (`scripts/run_paper_experiments.py`) stamps synthetic smoke runs with `SYNTHETIC_SMOKE_ONLY`.
+- **Local verification snapshot (synthetic & E2E only)**: `2,098+` Python tests passing on baseline `5347f09` (+ `42/42` Round 10 targeted), frontend `43/43` unit / `36/36` Chromium E2E / `352/352` ZH/EN i18n parity, and Chrome extension `0.5.0` `59/59` unit / `17/17` Chromium E2E (`19`-file deterministic CWS bundle). Real ML/ONNX/Ollama inference, frozen human-annotated accuracy, and remote GitHub Actions status remain unverified locally.
 - **License status**: This repository does **not** yet ship a top-level `LICENSE` for first-party code (owner decision pending). The Chrome extension bundle includes Mozilla Readability's Apache-2.0 license and `NOTICE`.
 
 ## Documentation

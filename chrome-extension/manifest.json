@@ -33,7 +33,7 @@
       "48": "icons/icon-48.png",
       "128": "icons/icon-128.png"
     },
-    "default_title": "随身信息饮食表 (IDM)",
+    "default_title": "__MSG_extName__",
     "default_popup": "popup.html"
   },
   "content_scripts": [

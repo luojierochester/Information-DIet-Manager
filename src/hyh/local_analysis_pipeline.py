@@ -101,7 +101,7 @@ _CJK_NON_NEGATION_RE = re.compile(
     r"不足(?!以)|" + "|".join(re.escape(w) for w in _CJK_NON_NEGATION_COMPOUNDS)
 )
 _CJK_NEGATION_PREFIX_RE = re.compile(
-    r"(?:并非|毫无|不足以|不|没|未|无)(?:没有|太|够|很|算|真|特别|明显|容易|可能|可|能|会|再|再也)?$"
+    r"(?:并非|毫无|不足以|没有|不|没|未|无)(?:太|够|很|算|真|特别|明显|容易|可能|可|能|会|再|再也)?$"
 )
 _DISALLOWED_MODEL_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\ud800-\udfff]")
 
@@ -174,6 +174,11 @@ def _load_compiled_default_rules() -> Tuple[
                     text_frags.append(frag)
             if text_frags:
                 text_rules.append((cat, re.compile("|".join(text_frags), re.IGNORECASE)))
+    else:
+        logger.warning(
+            "Default classification rules file is missing (%s); rule-based classification disabled",
+            rules_path.name,
+        )
     # Longest domain/path rule wins; ties break by original rule order (matching classifier.py).
     domain_entries.sort(key=lambda item: (item[0], item[1]))
     domain_rules = [
@@ -608,9 +613,17 @@ def classify_items_categories(rows: Sequence[Dict[str, Any]], *, db_path: Path) 
             model_label="classifier",
         )
         if preds is not None:
+            unknown_count = 0
             for row_idx, (pred_label, _pred_conf, _dist) in zip(unmatched_indices, preds):
-                results[row_idx] = _CANONICAL_CATEGORY_KEYS.get(
-                    str(pred_label or "").strip().lower(), "other"
+                norm_cat = _CANONICAL_CATEGORY_KEYS.get(str(pred_label or "").strip().lower())
+                if norm_cat is None:
+                    norm_cat = "other"
+                    unknown_count += 1
+                results[row_idx] = norm_cat
+            if unknown_count:
+                logger.warning(
+                    "ONNX classifier returned %d unknown label(s); normalized to 'other'",
+                    unknown_count,
                 )
 
     return results
@@ -716,8 +729,9 @@ def execute_local_lightweight_pipeline(
     sent_preds: Optional[List[Tuple[str, float, Dict[str, float]]]] = None
     non_empty_indices: List[int] = []
     if sent_onnx is not None:
-        non_empty_indices = [i for i, t in enumerate(analysis_texts) if t.strip()]
-        non_empty_texts = [analysis_texts[i] for i in non_empty_indices]
+        sanitized_sent_texts = [_sanitize_model_text(t) for t in analysis_texts]
+        non_empty_indices = [i for i, t in enumerate(sanitized_sent_texts) if t.strip()]
+        non_empty_texts = [sanitized_sent_texts[i] for i in non_empty_indices]
         if non_empty_texts:
             sent_preds = _run_onnx_predict_batch(
                 sent_onnx,
