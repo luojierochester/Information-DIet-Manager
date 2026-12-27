@@ -16,6 +16,7 @@ Design Principles:
 from __future__ import annotations
 
 import atexit
+import hashlib
 import ipaddress
 import json
 import logging
@@ -28,7 +29,7 @@ import time
 from typing import Any, Dict, Iterable, List, Optional, Sequence
 from urllib.parse import urlsplit
 
-from .security import protect_private_files
+from .security import open_private_file_nofollow, protect_private_directory, protect_private_files
 
 VALID_CURATION_CATEGORIES = frozenset({
     "Learning",
@@ -69,7 +70,6 @@ _HOST_RE = re.compile(
 
 _DB_LOCK = threading.RLock()
 _CURATION_CONNS: Dict[str, sqlite3.Connection] = {}
-_MUTATION_SEQ = 0
 logger = logging.getLogger(__name__)
 
 
@@ -94,43 +94,26 @@ def _is_memory_db(db_path: Path | str) -> bool:
     return not raw or raw == ":memory:" or raw.startswith("file::memory:")
 
 
+def _reject_sidecar_symlinks(path: Path) -> None:
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        candidate = Path(f"{path}{suffix}")
+        if candidate.is_symlink():
+            raise RuntimeError("Curation sidecar path must not be a symbolic link.")
+
+
 def _ensure_private_file(path: Path) -> None:
-    if os.name == "nt":
-        if not path.exists():
-            fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
-            os.close(fd)
-        return  # NTFS ACL is applied in one batched call right after WAL + empty schema init.
+    _reject_sidecar_symlinks(path)
+    fd = open_private_file_nofollow(path, os.O_CREAT | os.O_RDWR, 0o600)
     try:
-        fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+        if os.name != "nt":
+            os.fchmod(fd, 0o600)
+    finally:
         os.close(fd)
-    except OSError as exc:
-        logger.warning(
-            "Failed to pre-create private curation sidecar (%s)",
-            type(exc).__name__,
-        )
-    try:
-        path.chmod(0o600)
-    except OSError as exc:
-        logger.warning(
-            "Failed to chmod private curation sidecar (%s)",
-            type(exc).__name__,
-        )
 
 
 def _harden_sidecar_files(base: Path) -> None:
     candidates = [Path(f"{base}{suffix}") for suffix in ("", "-wal", "-shm", "-journal")]
-    if os.name == "nt":
-        protect_private_files(candidates)
-    else:
-        for candidate in candidates:
-            try:
-                if candidate.exists():
-                    candidate.chmod(0o600)
-            except OSError as exc:
-                logger.warning(
-                    "Failed to chmod curation sidecar file (%s)",
-                    type(exc).__name__,
-                )
+    protect_private_files(candidates)
 
 
 def close_curation_sidecar(db_path: Path | str) -> None:
@@ -197,7 +180,6 @@ def _sync_sidecar_database_id(
     database_id: Optional[str] = None,
 ) -> None:
     """Bind sidecar contents to primary items_revision.database_id (caller holds _DB_LOCK)."""
-    global _MUTATION_SEQ
     current_db_id = database_id if database_id is not None else _read_current_database_id(db_path)
     if not current_db_id:
         return
@@ -243,7 +225,6 @@ def _sync_sidecar_database_id(
         except Exception:
             pass
         raise
-    _MUTATION_SEQ += 1
     try:
         conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     except sqlite3.Error:
@@ -262,6 +243,7 @@ def _get_curation_conn(
     sidecar = curation_sidecar_path(db_path)
     key = _sidecar_key(db_path)
     with _DB_LOCK:
+        _reject_sidecar_symlinks(sidecar)
         cached = _CURATION_CONNS.get(key)
         if cached is not None and sidecar.exists():
             try:
@@ -289,7 +271,10 @@ def _get_curation_conn(
             except Exception:
                 pass
 
-        sidecar.parent.mkdir(parents=True, exist_ok=True)
+        parent_created = not sidecar.parent.exists()
+        sidecar.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if parent_created:
+            protect_private_directory(sidecar.parent)
         _ensure_private_file(sidecar)
         conn = sqlite3.connect(sidecar, timeout=5.0, check_same_thread=False)
         conn.row_factory = sqlite3.Row
@@ -432,7 +417,6 @@ def upsert_item_curation(
     ts_ms = int(now_ms if now_ms is not None else time.time() * 1000)
 
     current_db_id = _read_db_id_from_conn(main_conn)
-    global _MUTATION_SEQ
     with _DB_LOCK:
         conn = _get_curation_conn(db_path, create_if_missing=True, database_id=current_db_id)
         if conn is None:
@@ -476,7 +460,6 @@ def upsert_item_curation(
         ):
             conn.execute("DELETE FROM item_curation WHERE item_id = ?", (int(item_id),))
             conn.commit()
-            _MUTATION_SEQ += 1
             return {
                 "item_id": int(item_id),
                 "starred": False,
@@ -501,7 +484,6 @@ def upsert_item_curation(
             (int(item_id), final_starred, final_digestion, final_category, final_tags_json, ts_ms),
         )
         conn.commit()
-        _MUTATION_SEQ += 1
         saved = conn.execute("SELECT * FROM item_curation WHERE item_id = ? LIMIT 1", (int(item_id),)).fetchone()
         if saved is None:
             raise RuntimeError("Failed to read back saved curation record")
@@ -571,22 +553,46 @@ def get_all_curated_categories(db_path: Path | str) -> Dict[int, str]:
         return {int(r["item_id"]): str(r["custom_category"]) for r in rows}
 
 
+def get_starred_item_ids(db_path: Path | str, *, limit: int = 200) -> List[int]:
+    """Return starred item IDs ordered by most recently curated first."""
+    safe_limit = max(1, min(1000, int(limit)))
+    with _DB_LOCK:
+        conn = _get_curation_conn(db_path, create_if_missing=False)
+        if conn is None:
+            return []
+        rows = conn.execute(
+            """
+            SELECT item_id
+            FROM item_curation
+            WHERE starred = 1 AND (digestion_override IS NULL OR digestion_override != 'dismissed')
+            ORDER BY updated_at DESC, item_id DESC
+            LIMIT ?
+            """,
+            (safe_limit,),
+        ).fetchall()
+        return [int(r["item_id"]) for r in rows]
+
+
 def curation_category_signature(db_path: Path | str) -> Optional[str]:
+    """Deterministic SQLite content digest over (item_id, custom_category) rows."""
     with _DB_LOCK:
         conn = _get_curation_conn(db_path, create_if_missing=False)
         if conn is None:
             return None
-        row = conn.execute(
+        rows = conn.execute(
             """
-            SELECT COUNT(*) AS cnt, COALESCE(MAX(updated_at), 0) AS max_ts
+            SELECT item_id, custom_category
             FROM item_curation
             WHERE custom_category IS NOT NULL
+            ORDER BY item_id ASC
             """
-        ).fetchone()
-        cnt = int(row["cnt"] or 0)
-        if cnt == 0:
+        ).fetchall()
+        if not rows:
             return None
-        return f"{cnt}:{int(row['max_ts'] or 0)}:{_MUTATION_SEQ}"
+        digest = hashlib.sha256()
+        for r in rows:
+            digest.update(f"{int(r['item_id'])}:{str(r['custom_category'])}\n".encode("utf-8"))
+        return f"{len(rows)}:{digest.hexdigest()[:16]}"
 
 
 def sanitize_feed_host(url_or_host: str) -> str:
@@ -764,17 +770,14 @@ def summarize_feed_snacking(
 
 
 def evict_item_curation(db_path: Path | str, *, item_id: int) -> None:
-    global _MUTATION_SEQ
     with _DB_LOCK:
         conn = _get_curation_conn(db_path, create_if_missing=False)
         if conn is None:
             return
         key = _sidecar_key(db_path)
         try:
-            cursor = conn.execute("DELETE FROM item_curation WHERE item_id = ?", (int(item_id),))
+            conn.execute("DELETE FROM item_curation WHERE item_id = ?", (int(item_id),))
             conn.commit()
-            if cursor.rowcount:
-                _MUTATION_SEQ += 1
         except sqlite3.Error as exc:
             try:
                 conn.rollback()
@@ -812,7 +815,6 @@ def evict_item_curation(db_path: Path | str, *, item_id: int) -> None:
 
 
 def remove_curation_sidecar(db_path: Path | str) -> None:
-    global _MUTATION_SEQ
     if _is_memory_db(db_path):
         return
     base = curation_sidecar_path(db_path)
@@ -833,4 +835,3 @@ def remove_curation_sidecar(db_path: Path | str) -> None:
                     suffix or "main",
                     type(exc).__name__,
                 )
-        _MUTATION_SEQ += 1

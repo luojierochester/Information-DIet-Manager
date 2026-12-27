@@ -145,10 +145,20 @@ export function analysisSnapshot(payload) {
     }
   }
   if (isPlainObject(payload.global?.sentiment_distribution)) {
-    for (const key of ['positive', 'neutral', 'negative']) {
-      if (!Object.hasOwn(payload.global.sentiment_distribution, key)) continue
-      const pct = ratioPercent(payload.global.sentiment_distribution[key])
-      if (pct !== null) snapshot.sentimentDistribution[key] = pct
+    const dist = payload.global.sentiment_distribution
+    const keys = ['positive', 'neutral', 'negative']
+    const allowed = new Set(keys)
+    const ownEntries = Object.entries(dist).filter(([key]) => !UNSAFE_KEYS.has(key))
+    if (
+      ownEntries.length > 0 &&
+      ownEntries.every(([key, value]) => allowed.has(key) && ratioPercent(value) !== null)
+    ) {
+      const total = ownEntries.reduce((sum, [, value]) => sum + value, 0)
+      if (Math.abs(total - 1) <= 0.001) {
+        for (const key of keys) {
+          snapshot.sentimentDistribution[key] = Object.hasOwn(dist, key) ? ratioPercent(dist[key]) : 0
+        }
+      }
     }
   }
   return snapshot
@@ -314,7 +324,7 @@ export function rankedSearchResults(payload) {
     query: String(payload.query || ''),
     mode: String(payload.mode || 'hybrid'),
     total: payload.total,
-    items: payload.items,
+    items: payload.items.filter(item => item && typeof item === 'object' && !Array.isArray(item)),
   }
 }
 
@@ -325,7 +335,14 @@ export function similarItemsList(payload) {
   }
   return {
     itemId: payload.item_id,
-    items: payload.items.filter(item => item && Number.isSafeInteger(item.id)),
+    items: payload.items
+      .filter(item => item && typeof item === 'object' && !Array.isArray(item) && Number.isSafeInteger(item.id))
+      .map(item => ({
+        ...item,
+        similarity_score: typeof item.similarity_score === 'number' && Number.isFinite(item.similarity_score)
+          ? item.similarity_score
+          : null,
+      })),
   }
 }
 
@@ -432,6 +449,59 @@ export function cognitiveMetabolismSnapshot(payload) {
     && new Set(cleanedHours.map(h => h.hour)).size === 24
     ? cleanedHours
     : []
+  const validPct = value => (
+    typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 100 ? value : null
+  )
+  const cleanNodes = Array.isArray(payload.constellation.nodes)
+    ? payload.constellation.nodes
+      .filter(node => (
+        node && typeof node === 'object' && !Array.isArray(node)
+        && node.id !== null && node.id !== undefined && node.id !== ''
+        && typeof node.x === 'number' && Number.isFinite(node.x)
+        && typeof node.y === 'number' && Number.isFinite(node.y)
+      ))
+      .map(node => ({
+        ...node,
+        dwell_ms: nonNegFinite(node.dwell_ms) ?? 0,
+        scroll_pct: validPct(node.scroll_pct),
+      }))
+    : []
+  const validNodeIds = new Set(cleanNodes.map(node => node.id))
+  const cleanEdges = Array.isArray(payload.constellation.edges)
+    ? payload.constellation.edges
+      .filter(edge => (
+        edge && typeof edge === 'object' && !Array.isArray(edge)
+        && edge.source !== null && edge.source !== undefined
+        && edge.target !== null && edge.target !== undefined
+        && validNodeIds.has(edge.source) && validNodeIds.has(edge.target)
+        && typeof edge.similarity === 'number' && Number.isFinite(edge.similarity)
+      ))
+      .map(edge => ({
+        ...edge,
+        bridge: Boolean(edge.bridge),
+      }))
+    : []
+  const cleanSerendipity = Array.isArray(payload.serendipity)
+    ? payload.serendipity
+      .filter(gem => (
+        gem && typeof gem === 'object' && !Array.isArray(gem)
+        && gem.id !== null && gem.id !== undefined && gem.id !== ''
+      ))
+      .map(gem => ({
+        ...gem,
+        dwell_ms: nonNegFinite(gem.dwell_ms),
+        scroll_pct: validPct(gem.scroll_pct),
+        similarity_pct: validPct(gem.similarity_pct),
+      }))
+    : []
+  const cleanTopHosts = Array.isArray(payload.feed_snacking?.top_hosts)
+    ? payload.feed_snacking.top_hosts
+      .filter(entry => (
+        entry && typeof entry === 'object' && !Array.isArray(entry)
+        && typeof entry.host === 'string' && entry.host.trim().length > 0
+        && nonNegFinite(entry.dwell_ms) !== null
+      ))
+    : []
   return {
     generatedAt: payload.generated_at,
     windowDays: payload.window_days,
@@ -444,19 +514,19 @@ export function cognitiveMetabolismSnapshot(payload) {
     circadian_hours: validHours,
     constellation: {
       dim: Number.isSafeInteger(payload.constellation.dim) && payload.constellation.dim > 0 ? payload.constellation.dim : null,
-      nodeCount: nonNegFinite(payload.constellation.node_count),
-      edgeCount: nonNegFinite(payload.constellation.edge_count),
+      nodeCount: cleanNodes.length,
+      edgeCount: cleanEdges.length,
       crossDomainBridges: nonNegFinite(payload.constellation.cross_domain_bridges),
-      nodes: Array.isArray(payload.constellation.nodes) ? payload.constellation.nodes : [],
-      edges: Array.isArray(payload.constellation.edges) ? payload.constellation.edges : [],
+      nodes: cleanNodes,
+      edges: cleanEdges,
     },
-    serendipity: Array.isArray(payload.serendipity) ? payload.serendipity : [],
+    serendipity: cleanSerendipity,
     feed_snacking: payload.feed_snacking && typeof payload.feed_snacking === 'object'
       ? {
           total_dwell_ms: nonNegFinite(payload.feed_snacking.total_dwell_ms),
           session_count: nonNegFinite(payload.feed_snacking.session_count),
           scroll_bursts: nonNegFinite(payload.feed_snacking.scroll_bursts),
-          top_hosts: Array.isArray(payload.feed_snacking.top_hosts) ? payload.feed_snacking.top_hosts : [],
+          top_hosts: cleanTopHosts,
         }
       : { total_dwell_ms: null, session_count: null, scroll_bursts: null, top_hosts: [] },
     window_delta: payload.window_delta && typeof payload.window_delta === 'object'

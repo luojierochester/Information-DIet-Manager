@@ -7,7 +7,7 @@
 
 无论是硬核文章、深度影评、兴趣攻略还是日常资讯——不以“是不是在学习”论高低，<br/>只帮你看清吃进脑子里的是**细嚼慢咽的原切好内容**，还是刷完只剩空虚烦躁的**超加工碎片零食与情绪高盐垃圾**。
 
-[![Platform](https://img.shields.io/badge/平台-Windows%2010%2F11-0078D6?style=flat-square)](#3-分钟装好跑起来)
+[![Platform](https://img.shields.io/badge/平台-Windows%2010%2F11%20%7C%20macOS%20%7C%20Linux-0078D6?style=flat-square)](#3-分钟装好跑起来)
 [![Browser](https://img.shields.io/badge/扩展-Chrome%20MV3%200.5.0-10B981?style=flat-square)](#3-分钟装好跑起来)
 [![Privacy](https://img.shields.io/badge/隐私-100%25%20本地运行-38BDF8?style=flat-square)](#隐私与统计边界)
 [![Search](https://img.shields.io/badge/检索-SQLite%20FTS5%20%2B%20256D%20向量-818CF8?style=flat-square)](#它能帮你做什么)
@@ -28,7 +28,7 @@
 
 我们每天都能在手表上看到步数、心率和卡路里，唯独对大脑每天吃进去的信息毫无概念。
 
-**Information Diet Manager** 是一套完全运行在你自己电脑上的桌面小工具（Windows 托盘程序 + Chrome 扩展）：不需要注册账号，不往任何云端传数据。扩展在后台静默记下前台页面的停留时长与阅读进度，工作台把它们整理成直观的图表、语义星图和消化胶囊。
+**Information Diet Manager** 是一套完全运行在你自己电脑上的本地桌面小工具（Windows 托盘程序 / macOS 与 Linux 本地桌面启动器 + Chrome 扩展）：不需要注册账号，不往任何云端传数据。扩展在后台静默记下前台页面的停留时长与阅读进度，工作台把它们整理成直观的图表、语义星图和消化胶囊。
 
 ---
 
@@ -74,15 +74,26 @@
 
 ## 3 分钟装好跑起来
 
-当前版本面向 **Windows 10 / 11（64 位）+ Chrome 浏览器**。不需要下载几个 G 的机器学习模型，开箱就能跑满全部图表和检索。
+首要支持 **Windows 10 / 11（64 位）+ Chrome 浏览器**（附带系统托盘与免安装便携包），同时完整支持 **macOS 与 Linux**（含 POSIX 启动脚本、原生配对确认弹窗、`SIGTERM` 优雅退出与 XDG / `Application Support` 标准数据目录；暂不提供 macOS/Linux 系统托盘与独立二进制安装包）。不需要下载几个 G 的机器学习模型，开箱就能跑满全部图表和检索。
 
-### 方式一：双击一键自举启动（推荐）
+### 方式一：一键自举启动（推荐）
 
+**Windows 10 / 11：**
 1. 确保电脑已安装 **Python 3.12**（如果直接下载包含 `runtime\python` 的**免安装便携版压缩包**，连 Python 和 Node.js 都无需安装）；
 2. 直接双击仓库根目录下的 **`Start-IDM-Desktop.bat`**：
    - 首次运行时会自动创建 `.venv`、按 SHA-256 哈希锁安装最小依赖、校验前端静态资源并完成本机健康自检；
    - 右下角系统托盘会驻留图标，并自动弹出已完成免密解锁的信息饮食工作台（首日收录满 5 篇即可一键点亮饮食图谱）。
-3. **零污染先睹为快（可选）**：若想在挂载浏览器扩展前先交互体验完整的多日 256 维共鸣星图、饮食回执与营养成分表，直接双击 **`Start-IDM-Demo.bat`**（或执行 `python scripts/run_desktop.py --demo`）——它会在系统临时目录独立开辟演示沙盒，绝不触碰或污染你的个人数据库。
+3. **零污染先睹为快（可选）**：若想在挂载浏览器扩展前先交互体验完整的多日 256 维共鸣星图、饮食回执与营养成分表，直接双击 **`Start-IDM-Demo.bat`**（或执行 `python scripts/run_desktop.py --demo`）——它会在系统临时目录独立开辟每会话隔离演示沙盒，退出时自动清理，绝不触碰或污染你的个人数据库。
+
+**macOS / Linux：**
+```bash
+# 一键自举 .venv（Python 3.12 默认启用全量 SHA-256 哈希锁）、构建前端并启动本地工作台
+./start-idm-desktop.sh
+
+# 零污染演示沙盒（退出时自动清理临时目录）
+./start-idm-demo.sh
+```
+> macOS 上扩展配对支持原生 AppleScript 确认框（通过 `osascript` 安全参数传递）；Linux 桌面环境支持 `zenity` / `kdialog` 原生弹窗，SSH / 无图形界面环境则自动停用浏览器拉起并打印本机地址与退出指引，始终支持网页工作台内一键审核配对。
 
 ### 方式二：命令行手动初始化（适合开发者）
 
@@ -105,8 +116,8 @@ py -3.12 -m venv .venv
 
 把浏览记录交给软件是一件需要信任的事，所以我们把边界定得很死：
 
-- **数据只留在本地**：SQLite 数据库与凭证默认保存在当前 Windows 用户的 `%LOCALAPPDATA%\InformationDietManager\` 目录下，后端服务仅监听本机回环地址 `127.0.0.1`，不联网上传，也不提供公网访问接口。你可以在右上角「偏好设置 → 数据与备份」中随时导出带 SHA-256 校验的 JSON 备份、删除单条记录或清空整库。
-- **采集克制且权限隔离**：扩展新装默认关闭；开启后只记录可见的顶层 HTTP/HTTPS 页面，自动跳过无痕窗口、本地开发地址、含密码输入框的页面以及你列入黑名单的域名（建议把邮箱、网银和内部后台加进去），正文最多截取前 1,000 字符并剔除表单区域。扩展使用的采集凭证只有“写入”权限，无法读取、导出或删除已有数据库内容。
+- **数据只留在本地**：SQLite 数据库与凭证默认保存在当前操作系统私有用户目录下（Windows：`%LOCALAPPDATA%\InformationDietManager\`；macOS：`~/Library/Application Support/InformationDietManager/`，并自动保留旧版 `~/.local/share/` 数据；Linux：`$XDG_DATA_HOME/InformationDietManager/` 或 `~/.local/share/InformationDietManager/`），Windows 启用句柄级私有 NTFS DACL，POSIX 启用 `O_NOFOLLOW` + `fchmod(0o700/0o600)` 与目录 `fsync`。后端服务仅监听本机回环地址 `127.0.0.1`，不联网上传，也不提供公网访问接口。你可以在右上角「偏好设置 → 数据与备份」中随时导出带 SHA-256 校验的 JSON 备份、删除单条记录或清空整库。
+- **采集克制且权限隔离**：扩展新装默认关闭；开启后只记录可见且聚焦的顶层 HTTP/HTTPS 页面，自动跳过无痕窗口、本机回环/私有局域网与 `.local`/`.internal`/`.lan` 地址、含密码或支付卡片字段的页面（含开放与封闭 Shadow DOM）以及你列入黑名单的域名（建议把邮箱、网银和内部后台加进去），正文最多截取前 1,000 字符并剔除表单区域。扩展使用的采集凭证只有“写入”权限，无法读取、导出或删除已有数据库内容。
 - **统计坦诚，不装神弄鬼**：停留时长与滚动深度来自浏览器实测；而主题分类、情绪倾向、相邻同质度与 256 维向量投影均明确标为**实验统计**（支持零重依赖直接运行，也支持通过 `scripts/export_onnx_models.py` 自行挂载本地 INT8 `ONNX` 模型）。样本不足 5 条或某天没有观测数据时直接留白，绝不拿 `0%` 硬凑平滑曲线，也不构成任何心理状态或临床意义上的“健康诊断”。
 
 ### 本机回环架构一览
@@ -124,7 +135,7 @@ flowchart LR
 
 ## 开发者与进阶文档
 
-当前版本处于本地开发预览阶段（Windows + Chrome 首要支持，顶层第一方代码 `LICENSE` 待权利人补齐；跨平台兼容、逐站细粒度授权与真实模型准确率验收仍在持续完善中）。最近一次本地验证快照（详见[最新质量状态](docs/quality-status-2026-12-27.md)）：Python `2,324 passed, 1 skipped, 200 subtests passed, 0 failed`（Round 18）、前端单测 `47/47` / 构建 `414ms` `0` warnings / 真实 Chromium E2E `36/36` / 中英键对称 `352/352`（Round 18）、扩展 `0.5.0` 单测 `67/67` / E2E `17/17`（运行文件基线 `316d044`）/ 加固版 CWS 确定性打包 `19 files, 115,533 bytes`（Round 18）。上述结果仅代表本地合成与端到端回归，不含真实人工双标语料模型准确率或远端 CI 结论。
+当前版本处于本地开发预览阶段（Windows + Chrome 首要支持，macOS / Linux 本地运行与 GitHub Actions 跨平台 CI 矩阵已接入，顶层第一方代码 `LICENSE` 待权利人补齐；逐站细粒度授权与真实模型准确率验收仍在持续完善中）。最近一次本地验证快照（详见[最新质量状态](docs/quality-status-2026-12-27.md)）：Python `2,405 passed, 1 skipped, 200 subtests passed, 0 failed`（Round 20）、前端单测 `62/62` / 构建 `419ms` `0` warnings / 真实 Chromium E2E `36/36` / 中英键对称 `357/357`（Round 20）、扩展 `0.5.0` 单测 `80/80` / 真实 Chromium E2E `17/17` / 跨 OS 确定性 CWS 打包 `19 files, 121,454 bytes`（Round 20）。上述结果仅代表本机 Windows 合成与端到端回归，不含真实人工双标语料模型准确率或远端 GitHub Actions（含 `ubuntu-latest` / `macos-latest`）CI 结论。
 
 <details>
 <summary><strong>🛠️ 我想改代码、单独联调前后端或跑自动化测试（点击展开）</strong></summary>

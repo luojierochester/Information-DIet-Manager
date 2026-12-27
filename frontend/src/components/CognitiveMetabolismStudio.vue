@@ -95,19 +95,19 @@
           </div>
         </div>
 
-        <div v-if="hasCircadianHours" class="equalizer-bars" role="list" @mouseleave="hoveredHour = null">
+        <div v-if="hasCircadianHours" class="equalizer-bars" role="list" @mouseleave="hoveredHourIndex = null">
           <div
             v-for="slot in normalizedHours"
             :key="slot.hour"
             role="listitem"
             tabindex="0"
             class="eq-col"
-            :class="{ 'is-hovered': hoveredHour?.hour === slot.hour }"
+            :class="{ 'is-hovered': hoveredHourIndex === slot.hour }"
             :aria-label="slot.tooltip"
             :title="slot.tooltip"
-            @mouseenter="hoveredHour = slot"
-            @focus="hoveredHour = slot"
-            @blur="hoveredHour = null"
+            @mouseenter="hoveredHourIndex = slot.hour"
+            @focus="hoveredHourIndex = slot.hour"
+            @blur="hoveredHourIndex = null"
           >
             <div class="eq-track">
               <div
@@ -181,10 +181,10 @@
                 class="gem-link"
               >{{ gem.title || t.untitled }}</a>
               <button v-else type="button" class="gem-link gem-link-btn" @click="$emit('inspect-item', gem.id)">{{ gem.title || t.untitled }}</button>
-              <span v-if="formatDwell(gem.dwell_ms) || gem.scroll_pct != null" class="gem-inline-stats">
+              <span v-if="formatDwell(gem.dwell_ms) || hasFiniteScroll(gem)" class="gem-inline-stats">
                 <template v-if="formatDwell(gem.dwell_ms)">{{ t.dwellBadge }} {{ formatDwell(gem.dwell_ms) }}</template>
-                <template v-if="formatDwell(gem.dwell_ms) && gem.scroll_pct != null"> · </template>
-                <template v-if="gem.scroll_pct != null">{{ t.scrollBadge }} {{ gem.scroll_pct }}%</template>
+                <template v-if="formatDwell(gem.dwell_ms) && hasFiniteScroll(gem)"> · </template>
+                <template v-if="hasFiniteScroll(gem)">{{ t.scrollBadge }} {{ Math.round(gem.scroll_pct) }}%</template>
               </span>
             </div>
             <div class="gem-side-meta">
@@ -214,7 +214,7 @@
             <button v-else type="button" class="gem-link gem-link-btn" @click="$emit('inspect-item', gem.id)">{{ gem.title || t.untitled }}</button>
             <div class="gem-meta-foot">
               <span v-if="formatDwell(gem.dwell_ms)">{{ t.dwellBadge }} {{ formatDwell(gem.dwell_ms) }}</span>
-              <span v-if="gem.scroll_pct != null">{{ t.scrollBadge }} {{ gem.scroll_pct }}%</span>
+              <span v-if="hasFiniteScroll(gem)">{{ t.scrollBadge }} {{ Math.round(gem.scroll_pct) }}%</span>
               <button type="button" class="gem-trace-action" @click="$emit('inspect-item', gem.id)">
                 {{ t.locateInTrace }}
               </button>
@@ -240,12 +240,13 @@ const props = defineProps({
 
 const emit = defineEmits(['select-diet-mode', 'inspect-item'])
 
-const hoveredHour = ref(null)
+const hoveredHourIndex = ref(null)
 
 const dietModes = DIET_MODES
 const safeUrl = url => safeHttpUrl(url)
 const formatDwell = ms => formatDwellDuration(ms)
 const hasSimilarity = gem => typeof gem?.similarity_pct === 'number' && Number.isFinite(gem.similarity_pct)
+const hasFiniteScroll = gem => typeof gem?.scroll_pct === 'number' && Number.isFinite(gem.scroll_pct) && gem.scroll_pct >= 0
 
 function isTabStopMode(modeId) {
   const hasMatch = dietModes.some(m => m.id === props.activeDietMode)
@@ -411,6 +412,12 @@ const normalizedHours = computed(() => {
   })
 })
 
+const hoveredHour = computed(() => (
+  hoveredHourIndex.value === null
+    ? null
+    : (normalizedHours.value.find(s => s.hour === hoveredHourIndex.value) || null)
+))
+
 const feedSnackingPill = computed(() => {
   const ms = Number(props.metabolism?.feed_snacking?.total_dwell_ms || 0)
   const dur = formatDwellDuration(ms)
@@ -427,7 +434,11 @@ const activePeakSlot = computed(() => {
   return props.t.peakAtHour.replace('{h}', String(best.hour).padStart(2, '0'))
 })
 
-const serendipity = computed(() => props.metabolism?.serendipity || [])
+const serendipity = computed(() => (
+  Array.isArray(props.metabolism?.serendipity)
+    ? props.metabolism.serendipity.filter(gem => gem && typeof gem === 'object' && !Array.isArray(gem) && gem.id !== null && gem.id !== undefined)
+    : []
+))
 </script>
 
 <style scoped>

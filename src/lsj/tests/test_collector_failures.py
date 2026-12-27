@@ -20,7 +20,11 @@ UTILS = Path(__file__).resolve().parents[1] / "src" / "algorithms" / "utils"
 
 
 @pytest.fixture(params=["classifier", "sentiment"])
-def factory(request, monkeypatch):
+def factory(request, monkeypatch, tmp_path_factory):
+    env_root = tmp_path_factory.mktemp("collector-failures-env")
+    monkeypatch.setenv("LOCALAPPDATA", str(env_root / "local"))
+    monkeypatch.setenv("HOME", str(env_root / "home"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(env_root / "state"))
     kind = request.param
     name = f"_failure_fixture_{kind}"
     spec = importlib.util.spec_from_file_location(name, UTILS / f"{kind}_data_collector.py")
@@ -509,7 +513,10 @@ def test_actual_collector_cli_has_safe_exit_status(tmp_path, kind, fault, code):
         [sys.executable, "-B", "-X", "utf8", "-c", CLI_HARNESS,
          str(UTILS / f"{kind}_data_collector.py"), fault, str(output)],
         cwd=tmp_path, env={**os.environ, "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1",
-                          "LOCALAPPDATA": str(tmp_path / "local"), "HF_HOME": str(tmp_path / "hf")},
+                          "LOCALAPPDATA": str(tmp_path / "local"),
+                          "HOME": str(tmp_path / "home"),
+                          "XDG_STATE_HOME": str(tmp_path / "state"),
+                          "HF_HOME": str(tmp_path / "hf")},
         capture_output=True, text=True, encoding="utf-8", timeout=20,
     )
     assert process.returncode == code

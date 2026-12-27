@@ -25,7 +25,11 @@ globalThis.IDMCollector = (() => {
     'x.com', 'twitter.com', 'xiaohongshu.com', 'www.xiaohongshu.com',
     'douyin.com', 'www.douyin.com', 'taobao.com', 'www.taobao.com', 'jd.com', 'www.jd.com',
   ]);
-  const UTILITY_PATH_RE = /^\/(login|signin|sign-in|signup|sign-up|logout|oauth|authorize|sso|cas|cart|checkout|pay|payment|passport|account\/login)(\/|$)/i;
+  const UTILITY_PREFIX = '(?:\\/(?:[a-z]{2}(?:-[a-z]{2,4})?|v\\d+|api|auth|accounts?|users?|members?|sessions?|security|settings|shop|store|orders?|my|id|identity|connect|u|i)){0,2}';
+  const UTILITY_PATH_RE = new RegExp(
+    `^${UTILITY_PREFIX}\\/(?:login|signin|sign-in|sign_in|signup|sign-up|sign_up|logout|log-out|log_out|oauth2?|authorize|sso|cas|cart|checkout|pay|payment|payments|passport|billing|2fa|mfa)(\\/|$)`,
+    'i',
+  );
 
   function isPortalFeedUrl(value) {
     try {
@@ -68,7 +72,7 @@ globalThis.IDMCollector = (() => {
     exploration: [],
     detox: ['ent', 'soc', 'news'],
   });
-  const PRIVATE_PARAMS = /^(access_token|refresh_token|id_token|token|auth_token|code|auth|authorization|password|passwd|api_key|apikey|key|session|sessionid|session_id|sid|phpsessid|jsessionid|csrf_token|xsrf_token|client_secret|secret|jwt|sig|signature|x-amz-signature|x-amz-credential|x-amz-security-token|x-goog-signature|state|nonce|reset_token|invite_token|magic_token|access_key|otp|email)$/i;
+  const PRIVATE_PARAMS = /^(access_token|refresh_token|id_token|token|auth_token|code|auth|authorization|password|passwd|pwd|pass|bearer|cookie|credential|api_key|apikey|key|session|sessionid|session_id|sid|phpsessid|jsessionid|csrf_token|xsrf_token|client_secret|secret|jwt|sig|signature|x-amz-signature|x-amz-credential|x-amz-security-token|x-goog-signature|ossaccesskeyid|x-oss-signature|x-oss-security-token|q-signature|googleaccessid|awsaccesskeyid|oauth_token|oauth_verifier|verify_token|confirm_token|state|nonce|reset_token|invite_token|magic_token|access_key|otp|email)$/i;
   const clone = value => structuredClone(value);
   const stripInvalidChars = value => value
     .replace(/\0/g, '')
@@ -119,12 +123,55 @@ globalThis.IDMCollector = (() => {
     }))];
     return result;
   }
+  function parseIpv4Octets(host) {
+    const ipv4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+    if (!ipv4) return null;
+    const octets = [Number(ipv4[1]), Number(ipv4[2]), Number(ipv4[3]), Number(ipv4[4])];
+    return octets.every(n => n <= 255) ? octets : null;
+  }
+  function isLoopbackHost(rawHost) {
+    if (typeof rawHost !== 'string') return false;
+    const host = rawHost.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+    if (!host) return false;
+    if (['localhost', '0.0.0.0', '::1', '::'].includes(host)) return true;
+    if (host.endsWith('.localhost')) return true;
+    if (/^0:0:0:0:0:0:0:[01]$/.test(host)) return true;
+    if (/^(?:::|0:0:0:0:0:)ffff:(?:7f[0-9a-f]{2}|0{1,4}):[0-9a-f]{1,4}$/i.test(host)) return true;
+    const mappedV4 = host.match(/^(?:::|0:0:0:0:0:)ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/i);
+    if (mappedV4) {
+      const octets = parseIpv4Octets(mappedV4[1]);
+      if (octets && (octets[0] === 127 || octets[0] === 0)) return true;
+    }
+    const octets = parseIpv4Octets(host);
+    return Boolean(octets && octets[0] === 127);
+  }
+  function isBlockedHost(rawHost) {
+    if (typeof rawHost !== 'string') return true;
+    const host = rawHost.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+    if (!host) return true;
+    if (isLoopbackHost(host)) return true;
+    if (['local', 'internal', 'lan'].includes(host)) return true;
+    if (host.endsWith('.local') || host.endsWith('.internal') || host.endsWith('.lan')) return true;
+    // IPv4-mapped IPv6 (::ffff:0:0/96), IPv6 link-local (fe80::/10), and IPv6 ULA (fc00::/7)
+    if (/^::ffff:/i.test(host) || /^0:0:0:0:0:ffff:/i.test(host)) return true;
+    if (/^fe[89ab][0-9a-f]:/i.test(host) || /^f[cd][0-9a-f]{2}:/i.test(host)) return true;
+    const ipv4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+    if (ipv4) {
+      const a = Number(ipv4[1]), b = Number(ipv4[2]), c = Number(ipv4[3]), d = Number(ipv4[4]);
+      if (a > 255 || b > 255 || c > 255 || d > 255) return true;
+      if (a === 0 || a === 10 || a === 127) return true;
+      if (a === 100 && b >= 64 && b <= 127) return true;
+      if (a === 169 && b === 254) return true;
+      if (a === 172 && b >= 16 && b <= 31) return true;
+      if (a === 192 && b === 168) return true;
+    }
+    return false;
+  }
   function allowedUrl(value, settings) {
     try {
       const url = new URL(normalizeUrl(value));
       const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
-      if (['localhost', '0.0.0.0', '::1', '::'].includes(host) || host.endsWith('.localhost')
-        || /^127\./.test(host) || /^::ffff:7f[0-9a-f]{2}:/.test(host)) return false;
+      if (isBlockedHost(host)) return false;
       if (settings.blockedDomains.some(domain => host === domain || host.endsWith('.' + domain))) return false;
       if (settings.smartFilter !== false && isNoiseUrl(url.href)) return false;
       return true;
@@ -134,8 +181,7 @@ globalThis.IDMCollector = (() => {
     try {
       const url = new URL(normalizeUrl(value));
       const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
-      if (['localhost', '0.0.0.0', '::1', '::'].includes(host) || host.endsWith('.localhost')
-        || /^127\./.test(host) || /^::ffff:7f[0-9a-f]{2}:/.test(host)) return false;
+      if (isBlockedHost(host)) return false;
       if (settings.blockedDomains.some(domain => host === domain || host.endsWith('.' + domain))) return false;
       return settings.smartFilter !== false && isPortalFeedUrl(url.href);
     } catch { return false; }
@@ -200,11 +246,12 @@ globalThis.IDMCollector = (() => {
   }
   function createCollector({ storage, sessionStorage = null, fetchImpl, clock = Date.now, uuid = () => crypto.randomUUID(),
     random = Math.random, requestTimeoutMs = 10000, batchLimit = 20, batchBudgetMs = 20000, version = 'unknown' }) {
-    let serial = Promise.resolve(), flight = null, flightGeneration = -1, generation = 0, controller = null;
+    let serial = Promise.resolve(), flight = null, flightGeneration = -1, flightForce = false, pendingForceFlush = null, pendingForceGeneration = -1, generation = 0, controller = null;
     let pendingPairing = null, pairingEpoch = 0, pairingPollFlight = null;
     let recentVisits = [], snoozedUntil = 0, cachedPulse = { mode: null, restrictedChannels: [], fetchedAt: 0 };
     let visitQueue = [], feedQueue = [];
-    let sessionHydrated = false, sessionMutatedSnooze = false, sessionMutatedPulse = false;
+    let telemetryBackoff = { attempts: 0, nextAttemptAt: 0, authBlocked: false, lastError: null };
+    let sessionHydrated = false, sessionHydratePromise = null, sessionMutatedSnooze = false, sessionMutatedPulse = false, sessionMutatedBackoff = false;
     function isQuotaError(error) {
       if (error?.name === 'QuotaExceededError') return true;
       const msg = String(error?.message || error || '');
@@ -218,69 +265,109 @@ globalThis.IDMCollector = (() => {
         throw error;
       }
     }
-    function isTransientError(reason) {
-      return reason === 'network_error' || reason === 'http_401' || reason === 'http_403'
-        || reason === 'http_408' || reason === 'http_429' || /^http_5\d\d$/.test(reason || '');
+    function isAuthError(reason) {
+      return reason === 'http_401' || reason === 'http_403';
+    }
+    function isRetryableTelemetryError(reason) {
+      return reason === 'network_error' || reason === 'http_408' || reason === 'http_429'
+        || /^http_5\d\d$/.test(reason || '');
+    }
+    function resetTelemetryBackoff() {
+      telemetryBackoff = { attempts: 0, nextAttemptAt: 0, authBlocked: false, lastError: null };
+      sessionMutatedBackoff = true;
+    }
+    function recordTelemetryFailure(reason) {
+      sessionMutatedBackoff = true;
+      if (isAuthError(reason)) {
+        telemetryBackoff.authBlocked = true;
+        telemetryBackoff.lastError = reason;
+        telemetryBackoff.attempts++;
+        telemetryBackoff.nextAttemptAt = clock();
+      } else if (isRetryableTelemetryError(reason)) {
+        telemetryBackoff.attempts++;
+        const delay = Math.min(3600000, 5000 * 2 ** Math.min(telemetryBackoff.attempts - 1, 10));
+        telemetryBackoff.nextAttemptAt = clock() + delay + Math.floor(random() * delay * 0.2);
+        telemetryBackoff.lastError = reason;
+      }
     }
     async function persistSessionState() {
       if (!sessionStorage?.set) return;
       try {
         await sessionStorage.set({
-          [SESSION_STATE_KEY]: clone({ snoozedUntil, recentVisits, cachedPulse, visitQueue, feedQueue }),
+          [SESSION_STATE_KEY]: clone({ snoozedUntil, recentVisits, cachedPulse, visitQueue, feedQueue, telemetryBackoff }),
         });
       } catch { /* session storage unavailable or restricted */ }
     }
-    async function hydrateSessionState() {
-      if (sessionHydrated) return;
-      sessionHydrated = true;
-      if (!sessionStorage?.get) return;
-      try {
-        const stored = await sessionStorage.get([SESSION_STATE_KEY]);
-        const entry = stored?.[SESSION_STATE_KEY];
-        if (!entry || typeof entry !== 'object') return;
-        if (!sessionMutatedSnooze && Number.isFinite(entry.snoozedUntil) && entry.snoozedUntil >= 0) {
-          snoozedUntil = entry.snoozedUntil;
+    function hydrateSessionState() {
+      if (sessionHydrated) return Promise.resolve();
+      if (sessionHydratePromise) return sessionHydratePromise;
+      sessionHydratePromise = (async () => {
+        if (!sessionStorage?.get) {
+          sessionHydrated = true;
+          return;
         }
-        if (Array.isArray(entry.recentVisits)) {
-          const validVisits = entry.recentVisits.filter(v => v && Number.isSafeInteger(v.visitedAt)
-            && Number.isFinite(v.at) && Number.isFinite(v.dwellMs) && v.dwellMs >= 0);
-          const merged = [...validVisits, ...recentVisits];
-          const dedup = new Map();
-          for (const v of merged) dedup.set(v.visitedAt, v);
-          recentVisits = [...dedup.values()].sort((a, b) => a.at - b.at).slice(-30);
-        }
-        if (!sessionMutatedPulse && entry.cachedPulse && typeof entry.cachedPulse === 'object') {
-          const mode = typeof entry.cachedPulse.mode === 'string' && entry.cachedPulse.mode.trim()
-            ? entry.cachedPulse.mode : null;
-          const restrictedChannels = Array.isArray(entry.cachedPulse.restrictedChannels)
-            ? entry.cachedPulse.restrictedChannels.filter(ch => typeof ch === 'string') : [];
-          const fetchedAt = Number.isFinite(entry.cachedPulse.fetchedAt) && entry.cachedPulse.fetchedAt >= 0
-            ? entry.cachedPulse.fetchedAt : 0;
-          cachedPulse = { mode, restrictedChannels, fetchedAt };
-        }
-        if (Array.isArray(entry.visitQueue)) {
-          const existing = [...visitQueue];
-          visitQueue = [];
-          for (const v of entry.visitQueue) {
-            if (v && typeof v.url === 'string' && Number.isSafeInteger(v.visitedAt)
-              && Number.isSafeInteger(v.activeDwellMs) && v.activeDwellMs >= 1) {
-              coalesceVisit(v);
+        try {
+          const stored = await sessionStorage.get([SESSION_STATE_KEY]);
+          const entry = stored?.[SESSION_STATE_KEY];
+          if (entry && typeof entry === 'object') {
+            if (!sessionMutatedSnooze && Number.isFinite(entry.snoozedUntil) && entry.snoozedUntil >= 0) {
+              snoozedUntil = entry.snoozedUntil;
+            }
+            if (Array.isArray(entry.recentVisits)) {
+              const validVisits = entry.recentVisits.filter(v => v && Number.isSafeInteger(v.visitedAt)
+                && Number.isFinite(v.at) && Number.isFinite(v.dwellMs) && v.dwellMs >= 0);
+              const merged = [...validVisits, ...recentVisits];
+              const dedup = new Map();
+              for (const v of merged) dedup.set(v.visitedAt, v);
+              recentVisits = [...dedup.values()].sort((a, b) => a.at - b.at).slice(-30);
+            }
+            if (!sessionMutatedPulse && entry.cachedPulse && typeof entry.cachedPulse === 'object') {
+              const mode = typeof entry.cachedPulse.mode === 'string' && entry.cachedPulse.mode.trim()
+                ? entry.cachedPulse.mode : null;
+              const restrictedChannels = Array.isArray(entry.cachedPulse.restrictedChannels)
+                ? entry.cachedPulse.restrictedChannels.filter(ch => typeof ch === 'string') : [];
+              const fetchedAt = Number.isFinite(entry.cachedPulse.fetchedAt) && entry.cachedPulse.fetchedAt >= 0
+                ? entry.cachedPulse.fetchedAt : 0;
+              cachedPulse = { mode, restrictedChannels, fetchedAt };
+            }
+            if (Array.isArray(entry.visitQueue)) {
+              const existing = [...visitQueue];
+              visitQueue = [];
+              for (const v of entry.visitQueue) {
+                if (v && typeof v.url === 'string' && Number.isSafeInteger(v.visitedAt)
+                  && Number.isSafeInteger(v.activeDwellMs) && v.activeDwellMs >= 1) {
+                  coalesceVisit(v);
+                }
+              }
+              for (const v of existing) coalesceVisit(v);
+            }
+            if (Array.isArray(entry.feedQueue)) {
+              const existing = [...feedQueue];
+              feedQueue = [];
+              for (const f of entry.feedQueue) {
+                if (f && typeof f.url === 'string' && Number.isSafeInteger(f.startedAt)
+                  && Number.isSafeInteger(f.activeDwellMs) && f.activeDwellMs >= 1) {
+                  coalesceFeed(f);
+                }
+              }
+              for (const f of existing) coalesceFeed(f);
+            }
+            if (!sessionMutatedBackoff && entry.telemetryBackoff && typeof entry.telemetryBackoff === 'object') {
+              const b = entry.telemetryBackoff;
+              telemetryBackoff = {
+                attempts: Number.isSafeInteger(b.attempts) && b.attempts >= 0 ? b.attempts : 0,
+                nextAttemptAt: Number.isFinite(b.nextAttemptAt) && b.nextAttemptAt >= 0 ? b.nextAttemptAt : 0,
+                authBlocked: Boolean(b.authBlocked),
+                lastError: typeof b.lastError === 'string' ? b.lastError : null,
+              };
             }
           }
-          for (const v of existing) coalesceVisit(v);
-        }
-        if (Array.isArray(entry.feedQueue)) {
-          const existing = [...feedQueue];
-          feedQueue = [];
-          for (const f of entry.feedQueue) {
-            if (f && typeof f.url === 'string' && Number.isSafeInteger(f.startedAt)
-              && Number.isSafeInteger(f.activeDwellMs) && f.activeDwellMs >= 1) {
-              coalesceFeed(f);
-            }
-          }
-          for (const f of existing) coalesceFeed(f);
-        }
-      } catch { /* ignore unavailable session storage */ }
+        } catch { /* ignore unavailable session storage */ }
+        sessionHydrated = true;
+      })().finally(() => {
+        sessionHydratePromise = null;
+      });
+      return sessionHydratePromise;
     }
     function coalesceVisit(entry) {
       const key = JSON.stringify([entry.url, entry.visitedAt]);
@@ -394,14 +481,6 @@ globalThis.IDMCollector = (() => {
     function mutate(action) {
       return exclusive(async () => { const state = await load(); const result = action(state); await storageSet({ [STATE_KEY]: state }); return clone(result); });
     }
-    function mutateIf(action) {
-      return exclusive(async () => {
-        const state = await load();
-        const outcome = action(state);
-        if (outcome.persist) await storageSet({ [STATE_KEY]: state });
-        return clone(outcome.value);
-      });
-    }
     function cancel() { generation++; controller?.abort(); }
     async function settings() { return exclusive(async () => clone((await load()).settings)); }
     async function updateSettings(patch) {
@@ -411,13 +490,16 @@ globalThis.IDMCollector = (() => {
         const endpointOrTokenChanged = next.apiToken !== state.settings.apiToken || next.endpoint !== state.settings.endpoint;
         let clearEpoch = pairingEpoch;
         if (endpointOrTokenChanged) {
+          await hydrateSessionState();
           clearEpoch = ++pairingEpoch;
           pendingPairing = null;
           cachedPulse = { mode: null, restrictedChannels: [], fetchedAt: 0 };
           sessionMutatedPulse = true;
+          resetTelemetryBackoff();
           for (const entry of state.queue) if (['http_401', 'http_403'].includes(entry.blocked)) {
             entry.blocked = null; entry.error = null; entry.nextAttemptAt = 0;
           }
+          if (['http_401', 'http_403'].includes(state.stats.lastError)) state.stats.lastError = null;
         }
         cancel(); state.settings = next;
         if (['invalid_settings', 'migrated_settings_reset'].includes(state.stats.lastError)) state.stats.lastError = null;
@@ -459,11 +541,16 @@ globalThis.IDMCollector = (() => {
       });
       visitQueue = [];
       feedQueue = [];
+      resetTelemetryBackoff();
       await persistSessionState();
       return result;
     }
     async function retryBlocked() {
-      return mutate(state => { cancel(); for (const item of state.queue) { item.blocked = null; item.nextAttemptAt = 0; } return { ok: true }; });
+      await hydrateSessionState();
+      const result = await mutate(state => { cancel(); for (const item of state.queue) { item.blocked = null; item.nextAttemptAt = 0; } return { ok: true }; });
+      resetTelemetryBackoff();
+      await persistSessionState();
+      return result;
     }
     async function status() {
       await hydrateSessionState();
@@ -473,6 +560,7 @@ globalThis.IDMCollector = (() => {
         return clone({ enabled: state.settings.enabled, endpoint: state.settings.endpoint, queueSize: state.queue.length,
           visitQueueSize: visitQueue.length,
           feedQueueSize: feedQueue.length,
+          telemetryAuthBlocked: Boolean(telemetryBackoff.authBlocked),
           paired: Boolean(state.settings.apiToken),
           smartFilter: state.settings.smartFilter !== false,
           localDietMode: localMode,
@@ -485,8 +573,15 @@ globalThis.IDMCollector = (() => {
           syncing: Boolean(flight), stats: state.stats });
       });
     }
-    async function drainTelemetryQueues(epoch, currentSettings, startedAt) {
-      let dirty = false;
+    async function drainTelemetryQueues(epoch, currentSettings, startedAt, force) {
+      const outcome = { attempted: 0, failed: 0, error: null, dirty: false, authBlocked: telemetryBackoff.authBlocked };
+      if (telemetryBackoff.authBlocked) {
+        outcome.error = telemetryBackoff.lastError || 'http_401';
+        return outcome;
+      }
+      if (!force && clock() < telemetryBackoff.nextAttemptAt) {
+        return outcome;
+      }
       let visitTarget, feedTarget;
       try {
         const vp = new URL(endpoint(currentSettings.endpoint));
@@ -495,39 +590,77 @@ globalThis.IDMCollector = (() => {
         const fp = new URL(endpoint(currentSettings.endpoint));
         fp.pathname = '/collect/feed';
         feedTarget = fp.href;
-      } catch { return; }
+      } catch { return outcome; }
+      let halted = false;
       let attemptedVisits = 0;
-      while (visitQueue.length > 0 && attemptedVisits < batchLimit && clock() - startedAt < batchBudgetMs && epoch === generation) {
+      while (!halted && visitQueue.length > 0 && attemptedVisits < batchLimit && clock() - startedAt < batchBudgetMs && epoch === generation) {
         const entry = { ...visitQueue[0] };
         attemptedVisits++;
+        outcome.attempted++;
         const res = await postTelemetry(visitTarget, currentSettings.apiToken, {
           url: entry.url, visited_at: entry.visitedAt, active_dwell_ms: entry.activeDwellMs, max_scroll_pct: entry.maxScrollPct,
         });
         if (epoch !== generation) break;
-        if (res.ok || !isTransientError(res.reason)) {
+        if (res.ok) {
           removeVisit(entry.url, entry.visitedAt, entry.activeDwellMs);
-          dirty = true;
+          resetTelemetryBackoff();
+          outcome.dirty = true;
+        } else if (isAuthError(res.reason)) {
+          recordTelemetryFailure(res.reason);
+          outcome.authBlocked = true;
+          outcome.failed++;
+          outcome.error = res.reason;
+          outcome.dirty = true;
+          halted = true;
+        } else if (isRetryableTelemetryError(res.reason)) {
+          recordTelemetryFailure(res.reason);
+          outcome.failed++;
+          outcome.error = res.reason;
+          outcome.dirty = true;
+          halted = true;
         } else {
-          break;
+          removeVisit(entry.url, entry.visitedAt, entry.activeDwellMs);
+          outcome.failed++;
+          outcome.error = res.reason;
+          outcome.dirty = true;
         }
       }
       let attemptedFeeds = 0;
-      while (feedQueue.length > 0 && attemptedFeeds < batchLimit && clock() - startedAt < batchBudgetMs && epoch === generation) {
+      while (!halted && feedQueue.length > 0 && attemptedFeeds < batchLimit && clock() - startedAt < batchBudgetMs && epoch === generation) {
         const entry = { ...feedQueue[0] };
         attemptedFeeds++;
+        outcome.attempted++;
         const res = await postTelemetry(feedTarget, currentSettings.apiToken, {
           url: entry.url, channel: entry.channel, started_at: entry.startedAt,
           active_dwell_ms: entry.activeDwellMs, scroll_bursts: entry.scrollBursts,
         });
         if (epoch !== generation) break;
-        if (res.ok || !isTransientError(res.reason)) {
+        if (res.ok) {
           removeFeed(entry.url, entry.startedAt, entry.activeDwellMs, entry.scrollBursts);
-          dirty = true;
+          resetTelemetryBackoff();
+          outcome.dirty = true;
+        } else if (isAuthError(res.reason)) {
+          recordTelemetryFailure(res.reason);
+          outcome.authBlocked = true;
+          outcome.failed++;
+          outcome.error = res.reason;
+          outcome.dirty = true;
+          halted = true;
+        } else if (isRetryableTelemetryError(res.reason)) {
+          recordTelemetryFailure(res.reason);
+          outcome.failed++;
+          outcome.error = res.reason;
+          outcome.dirty = true;
+          halted = true;
         } else {
-          break;
+          removeFeed(entry.url, entry.startedAt, entry.activeDwellMs, entry.scrollBursts);
+          outcome.failed++;
+          outcome.error = res.reason;
+          outcome.dirty = true;
         }
       }
-      if (dirty) await persistSessionState();
+      if (outcome.dirty) await persistSessionState();
+      return outcome;
     }
     async function performFlush(force) {
       await hydrateSessionState();
@@ -535,17 +668,42 @@ globalThis.IDMCollector = (() => {
       const result = { ok: true, inserted: 0, duplicates: 0, failed: 0, attempted: 0, cancelled: false };
       let markedFlushAt = false, articleHalted = false;
       while (result.attempted < batchLimit && clock() - startedAt < batchBudgetMs) {
-        const candidate = await mutateIf(state => {
+        const candidate = await exclusive(async () => {
+          const state = await load();
           let persist = false;
-          if (!markedFlushAt) { state.stats.lastFlushAt = startedAt; markedFlushAt = true; persist = true; }
-          if (epoch !== generation || !state.settings.enabled || !state.settings.apiToken) return { persist, value: null };
+          const hasAnyWork = state.queue.length > 0 || visitQueue.length > 0 || feedQueue.length > 0;
+          if (!markedFlushAt) {
+            markedFlushAt = true;
+            if (hasAnyWork) { state.stats.lastFlushAt = startedAt; persist = true; }
+          }
+          if (epoch !== generation || !state.settings.enabled || !state.settings.apiToken) {
+            if (persist) {
+              try { await storageSet({ [STATE_KEY]: state }); }
+              catch (err) { if (err?.code !== 'storage_quota_exceeded') throw err; }
+            }
+            return null;
+          }
           endpoint(state.settings.endpoint);
           const entry = state.queue.find(item => !item.blocked && (force || item.nextAttemptAt <= clock()) && !attempted.has(item.id));
-          if (!entry) return { persist, value: null };
-          entry.attempts++;
-          const delay = Math.min(3600000, 5000 * 2 ** Math.min(entry.attempts - 1, 10));
-          entry.nextAttemptAt = clock() + delay + Math.floor(random() * delay * 0.2);
-          return { persist: true, value: { entry, endpoint: state.settings.endpoint, apiToken: state.settings.apiToken } };
+          if (!entry) {
+            if (persist) {
+              try { await storageSet({ [STATE_KEY]: state }); }
+              catch (err) { if (err?.code !== 'storage_quota_exceeded') throw err; }
+            }
+            return null;
+          }
+          const nextAttempts = entry.attempts + 1;
+          const delay = Math.min(3600000, 5000 * 2 ** Math.min(nextAttempts - 1, 10));
+          const nextAttemptAt = clock() + delay + Math.floor(random() * delay * 0.2);
+          entry.attempts = nextAttempts;
+          entry.nextAttemptAt = nextAttemptAt;
+          try {
+            await storageSet({ [STATE_KEY]: state });
+          } catch (err) {
+            if (err?.code !== 'storage_quota_exceeded') throw err;
+            // Allow HTTP delivery to proceed so removing acknowledged records frees chrome.storage.local quota.
+          }
+          return clone({ entry, nextAttempts, nextAttemptAt, endpoint: state.settings.endpoint, apiToken: state.settings.apiToken });
         });
         if (!candidate || epoch !== generation) break;
         attempted.add(candidate.entry.id); result.attempted++;
@@ -570,18 +728,28 @@ globalThis.IDMCollector = (() => {
           permanent = error === 'invalid_record' || error === 'invalid_url';
         } finally { clearTimeout(timer); controller = null; }
         if (epoch !== generation) { result.cancelled = true; break; }
-        await mutate(state => {
+        await exclusive(async () => {
+          const state = await load();
           if (epoch !== generation) { result.cancelled = true; return null; }
           const index = state.queue.findIndex(entry => entry.id === candidate.entry.id);
           if (index < 0) return null;
+          state.stats.lastFlushAt = startedAt;
           if (!error && acknowledgement(ack)) {
             state.queue.splice(index, 1);
             result.inserted += ack.inserted; result.duplicates += ack.duplicates;
             state.stats.acknowledged++; state.stats.existingPages += ack.duplicates;
             state.stats.lastSuccessAt = clock();
+            await storageSet({ [STATE_KEY]: state });
           } else {
+            state.queue[index].attempts = Math.max(state.queue[index].attempts, candidate.nextAttempts);
+            state.queue[index].nextAttemptAt = Math.max(state.queue[index].nextAttemptAt, candidate.nextAttemptAt);
             state.queue[index].error = error; state.queue[index].blocked = permanent ? error : null;
             state.stats.lastError = error; result.failed++;
+            try {
+              await storageSet({ [STATE_KEY]: state });
+            } catch (err) {
+              if (err?.code !== 'storage_quota_exceeded') throw err;
+            }
           }
           return null;
         });
@@ -592,27 +760,72 @@ globalThis.IDMCollector = (() => {
           break;
         }
       }
+      let telemetryOutcome = { attempted: 0, failed: 0, error: null, dirty: false, authBlocked: telemetryBackoff.authBlocked };
       if (!articleHalted && epoch === generation && (visitQueue.length > 0 || feedQueue.length > 0)) {
         const latestState = await exclusive(load);
         if (epoch === generation && latestState.settings.enabled && latestState.settings.apiToken) {
-          await drainTelemetryQueues(epoch, latestState.settings, startedAt);
+          telemetryOutcome = await drainTelemetryQueues(epoch, latestState.settings, startedAt, force);
         }
       }
-      return mutate(state => {
+      return exclusive(async () => {
+        const state = await load();
         result.cancelled ||= epoch !== generation;
         result.queueSize = state.queue.length;
         result.blocked = state.queue.filter(item => item.blocked).length;
-        result.ok = result.failed === 0 && !result.cancelled && result.blocked === 0 && state.settings.enabled && Boolean(state.settings.apiToken);
+        if (telemetryOutcome.error) {
+          result.failed += telemetryOutcome.failed;
+          state.stats.lastError = telemetryOutcome.error;
+        }
+        const telemetryBlocked = Boolean(telemetryOutcome.authBlocked && (visitQueue.length > 0 || feedQueue.length > 0));
+        result.ok = result.failed === 0 && !result.cancelled && result.blocked === 0 && !telemetryBlocked
+          && state.settings.enabled && Boolean(state.settings.apiToken);
         if (!state.settings.enabled) result.reason = 'disabled';
         else if (!state.settings.apiToken) result.reason = 'not_paired';
-        if (result.attempted === 0 && state.queue.length === 0) result.empty = true;
-        if (!state.queue.length && !result.failed && !result.cancelled) state.stats.lastError = null;
-        state.stats.lastFlushResult = result;
-        return result;
+        else if (telemetryBlocked && result.attempted === 0) result.reason = telemetryOutcome.error || telemetryBackoff.lastError || 'http_401';
+        if (result.attempted === 0 && telemetryOutcome.attempted === 0
+          && state.queue.length === 0 && visitQueue.length === 0 && feedQueue.length === 0) {
+          result.empty = true;
+        }
+        const canClearError = !state.queue.length && !result.failed && !result.cancelled
+          && !telemetryOutcome.error && !telemetryBlocked && visitQueue.length === 0 && feedQueue.length === 0;
+        const clearedError = canClearError && state.stats.lastError !== null;
+        if (canClearError) state.stats.lastError = null;
+        const shouldPersist = result.attempted > 0 || telemetryOutcome.attempted > 0 || Boolean(telemetryOutcome.error)
+          || clearedError || state.queue.length > 0 || visitQueue.length > 0 || feedQueue.length > 0;
+        if (shouldPersist) {
+          state.stats.lastFlushResult = result;
+          try {
+            await storageSet({ [STATE_KEY]: state });
+          } catch (err) {
+            if (err?.code !== 'storage_quota_exceeded') throw err;
+            result.ok = false;
+            if (!result.reason) result.reason = 'storage_quota_exceeded';
+          }
+        }
+        return clone(result);
       });
     }
     function flush({ force = false } = {}) {
-      if (flight && flightGeneration === generation) return flight;
+      if (flight && flightGeneration === generation) {
+        if (!force || flightForce) return flight;
+        if (pendingForceFlush && pendingForceGeneration === generation) return pendingForceFlush;
+        const myGen = generation;
+        let followUp;
+        followUp = flight.catch(() => {}).then(() => {
+          if (generation !== myGen) {
+            return { ok: false, inserted: 0, duplicates: 0, failed: 0, attempted: 0, cancelled: true };
+          }
+          return flush({ force: true });
+        }).finally(() => {
+          if (pendingForceFlush === followUp) {
+            pendingForceFlush = null;
+            pendingForceGeneration = -1;
+          }
+        });
+        pendingForceGeneration = myGen;
+        pendingForceFlush = followUp;
+        return followUp;
+      }
       const myGen = generation;
       const previous = flight;
       const run = (previous ? previous.catch(() => {}) : Promise.resolve()).then(() => {
@@ -622,11 +835,13 @@ globalThis.IDMCollector = (() => {
         return performFlush(force);
       });
       flightGeneration = myGen;
+      flightForce = Boolean(force);
       let wrapped;
       wrapped = run.finally(() => {
         if (flight === wrapped) {
           flight = null;
           flightGeneration = -1;
+          flightForce = false;
         }
       });
       flight = wrapped;
@@ -655,7 +870,6 @@ globalThis.IDMCollector = (() => {
       await hydrateSessionState();
       const state = await exclusive(load);
       if (!state.settings.enabled) return { ok: false, reason: 'disabled' };
-      if (!state.settings.apiToken) return { ok: false, reason: 'not_paired' };
       let url, targetUrl;
       try {
         url = normalizeUrl(raw?.url);
@@ -674,6 +888,16 @@ globalThis.IDMCollector = (() => {
       recentVisits = recentVisits.filter(v => now - v.at <= 600000 && v.visitedAt !== visitedAt);
       recentVisits.push({ visitedAt, at: now, dwellMs: activeDwellMs });
       if (recentVisits.length > 30) recentVisits = recentVisits.slice(-30);
+      if (!state.settings.apiToken) {
+        coalesceVisit({ url, visitedAt, activeDwellMs, maxScrollPct: scroll });
+        await persistSessionState();
+        return { ok: false, reason: 'not_paired', queued: true };
+      }
+      if (telemetryBackoff.authBlocked || now < telemetryBackoff.nextAttemptAt) {
+        coalesceVisit({ url, visitedAt, activeDwellMs, maxScrollPct: scroll });
+        await persistSessionState();
+        return { ok: false, reason: telemetryBackoff.lastError || 'network_error', queued: true };
+      }
       const myGen = generation;
       const outcome = await postTelemetry(targetUrl, state.settings.apiToken, {
         url, visited_at: visitedAt, active_dwell_ms: activeDwellMs, max_scroll_pct: scroll,
@@ -681,19 +905,27 @@ globalThis.IDMCollector = (() => {
       if (myGen !== generation) {
         return outcome.ok ? outcome : { ...outcome, queued: false, cancelled: true };
       }
+      let queued = false;
       if (outcome.ok) {
         removeVisit(url, visitedAt, activeDwellMs);
-      } else if (isTransientError(outcome.reason)) {
+        resetTelemetryBackoff();
+      } else if (isAuthError(outcome.reason)) {
         coalesceVisit({ url, visitedAt, activeDwellMs, maxScrollPct: scroll });
+        recordTelemetryFailure(outcome.reason);
+        queued = true;
+        await mutate(s => { s.stats.lastError = outcome.reason; return null; }).catch(() => {});
+      } else if (isRetryableTelemetryError(outcome.reason)) {
+        coalesceVisit({ url, visitedAt, activeDwellMs, maxScrollPct: scroll });
+        recordTelemetryFailure(outcome.reason);
+        queued = true;
       }
       await persistSessionState();
-      return outcome.ok ? outcome : { ...outcome, queued: isTransientError(outcome.reason) };
+      return outcome.ok ? outcome : { ...outcome, queued };
     }
     async function recordFeedSession(raw) {
       await hydrateSessionState();
       const state = await exclusive(load);
       if (!state.settings.enabled) return { ok: false, reason: 'disabled' };
-      if (!state.settings.apiToken) return { ok: false, reason: 'not_paired' };
       let url, originUrl, targetUrl;
       try {
         url = normalizeUrl(raw?.url);
@@ -710,6 +942,16 @@ globalThis.IDMCollector = (() => {
       if (!Number.isSafeInteger(activeDwellMs) || activeDwellMs < 1 || activeDwellMs > 86400000) return { ok: false, reason: 'invalid_record' };
       const scrollBursts = Number.isSafeInteger(raw?.scrollBursts) ? Math.max(0, Math.min(10000, raw.scrollBursts)) : 0;
       const channel = typeof raw?.channel === 'string' && raw.channel.trim() ? raw.channel.trim().toLowerCase().slice(0, 32) : 'soc';
+      if (!state.settings.apiToken) {
+        coalesceFeed({ url: originUrl, channel, startedAt, activeDwellMs, scrollBursts });
+        await persistSessionState();
+        return { ok: false, reason: 'not_paired', queued: true };
+      }
+      if (telemetryBackoff.authBlocked || clock() < telemetryBackoff.nextAttemptAt) {
+        coalesceFeed({ url: originUrl, channel, startedAt, activeDwellMs, scrollBursts });
+        await persistSessionState();
+        return { ok: false, reason: telemetryBackoff.lastError || 'network_error', queued: true };
+      }
       const myGen = generation;
       const outcome = await postTelemetry(targetUrl, state.settings.apiToken, {
         url: originUrl, channel, started_at: startedAt, active_dwell_ms: activeDwellMs, scroll_bursts: scrollBursts,
@@ -717,14 +959,24 @@ globalThis.IDMCollector = (() => {
       if (myGen !== generation) {
         return outcome.ok ? outcome : { ...outcome, queued: false, cancelled: true };
       }
+      let queued = false;
       if (outcome.ok) {
         removeFeed(originUrl, startedAt, activeDwellMs, scrollBursts);
+        resetTelemetryBackoff();
         await persistSessionState();
-      } else if (isTransientError(outcome.reason)) {
+      } else if (isAuthError(outcome.reason)) {
         coalesceFeed({ url: originUrl, channel, startedAt, activeDwellMs, scrollBursts });
+        recordTelemetryFailure(outcome.reason);
+        queued = true;
+        await mutate(s => { s.stats.lastError = outcome.reason; return null; }).catch(() => {});
+        await persistSessionState();
+      } else if (isRetryableTelemetryError(outcome.reason)) {
+        coalesceFeed({ url: originUrl, channel, startedAt, activeDwellMs, scrollBursts });
+        recordTelemetryFailure(outcome.reason);
+        queued = true;
         await persistSessionState();
       }
-      return outcome.ok ? outcome : { ...outcome, queued: isTransientError(outcome.reason) };
+      return outcome.ok ? outcome : { ...outcome, queued };
     }
     function pairingStatus() {
       if (!pendingPairing || clock() > pendingPairing.expiresAt) {
@@ -847,7 +1099,10 @@ globalThis.IDMCollector = (() => {
           return { ok: true, status: 'approved', settings };
         }
         return { ok: false, reason: data.status === 'rejected' ? 'pairing_rejected' : 'pairing_expired' };
-      } catch {
+      } catch (err) {
+        if (['storage_quota_exceeded', 'invalid_storage', 'invalid_settings', 'invalid_endpoint', 'invalid_token'].includes(err?.code)) {
+          return { ok: false, reason: err.code };
+        }
         return { ok: false, reason: 'network_error' };
       } finally {
         clearTimeout(timer);
@@ -930,11 +1185,12 @@ globalThis.IDMCollector = (() => {
       }
       return { ok: true, show: false };
     }
-    function snoozeNudge(minutes = 25) {
+    async function snoozeNudge(minutes = 25) {
       const mins = Math.max(1, Math.min(180, Number(minutes) || 25));
       snoozedUntil = clock() + mins * 60000;
       sessionMutatedSnooze = true;
-      void persistSessionState();
+      await hydrateSessionState();
+      await persistSessionState();
       return { ok: true, snoozedUntil };
     }
     return {
@@ -943,6 +1199,6 @@ globalThis.IDMCollector = (() => {
       pairingStatus, requestPairing, pollPairing, evaluateNudge, snoozeNudge,
     };
   }
-  return { STATE_KEY, DEFAULT_SETTINGS, normalizeUrl, normalizeItem, validateSettings, allowedUrl, isNoiseUrl, isPortalFeedUrl, isFeedTrackingAllowed, acknowledgement, createCollector };
+  return { STATE_KEY, DEFAULT_SETTINGS, normalizeUrl, normalizeItem, validateSettings, isLoopbackHost, isBlockedHost, allowedUrl, isNoiseUrl, isPortalFeedUrl, isFeedTrackingAllowed, acknowledgement, createCollector };
 })();
 if (typeof module !== 'undefined' && module.exports) module.exports = globalThis.IDMCollector;

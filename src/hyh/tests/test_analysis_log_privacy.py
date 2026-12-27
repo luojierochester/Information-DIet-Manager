@@ -62,6 +62,8 @@ class SyntheticVectorizer:
 def isolated_pipeline(tmp_path, monkeypatch):
     monkeypatch.setattr(db, "DB_PATH", tmp_path / "synthetic.sqlite3")
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
     monkeypatch.setenv("HF_HOME", str(tmp_path / "unused-model-cache"))
     monkeypatch.setenv("HF_HUB_OFFLINE", "1")
     monkeypatch.syspath_prepend(str(ALGORITHMS))
@@ -114,7 +116,7 @@ def isolated_pipeline(tmp_path, monkeypatch):
         load("utils.logger", ALGORITHMS / "utils" / "logger.py")
         for name in ("classifier", "sentiment", "similarity", "markdown_builder", "evaluator"):
             load(name, ALGORITHMS / (name + ".py"))
-        yield cntext, jieba, tmp_path / "local" / "InformationDietManager" / "logs"
+        yield cntext, jieba, sys.modules["utils.logger"]._default_log_dir()
         assert not (tmp_path / "unused-model-cache").exists()
     finally:
         for logger in loggers.values():

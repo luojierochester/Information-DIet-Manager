@@ -150,6 +150,7 @@ class BuildResult:
     size_bytes: int
     normalized_readability_lf: bool
     warnings: tuple[str, ...] = ()
+    normalized_text_lf: bool = False
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -717,6 +718,7 @@ def _collect_payloads(
     source_dir: Path,
     *,
     normalize_readability_lf: bool,
+    normalize_text_lf: bool = False,
     errors: List[str],
 ) -> Dict[str, bytes]:
     resolved_source = source_dir.resolve()
@@ -746,7 +748,9 @@ def _collect_payloads(
             errors.append(f"allowlisted path is not a regular file: {rel}")
             continue
         data = target.read_bytes()
-        if rel == "readability.js" and normalize_readability_lf:
+        if (normalize_text_lf and not rel.endswith(".png")) or (
+            rel == "readability.js" and normalize_readability_lf
+        ):
             data = data.replace(b"\r\n", b"\n")
         payloads[rel] = data
     return payloads
@@ -757,6 +761,7 @@ def build_cws_package(
     output_dir: Path = DEFAULT_OUTPUT_DIR,
     *,
     normalize_readability_lf: bool = False,
+    normalize_text_lf: bool = False,
 ) -> BuildResult:
     resolved_source = source_dir.resolve()
     resolved_output = output_dir.resolve()
@@ -774,6 +779,7 @@ def build_cws_package(
     payloads = _collect_payloads(
         resolved_source,
         normalize_readability_lf=normalize_readability_lf,
+        normalize_text_lf=normalize_text_lf,
         errors=errors,
     )
     if errors:
@@ -782,7 +788,7 @@ def build_cws_package(
     version = _validate_manifest_and_csp(resolved_source, payloads, errors)
     _validate_readability_and_licenses(
         payloads,
-        normalize_readability_lf=normalize_readability_lf,
+        normalize_readability_lf=normalize_readability_lf or normalize_text_lf,
         errors=errors,
     )
     _scan_secrets_and_eval(payloads, errors)
@@ -857,8 +863,9 @@ def build_cws_package(
         version=version,
         file_count=len(CWS_ALLOWLIST),
         size_bytes=len(archive_bytes),
-        normalized_readability_lf=normalize_readability_lf,
+        normalized_readability_lf=normalize_readability_lf or normalize_text_lf,
         warnings=tuple(warnings),
+        normalized_text_lf=normalize_text_lf,
     )
 
 
@@ -871,12 +878,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="Normalize CRLF to LF for readability.js inside the zip (does not alter source).",
     )
+    parser.add_argument(
+        "--normalize-text-lf",
+        action="store_true",
+        help="Normalize CRLF to LF for all text files inside the zip for cross-OS deterministic digests (does not alter source).",
+    )
     args = parser.parse_args(argv)
     try:
         result = build_cws_package(
             args.source,
             args.output_dir,
             normalize_readability_lf=args.normalize_readability_lf,
+            normalize_text_lf=args.normalize_text_lf,
         )
     except BuildGateError as exc:
         print(str(exc), file=sys.stderr)

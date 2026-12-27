@@ -11,6 +11,8 @@
     - 为上层评估模块提供多样性与相似度特征。
 """
 
+from collections import Counter
+import errno
 import json
 import math
 import os
@@ -52,6 +54,27 @@ def _require_unsafe_pickle(allow_unsafe_pickle: bool, artifact_label: str) -> No
         DeprecationWarning,
         stacklevel=3,
     )
+
+
+def _fsync_directory(path: Path) -> None:
+    """Flush directory entry metadata on POSIX (no-op on Windows)."""
+    if os.name == "nt":
+        return
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        if exc.errno in {errno.EINVAL, errno.EBADF, errno.EROFS}:
+            return
+        raise
+    try:
+        try:
+            os.fsync(fd)
+        except OSError as exc:
+            if exc.errno not in {errno.EINVAL, errno.EBADF, errno.EROFS}:
+                raise
+    finally:
+        os.close(fd)
 
 
 def _create_private_temp_file(target_path: Path) -> Tuple[Path, int]:
@@ -255,12 +278,37 @@ class SimilarityAnalyzer:
         """
         if not text1 or not text2:
             return max(len(text1 or ""), len(text2 or ""))
+        if text1 == text2:
+            return 0
 
-        # 确保 text1 是较短的字符串，以降低滚动数组实现的空间占用。
-        if len(text1) > len(text2):
-            text1, text2 = text2, text1
+        # Fast-path common prefix and suffix before DP.
+        prefix_len = 0
+        min_len = min(len(text1), len(text2))
+        while prefix_len < min_len and text1[prefix_len] == text2[prefix_len]:
+            prefix_len += 1
+        s1 = text1[prefix_len:]
+        s2 = text2[prefix_len:]
+        suffix_len = 0
+        rem_min = min(len(s1), len(s2))
+        while suffix_len < rem_min and s1[len(s1) - 1 - suffix_len] == s2[len(s2) - 1 - suffix_len]:
+            suffix_len += 1
+        if suffix_len:
+            s1 = s1[:-suffix_len]
+            s2 = s2[:-suffix_len]
+        if not s1 or not s2:
+            return max(len(s1), len(s2))
 
-        m, n = len(text1), len(text2)
+        # Guard against quadratic CPU blowup on huge differing strings via O(m+n) multiset bound.
+        if len(s1) * len(s2) > 1_000_000:
+            overlap = sum((Counter(s1) & Counter(s2)).values())
+            approx = max(len(s1), len(s2)) - overlap
+            return max(1, approx)
+
+        # 确保 s1 是较短的字符串，以降低滚动数组实现的空间占用。
+        if len(s1) > len(s2):
+            s1, s2 = s2, s1
+
+        m, n = len(s1), len(s2)
 
         # prev[j] 表示上一行 dp[i-1][j]，curr[j] 表示当前行 dp[i][j]。
         prev = list(range(n + 1))  # 初始化第 0 行：[0, 1, 2, ..., n]
@@ -271,14 +319,14 @@ class SimilarityAnalyzer:
             curr[0] = i  # 边界：dp[i][0] = i
 
             for j in range(1, n + 1):
-                if text1[i - 1] == text2[j - 1]:
+                if s1[i - 1] == s2[j - 1]:
                     # 字符相同，不需要操作
                     curr[j] = prev[j - 1]
                 else:
                     curr[j] = min(
-                        prev[j] + 1,      # 删除 text1[i-1]
-                        curr[j - 1] + 1,  # 插入 text2[j-1]
-                        prev[j - 1] + 1   # 替换 text1[i-1] -> text2[j-1]
+                        prev[j] + 1,      # 删除 s1[i-1]
+                        curr[j - 1] + 1,  # 插入 s2[j-1]
+                        prev[j - 1] + 1   # 替换 s1[i-1] -> s2[j-1]
                     )
 
             prev, curr = curr, prev
@@ -344,8 +392,20 @@ class SimilarityAnalyzer:
 
         try:
             if self.tfidf_matrix is None:
-                # 若尚未 fit，则仅用当前两个文本临时构建词表。
-                self.fit([str(text1), str(text2)])
+                # 若尚未 fit，使用临时局部 TfidfVectorizer 计算两段文本相似度，绝不污染 self.vectorizer 状态。
+                temp_vectorizer = TfidfVectorizer(
+                    max_features=getattr(self.vectorizer, "max_features", 5000),
+                    tokenizer=self._tokenize,
+                    token_pattern=None,
+                    lowercase=bool(getattr(self.vectorizer, "lowercase", True)),
+                    ngram_range=getattr(self.vectorizer, "ngram_range", (1, 4)),
+                    dtype=getattr(self.vectorizer, "dtype", np.float32),
+                    sublinear_tf=bool(getattr(self.vectorizer, "sublinear_tf", True)),
+                    norm=getattr(self.vectorizer, "norm", "l2"),
+                )
+                mat = temp_vectorizer.fit_transform([str(text1), str(text2)])
+                similarity = linear_kernel(mat[0:1], mat[1:2])[0][0]
+                return float(similarity)
 
             vec1 = self.vectorizer.transform([str(text1)])
             vec2 = self.vectorizer.transform([str(text2)])
@@ -424,9 +484,13 @@ class SimilarityAnalyzer:
         返回:
             [(原始文档索引, 相似度), ...]
         """
+        if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k < 0:
+            raise ValueError("top_k must be a non-negative integer")
         if self.tfidf_matrix is None:
             logger.error("请先调用 fit() 方法训练模型")
             raise ValueError("Model not fitted. Call fit() first.")
+        if top_k == 0:
+            return []
 
         if not query or pd.isna(query):
             logger.warning("查询文本为空")
@@ -687,9 +751,13 @@ class SimilarityAnalyzer:
             raise ValueError("Model is not fitted; call fit() before save_portable_model().")
         vocabulary = {str(k): int(v) for k, v in vocab_raw.items()}
 
-        idf_arr = np.asarray(self.vectorizer.idf_, dtype=np.float64)
-        if idf_arr.ndim != 1 or idf_arr.shape[0] != len(vocabulary) or not np.all(np.isfinite(idf_arr)):
-            raise ValueError("Invalid IDF array state.")
+        use_idf = bool(getattr(self.vectorizer, "use_idf", True))
+        if use_idf:
+            idf_arr = np.asarray(self.vectorizer.idf_, dtype=np.float64)
+            if idf_arr.ndim != 1 or idf_arr.shape[0] != len(vocabulary) or not np.all(np.isfinite(idf_arr)):
+                raise ValueError("Invalid IDF array state.")
+        else:
+            idf_arr = np.ones(len(vocabulary), dtype=np.float64)
 
         arrays: Dict[str, np.ndarray] = {
             "idf": idf_arr,
@@ -758,6 +826,7 @@ class SimilarityAnalyzer:
             tmp_arrays = None
             os.replace(tmp_meta, meta_path)
             tmp_meta = None
+            _fsync_directory(meta_path.parent)
         finally:
             for fd in (arrays_fd, meta_fd):
                 if fd is not None:
@@ -850,7 +919,10 @@ class SimilarityAnalyzer:
                 idf_arr = np.asarray(loaded["idf"], dtype=np.float64)
                 if idf_arr.ndim != 1 or idf_arr.shape[0] != len(vocabulary) or not np.all(np.isfinite(idf_arr)):
                     raise ValueError("Invalid IDF array")
-                doc_indices_arr = np.asarray(loaded["doc_indices"], dtype=np.int64)
+                raw_doc_indices = loaded["doc_indices"]
+                if raw_doc_indices.dtype.kind not in ("i", "u"):
+                    raise ValueError("doc_indices must have integer dtype")
+                doc_indices_arr = np.asarray(raw_doc_indices, dtype=np.int64)
                 if doc_indices_arr.ndim != 1:
                     raise ValueError("Invalid doc_indices array")
 
@@ -860,12 +932,22 @@ class SimilarityAnalyzer:
                     for key in ("tfidf_data", "tfidf_indices", "tfidf_indptr", "tfidf_shape"):
                         if key not in loaded:
                             raise ValueError(f"Missing {key} in NPZ")
-                    shape_arr = np.asarray(loaded["tfidf_shape"], dtype=np.int64)
+                    raw_shape = loaded["tfidf_shape"]
+                    raw_indices = loaded["tfidf_indices"]
+                    raw_indptr = loaded["tfidf_indptr"]
+                    for arr_name, raw_arr in (
+                        ("tfidf_shape", raw_shape),
+                        ("tfidf_indices", raw_indices),
+                        ("tfidf_indptr", raw_indptr),
+                    ):
+                        if raw_arr.dtype.kind not in ("i", "u"):
+                            raise ValueError(f"{arr_name} must have integer dtype")
+                    shape_arr = np.asarray(raw_shape, dtype=np.int64)
                     if shape_arr.shape != (2,) or shape_arr[0] < 0 or shape_arr[1] != len(vocabulary):
                         raise ValueError("Invalid tfidf_shape")
                     data_arr = np.asarray(loaded["tfidf_data"], dtype=dtype_obj)
-                    indices_arr = np.asarray(loaded["tfidf_indices"], dtype=np.int32)
-                    indptr_arr = np.asarray(loaded["tfidf_indptr"], dtype=np.int32)
+                    indices_arr = np.asarray(raw_indices, dtype=np.int32)
+                    indptr_arr = np.asarray(raw_indptr, dtype=np.int32)
                     if data_arr.ndim != 1 or not np.all(np.isfinite(data_arr)):
                         raise ValueError("Invalid or non-finite TF-IDF matrix data")
                     if indices_arr.ndim != 1 or indices_arr.shape[0] != data_arr.shape[0]:
@@ -902,9 +984,11 @@ class SimilarityAnalyzer:
             )
             new_vectorizer.vocabulary_ = vocabulary
             new_vectorizer.fixed_vocabulary_ = True
-            new_vectorizer._tfidf.idf_ = idf_arr
-            new_vectorizer._tfidf._idf_diag = sp.diags(idf_arr, format="csr")
-            new_vectorizer._tfidf.use_idf = params.get("use_idf", True)
+            use_idf_flag = bool(params.get("use_idf", True))
+            new_vectorizer._tfidf.use_idf = use_idf_flag
+            if use_idf_flag:
+                new_vectorizer._tfidf.idf_ = idf_arr
+                new_vectorizer._tfidf._idf_diag = sp.diags(idf_arr, format="csr")
             new_vectorizer._tfidf.smooth_idf = params.get("smooth_idf", True)
             new_vectorizer._tfidf.sublinear_tf = params.get("sublinear_tf", True)
             new_vectorizer._tfidf.norm = norm

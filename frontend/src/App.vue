@@ -228,6 +228,7 @@
         :inert="drawerOpen || showSpotlight || showSettings"
         :connected="connected"
         :records-total="records.total"
+        :has-active-filters="hasActiveFilters"
         :analysis="analysis"
         :metabolism="metabolismData"
         :records-items="records.items"
@@ -334,7 +335,7 @@
           <div class="bento-card-head card-header">
             <h2 :title="t.sentimentHint">{{ category === 'global' ? t.sentiment : `${categoryLabel(category)} · ${t.sentiment}` }}</h2>
             <div class="card-head-tools">
-              <div v-if="hasSentimentSummary" class="mini-seg-switch" role="group" data-testid="sentiment-mode-switch">
+              <div v-if="hasSentimentSeries" class="mini-seg-switch" role="group" data-testid="sentiment-mode-switch">
                 <button
                   type="button"
                   class="mini-seg-btn"
@@ -375,6 +376,7 @@
       :filter-draft="filterDraft"
       :ranked-data="rankedData"
       :search-error="rankedError"
+      :similar-error="similarError"
       :similar-data="similarData"
       :items="records.items"
       :selected-record-id="similarRecordId"
@@ -474,6 +476,7 @@
       :resonance-loading-id="drawerResonanceLoadingId"
       :nutrition-enabled="Boolean(nutritionConfig?.enabled)"
       :nutrition-loading-id="drawerNutritionLoadingId"
+      :nutrition-loading-ids="drawerNutritionLoadingMap"
       :lang="lang"
       :t="t"
       @close="closeRecords"
@@ -574,10 +577,33 @@ const isLiveConstellation = computed(() => {
   if (!(Number(analysis.value.counts?.[category.value]) > 0)) return false
   return c.nodes.some(star => resolveStarCategory(star) === category.value)
 })
+const SANS_CJK_FALLBACKS = [
+  "'PingFang SC'",
+  "'Hiragino Sans GB'",
+  "'Noto Sans CJK SC'",
+  "'Source Han Sans SC'",
+  "'WenQuanYi Micro Hei'",
+  "'Microsoft YaHei UI'",
+  "'Microsoft YaHei'",
+]
+const SERIF_CJK_FALLBACKS = [
+  "'Songti SC'",
+  "'Noto Serif CJK SC'",
+  "'Source Han Serif SC'",
+  "'PingFang SC'",
+  "'Noto Sans CJK SC'",
+  "'Microsoft YaHei'",
+]
 const resolvedFontStack = computed(() => {
-  const raw = settings.fontFamily || DEFAULT_FONT
-  if (/Microsoft YaHei|PingFang SC|Songti SC/i.test(raw)) return raw
-  return raw.replace(/,\s*(sans-serif|monospace|serif)\s*$/i, ", 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', $1")
+  const raw = String(settings.fontFamily || DEFAULT_FONT).trim()
+  const genericMatch = /,\s*(sans-serif|monospace|serif)\s*$/i.exec(raw)
+  const generic = genericMatch ? genericMatch[1] : 'sans-serif'
+  const base = genericMatch ? raw.slice(0, genericMatch.index).trim() : raw
+  const pool = generic.toLowerCase() === 'serif' ? SERIF_CJK_FALLBACKS : SANS_CJK_FALLBACKS
+  const lowerBase = base.toLowerCase()
+  const missing = pool.filter(font => !lowerBase.includes(font.replace(/^['"]|['"]$/g, '').toLowerCase()))
+  if (!missing.length) return raw
+  return `${base}, ${missing.join(', ')}, ${generic}`
 })
 const customStyles = computed(() => ({
   '--primary-color': settings.themeColor,
@@ -671,7 +697,7 @@ const attentionData = ref(null), attentionLoading = ref(false)
 const inferenceData = ref(null), inferenceLoading = ref(false)
 const pendingPairings = ref(null), pairingsLoading = ref(false), resolvingPairingId = ref('')
 const rankedData = ref(null), rankedLoading = ref(false), rankedError = ref('')
-const similarData = ref(null), similarLoading = ref(false)
+const similarData = ref(null), similarLoading = ref(false), similarError = ref('')
 const similarRecordId = ref('')
 const drawerResonanceMap = reactive({})
 const drawerResonanceLoadingId = ref(null)
@@ -683,11 +709,21 @@ const nutritionDraft = reactive({
   apiKey: '',
   allowRemoteApi: false,
 })
+const nutritionDraftDirty = ref(false)
+let syncingNutritionDraft = false
+watch(
+  nutritionDraft,
+  () => {
+    if (!syncingNutritionDraft) nutritionDraftDirty.value = true
+  },
+  { deep: true, flush: 'sync' }
+)
 const nutritionSaving = ref(false)
 const nutritionBatchLoading = ref(false)
 const nutritionMessage = ref('')
 const nutritionIsError = ref(false)
 const drawerNutritionLoadingId = ref(null)
+const drawerNutritionLoadingMap = reactive({})
 const drawerActionError = ref('')
 const syncStatusError = ref('')
 
@@ -695,6 +731,14 @@ function formatRequestError(error) {
   const msg = String(error?.message || '')
   if (msg === 'HTTP_400') return t.value.errorHttp400
   if (msg === 'HTTP_409') return t.value.errorHttp409
+  if (msg === 'HTTP_413') return t.value.errorHttp413
+  if (msg === 'HTTP_422') return t.value.errorHttp422
+  if (msg === 'HTTP_429') {
+    if (Number.isFinite(error?.retryAfterSeconds) && error.retryAfterSeconds > 0) {
+      return t.value.errorHttp429Retry.replace('{s}', String(error.retryAfterSeconds))
+    }
+    return t.value.errorHttp429
+  }
   if (msg === 'HTTP_502') return t.value.errorHttp502
   if (msg === 'HTTP_503') return t.value.errorHttp503
   if (error?.name === 'TimeoutError' || (error?.name === 'TypeError' && /fetch|network/i.test(msg))) {
@@ -711,8 +755,11 @@ const analysis = ref(emptyAnalysis()), category = ref('global'), drawerOpen = re
 const recordsDialog = ref(null), recordsButton = ref(null), settingsButton = ref(null), spotlightButton = ref(null)
 const deleteRecordId = ref('')
 const pieRef = ref(null), graphRef = ref(null), repeatRef = ref(null), sentimentRef = ref(null)
-let recordController, analysisController, metabolismController, searchController, liveSearchTimer, timer, charts
+let recordController, analysisController, metabolismController, searchController, pairingsController, dietModeController, liveSearchTimer, timer, charts
 let searchSeq = 0
+let dietModeSeq = 0
+let pairingsSeq = 0
+const curationSeqByItem = new Map()
 let recordBackground = false
 let disposed = false
 
@@ -758,11 +805,18 @@ const highSimilarityCount = computed(() => {
   return Object.hasOwn(hist, '0.8-1.0') ? hist['0.8-1.0'] : null
 })
 
-const sentimentMixLabel = computed(() => {
+const validGlobalSentiment = computed(() => {
   const dist = analysis.value.sentimentDistribution || {}
-  if (!Object.keys(dist).length) return null
-  const fmt = val => Number((Number(val) || 0).toFixed(1))
-  return `${t.value.positive} ${fmt(dist.positive)}% · ${t.value.neutral} ${fmt(dist.neutral)}% · ${t.value.negative} ${fmt(dist.negative)}%`
+  const pos = dist.positive, neu = dist.neutral, neg = dist.negative
+  if (![pos, neu, neg].every(v => typeof v === 'number' && Number.isFinite(v) && v >= 0)) return null
+  return { pos, neu, neg }
+})
+
+const sentimentMixLabel = computed(() => {
+  const vals = validGlobalSentiment.value
+  if (!vals) return null
+  const fmt = val => Number(val.toFixed(1))
+  return `${t.value.positive} ${fmt(vals.pos)}% · ${t.value.neutral} ${fmt(vals.neu)}% · ${t.value.negative} ${fmt(vals.neg)}%`
 })
 
 const constellationBadgeText = computed(() => {
@@ -798,15 +852,20 @@ const echoDiagnosticBadge = computed(() => {
   return { tone: 'cyan', label: t.value.echoModerate.replace('{mean}', mean) }
 })
 
+const hasSentimentSeries = computed(() => {
+  if (analysis.value.status !== 'ready') return false
+  const s = analysis.value.series?.[category.value]
+  if (!s) return false
+  return ['positive', 'neutral', 'negative'].some(
+    metric => Array.isArray(s[metric]) && s[metric].some(v => typeof v === 'number' && Number.isFinite(v))
+  )
+})
+
 const hasSentimentSummary = computed(() => {
   if (analysis.value.status !== 'ready') return false
   if (category.value === 'global') {
-    const dist = analysis.value.sentimentDistribution || {}
-    if (!Object.keys(dist).length) return false
-    const pos = Math.max(0, Number(dist.positive) || 0)
-    const neu = Math.max(0, Number(dist.neutral) || 0)
-    const neg = Math.max(0, Number(dist.negative) || 0)
-    return (pos + neu + neg) > 0
+    const vals = validGlobalSentiment.value
+    return Boolean(vals && (vals.pos + vals.neu + vals.neg) > 0)
   }
   const s = analysis.value.series?.[category.value]
   if (!s) return false
@@ -821,12 +880,7 @@ const hasSentimentSummary = computed(() => {
 const sentimentSummaryValues = computed(() => {
   if (!hasSentimentSummary.value) return null
   if (category.value === 'global') {
-    const dist = analysis.value.sentimentDistribution || {}
-    return {
-      pos: Math.max(0, Number(dist.positive) || 0),
-      neu: Math.max(0, Number(dist.neutral) || 0),
-      neg: Math.max(0, Number(dist.negative) || 0),
-    }
+    return validGlobalSentiment.value
   }
   const s = analysis.value.series?.[category.value]
   const avg = arr => {
@@ -895,6 +949,22 @@ const activeCrossBridgeCount = computed(() => {
   )).length
 })
 
+const snapshotWindowDays = computed(() => {
+  if (analysis.value.status === 'ready') {
+    const explicit = Number(analysis.value.window?.days)
+    if (Number.isFinite(explicit) && explicit > 0) return Math.round(explicit)
+    const fromTs = analysis.value.window?.from_ts
+    const toTs = analysis.value.window?.to_ts
+    if (Number.isFinite(fromTs) && Number.isFinite(toTs) && toTs > fromTs) {
+      return Math.max(1, Math.round((toTs - fromTs) / 86400000))
+    }
+  }
+  const metaDays = Number(metabolismData.value?.windowDays)
+  if (Number.isFinite(metaDays) && metaDays > 0) return Math.round(metaDays)
+  const fallback = Number(analysisOptions.days)
+  return Number.isFinite(fallback) && fallback > 0 ? Math.round(fallback) : 7
+})
+
 const echoFooterMeta = computed(() => {
   if (analysis.value.status !== 'ready') return null
   const s = analysis.value.series?.[category.value]
@@ -912,7 +982,7 @@ const echoFooterMeta = computed(() => {
   return {
     cleanLabel: t.value.echoCleanDays.replace('{clean}', cleanCount).replace('{total}', pairs.length),
     peakLabel: peakItem.val <= 0
-      ? t.value.echoNoRepeats.replace('{days}', analysisOptions.days)
+      ? t.value.echoNoRepeats.replace('{days}', snapshotWindowDays.value)
       : t.value.echoPeakDay.replace('{peak}', Number(peakItem.val.toFixed(1))).replace('{day}', peakItem.day),
   }
 })
@@ -949,9 +1019,15 @@ function clearSecondaryCaches() {
   attentionData.value = null; inferenceData.value = null
   summaryLoading.value = false; attentionLoading.value = false; historyLoading.value = false; inferenceLoading.value = false
   similarLoading.value = false
-  rankedData.value = null; rankedError.value = ''; similarData.value = null; similarRecordId.value = ''
+  pairingsController?.abort(); pairingsController = undefined; pairingsSeq++
+  dietModeController?.abort(); dietModeController = undefined; dietModeSeq++
+  curationSeqByItem.clear()
+  pairingsLoading.value = false; resolvingPairingId.value = ''
+  nutritionSaving.value = false; nutritionBatchLoading.value = false
+  rankedData.value = null; rankedError.value = ''; similarData.value = null; similarError.value = ''; similarRecordId.value = ''
   for (const k of Object.keys(drawerResonanceMap)) delete drawerResonanceMap[k]
   drawerResonanceLoadingId.value = null
+  for (const k of Object.keys(drawerNutritionLoadingMap)) delete drawerNutritionLoadingMap[k]
   drawerNutritionLoadingId.value = null
   drawerActionError.value = ''
   syncStatusError.value = ''
@@ -967,14 +1043,22 @@ function resetData({ preserveFilters = false } = {}) {
   Object.assign(records, emptyRecords())
   recordsLoading.value = false; recordsError.value = false; recordsUpdatedAt.value = null; recordsRefreshed.value = false
   analysis.value = emptyAnalysis(); category.value = 'global'; deleteRecordId.value = ''
-  pairingsLoading.value = false; resolvingPairingId.value = ''
-  nutritionSaving.value = false; nutritionBatchLoading.value = false
   pendingPairings.value = null
   clearSecondaryCaches()
   nutritionConfig.value = null
   nutritionMessage.value = ''
   nutritionIsError.value = false
-  nutritionDraft.apiKey = ''
+  syncingNutritionDraft = true
+  try {
+    nutritionDraft.provider = 'disabled'
+    nutritionDraft.baseUrl = 'http://127.0.0.1:11434'
+    nutritionDraft.model = 'qwen2.5:3b'
+    nutritionDraft.allowRemoteApi = false
+    nutritionDraft.apiKey = ''
+    nutritionDraftDirty.value = false
+  } finally {
+    syncingNutritionDraft = false
+  }
   if (!preserveFilters) {
     filterDraft.q = ''; filterDraft.source = ''; filterDraft.mode = 'snapshot'
     activeFilters.q = ''; activeFilters.source = ''
@@ -1016,12 +1100,16 @@ async function selectDietMode(modeId) {
   if (!DIET_MODES.some(m => m.id === modeId)) return
   settings.dietMode = modeId
   if (disposed || !connected.value || !api) return
+  dietModeController?.abort()
+  const controller = new AbortController()
+  dietModeController = controller
+  const seq = ++dietModeSeq
   const epoch = dataGeneration
   try {
-    await api.post('/diet/mode', { mode: modeId })
-    if (!disposed && epoch === dataGeneration) syncStatusError.value = ''
+    await api.post('/diet/mode', { mode: modeId }, { signal: controller.signal })
+    if (!disposed && epoch === dataGeneration && seq === dietModeSeq) syncStatusError.value = ''
   } catch (error) {
-    if (!disposed && epoch === dataGeneration) {
+    if (!disposed && epoch === dataGeneration && seq === dietModeSeq) {
       if (error.message === 'HTTP_401') {
         disconnect()
         connectionMessage.value = t.value.keyError
@@ -1031,8 +1119,10 @@ async function selectDietMode(modeId) {
         syncStatusError.value = `${t.value.dietModeSyncError} ${formatRequestError(error)}`
       }
     }
+  } finally {
+    if (dietModeController === controller) dietModeController = undefined
   }
-  if (!disposed && epoch === dataGeneration && connected.value) {
+  if (!disposed && epoch === dataGeneration && seq === dietModeSeq && connected.value) {
     await refreshMetabolism()
   }
 }
@@ -1081,8 +1171,16 @@ function selectImportFile(event) {
 
 function triggerBrowserDownload(blob, filename) {
   const url = URL.createObjectURL(blob), link = document.createElement('a')
-  link.href = url; link.download = filename; link.click()
-  setTimeout(() => URL.revokeObjectURL(url), 10000)
+  link.href = url
+  link.download = filename
+  link.style.display = 'none'
+  document.body.appendChild(link)
+  try {
+    link.click()
+  } finally {
+    link.remove()
+    setTimeout(() => URL.revokeObjectURL(url), 10000)
+  }
 }
 
 async function dataAction(task, successMessage, { clearView = true } = {}) {
@@ -1126,17 +1224,20 @@ async function downloadBackup() {
 async function submitImport() {
   if (!importFile.value) return
   const file = importFile.value
-  await dataAction(async () => {
-    const form = new FormData()
-    form.append('file', file, file.name)
-    const { data } = await api.post('/import', form)
-    const ack = importAcknowledgement(data)
+  try {
+    await dataAction(async () => {
+      const form = new FormData()
+      form.append('file', file, file.name)
+      const { data } = await api.post('/import', form, { timeoutMs: 120000 })
+      const ack = importAcknowledgement(data)
+      return t.value.importDone
+        .replace('{inserted}', ack.inserted)
+        .replace('{duplicates}', ack.duplicates)
+        .replace('{failed}', ack.failed)
+    }, '')
+  } finally {
     importFile.value = null
-    return t.value.importDone
-      .replace('{inserted}', ack.inserted)
-      .replace('{duplicates}', ack.duplicates)
-      .replace('{failed}', ack.failed)
-  }, '')
+  }
 }
 
 async function downloadExport() {
@@ -1160,13 +1261,14 @@ async function restoreBackup() {
   const file = restoreFile.value
   try {
     if (!isMerge) {
-      await dataAction(() => api.post('/data/restore', file, { headers: { 'X-IDM-Confirm': 'replace-records' } }), t.value.restoreDone)
+      await dataAction(() => api.post('/data/restore', file, { headers: { 'X-IDM-Confirm': 'replace-records' }, timeoutMs: 120000 }), t.value.restoreDone)
       return
     }
     await dataAction(async () => {
       const { data } = await api.post('/data/restore', file, {
         params: { mode: 'merge' },
         headers: { 'X-IDM-Confirm': 'merge-records' },
+        timeoutMs: 120000,
       })
       return t.value.restoreMergeDone
         .replace('{restored}', Number(data?.restored ?? 0))
@@ -1255,7 +1357,7 @@ async function loadInferenceStatus() {
 async function reindexEmbeddings() {
   await dataAction(async () => {
     const epoch = dataGeneration
-    const { data } = await api.post('/embeddings/reindex', null, { params: { force: true } })
+    const { data } = await api.post('/embeddings/reindex', null, { params: { force: true }, timeoutMs: 120000 })
     const ack = reindexAcknowledgement(data)
     const statusRes = await api.get('/inference/status')
     if (!disposed && epoch === dataGeneration) {
@@ -1268,22 +1370,35 @@ async function reindexEmbeddings() {
   }, '', { clearView: false })
 }
 
-function syncNutritionDraftFromConfig(cfg) {
+function syncNutritionDraftFromConfig(cfg, { forceDraft = false } = {}) {
   if (!cfg || typeof cfg !== 'object') return
   nutritionConfig.value = cfg
-  nutritionDraft.provider = cfg.provider || 'disabled'
-  nutritionDraft.baseUrl = cfg.base_url || 'http://127.0.0.1:11434'
-  nutritionDraft.model = cfg.model || 'qwen2.5:3b'
-  nutritionDraft.allowRemoteApi = Boolean(cfg.allow_remote_api)
-  nutritionDraft.apiKey = ''
+  if (!forceDraft && nutritionDraftDirty.value) return
+  syncingNutritionDraft = true
+  try {
+    nutritionDraft.provider = cfg.provider || 'disabled'
+    nutritionDraft.baseUrl = cfg.base_url || 'http://127.0.0.1:11434'
+    nutritionDraft.model = cfg.model || 'qwen2.5:3b'
+    nutritionDraft.allowRemoteApi = Boolean(cfg.allow_remote_api)
+    nutritionDraft.apiKey = ''
+    nutritionDraftDirty.value = false
+  } finally {
+    syncingNutritionDraft = false
+  }
 }
 
-async function loadNutritionConfig(probe = false, { surfaceErrors = false } = {}) {
+async function loadNutritionConfig(probe = false, { surfaceErrors = false, preserveDraft = false } = {}) {
   if (disposed || !connected.value || !api) return
   const epoch = dataGeneration
   try {
     const { data } = await api.get('/nutrition/config', { params: probe ? { probe_ollama: true } : undefined })
-    if (!disposed && epoch === dataGeneration) syncNutritionDraftFromConfig(data)
+    if (!disposed && epoch === dataGeneration) {
+      if (preserveDraft) {
+        if (data && typeof data === 'object') nutritionConfig.value = data
+      } else {
+        syncNutritionDraftFromConfig(data, { forceDraft: false })
+      }
+    }
   } catch (error) {
     if (!disposed && epoch === dataGeneration && error.message === 'HTTP_401') {
       disconnect()
@@ -1302,8 +1417,8 @@ async function probeOllamaModels() {
   nutritionIsError.value = false
   const epoch = dataGeneration
   try {
-    await loadNutritionConfig(true, { surfaceErrors: true })
-    if (!disposed && epoch === dataGeneration && nutritionConfig.value?.ollama_models?.length && !nutritionDraft.model) {
+    await loadNutritionConfig(true, { surfaceErrors: true, preserveDraft: true })
+    if (!disposed && epoch === dataGeneration && nutritionConfig.value?.ollama_models?.length && !nutritionDraft.model.trim()) {
       nutritionDraft.model = nutritionConfig.value.ollama_models[0]
     }
   } finally {
@@ -1329,7 +1444,7 @@ async function saveNutritionConfig() {
       headers: { 'X-IDM-Confirm': 'update-llm-config' },
     })
     if (!disposed && epoch === dataGeneration) {
-      syncNutritionDraftFromConfig(data)
+      syncNutritionDraftFromConfig(data, { forceDraft: true })
       nutritionIsError.value = false
       nutritionMessage.value = t.value.llmSavedMsg
     }
@@ -1364,7 +1479,7 @@ async function clearNutritionApiKey() {
       headers: { 'X-IDM-Confirm': 'update-llm-config' },
     })
     if (!disposed && epoch === dataGeneration) {
-      syncNutritionDraftFromConfig(data)
+      syncNutritionDraftFromConfig(data, { forceDraft: true })
       nutritionIsError.value = false
       nutritionMessage.value = t.value.llmKeyClearedMsg
     }
@@ -1388,7 +1503,11 @@ async function runBatchNutrition() {
   nutritionIsError.value = false
   const epoch = dataGeneration
   try {
-    const { data } = await api.post('/nutrition/analyze_batch', { limit: 8, scope: 'priority', force: false })
+    const { data } = await api.post(
+      '/nutrition/analyze_batch',
+      { limit: 8, scope: 'priority', force: false },
+      { timeoutMs: 180000 }
+    )
     if (!disposed && epoch === dataGeneration) {
       if (Array.isArray(data?.items)) {
         const byId = new Map(data.items.map(card => [Number(card.item_id), card]))
@@ -1439,19 +1558,26 @@ async function runBatchNutrition() {
 }
 
 async function analyzeItemNutrition(itemId, force = false) {
-  if (disposed || !connected.value || !api || !itemId || drawerNutritionLoadingId.value) return
+  if (disposed || !connected.value || !api || !itemId || drawerNutritionLoadingMap[itemId]) return
+  drawerNutritionLoadingMap[itemId] = true
   drawerNutritionLoadingId.value = itemId
   drawerActionError.value = ''
   const epoch = dataGeneration
   try {
     const { data } = await api.post(`/nutrition/analyze/${encodeURIComponent(itemId)}`, null, {
       params: force ? { force: true } : undefined,
+      timeoutMs: 90000,
     })
     if (!disposed && epoch === dataGeneration && data?.nutrition) {
       const target = records.items.find(it => Number(it.id) === Number(itemId))
+      const hadNutrition = Boolean(target?.nutrition)
       if (target) target.nutrition = data.nutrition
-      if (nutritionConfig.value && !data.cached) {
-        nutritionConfig.value.analyzed_count = Number(nutritionConfig.value.analyzed_count || 0) + 1
+      if (nutritionConfig.value) {
+        if (typeof data.analyzed_total === 'number' && Number.isFinite(data.analyzed_total)) {
+          nutritionConfig.value.analyzed_count = data.analyzed_total
+        } else if (!data.cached && !hadNutrition) {
+          nutritionConfig.value.analyzed_count = Number(nutritionConfig.value.analyzed_count || 0) + 1
+        }
       }
     }
   } catch (error) {
@@ -1462,7 +1588,19 @@ async function analyzeItemNutrition(itemId, force = false) {
       drawerActionError.value = formatRequestError(error)
     }
   } finally {
-    if (!disposed && epoch === dataGeneration && drawerNutritionLoadingId.value === itemId) drawerNutritionLoadingId.value = null
+    if (!disposed && epoch === dataGeneration) {
+      delete drawerNutritionLoadingMap[itemId]
+      const remaining = Object.keys(drawerNutritionLoadingMap)
+      if (!remaining.length) {
+        drawerNutritionLoadingId.value = null
+      } else if (String(drawerNutritionLoadingId.value) === String(itemId)) {
+        const nextKey = remaining[0]
+        const numericNext = Number(nextKey)
+        drawerNutritionLoadingId.value = Number.isSafeInteger(numericNext) && String(numericNext) === nextKey
+          ? numericNext
+          : nextKey
+      }
+    }
   }
 }
 
@@ -1470,11 +1608,14 @@ async function updateItemCuration(patch) {
   if (disposed || !connected.value || !api || maintenance.value || !patch?.item_id) return
   drawerActionError.value = ''
   const epoch = dataGeneration
+  const itemKey = String(patch.item_id)
+  const seq = (curationSeqByItem.get(itemKey) || 0) + 1
+  curationSeqByItem.set(itemKey, seq)
   try {
     const { data } = await api.post('/curation/item', patch, {
       headers: { 'X-IDM-Confirm': 'update-curation' },
     })
-    if (!disposed && epoch === dataGeneration && data?.curation) {
+    if (!disposed && epoch === dataGeneration && curationSeqByItem.get(itemKey) === seq && data?.curation) {
       const target = records.items.find(it => Number(it.id) === Number(patch.item_id))
       if (target) target.curation = data.curation
       if (Array.isArray(rankedData.value?.items)) {
@@ -1486,28 +1627,42 @@ async function updateItemCuration(patch) {
       }
     }
   } catch (error) {
-    if (!disposed && epoch === dataGeneration && error.message === 'HTTP_401') {
-      disconnect()
-      connectionMessage.value = t.value.keyError
-    } else if (!disposed && epoch === dataGeneration && error.name !== 'AbortError') {
-      drawerActionError.value = formatRequestError(error)
+    if (!disposed && epoch === dataGeneration && curationSeqByItem.get(itemKey) === seq) {
+      if (error.message === 'HTTP_401') {
+        disconnect()
+        connectionMessage.value = t.value.keyError
+      } else if (error.name !== 'AbortError') {
+        drawerActionError.value = formatRequestError(error)
+      }
     }
   }
 }
 
-async function loadPendingPairings({ preserveMessage = false } = {}) {
-  if (disposed || !connected.value || maintenance.value || pairingsLoading.value) return
+async function loadPendingPairings({ preserveMessage = false, force = false } = {}) {
+  if (disposed || !connected.value || maintenance.value) return
+  if (pairingsLoading.value) {
+    if (!force) return
+    pairingsController?.abort()
+  }
+  const controller = new AbortController()
+  pairingsController = controller
+  const seq = ++pairingsSeq
   pairingsLoading.value = true
   if (!preserveMessage) connectionMessage.value = ''
   const epoch = dataGeneration
   try {
-    const { data } = await api.get('/pair/pending')
-    if (!disposed && epoch === dataGeneration) pendingPairings.value = pendingPairingsList(data)
+    const { data } = await api.get('/pair/pending', { signal: controller.signal })
+    if (!disposed && epoch === dataGeneration && seq === pairingsSeq && pairingsController === controller) {
+      pendingPairings.value = pendingPairingsList(data)
+    }
   } catch (error) {
-    if (!disposed && epoch === dataGeneration && error.message === 'HTTP_401') { disconnect(); connectionMessage.value = t.value.keyError }
-    else if (!disposed && epoch === dataGeneration && error.name !== 'AbortError') connectionMessage.value = t.value.failedOperation
+    if (!disposed && epoch === dataGeneration && seq === pairingsSeq && pairingsController === controller) {
+      if (error.message === 'HTTP_401') { disconnect(); connectionMessage.value = t.value.keyError }
+      else if (error.name !== 'AbortError') connectionMessage.value = formatRequestError(error)
+    }
   } finally {
-    if (!disposed && epoch === dataGeneration) pairingsLoading.value = false
+    if (pairingsController === controller) pairingsController = undefined
+    if (!disposed && epoch === dataGeneration && seq === pairingsSeq) pairingsLoading.value = false
   }
 }
 
@@ -1521,15 +1676,18 @@ async function resolvePairing(requestId, approve) {
     const confirmHeader = approve ? 'approve-pairing' : 'reject-pairing'
     await api.post(route, undefined, { headers: { 'X-IDM-Confirm': confirmHeader } })
     if (disposed || epoch !== dataGeneration) return
+    if (Array.isArray(pendingPairings.value)) {
+      pendingPairings.value = pendingPairings.value.filter(req => req.requestId !== requestId)
+    }
     connectionMessage.value = approve ? t.value.pairApprovedMsg : t.value.pairRejectedMsg
-    await loadPendingPairings({ preserveMessage: true })
+    await loadPendingPairings({ preserveMessage: true, force: true })
   } catch (error) {
     if (disposed || epoch !== dataGeneration) return
     if (error.message === 'HTTP_401') {
       disconnect()
       connectionMessage.value = t.value.keyError
     } else {
-      connectionMessage.value = t.value.failedOperation
+      connectionMessage.value = formatRequestError(error)
     }
   } finally {
     if (!disposed && epoch === dataGeneration) resolvingPairingId.value = ''
@@ -1564,22 +1722,30 @@ async function loadDrawerItemResonance(id) {
 async function loadSimilarRecords(id) {
   if (disposed || !connected.value || maintenance.value || !id || similarLoading.value) return
   similarLoading.value = true
+  similarError.value = ''
   const epoch = dataGeneration
   try {
     const { data } = await api.get(`/items/${encodeURIComponent(id)}/similar`, { params: { limit: 5 } })
-    if (!disposed && epoch === dataGeneration) similarData.value = similarItemsList(data)
+    if (!disposed && epoch === dataGeneration) {
+      similarData.value = similarItemsList(data)
+      similarError.value = ''
+    }
   } catch (error) {
     if (!disposed && epoch === dataGeneration && error.message === 'HTTP_401') { disconnect(); connectionMessage.value = t.value.keyError }
-    else if (!disposed && epoch === dataGeneration && error.name !== 'AbortError') maintenanceMessage.value = formatRequestError(error)
+    else if (!disposed && epoch === dataGeneration && error.name !== 'AbortError') similarError.value = formatRequestError(error)
   } finally {
     if (!disposed && epoch === dataGeneration) similarLoading.value = false
   }
 }
 
+function isLiveSearchEligible(query) {
+  return query.length >= 2 || /[\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]/.test(query)
+}
+
 async function runLiveSearchPreview() {
   if (disposed || !showSpotlight.value || !connected.value || maintenance.value || !api) return
   const query = filterDraft.q.trim()
-  if (query.length < 2) {
+  if (!isLiveSearchEligible(query)) {
     rankedData.value = null
     rankedError.value = ''
     return
@@ -1589,6 +1755,7 @@ async function runLiveSearchPreview() {
   searchController = controller
   const seq = ++searchSeq
   const epoch = dataGeneration
+  rankedLoading.value = true
   rankedError.value = ''
   try {
     const params = {
@@ -1608,10 +1775,13 @@ async function runLiveSearchPreview() {
       disconnect()
       connectionMessage.value = t.value.keyError
     } else if (error.name !== 'AbortError') {
-      rankedError.value = t.value.failedOperation
+      rankedError.value = formatRequestError(error)
     }
   } finally {
-    if (!disposed && seq === searchSeq && searchController === controller) searchController = undefined
+    if (!disposed && seq === searchSeq && searchController === controller) {
+      searchController = undefined
+      rankedLoading.value = false
+    }
   }
 }
 
@@ -1625,7 +1795,7 @@ watch(
     cancelPendingSearch()
     if (!showSpotlight.value || !connected.value || maintenance.value) return
     const query = (rawQuery || '').trim()
-    if (query.length < 2) {
+    if (!isLiveSearchEligible(query)) {
       rankedData.value = null
       rankedError.value = ''
       return
@@ -1639,6 +1809,7 @@ async function applyRecordFilters() {
   cancelPendingSearch()
   const query = filterDraft.q.trim()
   rankedError.value = ''
+  similarError.value = ''
   similarRecordId.value = ''; similarData.value = null
   if (filterDraft.mode !== 'snapshot' && query) {
     rankedLoading.value = true
@@ -1656,7 +1827,7 @@ async function applyRecordFilters() {
     } catch (error) {
       if (disposed || epoch !== dataGeneration || seq !== searchSeq || searchController !== controller || controller.signal.aborted) return
       if (error.message === 'HTTP_401') { disconnect(); connectionMessage.value = t.value.keyError }
-      else if (error.name !== 'AbortError') rankedError.value = t.value.failedOperation
+      else if (error.name !== 'AbortError') rankedError.value = formatRequestError(error)
     } finally {
       if (!disposed && seq === searchSeq && searchController === controller) {
         searchController = undefined
@@ -1668,7 +1839,10 @@ async function applyRecordFilters() {
   rankedData.value = null
   activeFilters.q = query
   activeFilters.source = filterDraft.source
-  await fetchRecords(false, false, { force: true })
+  const result = await fetchRecords(false, false, { force: true })
+  if (result && !result.ok && result.error && result.error.name !== 'AbortError' && result.error.message !== 'HTTP_401') {
+    rankedError.value = formatRequestError(result.error)
+  }
 }
 
 async function clearRecordFilters() {
@@ -1676,8 +1850,11 @@ async function clearRecordFilters() {
   cancelPendingSearch()
   filterDraft.q = ''; filterDraft.source = ''; filterDraft.mode = 'snapshot'
   activeFilters.q = ''; activeFilters.source = ''
-  rankedData.value = null; rankedError.value = ''; similarData.value = null; similarRecordId.value = ''
-  await fetchRecords(false, false, { force: true })
+  rankedData.value = null; rankedError.value = ''; similarData.value = null; similarError.value = ''; similarRecordId.value = ''
+  const result = await fetchRecords(false, false, { force: true })
+  if (result && !result.ok && result.error && result.error.name !== 'AbortError' && result.error.message !== 'HTTP_401') {
+    rankedError.value = formatRequestError(result.error)
+  }
 }
 
 function buildItemsParams(append) {
@@ -1725,9 +1902,11 @@ async function fetchRecords(append = false, background = false, { force = false 
     recordsUpdatedAt.value = Date.now()
     recordsError.value = false
     if (refreshed) refreshMetabolism()
+    return { ok: true, error: null }
   } catch (error) {
     if (current() && error.message === 'HTTP_401') { disconnect(); connectionMessage.value = t.value.keyError }
     else if (current() && error.name !== 'AbortError') recordsError.value = true
+    return { ok: false, error }
   } finally {
     if (recordController === controller) {
       recordController = undefined; recordBackground = false; recordsLoading.value = false
@@ -1750,7 +1929,7 @@ async function runAnalysis() {
     params.tz_offset_minutes = -new Date().getTimezoneOffset()
   }
   try {
-    const response = await api.get('/dashboard/visualization', { params, signal: controller.signal })
+    const response = await api.get('/dashboard/visualization', { params, signal: controller.signal, timeoutMs: 90000 })
     if (!disposed && epoch === dataGeneration && analysisController === controller) {
       analysis.value = analysisSnapshot(response.data)
       refreshMetabolism()
@@ -1804,25 +1983,42 @@ function spotlightConstellationBridges() {
   graphRef.value?.scrollIntoView?.({ block: 'center', behavior: 'smooth' })
 }
 
-async function closeRecords() {
+async function closeRecords({ restoreFocus = true } = {}) {
   drawerOpen.value = false
   highlightedRecordId.value = null
   requestedDrawerLens.value = 'all'
-  await nextTick()
-  recordsButton.value?.focus()
+  if (restoreFocus) {
+    await nextTick()
+    recordsButton.value?.focus()
+  }
+}
+
+function isEditableTarget(target) {
+  if (!target || typeof target !== 'object') return false
+  const tag = String(target.tagName || '').toUpperCase()
+  if (tag === 'INPUT' || tag === 'TEXTAREA') return true
+  if (target.isContentEditable) return true
+  return Boolean(target.closest?.('[contenteditable="true"], [contenteditable=""]'))
 }
 
 function onWindowKeydown(event) {
-  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
-    event.preventDefault()
-    if (showSpotlight.value) {
-      closeSpotlight()
-    } else {
-      if (drawerOpen.value) drawerOpen.value = false
-      showSettings.value = false
-      showSpotlight.value = true
+  if (event.isComposing || event.keyCode === 229) return
+  if (event.key.toLowerCase() === 'k' && !event.altKey && !event.shiftKey) {
+    const macEditable = isApplePlatform && isEditableTarget(event.target)
+    const matchesSpotlight = macEditable
+      ? (event.metaKey && !event.ctrlKey)
+      : (event.ctrlKey || event.metaKey)
+    if (matchesSpotlight) {
+      event.preventDefault()
+      if (showSpotlight.value) {
+        closeSpotlight()
+      } else {
+        if (drawerOpen.value) closeRecords({ restoreFocus: false })
+        showSettings.value = false
+        showSpotlight.value = true
+      }
+      return
     }
-    return
   }
   if (event.key === 'Escape') {
     if (showSpotlight.value) {
@@ -1831,6 +2027,9 @@ function onWindowKeydown(event) {
     } else if (showSettings.value) {
       event.preventDefault()
       closeSettings()
+    } else if (drawerOpen.value) {
+      event.preventDefault()
+      closeRecords()
     }
   }
 }
@@ -1915,6 +2114,7 @@ onMounted(() => {
     probeHealth()
   }
   timer = setInterval(() => {
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
     if (!drawerOpen.value && !showSettings.value && !showSpotlight.value) fetchRecords(false, true)
   }, 30000)
 })
@@ -1928,7 +2128,8 @@ onUnmounted(() => {
   recordController?.abort()
   analysisController?.abort()
   metabolismController?.abort()
-  restoreBodyScroll?.()
+  pairingsController?.abort()
+  dietModeController?.abort()
   window.removeEventListener('resize', resize)
   window.removeEventListener('scroll', onScroll)
   window.removeEventListener('keydown', onWindowKeydown)

@@ -1,7 +1,9 @@
 """Database path and atomic setup contracts using isolated synthetic databases."""
 import importlib.util
+import os
 from pathlib import Path
 import sqlite3
+import sys
 import uuid
 
 import pytest
@@ -26,6 +28,7 @@ def environment(monkeypatch, tmp_path):
     monkeypatch.setenv("USERPROFILE", str(home))
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("LOCALAPPDATA", str(local))
+    monkeypatch.delenv("XDG_DATA_HOME", raising=False)
     monkeypatch.delenv("IDM_DB_PATH", raising=False)
     return home, local
 
@@ -45,7 +48,10 @@ def test_missing_or_blank_localappdata_has_one_user_default_across_working_direc
         monkeypatch.delenv("LOCALAPPDATA")
     else:
         monkeypatch.setenv("LOCALAPPDATA", local_value)
-    expected = home / ".local" / "share" / "InformationDietManager" / "idm.sqlite3"
+    if os.name != "nt" and sys.platform == "darwin":
+        expected = home / "Library" / "Application Support" / "InformationDietManager" / "idm.sqlite3"
+    else:
+        expected = home / ".local" / "share" / "InformationDietManager" / "idm.sqlite3"
     for index in range(2):
         cwd = tmp_path / f"launch-{index}"
         cwd.mkdir()
@@ -58,10 +64,119 @@ def test_missing_or_blank_localappdata_has_one_user_default_across_working_direc
 
 
 def test_normal_localappdata_uses_the_existing_application_directory(environment):
-    _home, local = environment
+    home, local = environment
     module = load_database_module()
-    assert module.DB_PATH == local / "InformationDietManager" / "idm.sqlite3"
+    if os.name == "nt":
+        assert module.DB_PATH == local / "InformationDietManager" / "idm.sqlite3"
+    elif sys.platform == "darwin":
+        assert module.DB_PATH == home / "Library" / "Application Support" / "InformationDietManager" / "idm.sqlite3"
+    else:
+        assert module.DB_PATH == home / ".local" / "share" / "InformationDietManager" / "idm.sqlite3"
     assert not local.exists()  # Resolving configuration does not create files.
+    assert (
+        module.default_app_data_dir(
+            os_name="nt", platform="win32", env={"LOCALAPPDATA": str(local)}, home=home
+        )
+        == local / "InformationDietManager"
+    )
+
+
+def test_default_app_data_dir_cross_platform_rules_and_macos_legacy_preservation(environment, tmp_path):
+    home, local = environment
+    module = load_database_module()
+
+    # Windows: LOCALAPPDATA trimmed or fallback to ~/.local/share
+    assert (
+        module.default_app_data_dir(
+            os_name="nt", platform="win32", env={"LOCALAPPDATA": f"  {local}  "}, home=home
+        )
+        == local / "InformationDietManager"
+    )
+    assert (
+        module.default_app_data_dir(
+            os_name="nt", platform="win32", env={"LOCALAPPDATA": "   "}, home=home
+        )
+        == home / ".local" / "share" / "InformationDietManager"
+    )
+
+    # macOS: ~/Library/Application Support by default; ignores Windows LOCALAPPDATA & XDG_DATA_HOME
+    mac_home = tmp_path / "mac-home"
+    mac_standard = mac_home / "Library" / "Application Support" / "InformationDietManager"
+    mac_legacy = mac_home / ".local" / "share" / "InformationDietManager"
+    assert (
+        module.default_app_data_dir(
+            os_name="posix",
+            platform="darwin",
+            env={"LOCALAPPDATA": str(local), "XDG_DATA_HOME": str(tmp_path / "xdg")},
+            home=mac_home,
+        )
+        == mac_standard
+    )
+    # Existing legacy macOS DB is preserved when standard DB does not yet exist.
+    mac_legacy.mkdir(parents=True)
+    (mac_legacy / "idm.sqlite3").write_bytes(b"")
+    assert (
+        module.default_app_data_dir(
+            os_name="posix", platform="darwin", env={"LOCALAPPDATA": str(local)}, home=mac_home
+        )
+        == mac_legacy
+    )
+    # Once standard macOS DB exists, standard location takes precedence.
+    mac_standard.mkdir(parents=True)
+    (mac_standard / "idm.sqlite3").write_bytes(b"")
+    assert (
+        module.default_app_data_dir(
+            os_name="posix", platform="darwin", env={}, home=mac_home
+        )
+        == mac_standard
+    )
+
+    # Linux / POSIX: honors absolute XDG_DATA_HOME, rejects relative XDG_DATA_HOME, ignores WSL LOCALAPPDATA
+    xdg_abs = tmp_path / "xdg-data"
+    assert (
+        module.default_app_data_dir(
+            os_name="posix",
+            platform="linux",
+            env={"XDG_DATA_HOME": f" {xdg_abs} ", "LOCALAPPDATA": str(local)},
+            home=home,
+        )
+        == xdg_abs / "InformationDietManager"
+    )
+    assert (
+        module.default_app_data_dir(
+            os_name="posix",
+            platform="linux",
+            env={"XDG_DATA_HOME": "/var/tmp/idm-xdg", "LOCALAPPDATA": str(local)},
+            home=home,
+        )
+        == Path("/var/tmp/idm-xdg") / "InformationDietManager"
+    )
+    for bad_xdg in ("", "   ", "relative/xdg", "./xdg", "../xdg"):
+        assert (
+            module.default_app_data_dir(
+                os_name="posix",
+                platform="linux",
+                env={"XDG_DATA_HOME": bad_xdg, "LOCALAPPDATA": str(local)},
+                home=home,
+            )
+            == home / ".local" / "share" / "InformationDietManager"
+        )
+
+
+@pytest.mark.parametrize(
+    "raw_value,expected",
+    [
+        (":memory:", ":memory:"),
+        ("  :memory:  ", ":memory:"),
+        ("file::memory:?cache=shared", "file::memory:?cache=shared"),
+    ],
+)
+def test_memory_db_path_preserved_without_filesystem_resolution(environment, monkeypatch, raw_value, expected):
+    monkeypatch.setenv("IDM_DB_PATH", raw_value)
+    module = load_database_module()
+    assert module.DB_PATH == Path(expected)
+    assert str(module.DB_PATH) == expected
+    module.init_db(SCHEMA)
 
 
 @pytest.mark.parametrize("value", ["", " ", "\t\r\n"])

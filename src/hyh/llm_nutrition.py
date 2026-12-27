@@ -33,7 +33,13 @@ import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 import urllib.parse
 
-from .security import protect_credential_file, protect_private_directory, protect_private_files
+from .security import (
+    fsync_directory,
+    open_private_file_nofollow,
+    protect_credential_file,
+    protect_private_directory,
+    protect_private_files,
+)
 from .training_export import (
     _host_is_private,
     _is_auth_like,
@@ -58,7 +64,7 @@ _DB_LOCK = threading.RLock()
 _NUTRITION_CONNS: Dict[str, sqlite3.Connection] = {}
 logger = logging.getLogger(__name__)
 
-_CONTROL_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ud800-\udfff]")
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.IGNORECASE | re.DOTALL)
 _CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
 
@@ -130,6 +136,42 @@ class NutritionConflictError(RuntimeError):
     """Raised when a record changes while outbound LLM analysis is in flight."""
 
 
+def _extract_response_socket(conn: Any, resp: Any) -> Any:
+    """Resolve the active underlying socket even when Connection: close cleared conn.sock."""
+    sock = getattr(conn, "sock", None)
+    if sock is not None:
+        return sock
+    fp = getattr(resp, "fp", None)
+    if fp is None:
+        return None
+    raw = getattr(fp, "raw", None)
+    if raw is not None:
+        raw_sock = getattr(raw, "_sock", None)
+        if raw_sock is not None:
+            return raw_sock
+    return getattr(fp, "_sock", None)
+
+
+def _create_tls_context() -> ssl.SSLContext:
+    """Build a verified TLS context with certifi fallback when default CA paths are missing (e.g., macOS)."""
+    ctx = ssl.create_default_context()
+    paths = ssl.get_default_verify_paths()
+    has_default_ca = (
+        (bool(paths.cafile) and os.path.isfile(paths.cafile))
+        or (bool(paths.capath) and os.path.isdir(paths.capath))
+    )
+    if not has_default_ca and hasattr(ctx, "load_verify_locations"):
+        try:
+            import certifi  # type: ignore
+
+            ca_bundle = certifi.where()
+            if ca_bundle and os.path.isfile(ca_bundle):
+                ctx.load_verify_locations(cafile=ca_bundle)
+        except Exception:
+            pass
+    return ctx
+
+
 def _read_with_deadline(
     resp: Any,
     max_bytes: int,
@@ -140,16 +182,19 @@ def _read_with_deadline(
 ) -> bytes:
     """Read up to ``max_bytes`` in bounded chunks under a strict wall-clock deadline."""
     # Prefer read1() so BufferedReader cannot loop internally past deadline on trickling peers.
-    read_once = getattr(resp, "read1", resp.read)
+    read_once = getattr(resp, "read1", None) or resp.read
+    active_sock = sock if sock is not None else _extract_response_socket(None, resp)
     chunks: List[bytes] = []
     total = 0
     while total < max_bytes:
         remaining = deadline_monotonic - time.monotonic()
         if remaining <= 0:
             raise TimeoutError("LLM response read exceeded wall-clock deadline.")
-        if sock is not None:
+        if active_sock is None:
+            active_sock = _extract_response_socket(None, resp)
+        if active_sock is not None:
             try:
-                sock.settimeout(remaining)
+                active_sock.settimeout(remaining)
             except OSError:
                 pass
         to_read = min(chunk_size, max_bytes - total)
@@ -161,6 +206,66 @@ def _read_with_deadline(
         if time.monotonic() >= deadline_monotonic:
             raise TimeoutError("LLM response read exceeded wall-clock deadline.")
     return b"".join(chunks)
+
+
+def _resolve_and_verify_loopback_ips(
+    host: str,
+    port: int,
+    *,
+    resolver: Optional[Callable[..., Any]] = None,
+) -> List[Tuple[int, str]]:
+    """Resolve a loopback hostname (e.g., localhost) and verify EVERY returned IP is loopback."""
+    clean_host = (host or "").strip().lower()
+    if clean_host.startswith("[") and clean_host.endswith("]"):
+        clean_host = clean_host[1:-1]
+    clean_host = clean_host.rstrip(".")
+    if not clean_host or not clean_host.isascii() or "%" in clean_host:
+        raise NutritionConfigError("Loopback LLM endpoint host is invalid.")
+    try:
+        literal_ip = ipaddress.ip_address(clean_host)
+    except ValueError:
+        literal_ip = None
+    if literal_ip is not None:
+        check_ip = literal_ip.ipv4_mapped if isinstance(literal_ip, ipaddress.IPv6Address) and literal_ip.ipv4_mapped is not None else literal_ip
+        if not check_ip.is_loopback:
+            raise NutritionConfigError("Loopback LLM endpoint must resolve to loopback addresses only.")
+        family = socket.AF_INET6 if literal_ip.version == 6 else socket.AF_INET
+        return [(family, str(literal_ip))]
+
+    lookup = resolver or socket.getaddrinfo
+    try:
+        infos = lookup(clean_host, port, type=socket.SOCK_STREAM)
+    except OSError:
+        raise NutritionInferenceError("Could not reach configured LLM endpoint; check service status.") from None
+    if not infos:
+        raise NutritionInferenceError("Could not reach configured LLM endpoint; check service status.")
+
+    verified: List[Tuple[int, str]] = []
+    seen = set()
+    for info in infos:
+        try:
+            family = info[0]
+            sockaddr = info[4]
+            raw_ip = str(sockaddr[0])
+        except (IndexError, TypeError, ValueError):
+            raise NutritionConfigError("Loopback LLM endpoint resolved to an invalid address.") from None
+        if not raw_ip or not raw_ip.isascii() or "%" in raw_ip:
+            raise NutritionConfigError("Loopback LLM endpoint resolved to a non-loopback IP address.")
+        try:
+            ip_obj = ipaddress.ip_address(raw_ip)
+        except ValueError:
+            raise NutritionConfigError("Loopback LLM endpoint resolved to an invalid address.") from None
+        check_ip = ip_obj.ipv4_mapped if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None else ip_obj
+        if not check_ip.is_loopback:
+            raise NutritionConfigError("Loopback LLM endpoint resolved to a non-loopback IP address.")
+        if family in (socket.AF_INET, socket.AF_INET6):
+            canonical = (family, str(ip_obj))
+            if canonical not in seen:
+                seen.add(canonical)
+                verified.append(canonical)
+    if not verified:
+        raise NutritionConfigError("Loopback LLM endpoint did not resolve to a loopback IP address.")
+    return verified
 
 
 def _resolve_and_verify_remote_ips(
@@ -222,8 +327,70 @@ def _resolve_and_verify_remote_ips(
     return verified
 
 
+def _compute_per_address_timeout(
+    pinned_addrs: Sequence[Tuple[int, str]],
+    idx: int,
+    remaining: float,
+) -> float:
+    """Cap per-address connect timeout so a blackholed IPv6 record never starves IPv4."""
+    total = len(pinned_addrs)
+    if idx >= total - 1:
+        return remaining
+    per_addr = min(remaining, max(2.0, remaining / (total - idx)))
+    family = pinned_addrs[idx][0]
+    has_other_family = any(other_fam != family for other_fam, _ in pinned_addrs[idx + 1 :])
+    if has_other_family:
+        per_addr = min(per_addr, 5.0)
+    return per_addr
+
+
+class _PinnedHTTPConnection(http.client.HTTPConnection):
+    """HTTPConnection pinned to pre-verified loopback IPs (zero DNS re-lookup, preserves Host)."""
+
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        *,
+        pinned_addrs: Sequence[Tuple[int, str]],
+        deadline_monotonic: float,
+    ) -> None:
+        remaining = max(0.05, deadline_monotonic - time.monotonic())
+        super().__init__(host=host, port=port, timeout=remaining)
+        self._pinned_addrs = list(pinned_addrs)
+        self._deadline_monotonic = deadline_monotonic
+
+    def connect(self) -> None:
+        if self._tunnel_host:
+            raise RuntimeError("HTTP tunneling is disallowed for pinned LLM connections.")
+        last_error: Optional[BaseException] = None
+        for idx, (family, ip_str) in enumerate(self._pinned_addrs):
+            remaining = self._deadline_monotonic - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("LLM connection exceeded wall-clock deadline.")
+            per_addr_timeout = _compute_per_address_timeout(self._pinned_addrs, idx, remaining)
+            sock: Optional[socket.socket] = None
+            try:
+                sock = socket.socket(family, socket.SOCK_STREAM)
+                sock.settimeout(per_addr_timeout)
+                sock.connect((ip_str, self.port))
+                self.sock = sock
+                sock = None
+                return
+            except OSError as exc:
+                last_error = exc
+                if sock is not None:
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+        if last_error is not None:
+            raise last_error
+        raise OSError("No verified IP addresses available for LLM endpoint.")
+
+
 class _PinnedHTTPSConnection(http.client.HTTPSConnection):
-    """HTTPSConnection pinned to pre-verified public IPs (zero DNS re-lookup, preserves SNI & Host)."""
+    """HTTPSConnection pinned to pre-verified IPs (zero DNS re-lookup, preserves SNI & Host)."""
 
     def __init__(
         self,
@@ -245,14 +412,15 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
         if self._tunnel_host:
             raise RuntimeError("HTTP tunneling is disallowed for pinned LLM connections.")
         last_error: Optional[BaseException] = None
-        for family, ip_str in self._pinned_addrs:
+        for idx, (family, ip_str) in enumerate(self._pinned_addrs):
             remaining = self._deadline_monotonic - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError("LLM connection exceeded wall-clock deadline.")
+            per_addr_timeout = _compute_per_address_timeout(self._pinned_addrs, idx, remaining)
             sock: Optional[socket.socket] = None
             try:
                 sock = socket.socket(family, socket.SOCK_STREAM)
-                sock.settimeout(remaining)
+                sock.settimeout(per_addr_timeout)
                 sock.connect((ip_str, self.port))
                 remaining = self._deadline_monotonic - time.monotonic()
                 if remaining <= 0:
@@ -278,6 +446,11 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
         if last_error is not None:
             raise last_error
         raise OSError("No verified public IP addresses available for LLM endpoint.")
+
+
+def _is_memory_db(db_path: Path | str) -> bool:
+    raw = str(db_path or "").strip()
+    return not raw or raw == ":memory:" or raw.startswith("file::memory:")
 
 
 def llm_config_path(db_path: Path) -> Path:
@@ -444,12 +617,27 @@ def _default_config() -> Dict[str, Any]:
 
 def load_raw_llm_config(db_path: Path) -> Dict[str, Any]:
     cfg = _default_config()
+    if _is_memory_db(db_path):
+        return cfg
     path = llm_config_path(db_path)
     with _CONFIG_LOCK:
+        if path.is_symlink():
+            raise RuntimeError("LLM config path must not be a symbolic link.")
         if not path.is_file():
             return cfg
         try:
-            stored = json.loads(path.read_text(encoding="utf-8"))
+            fd = open_private_file_nofollow(path, os.O_RDONLY)
+            try:
+                stream = os.fdopen(fd, "r", encoding="utf-8")
+            except BaseException:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                raise
+            with stream:
+                raw_text = stream.read()
+            stored = json.loads(raw_text)
             if not isinstance(stored, dict):
                 return cfg
             provider = str(stored.get("provider", "disabled")).strip().lower()
@@ -475,6 +663,8 @@ def load_raw_llm_config(db_path: Path) -> Dict[str, Any]:
                 "api_key": api_key,
                 "updated_at": updated_at,
             }
+        except RuntimeError:
+            raise
         except Exception:
             return cfg
 
@@ -489,6 +679,8 @@ def save_llm_config(
     api_key: Optional[str] = None,
     clear_api_key: bool = False,
 ) -> Dict[str, Any]:
+    if _is_memory_db(db_path):
+        raise NutritionConfigError("LLM configuration requires a file-backed database.")
     clean_provider = str(provider or "").strip().lower()
     if clean_provider not in VALID_PROVIDERS:
         raise NutritionConfigError("provider must be one of: disabled, ollama, openai_compatible")
@@ -555,6 +747,8 @@ def save_llm_config(
         }
 
         path = llm_config_path(db_path)
+        if path.is_symlink():
+            raise RuntimeError("LLM config path must not be a symbolic link.")
         parent_created = not path.parent.exists()
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         if parent_created:
@@ -566,7 +760,7 @@ def save_llm_config(
                 tmp,
                 "x",
                 encoding="utf-8",
-                opener=lambda name, flags: os.open(name, flags, 0o600),
+                opener=lambda name, flags: open_private_file_nofollow(Path(name), flags, 0o600),
             ) as stream:
                 created = True
                 protect_credential_file(tmp)
@@ -574,6 +768,7 @@ def save_llm_config(
                 stream.flush()
                 os.fsync(stream.fileno())
             os.replace(tmp, path)
+            fsync_directory(path.parent)
         finally:
             if created and tmp.exists():
                 try:
@@ -583,7 +778,12 @@ def save_llm_config(
     return get_public_llm_config(db_path, probe_ollama=(clean_provider == "ollama"))
 
 
-def probe_local_ollama(base_url: str = DEFAULT_OLLAMA_URL, timeout: float = 1.2) -> Tuple[bool, List[str]]:
+def probe_local_ollama(
+    base_url: str = DEFAULT_OLLAMA_URL,
+    timeout: float = 1.2,
+    *,
+    resolver: Optional[Callable[..., Any]] = None,
+) -> Tuple[bool, List[str]]:
     try:
         clean_url = validate_llm_endpoint("ollama", base_url, allow_remote_api=False)
     except NutritionConfigError:
@@ -595,12 +795,33 @@ def probe_local_ollama(base_url: str = DEFAULT_OLLAMA_URL, timeout: float = 1.2)
     deadline = time.monotonic() + max(0.05, min(float(timeout), 1.5))
     conn: Optional[http.client.HTTPConnection] = None
     try:
+        pinned_loopback: Optional[List[Tuple[int, str]]] = None
+        if host == "localhost":
+            pinned_loopback = _resolve_and_verify_loopback_ips(host, port, resolver=resolver)
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return False, []
         if parsed.scheme == "https":
-            conn = http.client.HTTPSConnection(
-                host, port, timeout=remaining, context=ssl.create_default_context()
+            tls_ctx = _create_tls_context()
+            if pinned_loopback is not None:
+                conn = _PinnedHTTPSConnection(
+                    host,
+                    port,
+                    pinned_addrs=pinned_loopback,
+                    deadline_monotonic=deadline,
+                    context=tls_ctx,
+                    sni_hostname=host,
+                )
+            else:
+                conn = http.client.HTTPSConnection(
+                    host, port, timeout=remaining, context=tls_ctx
+                )
+        elif pinned_loopback is not None:
+            conn = _PinnedHTTPConnection(
+                host,
+                port,
+                pinned_addrs=pinned_loopback,
+                deadline_monotonic=deadline,
             )
         else:
             conn = http.client.HTTPConnection(host, port, timeout=remaining)
@@ -613,7 +834,8 @@ def probe_local_ollama(base_url: str = DEFAULT_OLLAMA_URL, timeout: float = 1.2)
         resp = conn.getresponse()
         if resp.status != 200:
             return False, []
-        raw = _read_with_deadline(resp, 131072, deadline, sock=conn.sock).decode(
+        resp_sock = _extract_response_socket(conn, resp)
+        raw = _read_with_deadline(resp, 131072, deadline, sock=resp_sock).decode(
             "utf-8", errors="replace"
         )
         data = json.loads(raw, parse_constant=_reject_json_constant)
@@ -662,6 +884,8 @@ def _harden_nutrition_sidecar_files(sidecar: Path) -> None:
 
 
 def close_nutrition_sidecar(db_path: Path) -> None:
+    if _is_memory_db(db_path):
+        return
     with _DB_LOCK:
         conn = _NUTRITION_CONNS.pop(_normalize_db_key(nutrition_sidecar_path(db_path)), None)
         if conn is not None:
@@ -767,9 +991,16 @@ def _get_nutrition_conn(
     create_if_missing: bool = True,
     database_id: Optional[str] = None,
 ) -> Optional[sqlite3.Connection]:
+    if _is_memory_db(db_path):
+        return None
     sidecar = nutrition_sidecar_path(db_path)
     key = _normalize_db_key(sidecar)
     with _DB_LOCK:
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            candidate = Path(f"{sidecar}{suffix}")
+            if candidate.is_symlink():
+                raise RuntimeError("Nutrition sidecar path must not be a symbolic link.")
+
         cached = _NUTRITION_CONNS.get(key)
         if cached is not None and sidecar.is_file():
             try:
@@ -805,11 +1036,8 @@ def _get_nutrition_conn(
         sidecar.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         if parent_created:
             protect_private_directory(sidecar.parent)
-        try:
-            fd = os.open(sidecar, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-            os.close(fd)
-        except FileExistsError:
-            pass
+        fd = open_private_file_nofollow(sidecar, os.O_CREAT | os.O_RDWR, 0o600)
+        os.close(fd)
         # Apply NTFS ACL / chmod once in a single batched call after WAL + empty schema init.
         conn = sqlite3.connect(sidecar, timeout=5.0, check_same_thread=False)
         conn.row_factory = sqlite3.Row
@@ -910,6 +1138,8 @@ def evict_item_nutrition(db_path: Path, *, item_id: int) -> None:
 
 
 def remove_nutrition_sidecar(db_path: Path) -> None:
+    if _is_memory_db(db_path):
+        return
     with _DB_LOCK:
         close_nutrition_sidecar(db_path)
         base = nutrition_sidecar_path(db_path)
@@ -991,22 +1221,51 @@ def get_public_llm_config(db_path: Path, *, probe_ollama: bool = False) -> Dict[
     }
 
 
+_EXPECTED_NUTRITION_KEYS = frozenset({
+    "diet_quality",
+    "sodium_level",
+    "category",
+    "one_line_essence",
+    "digestion_tip",
+    "refined_tags",
+})
+
+
+def _extract_nutrition_json_object(cleaned: str) -> Dict[str, Any]:
+    """Scan candidate `{` positions via JSONDecoder.raw_decode, preferring nutrition JSON objects."""
+    if "{" not in cleaned:
+        raise NutritionInferenceError("Model output did not contain a valid JSON object.")
+    decoder = json.JSONDecoder(parse_constant=_reject_json_constant)
+    best_obj: Optional[Dict[str, Any]] = None
+    best_score = -1
+    pos = cleaned.find("{")
+    attempts = 0
+    while pos >= 0 and attempts < 128:
+        attempts += 1
+        try:
+            candidate, end = decoder.raw_decode(cleaned, pos)
+        except Exception:
+            pos = cleaned.find("{", pos + 1)
+            continue
+        if isinstance(candidate, dict):
+            score = sum(1 for k in _EXPECTED_NUTRITION_KEYS if k in candidate)
+            if score > best_score:
+                best_score = score
+                best_obj = candidate
+            pos = cleaned.find("{", end if score > 0 else pos + 1)
+        else:
+            pos = cleaned.find("{", pos + 1)
+    if best_obj is None:
+        raise NutritionInferenceError("Model output could not be parsed as JSON.")
+    return best_obj
+
+
 def parse_and_validate_nutrition_json(raw_content: str) -> Dict[str, Any]:
     if not isinstance(raw_content, str) or not raw_content.strip():
         raise NutritionInferenceError("Model returned an empty response.")
     cleaned = _THINK_BLOCK_RE.sub("", raw_content).strip()
     cleaned = _CODE_FENCE_RE.sub("", cleaned).strip()
-    first_brace = cleaned.find("{")
-    last_brace = cleaned.rfind("}")
-    if first_brace < 0 or last_brace <= first_brace:
-        raise NutritionInferenceError("Model output did not contain a valid JSON object.")
-    snippet = cleaned[first_brace : last_brace + 1]
-    try:
-        parsed = json.loads(snippet, parse_constant=_reject_json_constant)
-    except Exception as exc:
-        raise NutritionInferenceError("Model output could not be parsed as JSON.") from exc
-    if not isinstance(parsed, dict):
-        raise NutritionInferenceError("Model JSON output must be an object.")
+    parsed = _extract_nutrition_json_object(cleaned)
 
     raw_quality_val = parsed.get("diet_quality")
     if not isinstance(raw_quality_val, str):
@@ -1143,8 +1402,11 @@ def _default_llm_transport(
 
     use_pinned_https = provider == "openai_compatible" and not _is_loopback_hostname(host)
     pinned_addrs: Optional[List[Tuple[int, str]]] = None
+    pinned_loopback: Optional[List[Tuple[int, str]]] = None
     if use_pinned_https:
         pinned_addrs = _resolve_and_verify_remote_ips(host, port, resolver=resolver)
+    elif host == "localhost":
+        pinned_loopback = _resolve_and_verify_loopback_ips(host, port, resolver=resolver)
 
     conn: Optional[http.client.HTTPConnection] = None
     try:
@@ -1158,12 +1420,30 @@ def _default_llm_transport(
                 port,
                 pinned_addrs=pinned_addrs,
                 deadline_monotonic=deadline,
-                context=ssl.create_default_context(),
+                context=_create_tls_context(),
                 sni_hostname=host,
             )
         elif parsed.scheme == "https":
-            conn = http.client.HTTPSConnection(
-                host, port, timeout=remaining, context=ssl.create_default_context()
+            tls_ctx = _create_tls_context()
+            if pinned_loopback is not None:
+                conn = _PinnedHTTPSConnection(
+                    host,
+                    port,
+                    pinned_addrs=pinned_loopback,
+                    deadline_monotonic=deadline,
+                    context=tls_ctx,
+                    sni_hostname=host,
+                )
+            else:
+                conn = http.client.HTTPSConnection(
+                    host, port, timeout=remaining, context=tls_ctx
+                )
+        elif pinned_loopback is not None:
+            conn = _PinnedHTTPConnection(
+                host,
+                port,
+                pinned_addrs=pinned_loopback,
+                deadline_monotonic=deadline,
             )
         else:
             conn = http.client.HTTPConnection(host, port, timeout=remaining)
@@ -1177,7 +1457,8 @@ def _default_llm_transport(
         # http.client never follows redirects; non-2xx (including 3xx) fails closed.
         if resp.status < 200 or resp.status >= 300:
             raise NutritionInferenceError(f"LLM endpoint returned HTTP {resp.status}.")
-        raw_bytes = _read_with_deadline(resp, 262144, deadline, sock=conn.sock)
+        resp_sock = _extract_response_socket(conn, resp)
+        raw_bytes = _read_with_deadline(resp, 262144, deadline, sock=resp_sock)
         data = json.loads(raw_bytes.decode("utf-8", errors="replace"), parse_constant=_reject_json_constant)
     except (NutritionInferenceError, NutritionConfigError):
         raise
@@ -1252,7 +1533,8 @@ def _persist_nutrition_row(
     """Upsert one nutrition label. Caller must hold ``_DB_LOCK``."""
     ts_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
     n_conn = _get_nutrition_conn(db_path, create_if_missing=True, database_id=database_id)
-    assert n_conn is not None
+    if n_conn is None:
+        raise NutritionConfigError("AI Nutritionist requires a file-backed database.")
     n_conn.execute(
         """
         INSERT INTO item_nutrition (

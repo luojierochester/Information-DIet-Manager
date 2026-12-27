@@ -12,7 +12,7 @@ from typing import Any, Dict, List, Optional
 
 from fastapi import HTTPException, UploadFile
 
-from .models import IngestItem
+from .models import IngestItem, _reject_optional_bad_chars
 from .utils import normalize_text
 
 MAX_TEXT_LEN = 1000
@@ -123,6 +123,7 @@ def _prepare_item(raw: Dict[str, Any]) -> IngestItem:
         data["meta"] = _parse_meta(data.get("meta"))
     title = data.get("title")
     text = data.get("text")
+    _reject_optional_bad_chars(text)
     if text is None and title:
         text = title
     data["text"] = _truncate_text(text)

@@ -39,8 +39,13 @@ def validate_generator() -> None:
     installer = parse_lock((ROOT / "requirements/locks/installer.txt").read_text(encoding="utf-8"))
     if toolchain.keys() & installer.keys():
         raise RuntimeError("Toolchain and installer locks must not overlap")
-    installed = package_set({"name": dist.metadata["Name"], "version": dist.version}
-                            for dist in importlib.metadata.distributions())
+    installed = package_set(
+        {
+            "name": dist.metadata.get("Name") if dist.metadata is not None else None,
+            "version": dist.version,
+        }
+        for dist in importlib.metadata.distributions()
+    )
     compare({**toolchain, **installer}, installed, "Generator environment")
 
 

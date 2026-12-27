@@ -90,47 +90,68 @@ function Find-Python312 {
     return $null
 }
 
+function Invoke-CreateDesktopShortcut([string]$PythonExe) {
+    & $PythonExe -c "import sys; sys.path.insert(0, sys.argv[1]); from scripts.run_desktop import create_windows_desktop_shortcut; sys.exit(0 if create_windows_desktop_shortcut() else 1)" $ProjectRoot | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host '桌面快捷方式创建失败，请检查桌面目录权限。' -ForegroundColor Red
+        exit $LASTEXITCODE
+    }
+}
+
 # 1. Portable embedded runtime fast-path
 $PortablePyW = Join-Path $ProjectRoot 'runtime\python\pythonw.exe'
 $PortablePy = Join-Path $ProjectRoot 'runtime\python\python.exe'
 if (Test-Path -LiteralPath $PortablePy) {
     Write-Host '[1/3] 检测到内置免安装 Python 3.12 运行时。' -ForegroundColor Green
-    if ($CheckOnly) {
+    if ($CheckOnly -or $NoLaunch) {
         & $PortablePy 'scripts\run_desktop.py' --headless-check
-        exit $LASTEXITCODE
-    }
-    if (-not $NoLaunch) {
-        if (Test-Path -LiteralPath $PortablePyW) {
-            Start-Process -FilePath $PortablePyW -ArgumentList $DesktopArgLine -WorkingDirectory $ProjectRoot
-        } else {
-            & $PortablePy 'scripts\run_desktop.py' @CleanForwardArgs
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host '本机启动自检未通过，请检查端口或目录权限。' -ForegroundColor Red
             exit $LASTEXITCODE
         }
+    }
+    if ($CreateShortcut) {
+        Invoke-CreateDesktopShortcut $PortablePy
+    }
+    if ($CheckOnly -or $NoLaunch) {
+        Write-Host '便携运行时健康检查全部通过！' -ForegroundColor Green
+        exit 0
+    }
+    if (Test-Path -LiteralPath $PortablePyW) {
+        Start-Process -FilePath $PortablePyW -ArgumentList $DesktopArgLine -WorkingDirectory $ProjectRoot
+    } else {
+        & $PortablePy 'scripts\run_desktop.py' @CleanForwardArgs
+        exit $LASTEXITCODE
     }
     exit 0
 }
 
-# 2. Ensure CPython 3.12 is available
-$PyCmd = Find-Python312
-if (-not $PyCmd) {
-    Write-Host '[提示] 未在系统中检测到 Python 3.12（64 位）。' -ForegroundColor Yellow
-    if ((Get-Command winget -ErrorAction SilentlyContinue) -and -not $CheckOnly) {
-        $ans = Read-Host '是否通过 Windows 官方 winget 自动安装 Python 3.12？[Y/n]'
-        if ([string]::IsNullOrWhiteSpace($ans) -or $ans -match '^[Yy]') {
-            & winget install -e --id Python.Python.3.12 --scope user --accept-package-agreements --accept-source-agreements
-            $PyCmd = Find-Python312
-        }
-    }
-    if (-not $PyCmd) {
-        Write-Host '请先安装 Python 3.12 (Windows x64)：https://www.python.org/downloads/' -ForegroundColor Red
-        exit 1
-    }
-}
-
+# 2. Ensure CPython 3.12 .venv is available
 $VenvPy = Join-Path $ProjectRoot '.venv\Scripts\python.exe'
 $VenvPyW = Join-Path $ProjectRoot '.venv\Scripts\pythonw.exe'
 
-if (-not (Test-Path -LiteralPath $VenvPy)) {
+if (Test-Path -LiteralPath $VenvPy) {
+    if (-not (Test-Python312Command @($VenvPy))) {
+        Write-Host '[错误] 现有的 .venv 不是 CPython 3.12 (Windows x64)，与 SHA-256 锁定清单不兼容。' -ForegroundColor Red
+        Write-Host '请先删除 .venv 目录后重新运行本启动脚本。' -ForegroundColor Yellow
+        exit 1
+    }
+} else {
+    $PyCmd = Find-Python312
+    if (-not $PyCmd) {
+        Write-Host '[提示] 未在系统中检测到 Python 3.12（64 位）。' -ForegroundColor Yellow
+        if ((Get-Command winget -ErrorAction SilentlyContinue) -and -not $CheckOnly) {
+            $ans = Read-Host '是否通过 Windows 官方 winget 自动安装 Python 3.12？[Y/n]'
+            if ([string]::IsNullOrWhiteSpace($ans) -or $ans -match '^[Yy]') {
+                & winget install -e --id Python.Python.3.12 --scope user --accept-package-agreements --accept-source-agreements
+                $PyCmd = Find-Python312
+            }
+        }
+        if (-not $PyCmd) {
+            Write-Host '请先安装 Python 3.12 (Windows x64)：https://www.python.org/downloads/' -ForegroundColor Red
+            exit 1
+        }
+    }
     Write-Host '[1/4] 正在创建本地隔离虚拟环境 (.venv)...' -ForegroundColor Cyan
     if ($PyCmd.Count -gt 1) {
         & $PyCmd[0] $PyCmd[1] -m venv (Join-Path $ProjectRoot '.venv')
@@ -189,11 +210,7 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 if ($CreateShortcut) {
-    & $VenvPy -c "import sys; from scripts.run_desktop import create_windows_desktop_shortcut; sys.exit(0 if create_windows_desktop_shortcut() else 1)" | Out-Null
-    if ($LASTEXITCODE -ne 0) {
-        Write-Host '桌面快捷方式创建失败，请检查桌面目录权限。' -ForegroundColor Red
-        exit $LASTEXITCODE
-    }
+    Invoke-CreateDesktopShortcut $VenvPy
 }
 
 if ($CheckOnly -or $NoLaunch) {

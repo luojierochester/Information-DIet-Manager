@@ -102,7 +102,7 @@ export function statisticalStructure({ analysis, category = 'global', settings, 
     if (!counts.length) return { nodes, links }
     nodes.push({
       id: 'sample-root',
-      name: labels.graphRoot,
+      name: escapeRichText(labels.graphRoot),
       value: counts.reduce((sum, [, count]) => sum + count, 0),
       symbolSize: 40,
       itemStyle: { color: settings.themeColor, shadowBlur: 0 },
@@ -110,14 +110,14 @@ export function statisticalStructure({ analysis, category = 'global', settings, 
     for (const [key, count] of counts) {
       const color = colorFor(key, settings), size = Math.min(Math.max(count * 2, 15), 50)
       const id = `category:${key}`
-      nodes.push({ id, name: labels.categoryName(key), value: count, symbolSize: size, itemStyle: { color, shadowBlur: 0 } })
+      nodes.push({ id, name: escapeRichText(labels.categoryName(key)), value: count, symbolSize: size, itemStyle: { color, shadowBlur: 0 } })
       links.push({ source: 'sample-root', target: id, lineStyle: { width: size / 10 } })
     }
   } else {
     const data = selectedSeries(analysis, category)
     if (!data.repeat.some(value => value !== null)) return { nodes, links }
     const color = colorFor(category, settings)
-    nodes.push({ id: 'category-root', name: labels.categoryName(category), symbolSize: 50, itemStyle: { color, shadowBlur: 0 } })
+    nodes.push({ id: 'category-root', name: escapeRichText(labels.categoryName(category)), symbolSize: 50, itemStyle: { color, shadowBlur: 0 } })
     data.repeat.forEach((value, index) => {
       if (value === null) return
       const id = `date:${data.dates[index]}`
@@ -134,8 +134,17 @@ export function statisticalStructure({ analysis, category = 'global', settings, 
   return { nodes, links }
 }
 
+export function escapeRichText(value) {
+  return String(value ?? '').replace(/\{(?=[a-zA-Z0-9_]+\|)/g, '{\u200B')
+}
+
+function finiteDwellMs(value) {
+  const num = Number(value)
+  return Number.isFinite(num) && num > 0 ? num : 0
+}
+
 function formatDwellBrief(ms) {
-  const sec = Math.round(Math.max(0, Number(ms || 0)) / 1000)
+  const sec = Math.round(finiteDwellMs(ms) / 1000)
   if (sec <= 0) return ''
   if (sec < 60) return `${sec}s`
   return `${Math.floor(sec / 60)}m ${sec % 60}s`
@@ -143,6 +152,96 @@ function formatDwellBrief(ms) {
 
 function stripWww(domain) {
   return String(domain || '').replace(/^www\./i, '')
+}
+
+function charVisualUnits(ch) {
+  return /[\u3000-\u30ff\u3400-\u9fff\uac00-\ud7af\uff00-\uffef]/.test(ch) ? 1.8 : 1
+}
+
+function wrapTooltipTitle(rawInput, maxLineUnits = 30, maxLines = 2) {
+  const raw = String(rawInput || '').trim().replace(/\s+/g, ' ')
+  if (!raw) return ''
+  const chars = Array.from(raw)
+  const lines = []
+  let cursor = 0
+  while (cursor < chars.length && lines.length < maxLines) {
+    let units = 0
+    let end = cursor
+    let lastSpace = -1
+    while (end < chars.length) {
+      const nextUnits = units + charVisualUnits(chars[end])
+      if (nextUnits > maxLineUnits && end > cursor) break
+      units = nextUnits
+      if (/[\s\-/:·—，、：；,;]/.test(chars[end])) lastSpace = end
+      end++
+    }
+    const isLastAllowedLine = lines.length === maxLines - 1
+    if (end < chars.length && isLastAllowedLine) {
+      let cut = end
+      while (cut > cursor + 1) {
+        const candidate = chars.slice(cursor, cut).join('').replace(/[\s\-/:·—，、：；,;]+$/, '')
+        const candidateUnits = Array.from(candidate).reduce((sum, ch) => sum + charVisualUnits(ch), 0)
+        if (candidateUnits + 1.2 <= maxLineUnits) break
+        cut--
+      }
+      const trimmed = chars.slice(cursor, cut).join('').replace(/[\s\-/:·—，、：；,;]+$/, '')
+      lines.push(`${trimmed || chars.slice(cursor, Math.max(cursor + 1, cut)).join('')}…`)
+      break
+    }
+    if (end < chars.length && lastSpace > cursor + 4) {
+      end = lastSpace + 1
+    }
+    const line = chars.slice(cursor, end).join('').trim()
+    if (line) lines.push(line)
+    cursor = end
+    while (cursor < chars.length && chars[cursor] === ' ') cursor++
+  }
+  return escapeRichText(lines.join('\n'))
+}
+
+function truncateCenterLabel(rawInput, maxUnits = 12) {
+  const raw = String(rawInput || '').trim()
+  if (!raw) return ''
+  const chars = Array.from(raw)
+  let units = 0
+  let cut = 0
+  for (; cut < chars.length; cut++) {
+    const next = units + charVisualUnits(chars[cut])
+    if (next > maxUnits) break
+    units = next
+  }
+  if (cut >= chars.length) return escapeRichText(raw)
+  while (cut > 1 && units + 1.2 > maxUnits) {
+    cut--
+    units -= charVisualUnits(chars[cut])
+  }
+  return escapeRichText(`${chars.slice(0, Math.max(1, cut)).join('').trim()}…`)
+}
+
+function sanitizeConstellation(constellation) {
+  if (!constellation || typeof constellation !== 'object') {
+    return { dim: null, nodes: [], edges: [] }
+  }
+  const nodes = Array.isArray(constellation.nodes)
+    ? constellation.nodes.filter(star => (
+      star && typeof star === 'object' && !Array.isArray(star)
+      && star.id !== null && star.id !== undefined && star.id !== ''
+      && typeof star.x === 'number' && Number.isFinite(star.x)
+      && typeof star.y === 'number' && Number.isFinite(star.y)
+    ))
+    : []
+  const nodeIds = new Set(nodes.map(star => star.id))
+  const edges = Array.isArray(constellation.edges)
+    ? constellation.edges.filter(edge => (
+      edge && typeof edge === 'object' && !Array.isArray(edge)
+      && nodeIds.has(edge.source) && nodeIds.has(edge.target)
+    ))
+    : []
+  return {
+    ...constellation,
+    nodes,
+    edges,
+  }
 }
 
 // Break constellation node labels cleanly at word/punctuation boundaries (never mid-word `l…` or `Write-Ahea…`).
@@ -188,7 +287,7 @@ function selectClusterLandmarks(stars, edges, cap = 6) {
     .map(s => ({
       star: s,
       cat: resolveStarCategory(s),
-      score: Math.log1p(Math.max(0, Number(s.dwell_ms || 0)) / 10000) * 1.6 + (degree.get(s.id) || 0) * 2.0,
+      score: Math.log1p(finiteDwellMs(s.dwell_ms) / 10000) * 1.6 + (degree.get(s.id) || 0) * 2.0,
     }))
     .sort((a, b) => b.score - a.score)
 
@@ -332,7 +431,8 @@ function buildConstellationSeries(constellation, category, settings, ui, labels,
   const nodes = constellation.nodes.map(star => {
     const starCat = starCatMap.get(star.id) || 'other'
     const color = colorFor(starCat, settings)
-    const dwellBoost = Math.min(13, Math.log1p(Math.max(0, Number(star.dwell_ms || 0)) / 15000) * 4.8)
+    const starDwellMs = finiteDwellMs(star.dwell_ms)
+    const dwellBoost = Math.min(13, Math.log1p(starDwellMs / 15000) * 4.8)
     const baseSize = Math.round(10 + dwellBoost)
     const isMatch = matchedIds.has(star.id)
     const isNeighbor = isFiltered && bridgeNeighborIds.has(star.id)
@@ -402,9 +502,9 @@ function buildConstellationSeries(constellation, category, settings, ui, labels,
       starCategory: starCat,
       isLandmark,
       domain: stripWww(star.domain || ''),
-      dwellMs: Number(star.dwell_ms || 0),
+      dwellMs: starDwellMs,
       name: star.title || stripWww(star.domain || '') || `#${star.id}`,
-      value: [Number(star.x || 0) * 100, Number(star.y || 0) * 100, Number(star.dwell_ms || 0)],
+      value: [Number(star.x || 0) * 100, Number(star.y || 0) * 100, starDwellMs],
       x: nodeX,
       y: nodeY,
       symbolSize,
@@ -421,7 +521,7 @@ function buildConstellationSeries(constellation, category, settings, ui, labels,
         show: showLabel,
         position: labelPos,
         distance: 7,
-        formatter: params => truncateEditorialLabel(params.data?.name || ''),
+        formatter: params => escapeRichText(truncateEditorialLabel(params.data?.name || '')),
         color: ui.forced ? ui.forced.canvasText : (settings.isLightMode ? '#1e2430' : '#e5e7eb'),
         fontSize: 11,
         fontWeight: (isFiltered || isLandmark || bridgeOnly) ? '500' : '400',
@@ -555,8 +655,9 @@ function buildConstellationSeries(constellation, category, settings, ui, labels,
         const d = params.data || {}
         const catLabel = typeof labels?.categoryName === 'function' ? labels.categoryName(d.starCategory || 'other') : (d.starCategory || '')
         const dwellText = formatDwellBrief(d.dwellMs)
-        const meta = [catLabel, d.domain, dwellText].filter(Boolean).join(' · ')
-        return meta ? `${d.name}\n${meta}` : String(d.name || '')
+        const meta = escapeRichText([catLabel, d.domain, dwellText].filter(Boolean).join(' · '))
+        const title = wrapTooltipTitle(d.name || '')
+        return meta ? `${title}\n${meta}` : title
       },
     },
     emphasis: {
@@ -611,8 +712,11 @@ function polarStandbyGraphics(text, ui, isLightMode) {
   ]
 }
 
-function horizonStandbyGraphics(text, ui, isLightMode) {
+function horizonStandbyGraphics(text, ui, isLightMode, containerWidth = null) {
   const stroke = isLightMode ? 'rgba(15, 23, 42, 0.055)' : 'rgba(148, 163, 184, 0.075)'
+  const lineWidth = Number.isFinite(containerWidth) && containerWidth > 0
+    ? Math.max(80, Math.round(containerWidth * 0.8))
+    : 220
   return [
     {
       type: 'text',
@@ -623,29 +727,30 @@ function horizonStandbyGraphics(text, ui, isLightMode) {
     },
     {
       type: 'line',
-      left: '10%',
+      left: 'center',
       top: '34%',
       z: 1,
       silent: true,
-      shape: { x1: 0, y1: 0, x2: 360, y2: 0 },
+      shape: { x1: 0, y1: 0, x2: lineWidth, y2: 0 },
       style: { stroke, lineWidth: 1, lineDash: [3, 5] },
     },
     {
       type: 'line',
-      left: '10%',
+      left: 'center',
       top: '68%',
       z: 1,
       silent: true,
-      shape: { x1: 0, y1: 0, x2: 360, y2: 0 },
+      shape: { x1: 0, y1: 0, x2: lineWidth, y2: 0 },
       style: { stroke, lineWidth: 1, lineDash: [3, 5] },
     },
   ]
 }
 
 export function buildCyberChartOptions(
-  { analysis, category = 'global', settings, labels, constellation = null, bridgeOnly = false, sentimentMode = 'line' },
+  { analysis, category = 'global', settings, labels, constellation = null, bridgeOnly = false, sentimentMode = 'line', chartWidths = null },
   onSelect = () => {}
 ) {
+  const cleanConstellation = sanitizeConstellation(constellation)
   const forced = settings.forcedColors || detectForcedColorsPalette()
   const effectiveLight = forced ? forced.isLightCanvas : settings.isLightMode
   const ui = {
@@ -660,6 +765,7 @@ export function buildCyberChartOptions(
   const tooltip = trigger => ({
     trigger,
     renderMode: 'richText',
+    confine: true,
     backgroundColor: ui.tooltip,
     textStyle: { color: forced ? forced.canvasText : (settings.isLightMode ? '#111318' : '#f3f4f6'), fontFamily: ui.fontFamily, fontSize: 12 },
     borderColor: ui.tooltipBorder,
@@ -674,9 +780,9 @@ export function buildCyberChartOptions(
   // Aggregate measured foreground dwell per category from constellation nodes when available
   const dwellByCategory = {}
   let totalDwellMs = 0
-  if (analysis?.status === 'ready' && Array.isArray(constellation?.nodes)) {
-    for (const star of constellation.nodes) {
-      const ms = Math.max(0, Number(star?.dwell_ms || 0))
+  if (analysis?.status === 'ready' && cleanConstellation.nodes.length) {
+    for (const star of cleanConstellation.nodes) {
+      const ms = finiteDwellMs(star.dwell_ms)
       if (ms <= 0) continue
       const catKey = resolveStarCategory(star)
       dwellByCategory[catKey] = (dwellByCategory[catKey] || 0) + ms
@@ -748,11 +854,14 @@ export function buildCyberChartOptions(
             left: 'center',
             top: 29,
             style: {
-              text: labels.pieCenterSamples || '',
+              text: escapeRichText(labels.pieCenterSamples || ''),
               fill: forced ? forced.canvasText : (settings.isLightMode ? '#6b7280' : '#8b909a'),
               fontFamily: ui.fontFamily,
               fontSize: 10.5,
               fontWeight: '400',
+              width: 96,
+              overflow: 'truncate',
+              ellipsis: '…',
             },
           },
         ],
@@ -761,10 +870,12 @@ export function buildCyberChartOptions(
       const catCount = Number(analysis?.counts?.[category] || 0)
       const pctText = totalPie > 0 ? `${Number(((catCount / totalPie) * 100).toFixed(1))}%` : '0%'
       const activeHue = forced ? forced.canvasText : (settings.isLightMode ? lightInk(colorFor(category, settings)) : colorFor(category, settings))
+      const centerCategory = truncateCenterLabel(labels.categoryName(category), 14)
+      const centerReturn = truncateCenterLabel(labels.returnGlobal, 14)
       pieGraphics.push({
         type: 'group',
         left: 'center',
-        top: '37%',
+        top: '34%',
         cursor: 'pointer',
         onclick: () => onSelect('global'),
         children: [
@@ -785,10 +896,15 @@ export function buildCyberChartOptions(
             left: 'center',
             top: 25,
             style: {
-              text: `${labels.categoryName(category)} · ${labels.returnGlobal}`,
+              text: `${centerCategory}\n${centerReturn}`,
+              textAlign: 'center',
+              lineHeight: 14,
+              width: 92,
+              overflow: 'truncate',
+              ellipsis: '…',
               fill: forced ? forced.canvasText : (settings.isLightMode ? '#334155' : '#cbd5e1'),
               fontFamily: ui.fontFamily,
-              fontSize: 10.5,
+              fontSize: 10,
               fontWeight: '600',
             },
           },
@@ -827,15 +943,16 @@ export function buildCyberChartOptions(
       ...tooltip('item'),
       formatter: params => {
         const d = params.data || {}
+        const safeName = escapeRichText(d.name || '')
         if (d.ringType === 'dwell') {
           const dwellPct = totalDwellMs > 0 ? Number(((d.dwellMs / totalDwellMs) * 100).toFixed(1)) : 0
-          return `${d.name}\n${labels.dwellTooltip || '实测停留'} ${formatDwellBrief(d.dwellMs)} (${dwellPct}%)`
+          return `${safeName}\n${escapeRichText(labels.dwellTooltip || '实测停留')} ${formatDwellBrief(d.dwellMs)} (${dwellPct}%)`
         }
         const countPct = totalPie > 0 ? Number(((Number(d.value || 0) / totalPie) * 100).toFixed(1)) : 0
         const extra = d.dwellMs > 0 && totalDwellMs > 0
-          ? `\n${labels.dwellTooltip || '实测停留'} ${formatDwellBrief(d.dwellMs)} (${Number(((d.dwellMs / totalDwellMs) * 100).toFixed(1))}%)`
+          ? `\n${escapeRichText(labels.dwellTooltip || '实测停留')} ${formatDwellBrief(d.dwellMs)} (${Number(((d.dwellMs / totalDwellMs) * 100).toFixed(1))}%)`
           : ''
-        return `${d.name} · ${d.value} (${countPct}%)${extra}`
+        return `${safeName} · ${d.value} (${countPct}%)${extra}`
       },
     },
     legend: {
@@ -849,15 +966,14 @@ export function buildCyberChartOptions(
   const hasCategorySample = category === 'global' || Number(analysis?.counts?.[category]) > 0
   const useLiveConstellation = analysis?.status === 'ready'
     && hasCategorySample
-    && Array.isArray(constellation?.nodes)
-    && constellation.nodes.length >= 3
-    && (category === 'global' || constellation.nodes.some(star => resolveStarCategory(star) === category))
+    && cleanConstellation.nodes.length >= 3
+    && (category === 'global' || cleanConstellation.nodes.some(star => resolveStarCategory(star) === category))
   if (useLiveConstellation) {
     graph = {
       textStyle,
       tooltip: tooltip('item'),
       graphic: [],
-      series: [buildConstellationSeries(constellation, category, settings, ui, labels, bridgeOnly)],
+      series: [buildConstellationSeries(cleanConstellation, category, settings, ui, labels, bridgeOnly)],
     }
   } else {
     const structure = statisticalStructure({ analysis, category, settings, labels })
@@ -925,7 +1041,7 @@ export function buildCyberChartOptions(
     tooltip: tooltip('axis'),
     grid: { left: '10%', right: '8%', bottom: '16%', top: '15%' },
     ...axes(hasRepeat, repeatCeiling),
-    graphic: hasRepeat ? [] : horizonStandbyGraphics(noMetric, ui, settings.isLightMode),
+    graphic: hasRepeat ? [] : horizonStandbyGraphics(noMetric, ui, settings.isLightMode, chartWidths?.repetition),
     series: hasRepeat ? [{
       name: labels.echoSeriesName || '相邻同质度',
       data: data.repeat,
@@ -1090,7 +1206,7 @@ export function buildCyberChartOptions(
     },
     grid: { left: '10%', right: '5%', bottom: '16%', top: '20%' },
     ...axes(hasSentiment, 100, isBarSentiment ? true : ['8%', '8%']),
-    graphic: hasSentiment ? [] : horizonStandbyGraphics(noMetric, ui, settings.isLightMode),
+    graphic: hasSentiment ? [] : horizonStandbyGraphics(noMetric, ui, settings.isLightMode, chartWidths?.sentiment),
     series: sentimentSeries,
   }
   return { pie, graph, repetition, sentiment }
@@ -1108,7 +1224,14 @@ export function createCyberCharts(elements, onSelect = () => {}, onStarClick = n
     for (const chart of Object.values(charts)) chart.dispose()
     throw error
   }
-  let disposed = false, selectableCategories = new Set()
+  let disposed = false, selectableCategories = new Set(), lastState = null, rafId = 0, resizeObserver = null, hasStandbyHorizon = false
+  const lastWidths = { pie: 0, graph: 0, repetition: 0, sentiment: 0 }
+  const readWidths = () => ({
+    pie: charts.pie.getWidth?.() || elements.pie.clientWidth || 0,
+    graph: charts.graph.getWidth?.() || elements.graph.clientWidth || 0,
+    repetition: charts.repetition.getWidth?.() || elements.repetition.clientWidth || 0,
+    sentiment: charts.sentiment.getWidth?.() || elements.sentiment.clientWidth || 0,
+  })
   const select = category => {
     if (!disposed && (category === 'global' || selectableCategories.has(category))) onSelect(category)
   }
@@ -1120,19 +1243,70 @@ export function createCyberCharts(elements, onSelect = () => {}, onStarClick = n
       onStarClick(event.data.itemId)
     }
   })
+  function renderInternal(state) {
+    if (disposed || !state) return
+    lastState = state
+    selectableCategories = new Set(categoryCounts(state.analysis).map(([key]) => key))
+    const chartWidths = readWidths()
+    Object.assign(lastWidths, chartWidths)
+    const options = buildCyberChartOptions({ ...state, chartWidths }, select)
+    hasStandbyHorizon = options.repetition.series.length === 0 || options.sentiment.series.length === 0
+    for (const name of names) charts[name].setOption(options[name], { notMerge: true })
+  }
+  function resizeAll() {
+    if (disposed) return
+    for (const chart of Object.values(charts)) chart.resize()
+    if (lastState && hasStandbyHorizon) {
+      const nextWidths = readWidths()
+      const repChanged = Math.abs(nextWidths.repetition - lastWidths.repetition) >= 4
+      const sentChanged = Math.abs(nextWidths.sentiment - lastWidths.sentiment) >= 4
+      if (repChanged || sentChanged) {
+        Object.assign(lastWidths, nextWidths)
+        const options = buildCyberChartOptions({ ...lastState, chartWidths: nextWidths }, select)
+        hasStandbyHorizon = options.repetition.series.length === 0 || options.sentiment.series.length === 0
+        if (repChanged && options.repetition.series.length === 0) {
+          charts.repetition.setOption(options.repetition, { notMerge: true })
+        }
+        if (sentChanged && options.sentiment.series.length === 0) {
+          charts.sentiment.setOption(options.sentiment, { notMerge: true })
+        }
+      }
+    }
+  }
+  function scheduleResize() {
+    if (disposed || rafId) return
+    if (typeof requestAnimationFrame === 'function') {
+      rafId = requestAnimationFrame(() => {
+        rafId = 0
+        resizeAll()
+      })
+    } else {
+      resizeAll()
+    }
+  }
+  if (typeof ResizeObserver === 'function') {
+    resizeObserver = new ResizeObserver(scheduleResize)
+    for (const name of names) {
+      if (elements[name]) resizeObserver.observe(elements[name])
+    }
+  }
   return {
-    render(state) {
-      if (disposed) return
-      selectableCategories = new Set(categoryCounts(state.analysis).map(([key]) => key))
-      const options = buildCyberChartOptions(state, select)
-      for (const name of names) charts[name].setOption(options[name], { notMerge: true })
-    },
-    resize() { if (!disposed) for (const chart of Object.values(charts)) chart.resize() },
+    render: renderInternal,
+    resize: resizeAll,
     dispose() {
       if (disposed) return
       disposed = true
+      if (rafId && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(rafId)
+        rafId = 0
+      }
+      if (resizeObserver) {
+        resizeObserver.disconnect()
+        resizeObserver = null
+      }
       for (const chart of Object.values(charts)) chart.dispose()
       selectableCategories.clear()
+      lastState = null
     },
   }
 }

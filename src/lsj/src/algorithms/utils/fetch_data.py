@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import errno
 import json
 import math
 import os
+import secrets
 import shutil
 import sqlite3
 import sys
@@ -29,24 +31,93 @@ def _sanitize_csv_cell(value: Any) -> Any:
     return value
 
 
+def _fsync_directory(dir_path: Path) -> None:
+    """Best-effort fsync of a directory entry on POSIX after atomic rename."""
+    if os.name == "nt":
+        return
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    try:
+        fd = os.open(str(dir_path), flags)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError as exc:
+        if exc.errno not in (errno.EINVAL, errno.EBADF, errno.EPERM, errno.EACCES, errno.EROFS):
+            raise
+    finally:
+        os.close(fd)
+
+
+def _atomic_write_private_text(path: Path, text: str, encoding: str = "utf-8") -> None:
+    """Atomically write a private file (0o600 on POSIX) with fsync + dir fsync."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.parent / f".{path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(str(tmp_path), flags, 0o600)
+    try:
+        if os.name != "nt":
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
+        handle = os.fdopen(fd, "w", encoding=encoding, newline="")
+        fd = -1
+        with handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+        _fsync_directory(path.parent)
+    except BaseException:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
 def get_chrome_history_path() -> Optional[str]:
+    candidates: list[str] = []
     if sys.platform == "win32":
         local_app_data = (os.environ.get("LOCALAPPDATA") or "").strip()
         if local_app_data:
-            path = os.path.join(local_app_data, "Google", "Chrome", "User Data", "Default", "History")
+            candidates.append(os.path.join(local_app_data, "Google", "Chrome", "User Data", "Default", "History"))
         else:
-            path = os.path.expanduser(r"~\AppData\Local\Google\Chrome\User Data\Default\History")
+            candidates.append(os.path.expanduser(r"~\AppData\Local\Google\Chrome\User Data\Default\History"))
     elif sys.platform == "darwin":
-        path = os.path.expanduser(r"~/Library/Application Support/Google/Chrome/Default/History")
-    elif sys.platform == "linux":
-        path = os.path.expanduser(r"~/.config/google-chrome/Default/History")
+        candidates.append(os.path.expanduser(r"~/Library/Application Support/Google/Chrome/Default/History"))
+    elif sys.platform.startswith("linux"):
+        xdg_config = (os.environ.get("XDG_CONFIG_HOME") or "").strip()
+        config_roots: list[str] = []
+        if xdg_config and (os.path.isabs(xdg_config) or xdg_config.startswith("/")):
+            config_roots.append(xdg_config)
+        default_config = os.path.expanduser("~/.config")
+        if default_config not in config_roots:
+            config_roots.append(default_config)
+        for root in config_roots:
+            candidates.append(os.path.join(root, "google-chrome", "Default", "History"))
+            candidates.append(os.path.join(root, "chromium", "Default", "History"))
+        candidates.extend([
+            os.path.expanduser("~/snap/chromium/common/chromium/Default/History"),
+            os.path.expanduser("~/.var/app/com.google.Chrome/config/google-chrome/Default/History"),
+            os.path.expanduser("~/.var/app/org.chromium.Chromium/config/chromium/Default/History"),
+        ])
     else:
         return None
 
-    if not os.path.exists(path):
-        logger.warning("Default Chrome History file was not found.")
-        return None
-    return path
+    for path in candidates:
+        if os.path.exists(path):
+            return path
+    logger.warning("Default Chrome History file was not found.")
+    return None
 
 
 def _validate_history_df(_df: Optional[pd.DataFrame]) -> bool:
@@ -100,18 +171,40 @@ def safe_extract_history(history_path: Optional[str] = None) -> Optional[pd.Data
                 return None
 
             conn: Optional[sqlite3.Connection] = None
+            query = """
+                SELECT urls.url,
+                       urls.title,
+                       urls.visit_count,
+                       urls.last_visit_time
+                FROM urls
+                WHERE urls.last_visit_time > 0
+            """
             try:
-                ro_uri = f"{Path(temp_path).resolve().as_uri()}?mode=ro"
-                conn = sqlite3.connect(ro_uri, uri=True)
-                query = """
-                    SELECT urls.url,
-                           urls.title,
-                           urls.visit_count,
-                           urls.last_visit_time
-                    FROM urls
-                    WHERE urls.last_visit_time > 0
-                """
-                df = pd.read_sql_query(query, conn)
+                has_wal = os.path.exists(f"{temp_path}-wal")
+                if os.name != "nt":
+                    for copied in (temp_path, f"{temp_path}-wal", f"{temp_path}-shm"):
+                        if os.path.exists(copied):
+                            try:
+                                os.chmod(copied, 0o600)
+                            except OSError:
+                                pass
+                if has_wal:
+                    # On isolated WAL copies, opening read-only fails when -shm
+                    # cannot be mapped or recovered; open our disposable temp copy
+                    # directly so SQLite can replay staged WAL frames safely.
+                    conn = sqlite3.connect(temp_path)
+                    df = pd.read_sql_query(query, conn)
+                else:
+                    ro_uri = f"{Path(temp_path).resolve().as_uri()}?mode=ro"
+                    try:
+                        conn = sqlite3.connect(ro_uri, uri=True)
+                        df = pd.read_sql_query(query, conn)
+                    except (sqlite3.Error, pd.errors.DatabaseError):
+                        if conn is not None:
+                            conn.close()
+                            conn = None
+                        conn = sqlite3.connect(temp_path)
+                        df = pd.read_sql_query(query, conn)
                 logger.info("Loaded %d history rows", len(df))
             except (sqlite3.Error, pd.errors.DatabaseError):
                 logger.error("Failed to query staged History database")
@@ -179,7 +272,7 @@ def process_history(df: Optional[pd.DataFrame]) -> Optional[pd.DataFrame]:
             ts = value.timestamp()
         except (OSError, ValueError, OverflowError, AttributeError):
             return None
-        if not math.isfinite(ts):
+        if not math.isfinite(ts) or ts < 0:
             return None
         return int(ts * 1000)
 
@@ -298,7 +391,8 @@ def save_as_csv(df: pd.DataFrame, output_path: str, source: Literal["plugin", "i
         "meta": [""] * len(df),
     })
     file_path = os.path.join(output_path, "history_data.csv")
-    new_df.to_csv(file_path, index=False, encoding="utf-8-sig")
+    csv_text = new_df.to_csv(index=False, lineterminator="\n")
+    _atomic_write_private_text(Path(file_path), csv_text, encoding="utf-8-sig")
     logger.info("Saved %d records to CSV export", len(new_df))
     return file_path
 
@@ -323,9 +417,11 @@ def save_as_jsonl(df: pd.DataFrame, output_path: str, source: Literal["plugin", 
         })
     if skipped:
         logger.warning("Skipped %d history rows with invalid timestamps during JSONL export", skipped)
-    with open(file_path, "w", encoding="utf-8") as handle:
-        for record in records:
-            handle.write(json.dumps(record, ensure_ascii=False, allow_nan=False) + "\n")
+    jsonl_text = "".join(
+        json.dumps(record, ensure_ascii=False, allow_nan=False) + "\n"
+        for record in records
+    )
+    _atomic_write_private_text(Path(file_path), jsonl_text, encoding="utf-8")
     logger.info("Saved %d records to JSONL export", len(records))
     return file_path
 
@@ -350,24 +446,36 @@ def to_ingest_items(df: Optional[pd.DataFrame], source: Literal["plugin", "impor
 def analyze_and_plot(df: Optional[pd.DataFrame]) -> None:
     if df is None or df.empty:
         return
+    import matplotlib
     import matplotlib.pyplot as plt
+
+    backend = str(matplotlib.get_backend() or "").lower()
+    is_headless_linux = (
+        sys.platform.startswith("linux")
+        and not (os.environ.get("DISPLAY") or "").strip()
+        and not (os.environ.get("WAYLAND_DISPLAY") or "").strip()
+    )
+    can_show = (not is_headless_linux) and backend not in {"agg", "pdf", "pgf", "ps", "svg", "template"}
 
     top_domains = df["domain"].value_counts().head(10)
     plt.style.use("ggplot")
     plt.rcParams["font.sans-serif"] = ["SimHei", "Arial Unicode MS"]
     plt.rcParams["axes.unicode_minus"] = False
 
-    plt.figure(figsize=(12, 6))
+    fig1 = plt.figure(figsize=(12, 6))
     top_domains.plot(kind="bar", color="skyblue")
     plt.title("Top 10 Domains by Visit Count")
     plt.xlabel("Domain")
     plt.ylabel("Visit Count")
     plt.xticks(rotation=45, ha="right")
     plt.tight_layout()
-    plt.show()
+    if can_show:
+        plt.show()
+    else:
+        plt.close(fig1)
 
     hourly_activity = df["hour"].value_counts().sort_index()
-    plt.figure(figsize=(12, 6))
+    fig2 = plt.figure(figsize=(12, 6))
     hourly_activity.plot(kind="line", marker="o", color="coral")
     plt.title("Hourly Browsing Distribution (24h)")
     plt.xlabel("Hour (0-23)")
@@ -375,4 +483,7 @@ def analyze_and_plot(df: Optional[pd.DataFrame]) -> None:
     plt.xticks(range(0, 24))
     plt.grid(True)
     plt.tight_layout()
-    plt.show()
+    if can_show:
+        plt.show()
+    else:
+        plt.close(fig2)

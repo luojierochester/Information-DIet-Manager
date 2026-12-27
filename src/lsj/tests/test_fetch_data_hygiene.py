@@ -14,6 +14,8 @@ def test_fetch_data_import_has_no_cwd_or_root_logger_side_effects(tmp_path, monk
     nested_cwd.mkdir(parents=True)
     monkeypatch.chdir(nested_cwd)
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "localappdata"))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
     monkeypatch.setitem(sys.modules, "matplotlib", None)
     monkeypatch.setitem(sys.modules, "matplotlib.pyplot", None)
 
@@ -31,6 +33,8 @@ def test_fetch_data_import_has_no_cwd_or_root_logger_side_effects(tmp_path, monk
 
 def test_safe_extract_and_process_synthetic_history(tmp_path, monkeypatch):
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "localappdata"))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
     from src.lsj.src.algorithms.utils import fetch_data
 
     synthetic_db = tmp_path / "SyntheticHistory"

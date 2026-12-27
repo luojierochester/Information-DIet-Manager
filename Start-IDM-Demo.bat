@@ -2,21 +2,49 @@
 setlocal
 pushd "%~dp0"
 if errorlevel 1 goto pushd_failed
-if not defined SystemRoot goto missing_systemroot
-set "IDM_PS=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"
-if not exist "%IDM_PS%" goto ps_missing
+
+set "IDM_CONSOLE=0"
+set "IDM_BOOTSTRAP_ONLY=0"
+:parse_args
+if "%~1"=="" goto args_done
+if /i "%~1"=="--headless-check" set "IDM_CONSOLE=1"
+if /i "%~1"=="--help" set "IDM_CONSOLE=1"
+if /i "%~1"=="-h" set "IDM_CONSOLE=1"
+if /i "%~1"=="-CheckOnly" set "IDM_BOOTSTRAP_ONLY=1"
+if /i "%~1"=="-NoLaunch" set "IDM_BOOTSTRAP_ONLY=1"
+if /i "%~1"=="-CreateShortcut" set "IDM_BOOTSTRAP_ONLY=1"
+shift
+goto parse_args
+:args_done
+
+if "%IDM_BOOTSTRAP_ONLY%"=="1" goto delegate_desktop
+
+REM 1. Standalone Portable Bundle fast-path (works without PowerShell or SystemRoot)
+if "%IDM_CONSOLE%"=="1" if exist "runtime\python\python.exe" goto run_portable_console
+if exist "runtime\python\pythonw.exe" goto run_portable_gui
+if exist "runtime\python\python.exe" goto run_portable_console
+
+:delegate_desktop
+if not exist "Start-IDM-Desktop.bat" goto missing_desktop_bat
 call "Start-IDM-Desktop.bat" --demo %*
 set "IDM_RC=%ERRORLEVEL%"
 popd
 exit /b %IDM_RC%
 
-:missing_systemroot
-echo [IDM] SystemRoot environment variable is not set. >&2
+:run_portable_gui
+start "" "runtime\python\pythonw.exe" "scripts\run_desktop.py" --demo %*
+set "IDM_RC=%ERRORLEVEL%"
 popd
-exit /b 1
+exit /b %IDM_RC%
 
-:ps_missing
-echo [IDM] Windows PowerShell was not found at "%IDM_PS%". >&2
+:run_portable_console
+"runtime\python\python.exe" "scripts\run_desktop.py" --demo %*
+set "IDM_RC=%ERRORLEVEL%"
+popd
+exit /b %IDM_RC%
+
+:missing_desktop_bat
+echo [IDM] Start-IDM-Desktop.bat was not found in "%~dp0". >&2
 popd
 exit /b 1
 

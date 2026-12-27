@@ -36,7 +36,21 @@ DEFAULT_SENTIMENT_ID2LABEL: Dict[int, str] = {
     2: "Positive",
 }
 SUPPORTED_POOLING_MODES = frozenset({"mean", "cls", "last_token"})
+STALE_TOKENIZER_FILES = frozenset(
+    {
+        "tokenizer.json",
+        "vocab.txt",
+        "tokenizer_config.json",
+        "special_tokens_map.json",
+        "sentencepiece.bpe.model",
+        "spm.model",
+        "merges.txt",
+        "vocab.json",
+        "added_tokens.json",
+    }
+)
 OPSET_VERSION = 14
+_SHA256_CHUNK_SIZE = 1024 * 1024
 _HF_DEFAULT_LABEL_RE = re.compile(r"^LABEL_\d+$", re.IGNORECASE)
 _INT_KEY_RE = re.compile(r"^-?\d+$")
 
@@ -322,6 +336,24 @@ def _read_pooling_config(pool_cfg: Path) -> Optional[str]:
     return None
 
 
+def _offline_hub_enabled() -> bool:
+    for key in ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE"):
+        if os.environ.get(key, "").strip().lower() in {"1", "true", "yes", "on"}:
+            return True
+    return False
+
+
+def _sha256_file_stream(path: Path, *, chunk_size: int = _SHA256_CHUNK_SIZE) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(chunk_size)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def _detect_pooling_mode(
     model_id: str,
     pooling: str,
@@ -342,20 +374,27 @@ def _detect_pooling_mode(
     else:
         try:
             from huggingface_hub import hf_hub_download  # type: ignore
-
-            dl_kwargs: Dict[str, object] = {
+        except ImportError:
+            hf_hub_download = None
+        if hf_hub_download is not None:
+            base_kwargs: Dict[str, object] = {
                 "repo_id": model_id,
                 "filename": "1_Pooling/config.json",
-                "local_files_only": True,
             }
             if revision:
-                dl_kwargs["revision"] = revision
-            cached_cfg = hf_hub_download(**dl_kwargs)
-            detected = _read_pooling_config(Path(cached_cfg))
-            if detected is not None:
-                return detected
-        except (ImportError, OSError, ValueError, TypeError):
-            pass
+                base_kwargs["revision"] = revision
+            # Check local HF cache first; if absent and online Hub access is enabled, fetch 1_Pooling/config.json.
+            attempts: List[Dict[str, object]] = [{**base_kwargs, "local_files_only": True}]
+            if not _offline_hub_enabled():
+                attempts.append(dict(base_kwargs))
+            for dl_kwargs in attempts:
+                try:
+                    cfg_path = hf_hub_download(**dl_kwargs)
+                    detected = _read_pooling_config(Path(cfg_path))
+                    if detected is not None:
+                        return detected
+                except (OSError, ValueError, TypeError):
+                    continue
 
     if "bge" in str(model_id or "").lower() or "bge" in str(model_type or "").lower():
         print(
@@ -484,6 +523,8 @@ def _promote_staged_bundle(
     output_dir.mkdir(parents=True, exist_ok=True)
     staged_items = sorted(stage_dir.iterdir(), key=lambda p: p.name)
     to_replace_names = {p.name for p in staged_items}
+    # Always prune stale tokenizer artifacts (e.g. fast->slow tokenizer switch) atomically under backup rollback.
+    to_replace_names.update(STALE_TOKENIZER_FILES)
     if task == "embedding":
         to_replace_names.add("id2label.json")
 
@@ -665,7 +706,11 @@ def export_huggingface_to_onnx(
             alt_int8_path.unlink(missing_ok=True)
             _cleanup_orphaned_onnx_data(stage_dir)
 
-        digest = hashlib.sha256(staged_final_path.read_bytes()).hexdigest()
+        digest = _sha256_file_stream(staged_final_path)
+        external_data_path = Path(f"{staged_final_path}.data")
+        external_data_sha256 = (
+            _sha256_file_stream(external_data_path) if external_data_path.is_file() else None
+        )
         (stage_dir / "idm_model_meta.json").write_text(
             json.dumps(
                 {
@@ -683,11 +728,14 @@ def export_huggingface_to_onnx(
                     "max_length": int(max_length),
                     "opset_version": OPSET_VERSION,
                     "sha256": digest,
+                    "external_data_file": external_data_path.name if external_data_sha256 is not None else None,
+                    "external_data_sha256": external_data_sha256,
                 },
                 ensure_ascii=False,
                 indent=2,
             ),
             encoding="utf-8",
+            newline="\n",
         )
         _promote_staged_bundle(stage_dir, output_dir, task=task)
 

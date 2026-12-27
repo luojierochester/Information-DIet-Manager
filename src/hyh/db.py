@@ -3,22 +3,81 @@ from __future__ import annotations
 import os
 import re
 import sqlite3
-from collections.abc import Generator
+import sys
+from collections.abc import Generator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
 
 
+def _is_xdg_absolute(value: str) -> bool:
+    if Path(value).is_absolute():
+        return True
+    # Allow POSIX absolute paths when simulating POSIX behavior on Windows in tests.
+    return os.name == "nt" and value.startswith("/")
+
+
+def default_app_data_dir(
+    *,
+    os_name: str | None = None,
+    platform: str | None = None,
+    env: Mapping[str, str] | None = None,
+    home: Path | None = None,
+) -> Path:
+    effective_os = os.name if os_name is None else os_name
+    effective_platform = sys.platform if platform is None else platform
+    effective_env = os.environ if env is None else env
+    effective_home = Path.home() if home is None else Path(home)
+
+    if effective_os == "nt":
+        raw_local = effective_env.get("LOCALAPPDATA")
+        stripped = raw_local.strip() if isinstance(raw_local, str) else ""
+        base = Path(stripped) if stripped else effective_home / ".local" / "share"
+        return base / "InformationDietManager"
+
+    if effective_platform == "darwin":
+        standard = effective_home / "Library" / "Application Support" / "InformationDietManager"
+        legacy = effective_home / ".local" / "share" / "InformationDietManager"
+        if not os.path.lexists(standard / "idm.sqlite3") and os.path.exists(legacy / "idm.sqlite3"):
+            return legacy
+        return standard
+
+    raw_xdg = effective_env.get("XDG_DATA_HOME")
+    xdg = raw_xdg.strip() if isinstance(raw_xdg, str) else ""
+    if xdg and _is_xdg_absolute(xdg):
+        base = Path(xdg)
+    else:
+        base = effective_home / ".local" / "share"
+    return base / "InformationDietManager"
+
+
 def _default_db_path() -> Path:
-    configured = os.environ.get("LOCALAPPDATA")
-    base = Path(configured) if configured and configured.strip() else Path.home() / ".local" / "share"
-    return base / "InformationDietManager" / "idm.sqlite3"
+    return default_app_data_dir() / "idm.sqlite3"
+
+
+def _is_memory_db(path: Path | str) -> bool:
+    raw = str(path or "").strip()
+    return not raw or raw == ":memory:" or raw.startswith("file::memory:")
 
 
 def _configured_db_path() -> Path:
     configured = os.environ.get("IDM_DB_PATH")
-    if configured is not None and not configured.strip():
-        raise RuntimeError("IDM_DB_PATH must be a non-empty database file path.")
-    path = (Path(configured) if configured is not None else _default_db_path()).expanduser().resolve()
+    if configured is not None:
+        trimmed = configured.strip()
+        if not trimmed:
+            raise RuntimeError("IDM_DB_PATH must be a non-empty database file path.")
+        if _is_memory_db(trimmed):
+            return Path(trimmed)
+        candidate = Path(configured).expanduser()
+    else:
+        candidate = _default_db_path().expanduser()
+    if candidate.is_symlink():
+        raise RuntimeError("Database path must not be a symbolic link.")
+    if candidate.name in {"", ".", ".."}:
+        path = candidate.resolve()
+    else:
+        path = candidate.parent.resolve() / candidate.name
+    if path.is_symlink():
+        raise RuntimeError("Database path must not be a symbolic link.")
     if path.is_dir():
         raise RuntimeError("Database path must name a file, not an existing directory.")
     return path
@@ -90,11 +149,6 @@ def _apply_synchronous_for_journal_mode(conn: sqlite3.Connection, *, enable_wal:
         conn.execute("PRAGMA synchronous = FULL")
 
 
-def _is_memory_db(path: Path | str) -> bool:
-    raw = str(path or "")
-    return not raw or raw == ":memory:" or raw.startswith("file::memory:")
-
-
 def _security_helpers():
     # Support standalone module loading used by isolated DB unit tests.
     if __package__:
@@ -104,6 +158,16 @@ def _security_helpers():
     return protect_private_directory, protect_private_files
 
 
+def _connect_db(*, timeout: float | None = None) -> sqlite3.Connection:
+    raw = str(DB_PATH)
+    kwargs: dict[str, object] = {}
+    if timeout is not None:
+        kwargs["timeout"] = timeout
+    if raw.startswith("file::memory:"):
+        kwargs["uri"] = True
+    return sqlite3.connect(DB_PATH, **kwargs)
+
+
 def init_db(schema_path: Path) -> None:
     # A missing/unreadable schema must not create an empty database file.
     schema = schema_path.read_text(encoding="utf-8")
@@ -111,17 +175,27 @@ def init_db(schema_path: Path) -> None:
     protect_private_directory, protect_private_files = _security_helpers()
     parent_created = False
     if not is_memory:
+        if os.path.islink(DB_PATH):
+            raise RuntimeError("Database path must not be a symbolic link.")
         parent_created = not DB_PATH.parent.exists()
         DB_PATH.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         if parent_created:
             protect_private_directory(DB_PATH.parent)
-        if os.name != "nt" and not DB_PATH.exists():
-            try:
-                fd = os.open(DB_PATH, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-                os.close(fd)
-            except FileExistsError:
-                pass
-    with _connection_scope(sqlite3.connect(DB_PATH)) as conn:
+        if os.name != "nt":
+            if os.path.islink(DB_PATH):
+                raise RuntimeError("Database path must not be a symbolic link.")
+            if not os.path.lexists(DB_PATH):
+                try:
+                    fd = os.open(
+                        DB_PATH,
+                        os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0),
+                        0o600,
+                    )
+                    os.close(fd)
+                except FileExistsError:
+                    if os.path.islink(DB_PATH):
+                        raise RuntimeError("Database path must not be a symbolic link.") from None
+    with _connection_scope(_connect_db()) as conn:
         conn.execute("PRAGMA trusted_schema = OFF")
         _validate_existing_timestamp_column(conn)
         # executescript otherwise commits each DDL statement independently.
@@ -137,7 +211,7 @@ def init_db(schema_path: Path) -> None:
 
 @contextmanager
 def get_conn(*, timeout: float = 5.0) -> Generator[sqlite3.Connection, None, None]:
-    with _connection_scope(sqlite3.connect(DB_PATH, timeout=timeout)) as conn:
+    with _connection_scope(_connect_db(timeout=timeout)) as conn:
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA trusted_schema = OFF")
         conn.execute("PRAGMA foreign_keys = ON")

@@ -9,11 +9,14 @@
     2. 规则未命中时，再调用 Transformer 模型兜底；
     3. 输入为空、模型未加载或推理失败时，统一回退为 Other。
 """
+import errno
+import importlib.util as _ilu
 import json
 import math
 import os
 import re
 import secrets
+import sys
 from pathlib import Path
 from typing import Dict, List, Optional, Pattern, Tuple, Union
 from urllib.parse import urlsplit
@@ -49,6 +52,50 @@ _DISALLOWED_MODEL_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\ud
 _DEFAULT_RULES_CACHE: Optional[Dict[str, List[str]]] = None
 _FORMAT_CLASSIFIER_INPUT_FN = None
 _FORMAT_CLASSIFIER_INPUT_LOADED = False
+
+
+def _fsync_directory(path: Path) -> None:
+    """Flush directory entry metadata on POSIX (no-op on Windows)."""
+    if os.name == "nt":
+        return
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        if exc.errno in {errno.EINVAL, errno.EBADF, errno.EROFS}:
+            return
+        raise
+    try:
+        try:
+            os.fsync(fd)
+        except OSError as exc:
+            if exc.errno not in {errno.EINVAL, errno.EBADF, errno.EROFS}:
+                raise
+    finally:
+        os.close(fd)
+
+
+def _load_local_inference_module():
+    """Load local_inference once and reuse via sys.modules when spec loader is unpatched."""
+    li_path = Path(__file__).resolve().parents[3] / "hyh" / "local_inference.py"
+    spec_fn = _ilu.spec_from_file_location
+    is_stdlib_loader = getattr(spec_fn, "__module__", "") in {
+        "importlib.util",
+        "importlib._bootstrap_external",
+        "_frozen_importlib_external",
+    }
+    if is_stdlib_loader:
+        existing = sys.modules.get("src.hyh.local_inference") or sys.modules.get("_idm_local_inference")
+        if existing is not None:
+            return existing
+    spec = spec_fn("_idm_local_inference", li_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError("local_inference module unavailable")
+    li_mod = _ilu.module_from_spec(spec)
+    spec.loader.exec_module(li_mod)
+    if is_stdlib_loader:
+        sys.modules.setdefault("_idm_local_inference", li_mod)
+    return li_mod
 
 
 def _create_private_temp_file(target_path: Path) -> Tuple[Path, int]:
@@ -391,9 +438,14 @@ class ContentClassifier:
             return {}
 
     def _normalize_text(self, text: Optional[str]) -> str:
-        """将输入统一转为可安全处理的字符串，避免后续拼接与推理时出现空值问题。"""
+        """将输入统一转为可安全处理的字符串，拒绝将 NaN/NA 转为 'nan'。"""
         if text is None:
             return ""
+        try:
+            if pd.isna(text):
+                return ""
+        except (TypeError, ValueError):
+            pass
         return str(text).strip()
 
     def _resolve_sep_token(self) -> Optional[str]:
@@ -787,6 +839,7 @@ class ContentClassifier:
             tmp_label2id = None
             os.replace(tmp_id2label, id2label_path)
             tmp_id2label = None
+            _fsync_directory(output_path)
 
             logger.info(f"✅ Transformer 模型已保存到: {output_path}")
         except Exception as e:
@@ -836,14 +889,7 @@ class ContentClassifier:
         )
         if has_onnx:
             try:
-                import importlib.util as _ilu
-
-                li_path = Path(__file__).resolve().parents[3] / "hyh" / "local_inference.py"
-                spec = _ilu.spec_from_file_location("_idm_local_inference", li_path)
-                if spec is None or spec.loader is None:
-                    raise RuntimeError("local_inference module unavailable")
-                li_mod = _ilu.module_from_spec(spec)
-                spec.loader.exec_module(li_mod)
+                li_mod = _load_local_inference_module()
 
                 base_dir = model_dir.parent if model_dir.is_file() else model_dir
                 # Canonical alphabetical order matching classifier_train.build_label_mappings().

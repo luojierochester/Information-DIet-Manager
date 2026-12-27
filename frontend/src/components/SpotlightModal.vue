@@ -33,7 +33,8 @@
           tabindex="-1"
           @scroll.passive="updateBottomFade"
           @keydown="onDialogKeydown"
-          @keydown.esc.stop.prevent="$emit('close')"
+          @keydown.esc="onEscapeKey"
+          @keydown.enter="onSectionEnterKey"
           @keydown.down="onArrowKey($event, 1)"
           @keydown.up="onArrowKey($event, -1)"
           data-testid="spotlight-modal"
@@ -153,6 +154,7 @@
           <!-- Layer 3: Full-Width Focused Vertical Results List with Domain Monograms & Match Highlighting -->
           <div class="curtain-columns-area">
             <p v-if="searchError" class="curtain-error-note" role="alert" data-testid="spotlight-search-error">{{ searchError }}</p>
+            <p v-if="similarError" class="curtain-error-note" role="alert" data-testid="spotlight-similar-error">{{ similarError }}</p>
             <p v-if="!connected" class="curtain-quiet-status">{{ t.spotlightDisconnectedNote }}</p>
             <p v-else-if="!items.length && !rankedData" class="curtain-quiet-status">{{ t.spotlightEmptyArchiveNote }}</p>
 
@@ -275,7 +277,7 @@
                     <span class="arrow-row-title">{{ sim.title || t.untitled }}</span>
                     <span class="arrow-row-meta">
                       <span v-if="hostnameOf(sim.url)" class="meta-host">{{ hostnameOf(sim.url) }}</span>
-                      <span class="meta-badge">{{ sim.similarity_score != null ? `${Math.round(sim.similarity_score * 100)}%` : '—' }}</span>
+                      <span class="meta-badge">{{ formatSimilarityScore(sim.similarity_score) }}</span>
                     </span>
                     <kbd class="idm-kbd row-enter-key" aria-hidden="true">↵</kbd>
                   </a>
@@ -283,7 +285,7 @@
                     <span class="row-monogram" :style="monogramStyle(sim.url)" aria-hidden="true">{{ monogramChar(sim.url, sim.title) }}</span>
                     <span class="arrow-row-title">{{ sim.title || t.untitled }}</span>
                     <span class="arrow-row-meta">
-                      <span class="meta-badge">{{ sim.similarity_score != null ? `${Math.round(sim.similarity_score * 100)}%` : '—' }}</span>
+                      <span class="meta-badge">{{ formatSimilarityScore(sim.similarity_score) }}</span>
                     </span>
                   </div>
                 </li>
@@ -365,6 +367,7 @@ const props = defineProps({
   filterDraft: { type: Object, required: true },
   rankedData: { type: Object, default: null },
   searchError: { type: String, default: '' },
+  similarError: { type: String, default: '' },
   similarData: { type: Object, default: null },
   items: { type: Array, default: () => [] },
   selectedRecordId: { type: String, default: '' },
@@ -415,12 +418,21 @@ const navigableItems = computed(() => {
   return []
 })
 
+function onEscapeKey(event) {
+  if (event.isComposing || event.keyCode === 229) return
+  event.stopPropagation()
+  event.preventDefault()
+  emit('close')
+}
+
 function onDialogKeydown(event) {
   if (event.key !== 'Tab' || !dialogRef.value) return
   const selector = 'button:not(:disabled):not([tabindex="-1"]), a[href]:not([tabindex="-1"]), input:not(:disabled):not([tabindex="-1"]), select:not(:disabled):not([tabindex="-1"]), [tabindex="0"]'
-  const focusable = [...dialogRef.value.querySelectorAll(selector)].filter(el => (
-    !el.classList.contains('sr-select-proxy') && el.getClientRects().length > 0
-  ))
+  const focusable = [...dialogRef.value.querySelectorAll(selector)].filter(el => {
+    if (el.classList.contains('sr-select-proxy') || el.getClientRects().length === 0) return false
+    const style = typeof getComputedStyle === 'function' ? getComputedStyle(el) : null
+    return !style || (style.visibility !== 'hidden' && style.display !== 'none')
+  })
   const first = focusable[0]
   const last = focusable.at(-1)
   if (!first) {
@@ -463,6 +475,16 @@ function moveSelection(delta) {
         dialogRef.value?.querySelector('[data-key-selected="true"]')?.scrollIntoView?.({ block: 'nearest' })
       })
     }
+  }
+}
+
+function onSectionEnterKey(event) {
+  if (event.isComposing || event.keyCode === 229) return
+  if (event.target === queryInputRef.value) return
+  const tag = String(event.target?.tagName || '').toUpperCase()
+  if (tag === 'BUTTON' || tag === 'A' || tag === 'SELECT' || tag === 'TEXTAREA') return
+  if (activeRowIndex.value >= 0) {
+    onEnterKey(event)
   }
 }
 
@@ -517,6 +539,9 @@ function matchScoreTitle(hit) {
 }
 
 const safeUrl = url => safeHttpUrl(url)
+const formatSimilarityScore = score => (
+  typeof score === 'number' && Number.isFinite(score) ? `${Math.round(score * 100)}%` : '—'
+)
 function hostnameOf(value) {
   try { return new URL(value).hostname.replace(/^www\./i, '') } catch { return '' }
 }
@@ -539,7 +564,8 @@ function hashDomain(str) {
 function monogramChar(url, title) {
   const host = hostnameOf(url)
   const src = host || String(title || '').trim()
-  return src ? src[0].toUpperCase() : '·'
+  const first = Array.from(src)[0]
+  return first ? first.toUpperCase() : '·'
 }
 
 function monogramStyle(url) {
@@ -579,7 +605,7 @@ function highlightSegments(rawText) {
 }
 
 watch(
-  [() => props.rankedData, () => props.similarData, () => props.items.length, () => props.searchError],
+  [() => props.rankedData, () => props.similarData, () => props.items.length, () => props.searchError, () => props.similarError],
   async () => {
     if (props.open) {
       await nextTick()
@@ -594,9 +620,11 @@ watch(
     teardownOverflowObserver()
     if (isOpen) {
       await nextTick()
+      if (!props.open) return
       if (props.connected && queryInputRef.value) queryInputRef.value.focus()
       else dialogRef.value?.focus()
       updateBottomFade()
+      teardownOverflowObserver()
       if (typeof ResizeObserver === 'function' && dialogRef.value) {
         overflowObserver = new ResizeObserver(updateBottomFade)
         overflowObserver.observe(dialogRef.value)

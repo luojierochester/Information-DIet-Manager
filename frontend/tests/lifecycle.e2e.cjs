@@ -4,9 +4,20 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const http = require('node:http');
-const { spawn } = require('node:child_process');
+const { spawn, spawnSync } = require('node:child_process');
 const { randomBytes } = require('node:crypto');
 const { chromium } = require('../../chrome-extension/node_modules/playwright');
+
+function resolvePythonExecutable() {
+  if (process.env.IDM_TEST_PYTHON) return process.env.IDM_TEST_PYTHON;
+  if (process.platform === 'win32') return 'python';
+  for (const candidate of ['python3', 'python']) {
+    const probe = spawnSync(candidate, ['--version'], { stdio: 'ignore' });
+    if (!probe.error && probe.status === 0) return candidate;
+  }
+  return 'python3';
+}
+const pythonExec = resolvePythonExecutable();
 
 const root = path.resolve(__dirname, '../..');
 const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'idm-lifecycle-e2e-'));
@@ -27,7 +38,32 @@ async function until(check, name, timeout = 15000) {
   throw new Error('Timed out: ' + name);
 }
 async function listen(server) { await new Promise(resolve => server.listen(0, '127.0.0.1', resolve)); return server.address().port; }
-async function close(server) { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); }
+async function close(server) {
+  if (!server || !server.listening) return;
+  server.closeAllConnections?.();
+  await new Promise(resolve => server.close(() => resolve()));
+}
+async function stopProcess(child, timeoutMs = 4000) {
+  if (!child || child.exitCode !== null || child.signalCode !== null) return;
+  await new Promise(resolve => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(escalateTimer);
+      clearTimeout(hardTimer);
+      resolve();
+    };
+    child.once('exit', finish);
+    try { child.kill('SIGTERM'); } catch { finish(); return; }
+    const escalateTimer = setTimeout(() => {
+      if (child.exitCode === null && child.signalCode === null) {
+        try { child.kill('SIGKILL'); } catch { finish(); }
+      }
+    }, timeoutMs);
+    const hardTimer = setTimeout(finish, timeoutMs + 2000);
+  });
+}
 const ui = http.createServer((request, response) => {
   const pathname = new URL(request.url, 'http://localhost').pathname;
   const filename = path.resolve(dist, '.' + decodeURIComponent(pathname === '/' ? '/index.html' : pathname));
@@ -48,7 +84,7 @@ async function run() {
   const uiPort = await listen(ui), uiOrigin = `http://127.0.0.1:${uiPort}`;
   const probe = http.createServer(); const apiPort = await listen(probe); await close(probe);
   const api = `http://127.0.0.1:${apiPort}`;
-  backend = spawn(process.env.IDM_TEST_PYTHON || 'python', ['-m', 'uvicorn', 'src.backend_api.app:app', '--host', '127.0.0.1', '--port', String(apiPort)], {
+  backend = spawn(pythonExec, ['-m', 'uvicorn', 'src.backend_api.app:app', '--host', '127.0.0.1', '--port', String(apiPort)], {
     cwd: root, windowsHide: true, env: { ...process.env, IDM_DB_PATH: database, IDM_ADMIN_TOKEN: admin,
       IDM_COLLECTOR_TOKEN: collector, IDM_FRONTEND_ORIGINS: uiOrigin, HF_HUB_OFFLINE: '1', TRANSFORMERS_OFFLINE: '1', PYTHONUTF8: '1' },
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -66,7 +102,7 @@ async function run() {
     '        title = "Synthetic page " + str(index)',
     '        result = conn.execute("UPDATE items SET text = ?, content_hash = ? WHERE url = ?", (text, sha256_hex(normalize_text(title, text)), "https://example.invalid/" + str(index)))',
     '        assert result.rowcount == 1',
-  ].join('\n'), database, legacyText], { cwd: root, env: { ...process.env, PYTHONUTF8: '1' } }, process.env.IDM_TEST_PYTHON || 'python');
+  ].join('\n'), database, legacyText], { cwd: root, env: { ...process.env, PYTHONUTF8: '1' } }, pythonExec);
   await command([path.join(root, 'frontend/node_modules/vite/bin/vite.js'), 'build', '--outDir', dist], {
     cwd: path.join(root, 'frontend'), env: { ...process.env, VITE_API_BASE_URL: api },
   });
@@ -202,7 +238,7 @@ async function run() {
     '        state_file.write_text(json.dumps({"job_id": created[0]}), encoding="utf-8")',
     '    else:',
     '        conn.execute("DROP TRIGGER synthetic_ui_publication_failure")',
-  ].join('\n'), database, action, publicationState], { cwd: root, env: { ...process.env, PYTHONUTF8: '1' } }, process.env.IDM_TEST_PYTHON || 'python');
+  ].join('\n'), database, action, publicationState], { cwd: root, env: { ...process.env, PYTHONUTF8: '1' } }, pythonExec);
   const historyBeforeFailure = await (await fetch(api + '/analyze/history', { headers })).json();
   await publicationFault('install');
   try {
@@ -318,7 +354,7 @@ async function run() {
     '            raise AssertionError("Unknown fixture action")',
   ].join('\n');
   const runConflictFixture = action => command(['-c', conflictFixture, database, conflictState, action],
-    { cwd: root, env: { ...process.env, PYTHONUTF8: '1' } }, process.env.IDM_TEST_PYTHON || 'python');
+    { cwd: root, env: { ...process.env, PYTHONUTF8: '1' } }, pythonExec);
   let rejectedBackupDownloads = 0;
   const onRejectedBackupDownload = () => { rejectedBackupDownloads += 1; };
   await runConflictFixture('seed');
@@ -730,7 +766,12 @@ async function run() {
   await page.keyboard.press('Escape');
   await spotlightModal.waitFor({ state: 'hidden' });
   assert.equal(await page.getByTestId('spotlight-toggle').evaluate(el => document.activeElement === el), true, 'Escape restores focus to Spotlight trigger button');
-  pass('Ctrl+K Spotlight command palette executes snapshot filter, RRF hybrid search and 256-d similar discovery');
+  await page.keyboard.press('Meta+k');
+  await spotlightModal.waitFor({ state: 'visible' });
+  await page.keyboard.press('Escape');
+  await spotlightModal.waitFor({ state: 'hidden' });
+  assert.equal(await page.getByTestId('spotlight-toggle').evaluate(el => document.activeElement === el), true, 'Meta+K opens and Escape closes Spotlight cleanly');
+  pass('Ctrl+K / Meta+K Spotlight command palette executes snapshot filter, RRF hybrid search and 256-d similar discovery');
 
   assert.equal((await fetch(api + '/analyze/run', { method: 'POST', headers })).status, 200);
   assert.equal((await fetch(api + '/collect/visit', {
@@ -944,7 +985,8 @@ async function run() {
   console.log(JSON.stringify({ passed: checks.length, artifacts }, null, 2));
 }
 run().catch(error => { console.error(error); console.error(backendLog.slice(-2500)); process.exitCode = 1; }).finally(async () => {
-  if (browser) await browser.close();
-  if (backend && backend.exitCode === null) backend.kill();
-  await close(ui);
+  try { if (browser) await browser.close(); } catch (err) { console.error('Cleanup browser error:', err); }
+  try { await stopProcess(backend); } catch (err) { console.error('Cleanup backend error:', err); }
+  try { await close(ui); } catch (err) { console.error('Cleanup ui error:', err); }
+  try { fs.rmSync(temp, { recursive: true, force: true }); } catch (err) { console.error('Cleanup temp error:', err); }
 });

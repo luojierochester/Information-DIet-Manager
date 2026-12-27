@@ -1,5 +1,31 @@
 // Keys stay in this page's memory; they are never placed in URLs or browser storage.
 const KNOWN_CONFLICT_CODES = new Set(['items_snapshot_expired', 'analysis_snapshot_expired'])
+export const DEFAULT_REQUEST_TIMEOUT_MS = 30000
+
+export function defaultTimeoutForRequest(method, pathname) {
+  const upper = String(method || 'GET').toUpperCase()
+  const path = String(pathname || '')
+  if (upper === 'POST' && path === '/nutrition/analyze_batch') return 180000
+  if (upper === 'POST' && path.startsWith('/nutrition/analyze/')) return 90000
+  if (upper === 'POST' && path === '/embeddings/reindex') return 120000
+  if (upper === 'GET' && path === '/dashboard/visualization') return 90000
+  if (upper === 'POST' && path === '/analyze/run_full') return 120000
+  if (upper === 'POST' && path === '/data/restore') return 120000
+  return DEFAULT_REQUEST_TIMEOUT_MS
+}
+
+function parseRetryAfterSeconds(headerValue) {
+  if (typeof headerValue !== 'string' || !headerValue.trim()) return undefined
+  const trimmed = headerValue.trim()
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    const sec = Number(trimmed)
+    return Number.isFinite(sec) && sec > 0 ? Math.ceil(sec) : undefined
+  }
+  const targetMs = Date.parse(trimmed)
+  if (!Number.isFinite(targetMs)) return undefined
+  const delta = Math.ceil((targetMs - Date.now()) / 1000)
+  return delta > 0 ? delta : undefined
+}
 
 export function localApiBase(value) {
   const url = new URL(value)
@@ -36,12 +62,20 @@ export function createLocalApi(base, fetchImpl = fetch) {
     if (!path.startsWith('/') || path.startsWith('//')) throw new Error('INVALID_API_PATH')
     const url = new URL(path, baseURL)
     if (url.origin !== baseURL) throw new Error('INVALID_API_PATH')
+    const rawTimeout = options.timeoutMs
+    let timeoutMs = defaultTimeoutForRequest(method, url.pathname)
+    if (rawTimeout !== undefined) {
+      if (typeof rawTimeout !== 'number' || !Number.isFinite(rawTimeout) || rawTimeout <= 0) {
+        throw new Error('INVALID_TIMEOUT')
+      }
+      timeoutMs = Math.max(1, Math.round(rawTimeout))
+    }
     for (const [key, value] of Object.entries(options.params || {})) {
       if (value !== undefined && value !== null && value !== '') url.searchParams.set(key, String(value))
     }
     const epoch = generation, controller = new AbortController()
     controllers.add(controller)
-    const signals = [controller.signal, AbortSignal.timeout(30000)]
+    const signals = [controller.signal, AbortSignal.timeout(timeoutMs)]
     if (options.signal) signals.push(options.signal)
     try {
       const isFormData = typeof FormData !== 'undefined' && data instanceof FormData
@@ -69,11 +103,15 @@ export function createLocalApi(base, fetchImpl = fetch) {
       if (!response.ok) {
         if (response.status === 401 && epoch === generation) disconnect()
         const error = new Error('HTTP_' + response.status)
+        error.status = response.status
         // Only expose known public recovery signals, never arbitrary server text.
         if (response.status === 409) {
           const problem = await response.json().catch(() => null)
           const code = problem?.detail?.code
           if (KNOWN_CONFLICT_CODES.has(code)) error.code = code
+        } else if (response.status === 429) {
+          const retryAfter = parseRetryAfterSeconds(response.headers?.get?.('retry-after'))
+          if (retryAfter !== undefined) error.retryAfterSeconds = retryAfter
         }
         throw error
       }

@@ -144,7 +144,14 @@ def build_attention_summary(
     top_limit: int = 5,
 ) -> Dict[str, Any]:
     """Push window aggregations into SQLite C-engine GROUP BY & index-only LAG scan."""
-    resolved_tz_offset = 0 if tz_offset_minutes is None else int(tz_offset_minutes)
+    if tz_offset_minutes is None:
+        resolved_tz_offset = 0
+    else:
+        if isinstance(tz_offset_minutes, bool) or not isinstance(tz_offset_minutes, int):
+            raise ValueError("tz_offset_minutes must be an integer between -840 and 840")
+        if not (-840 <= tz_offset_minutes <= 840):
+            raise ValueError("tz_offset_minutes must be between -840 and 840")
+        resolved_tz_offset = tz_offset_minutes
     channel_dwell_ms = {k: 0 for k in CHANNEL_CANONICAL_KEYS}
     channel_visits = {k: 0 for k in CHANNEL_CANONICAL_KEYS}
 
@@ -242,11 +249,18 @@ def build_attention_summary(
     unique_pages = int(page_counts["unique_pages"] or 0)
     revisit_pages = int(page_counts["revisit_pages"] or 0)
 
-    # Measured plugin transitions only; exclude unmeasured import rows and self-revisits.
+    # Measured plugin transitions only; exclude unmeasured import rows and self-revisits from both numerator and denominator.
     switch_stats = conn.execute(
         """
         SELECT
             COUNT(*) AS eligible_visits,
+            COALESCE(SUM(
+                CASE
+                    WHEN prev_item_id IS NOT NULL AND item_id != prev_item_id
+                    THEN 1
+                    ELSE 0
+                END
+            ), 0) AS cross_item_transitions,
             COALESCE(SUM(
                 CASE
                     WHEN prev_item_id IS NOT NULL
@@ -272,6 +286,7 @@ def build_attention_summary(
         (RAPID_SWITCH_GAP_MS, from_ts, to_ts),
     ).fetchone()
     eligible_switch_visits = int(switch_stats["eligible_visits"] or 0)
+    cross_item_transitions = int(switch_stats["cross_item_transitions"] or 0)
     rapid_switch_pairs = int(switch_stats["rapid_pairs"] or 0)
 
     # Top K pages joined with items metadata
@@ -320,11 +335,12 @@ def build_attention_summary(
 
     avg_dwell_ms = round(total_dwell_ms / measured_visits) if measured_visits > 0 else None
     deep_visit_ratio = round(deep_visits / measured_visits, 6) if measured_visits > 0 else None
-    rapid_switch_ratio = (
-        round(rapid_switch_pairs / (eligible_switch_visits - 1), 6)
-        if eligible_switch_visits >= 2
-        else None
-    )
+    if cross_item_transitions > 0:
+        rapid_switch_ratio: Optional[float] = round(rapid_switch_pairs / cross_item_transitions, 6)
+    elif eligible_switch_visits >= 2:
+        rapid_switch_ratio = 0.0
+    else:
+        rapid_switch_ratio = None
 
     return {
         "window": {

@@ -1,7 +1,9 @@
 """Real logging utility with synthetic names and temporary paths; no models."""
 import importlib.util
 import logging
+import os
 from pathlib import Path
+import types
 import uuid
 
 import pytest
@@ -15,6 +17,8 @@ PRIVATE_MARKER = "SYNTHETIC_PRIVATE_LOG_PATH_OR_ERROR"
 def logging_utility(monkeypatch, tmp_path):
     root = tmp_path / "用户 应用数据"
     monkeypatch.setenv("LOCALAPPDATA", str(root))
+    monkeypatch.setenv("XDG_STATE_HOME", str(root))
+    monkeypatch.setenv("HOME", str(root))
     spec = importlib.util.spec_from_file_location("synthetic_logging_utility", SOURCE)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -41,8 +45,8 @@ def file_handler(logger):
 
 
 def test_relative_legacy_path_is_independent_of_working_directory(logging_utility, monkeypatch, tmp_path):
-    _module, configure, root = logging_utility
-    expected = root / "InformationDietManager" / "logs" / "sentiment.log"
+    module, configure, _root = logging_utility
+    expected = module._default_log_dir() / "sentiment.log"
     for index in range(2):
         cwd = tmp_path / f"launch-{index}" / "parent" / "project"
         cwd.mkdir(parents=True)
@@ -65,12 +69,12 @@ def test_file_logging_has_a_bounded_rotation_policy(logging_utility):
 
 
 def test_unicode_path_and_utf8_log_content_are_preserved(logging_utility):
-    _module, configure, root = logging_utility
+    module, configure, _root = logging_utility
     logger = configure("nested/../../logs/合成日志.log", console=False, fmt="%(message)s")
     logger.info("合成日志 😀")
     handler = file_handler(logger)
     handler.flush()
-    expected = root / "InformationDietManager" / "logs" / "合成日志.log"
+    expected = module._default_log_dir() / "合成日志.log"
     assert Path(handler.baseFilename) == expected
     assert expected.read_text(encoding="utf-8") == "合成日志 😀\n"
 
@@ -91,13 +95,23 @@ def test_absolute_log_path_is_honored(logging_utility, tmp_path):
 def test_missing_or_empty_localappdata_uses_current_user_data_directory(logging_utility, monkeypatch, tmp_path, value):
     module, configure, _root = logging_utility
     if value is None:
-        monkeypatch.delenv("LOCALAPPDATA")
+        monkeypatch.delenv("LOCALAPPDATA", raising=False)
+        monkeypatch.delenv("XDG_STATE_HOME", raising=False)
     else:
         monkeypatch.setenv("LOCALAPPDATA", value)
+        monkeypatch.setenv("XDG_STATE_HOME", value)
     synthetic_home = tmp_path / "合成 home"
     monkeypatch.setattr(module.Path, "home", classmethod(lambda _cls: synthetic_home))
+    # Explicit Windows LOCALAPPDATA fallback coverage on all platforms
+    win_env = {} if value is None else {"LOCALAPPDATA": value}
+    assert (
+        module._default_log_dir(os_name="nt", platform="win32", env=win_env, home=synthetic_home)
+        == synthetic_home / ".local" / "share" / "InformationDietManager" / "logs"
+    )
+    # Current-platform default log directory fallback under synthetic_home
     logger = configure("../../logs/default.log", console=False)
-    expected = synthetic_home / ".local" / "share" / "InformationDietManager" / "logs" / "default.log"
+    expected = module._default_log_dir() / "default.log"
+    assert synthetic_home in expected.parents
     assert Path(file_handler(logger).baseFilename) == expected
     assert expected.is_file()
 
@@ -130,9 +144,9 @@ def test_file_permission_failures_do_not_escape_or_expose_details(logging_utilit
 
 
 def test_existing_non_directory_log_parent_safely_falls_back(logging_utility, capsys):
-    module, configure, root = logging_utility
-    blocked = root / "InformationDietManager"
-    root.mkdir(parents=True)
+    module, configure, _root = logging_utility
+    blocked = module._default_log_dir()
+    blocked.parent.mkdir(parents=True, exist_ok=True)
     blocked.write_text("Synthetic non-directory", encoding="utf-8")
     logger = configure("../../logs/blocked.log", fmt="%(message)s")
     assert type(logger.handlers[0]) is logging.StreamHandler
@@ -142,7 +156,7 @@ def test_existing_non_directory_log_parent_safely_falls_back(logging_utility, ca
 
 @pytest.mark.parametrize("file_fails", [False, True])
 def test_repeated_configuration_is_idempotent_and_keeps_existing_handlers(logging_utility, monkeypatch, tmp_path, capsys, file_fails):
-    module, configure, root = logging_utility
+    module, configure, _root = logging_utility
     if file_fails:
         def denied(*_args, **_kwargs):
             raise OSError(PRIVATE_MARKER)
@@ -160,7 +174,7 @@ def test_repeated_configuration_is_idempotent_and_keeps_existing_handlers(loggin
     assert len(logger.handlers) == (1 if file_fails else 2)
     if not file_fails:
         file_handler(logger).flush()
-        assert (root / "InformationDietManager" / "logs" / "first.log").read_text(encoding="utf-8").splitlines() == [
+        assert (module._default_log_dir() / "first.log").read_text(encoding="utf-8").splitlines() == [
             "ERROR|Synthetic repeated configuration"]
 
 
@@ -175,3 +189,38 @@ def test_console_only_and_disabled_logging_do_not_create_directories(logging_uti
     assert isinstance(silent.handlers[0], logging.NullHandler)
     assert capsys.readouterr().err == ""
     assert not root.exists()
+
+
+def test_posix_chmod_skips_preexisting_arbitrary_parent_dirs(logging_utility, monkeypatch, tmp_path):
+    module, configure, _root = logging_utility
+    chmod_calls = []
+    posix_os = types.SimpleNamespace(
+        name="posix",
+        environ=os.environ,
+        chmod=lambda path, mode: chmod_calls.append((Path(path), mode)),
+    )
+    monkeypatch.setattr(module, "os", posix_os)
+
+    # 1) Pre-existing arbitrary parent directory (e.g. /tmp or ~) must NOT be chmodded to 0o700
+    preexisting = tmp_path / "shared_dir"
+    preexisting.mkdir()
+    existing_log = preexisting / "app.log"
+    configure(str(existing_log), console=False)
+    assert (preexisting, 0o700) not in chmod_calls
+    assert (existing_log, 0o600) in chmod_calls
+
+    # 2) Newly created custom parent directory IS chmodded to 0o700
+    chmod_calls.clear()
+    brand_new = tmp_path / "private_new_dir"
+    new_log = brand_new / "app.log"
+    configure(str(new_log), console=False)
+    assert (brand_new, 0o700) in chmod_calls
+    assert (new_log, 0o600) in chmod_calls
+
+    # 3) Pre-existing _default_log_dir() IS still hardened to 0o700
+    chmod_calls.clear()
+    default_dir = module._default_log_dir()
+    default_dir.mkdir(parents=True, exist_ok=True)
+    configure("../../logs/default_hardened.log", console=False)
+    assert (default_dir, 0o700) in chmod_calls
+    assert (default_dir / "default_hardened.log", 0o600) in chmod_calls

@@ -1,6 +1,6 @@
 # 本机访问与数据恢复边界
 
-适用版本：当前 Spatial Liquid Glass 桌面与扩展架构（Windows + Chrome、每位用户独立本机运行）。它不是共享在线服务的账户/租户权限系统。
+适用版本：当前 Spatial Liquid Glass 桌面与扩展架构（Windows 首要支持 + macOS / Linux POSIX 本地支持 + Chrome、每位用户独立本机运行）。它不是共享在线服务的账户/租户权限系统。
 
 ## 数据流与权限
 
@@ -18,9 +18,9 @@
 
 管理密钥允许查询、导出、分析和删除所有本地数据；采集密钥仅允许以下 **6 个受限路由**：`POST /collect`、`POST /collect/batch`、`POST /collect/visit`、`POST /collect/feed`、`GET /diet/pulse` 与 `GET /session`。从泄露的采集密钥不能直接升级到读取权限，但持有它的本机调用者仍可提交错误或伪造记录。密钥是权限凭证，不是网页真实性证明。
 
-两把密钥各由 `secrets.token_urlsafe(32)` 生成，并以常量时间比较检查：[Python secrets 文档](https://docs.python.org/3.12/library/secrets.html)。Windows 先给临时文件设置仅当前用户及 SYSTEM 的显式 ACL，再写入密钥、刷新到磁盘并替换正式文件；启动还会重新检查/应用权限。权限设置失败或密钥文件损坏时停止启动，不静默取消认证或换掉密钥。密钥字段不出现在配置对象的 repr 中。
+两把密钥各由 `secrets.token_urlsafe(32)` 生成，并以常量时间比较检查：[Python secrets 文档](https://docs.python.org/3.12/library/secrets.html)。Windows 先给临时文件设置仅当前用户及 SYSTEM 的句柄级显式 NTFS DACL（`CreateFileW(FILE_FLAG_OPEN_REPARSE_POINT)` + `SetSecurityInfo`），POSIX（macOS / Linux）使用 `O_NOFOLLOW` + `fstat` 校验常规文件/目录 + `fchmod(0o600/0o700)` 并在原子替换后 `fsync` 父目录；进程锁（`process_ownership`）在首启创建父目录时即收紧权限，且启动还会重新检查/应用权限。权限设置失败、遇到符号链接或密钥文件损坏时停止启动，不静默取消认证或换掉密钥。密钥字段不出现在配置对象的 repr 中。
 
-扩展将采集密钥（`collector_token`，保存在 `idm_state_v1` 内）持久化在仅可信扩展上下文（`TRUSTED_CONTEXTS`）可访问的 `chrome.storage.local`；短期会话态（`idm_session_state_v1`、`idm_pending_pairing_v1`）保存在 `TRUSTED_CONTEXTS` 受限的 `chrome.storage.session`；后台 Service Worker 另维护易失性内存级 `tabUrlHistory` LRU（最多 200 个标签页、每页最近 5 条 URL，随进程休眠/重启清空）。这不是加密密钥库。不要把管理密钥填入扩展。界面在断开、刷新或收到 401 后忘记管理密钥；取消在途请求并拒绝旧会话结果。服务重启沿用同一文件，密钥轮换需要停止服务后显式执行脚本。
+扩展将采集密钥（`collector_token`，保存在 `idm_state_v1` 内）持久化在仅可信扩展上下文（`TRUSTED_CONTEXTS`）可访问的 `chrome.storage.local`；短期会话态（`idm_session_state_v1`、`idm_pending_pairing_v1`）与会话级 `tabUrlHistory` LRU（`idm_tab_url_history_v1`，最多 100 个标签页、每页最近 5 条规范化 URL，暂停或关闭标签页时立即清理，且自动排除私有局域网/回环域名）均保存在 `TRUSTED_CONTEXTS` 受限的 `chrome.storage.session`（浏览器重启自动清空）。这不是加密密钥库。不要把管理密钥填入扩展。界面在断开、刷新或收到 401 后忘记管理密钥；取消在途请求并拒绝旧会话结果。服务重启沿用同一文件，密钥轮换需要停止服务后显式执行脚本。
 
 ## 防御范围与已知限制
 
@@ -56,7 +56,7 @@
 
 ## 升级与排障
 
-1. 默认数据库从仓库内移动为用户目录 `%LOCALAPPDATA%\InformationDietManager\idm.sqlite3`，但**不自动搬迁旧文件**。空列表时先核对服务启动所用 `IDM_DB_PATH`；不要删除旧库。如需迁移：① 先完全停止后台服务；② 若目标位置已有文件先做好备份；③ 将 `<旧数据库路径>`（及同目录存在时的 `-wal`/`-shm` 配套文件）复制到 `%LOCALAPPDATA%\InformationDietManager\idm.sqlite3`，或在启动前显式设置环境变量 `IDM_DB_PATH` 指向旧库路径；④ 启动服务后核对记录完整，并按需重新配对扩展（或一并核对同目录凭证与侧车文件）。
+1. 默认数据库位于当前操作系统私有用户目录（Windows：`%LOCALAPPDATA%\InformationDietManager\idm.sqlite3`；macOS：`~/Library/Application Support/InformationDietManager/idm.sqlite3`，若旧版 `~/.local/share/InformationDietManager/idm.sqlite3` 已存在则自动沿用；Linux：`$XDG_DATA_HOME/InformationDietManager/idm.sqlite3` 或 `~/.local/share/InformationDietManager/idm.sqlite3`），**不自动搬迁旧文件**。空列表时先核对服务启动所用 `IDM_DB_PATH`；不要删除旧库。如需迁移：① 先完全停止后台服务；② 若目标位置已有文件先做好备份；③ 将 `<旧数据库路径>`（及同目录存在时的 `-wal`/`-shm` 配套文件）复制到目标目录，或在启动前显式设置环境变量 `IDM_DB_PATH` 指向旧库路径；④ 启动服务后核对记录完整，并按需重新配对扩展（或一并核对同目录凭证与侧车文件）。
 2. 401：核对密钥是否完整，以及是否从当前数据库旁的文件复制；轮换后需重连。403：核对角色、Host 和前端 Origin。
 3. 503：服务正在处理其他请求，按 Retry-After 等待；不要连续启动多个进程或重复点击恢复。
 4. 第二进程被拒绝：先停止对应服务。锁文件可以保留，其是否存在不代表锁仍被持有，不要把删除锁文件作为恢复方法。

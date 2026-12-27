@@ -105,6 +105,7 @@ def _write_json(path: Path, payload: Any) -> None:
     path.write_text(
         json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True, allow_nan=False) + "\n",
         encoding="utf-8",
+        newline="\n",
     )
 
 
@@ -117,7 +118,7 @@ def _write_jsonl(path: Path, rows: Sequence[Mapping[str, Any]]) -> None:
 
 def _read_jsonl(path: Path) -> List[Dict[str, Any]]:
     rows: List[Dict[str, Any]] = []
-    with path.open("r", encoding="utf-8") as fh:
+    with path.open("r", encoding="utf-8-sig") as fh:
         for line_no, raw in enumerate(fh, start=1):
             stripped = raw.strip()
             if not stripped:
@@ -167,25 +168,44 @@ def _latency_summary(latencies_ms: Sequence[float]) -> Dict[str, Optional[float]
     }
 
 
+def _git_environment() -> Dict[str, str]:
+    env = os.environ.copy()
+    for name in tuple(env):
+        if (
+            name == "GIT_CONFIG_COUNT"
+            or name.startswith("GIT_CONFIG_KEY_")
+            or name.startswith("GIT_CONFIG_VALUE_")
+        ):
+            env.pop(name, None)
+    env.pop("GIT_CONFIG_PARAMETERS", None)
+    return env
+
+
 def _git_provenance() -> Dict[str, Any]:
     sha: Optional[str] = None
     dirty: Optional[bool] = None
+    git_env = _git_environment()
+    safe_dir = f"safe.directory={ROOT.as_posix()}"
     try:
         r_sha = subprocess.run(
-            ["git", "rev-parse", "HEAD"],
-            cwd=str(ROOT),
+            ["git", "-c", safe_dir, "-C", str(ROOT), "rev-parse", "HEAD"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=git_env,
             timeout=5,
             check=False,
         )
         if r_sha.returncode == 0 and r_sha.stdout.strip():
             sha = r_sha.stdout.strip()
         r_st = subprocess.run(
-            ["git", "status", "--porcelain"],
-            cwd=str(ROOT),
+            ["git", "-c", safe_dir, "-C", str(ROOT), "status", "--porcelain"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=git_env,
             timeout=5,
             check=False,
         )
@@ -239,7 +259,7 @@ def _validate_and_load_inputs(
     splits_sha = _sha256_file(splits_path)
 
     try:
-        splits_obj = json.loads(splits_path.read_text(encoding="utf-8"))
+        splits_obj = json.loads(splits_path.read_text(encoding="utf-8-sig"))
     except json.JSONDecodeError as exc:
         raise HarnessError(f"Invalid JSON in splits file {splits_path}: {exc}") from exc
     if not isinstance(splits_obj, dict):

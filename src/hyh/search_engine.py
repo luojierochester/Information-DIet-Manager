@@ -22,7 +22,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 from .ingestion_parsers import EMBEDDING_DIM, EMBEDDING_MODEL, _embedding_input_text, _hashed_chargram_embedding
 from .local_inference import active_embedding_spec, embed_texts
-from .security import protect_private_files
+from .security import open_private_file_nofollow, protect_private_directory, protect_private_files
 
 try:
     import numpy as _np  # type: ignore
@@ -30,7 +30,10 @@ except ImportError:  # Minimal runtime lock omits numpy; pure-Python fallback us
     _np = None
 
 _ASCII_WORD_RE = re.compile(r"[a-z0-9]+")
-_CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]+")
+# Exclude Japanese punctuation \u30a0 (゠) and \u30fb (・) which FTS5 unicode61 treats as separators.
+_CJK_RUN_RE = re.compile(
+    r"[\u3040-\u309f\u30a1-\u30fa\u30fc-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af]+"
+)
 _INDEX_LOCK = threading.RLock()
 _SYNC_BATCH_SIZE = 10_000
 _RRF_K = 60.0
@@ -40,7 +43,29 @@ _FTS_MAX_LIMIT = 500
 _IN_CHUNK_SIZE = 500
 
 _SIDECAR_CONNS: Dict[str, sqlite3.Connection] = {}
+_SIDECAR_CAPS: Dict[str, Tuple[bool, bool]] = {}
 logger = logging.getLogger(__name__)
+
+
+def _is_memory_db(db_path: Path | str) -> bool:
+    raw = str(db_path or "").strip()
+    return not raw or raw == ":memory:" or raw.startswith("file::memory:")
+
+
+def _sanitize_query(query: Optional[str]) -> str:
+    if not query:
+        return ""
+    return str(query).replace("\x00", "")
+
+
+def _is_fts_unavailable_error(exc: sqlite3.Error) -> bool:
+    msg = str(exc).lower()
+    return (
+        "no such module: fts5" in msg
+        or "no such tokenizer" in msg
+        or "no such table: fts_lexical" in msg
+        or "no such table: fts_trigram" in msg
+    )
 
 
 def fts_sidecar_path(db_path: Path) -> Path:
@@ -64,49 +89,36 @@ def _is_corrupt_sqlite_error(exc: sqlite3.Error) -> bool:
     )
 
 
+def _reject_sidecar_symlinks(path: Path) -> None:
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        candidate = Path(f"{path}{suffix}")
+        if candidate.is_symlink():
+            raise RuntimeError("Search sidecar path must not be a symbolic link.")
+
+
 def _ensure_private_sqlite_file(path: Path) -> None:
-    if os.name == "nt":
-        if not path.exists():
-            fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
-            os.close(fd)
-        return  # NTFS ACL is applied in one batched call right after WAL + empty schema init.
+    _reject_sidecar_symlinks(path)
+    fd = open_private_file_nofollow(path, os.O_CREAT | os.O_RDWR, 0o600)
     try:
-        fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+        if os.name != "nt":
+            os.fchmod(fd, 0o600)
+    finally:
         os.close(fd)
-    except OSError as exc:
-        logger.warning(
-            "Failed to pre-create private SQLite sidecar (%s)",
-            type(exc).__name__,
-        )
-    try:
-        path.chmod(0o600)
-    except OSError as exc:
-        logger.warning(
-            "Failed to chmod private SQLite sidecar (%s)",
-            type(exc).__name__,
-        )
 
 
 def _harden_sqlite_sidecars(path: Path) -> None:
     candidates = [Path(f"{path}{suffix}") for suffix in ("", "-wal", "-shm", "-journal")]
-    if os.name == "nt":
-        protect_private_files(candidates)
-    else:
-        for candidate in candidates:
-            try:
-                if candidate.exists():
-                    candidate.chmod(0o600)
-            except OSError as exc:
-                logger.warning(
-                    "Failed to chmod SQLite sidecar file (%s)",
-                    type(exc).__name__,
-                )
+    protect_private_files(candidates)
 
 
 def _reset_sidecar_files(db_path: Path) -> None:
     """Close and unlink only the disposable FTS5 sidecar files (keep vector cache intact)."""
+    if _is_memory_db(db_path):
+        return
     base = fts_sidecar_path(db_path)
-    conn = _SIDECAR_CONNS.pop(_normalize_db_key(base), None)
+    key = _normalize_db_key(base)
+    _SIDECAR_CAPS.pop(key, None)
+    conn = _SIDECAR_CONNS.pop(key, None)
     if conn is not None:
         try:
             conn.close()
@@ -132,6 +144,7 @@ def _close_all_sidecars() -> None:
             except Exception:
                 pass
         _SIDECAR_CONNS.clear()
+        _SIDECAR_CAPS.clear()
 
 
 atexit.register(_close_all_sidecars)
@@ -169,8 +182,12 @@ def _extract_lexical_query_terms(query: str) -> List[str]:
 
 def close_search_sidecar(db_path: Path) -> None:
     """Close any cached sidecar connection for ``db_path`` without deleting files."""
+    if _is_memory_db(db_path):
+        return
     with _INDEX_LOCK:
-        conn = _SIDECAR_CONNS.pop(_normalize_db_key(fts_sidecar_path(db_path)), None)
+        key = _normalize_db_key(fts_sidecar_path(db_path))
+        _SIDECAR_CAPS.pop(key, None)
+        conn = _SIDECAR_CONNS.pop(key, None)
         if conn is not None:
             try:
                 conn.close()
@@ -178,45 +195,76 @@ def close_search_sidecar(db_path: Path) -> None:
                 pass
 
 
-def _open_sidecar_conn(sidecar: Path) -> sqlite3.Connection:
-    sidecar.parent.mkdir(parents=True, exist_ok=True)
+def _open_sidecar_conn(sidecar: Path) -> Tuple[sqlite3.Connection, Tuple[bool, bool]]:
+    parent_created = not sidecar.parent.exists()
+    sidecar.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if parent_created:
+        protect_private_directory(sidecar.parent)
     _ensure_private_sqlite_file(sidecar)
     conn = sqlite3.connect(sidecar, timeout=5.0, check_same_thread=False)
     conn.row_factory = sqlite3.Row
+    has_fts5 = False
+    has_trigram = False
     try:
         conn.execute("PRAGMA journal_mode = WAL")
         conn.execute("PRAGMA synchronous = NORMAL")
         conn.execute("PRAGMA secure_delete = ON")
         conn.execute("PRAGMA temp_store = MEMORY")
         conn.execute("PRAGMA cache_size = -32768")
-        conn.executescript(
+        conn.execute(
             """
             CREATE TABLE IF NOT EXISTS index_meta (
                 singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
                 database_id TEXT NOT NULL,
                 revision INTEGER NOT NULL,
                 max_id INTEGER NOT NULL
-            );
-            CREATE VIRTUAL TABLE IF NOT EXISTS fts_lexical USING fts5(
-                title_tok,
-                body_tok,
-                url_tok,
-                tokenize="unicode61 tokenchars '_'"
-            );
-            CREATE VIRTUAL TABLE IF NOT EXISTS fts_trigram USING fts5(
-                combined_text,
-                tokenize='trigram'
-            );
+            )
             """
         )
-        for vtable in ("fts_lexical", "fts_trigram"):
+        try:
+            conn.execute(
+                """
+                CREATE VIRTUAL TABLE IF NOT EXISTS fts_lexical USING fts5(
+                    title_tok,
+                    body_tok,
+                    url_tok,
+                    tokenize="unicode61 tokenchars '_'"
+                )
+                """
+            )
+            has_fts5 = True
+        except sqlite3.OperationalError as exc:
+            logger.warning("SQLite FTS5 unavailable; falling back to lexical LIKE search (%s)", type(exc).__name__)
+            has_fts5 = False
+
+        if has_fts5:
+            try:
+                conn.execute(
+                    """
+                    CREATE VIRTUAL TABLE IF NOT EXISTS fts_trigram USING fts5(
+                        combined_text,
+                        tokenize='trigram'
+                    )
+                    """
+                )
+                has_trigram = True
+            except sqlite3.OperationalError as exc:
+                logger.warning("SQLite FTS5 trigram tokenizer unavailable; using lexical fallback (%s)", type(exc).__name__)
+                has_trigram = False
+
+        vtables = []
+        if has_fts5:
+            vtables.append("fts_lexical")
+        if has_trigram:
+            vtables.append("fts_trigram")
+        for vtable in vtables:
             try:
                 conn.execute(f"INSERT INTO {vtable}({vtable}, rank) VALUES('secure-delete', 1)")
             except sqlite3.OperationalError:
                 pass
         conn.commit()
         _harden_sqlite_sidecars(sidecar)
-        return conn
+        return conn, (has_fts5, has_trigram)
     except BaseException:
         try:
             conn.close()
@@ -228,6 +276,7 @@ def _open_sidecar_conn(sidecar: Path) -> sqlite3.Connection:
 def _get_sidecar_conn(db_path: Path) -> sqlite3.Connection:
     """Reuse an initialized sidecar SQLite handle under ``_INDEX_LOCK``."""
     sidecar = fts_sidecar_path(db_path)
+    _reject_sidecar_symlinks(sidecar)
     key = _normalize_db_key(sidecar)
     cached = _SIDECAR_CONNS.get(key)
     if cached is not None and sidecar.exists():
@@ -242,10 +291,12 @@ def _get_sidecar_conn(db_path: Path) -> sqlite3.Connection:
         except Exception:
             pass
         _SIDECAR_CONNS.pop(key, None)
+        _SIDECAR_CAPS.pop(key, None)
 
     while len(_SIDECAR_CONNS) >= 2:
         oldest_key, oldest_conn = next(iter(_SIDECAR_CONNS.items()))
         _SIDECAR_CONNS.pop(oldest_key, None)
+        _SIDECAR_CAPS.pop(oldest_key, None)
         try:
             oldest_conn.close()
         except Exception:
@@ -253,8 +304,9 @@ def _get_sidecar_conn(db_path: Path) -> sqlite3.Connection:
 
     for attempt in range(2):
         try:
-            conn = _open_sidecar_conn(sidecar)
+            conn, caps = _open_sidecar_conn(sidecar)
             _SIDECAR_CONNS[key] = conn
+            _SIDECAR_CAPS[key] = caps
             return conn
         except sqlite3.Error as exc:
             if attempt == 0 and _is_corrupt_sqlite_error(exc):
@@ -262,6 +314,11 @@ def _get_sidecar_conn(db_path: Path) -> sqlite3.Connection:
                 continue
             raise
     raise RuntimeError("Failed to open FTS5 sidecar")
+
+
+def _get_sidecar_caps(db_path: Path) -> Tuple[bool, bool]:
+    key = _normalize_db_key(fts_sidecar_path(db_path))
+    return _SIDECAR_CAPS.get(key, (True, True))
 
 
 def _read_primary_state(primary_conn: Any) -> Tuple[str, int, int]:
@@ -274,12 +331,17 @@ def _read_primary_state(primary_conn: Any) -> Tuple[str, int, int]:
     return str(rev["database_id"]), int(rev["revision"]), max_id
 
 
-def sync_fts_index(primary_conn: Any, db_path: Path) -> sqlite3.Connection:
+def sync_fts_index(primary_conn: Any, db_path: Path) -> Optional[sqlite3.Connection]:
     """Ensure sidecar FTS5 index matches primary ``(database_id, revision, max_id)``."""
+    if _is_memory_db(db_path):
+        return None
     with _INDEX_LOCK:
         db_id, revision, max_id = _read_primary_state(primary_conn)
         for attempt in range(2):
             sidecar = _get_sidecar_conn(db_path)
+            has_fts5, has_trigram = _get_sidecar_caps(db_path)
+            if not has_fts5:
+                return sidecar
             need_rebuild = False
             try:
                 meta = sidecar.execute(
@@ -301,9 +363,10 @@ def sync_fts_index(primary_conn: Any, db_path: Path) -> sqlite3.Connection:
                 sidecar.execute("BEGIN IMMEDIATE")
                 if need_rebuild:
                     sidecar.execute("DELETE FROM fts_lexical")
-                    sidecar.execute("DELETE FROM fts_trigram")
                     sidecar.execute("INSERT INTO fts_lexical(fts_lexical, rank) VALUES('automerge', 8)")
-                    sidecar.execute("INSERT INTO fts_trigram(fts_trigram, rank) VALUES('automerge', 8)")
+                    if has_trigram:
+                        sidecar.execute("DELETE FROM fts_trigram")
+                        sidecar.execute("INSERT INTO fts_trigram(fts_trigram, rank) VALUES('automerge', 8)")
                     start_after_id = 0
 
                 cursor_id = start_after_id
@@ -333,17 +396,19 @@ def sync_fts_index(primary_conn: Any, db_path: Path) -> sqlite3.Connection:
                             tokenize_lexical(body),
                             tokenize_lexical(url),
                         ))
-                        tri_rows.append((item_id, f"{title}\n{url}\n{body}"))
+                        if has_trigram:
+                            tri_rows.append((item_id, f"{title}\n{url}\n{body}"))
                         cursor_id = item_id
 
                     sidecar.executemany(
                         "INSERT INTO fts_lexical(rowid, title_tok, body_tok, url_tok) VALUES (?, ?, ?, ?)",
                         lex_rows,
                     )
-                    sidecar.executemany(
-                        "INSERT INTO fts_trigram(rowid, combined_text) VALUES (?, ?)",
-                        tri_rows,
-                    )
+                    if has_trigram and tri_rows:
+                        sidecar.executemany(
+                            "INSERT INTO fts_trigram(rowid, combined_text) VALUES (?, ?)",
+                            tri_rows,
+                        )
 
                 sidecar.execute(
                     """
@@ -357,6 +422,7 @@ def sync_fts_index(primary_conn: Any, db_path: Path) -> sqlite3.Connection:
                     (db_id, revision, max_id),
                 )
                 sidecar.commit()
+                _harden_sqlite_sidecars(fts_sidecar_path(db_path))
                 return sidecar
             except sqlite3.Error as exc:
                 try:
@@ -382,6 +448,109 @@ def sync_fts_index(primary_conn: Any, db_path: Path) -> sqlite3.Connection:
         raise RuntimeError("Failed to synchronize FTS5 sidecar")
 
 
+def _escape_like(text: str) -> str:
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _rank_lexical_like_fallback(
+    primary_conn: Any,
+    query: str,
+    *,
+    limit: int,
+    allowed_ids: Optional[Set[int]] = None,
+    tier: str = "and",
+) -> List[Tuple[int, float, str]]:
+    """Safe parameterized SQLite LIKE fallback when FTS5/trigram is unavailable or DB is :memory:."""
+    cleaned = _sanitize_query(query).strip()
+    if not cleaned:
+        return []
+    safe_limit = max(1, int(limit))
+    if allowed_ids is not None and not allowed_ids:
+        return []
+
+    lowered = cleaned.lower()
+    raw_tokens: List[str] = [m.group(0) for m in _ASCII_WORD_RE.finditer(lowered)]
+    raw_tokens.extend(m.group(0) for m in _CJK_RUN_RE.finditer(lowered))
+    dedup_tokens: List[str] = []
+    seen: Set[str] = set()
+    for tok in raw_tokens:
+        if tok and tok not in seen:
+            seen.add(tok)
+            dedup_tokens.append(tok)
+    if not dedup_tokens:
+        dedup_tokens = [lowered]
+    tokens = dedup_tokens[:8]
+
+    def _run_like_query(match_tokens: List[str], joiner: str, out_tier: str, needed: int, existing: Dict[int, Tuple[float, str]]) -> None:
+        if not match_tokens or needed <= 0:
+            return
+        per_tok_clauses = []
+        base_params: List[Any] = []
+        for tok in match_tokens:
+            pat = f"%{_escape_like(tok)}%"
+            per_tok_clauses.append(
+                "(LOWER(COALESCE(title, '')) LIKE ? ESCAPE '\\' "
+                "OR LOWER(COALESCE(url, '')) LIKE ? ESCAPE '\\' "
+                "OR LOWER(COALESCE(text, '')) LIKE ? ESCAPE '\\')"
+            )
+            base_params.extend([pat, pat, pat])
+        where_expr = f" {joiner} ".join(per_tok_clauses)
+
+        def _collect_rows(extra_where: str, extra_params: List[Any], fetch_limit: int) -> None:
+            sql = (
+                "SELECT id, title, url, COALESCE(text, '') AS body "
+                f"FROM items WHERE ({where_expr}){extra_where} "
+                "ORDER BY id DESC LIMIT ?"
+            )
+            rows = primary_conn.execute(sql, tuple(base_params + extra_params + [fetch_limit])).fetchall()
+            for r in rows:
+                rid = int(r["id"])
+                if rid in existing:
+                    continue
+                if allowed_ids is not None and rid not in allowed_ids:
+                    continue
+                t_low = str(r["title"] or "").lower()
+                u_low = str(r["url"] or "").lower()
+                b_low = str(r["body"] or "").lower()
+                score = 0.0
+                for tok in match_tokens:
+                    if tok in t_low:
+                        score += 5.0
+                    if tok in u_low:
+                        score += 2.0
+                    if tok in b_low:
+                        score += 1.5
+                if lowered in t_low:
+                    score += 3.0
+                existing[rid] = (max(0.01, score), out_tier)
+
+        if allowed_ids is not None and len(allowed_ids) <= 4000:
+            sorted_allowed = sorted(allowed_ids)
+            for start in range(0, len(sorted_allowed), _IN_CHUNK_SIZE):
+                chunk = sorted_allowed[start : start + _IN_CHUNK_SIZE]
+                placeholders = ",".join("?" for _ in chunk)
+                _collect_rows(f" AND id IN ({placeholders})", list(chunk), safe_limit)
+        else:
+            scan_cap = safe_limit if allowed_ids is None else max(safe_limit * 16, 4000)
+            _collect_rows("", [], scan_cap)
+
+    ranked: Dict[int, Tuple[float, str]] = {}
+    if tier == "trigram":
+        _run_like_query([lowered], "AND", "trigram", safe_limit, ranked)
+    else:
+        _run_like_query(tokens, "AND", "and", safe_limit, ranked)
+        if len(tokens) > 1 and len(ranked) < safe_limit:
+            _run_like_query(tokens, "OR", "or", safe_limit - len(ranked), ranked)
+        if len(cleaned) >= 3 and len(ranked) < safe_limit and lowered not in tokens:
+            _run_like_query([lowered], "AND", "trigram", safe_limit - len(ranked), ranked)
+
+    ordered = sorted(
+        ranked.items(),
+        key=lambda kv: (-_FTS_TIER_PRIORITY[kv[1][1]], -kv[1][0], -kv[0]),
+    )[:safe_limit]
+    return [(rid, score, matched_tier) for rid, (score, matched_tier) in ordered]
+
+
 def fts_prefilter_ids(
     primary_conn: Any,
     db_path: Path,
@@ -390,7 +559,9 @@ def fts_prefilter_ids(
     cap: int = 2001,
 ) -> Optional[Set[int]]:
     """Return a superset of matching item IDs using FTS5, or None if unindexable or broad."""
-    cleaned = query.strip()
+    if _is_memory_db(db_path):
+        return None
+    cleaned = _sanitize_query(query).strip()
     if not cleaned:
         return None
     safe_cap = max(1, int(cap))
@@ -398,7 +569,14 @@ def fts_prefilter_ids(
         for attempt in range(2):
             try:
                 sidecar = sync_fts_index(primary_conn, db_path)
+                if sidecar is None:
+                    return None
+                has_fts5, has_trigram = _get_sidecar_caps(db_path)
+                if not has_fts5:
+                    return None
                 if len(cleaned) >= 3:
+                    if not has_trigram:
+                        return None
                     escaped = cleaned.replace('"', '""')
                     rows = sidecar.execute(
                         "SELECT rowid FROM fts_trigram WHERE fts_trigram MATCH ? LIMIT ?",
@@ -450,63 +628,107 @@ def _rank_lexical_with_tiers(
     query: str,
     *,
     limit: int,
+    allowed_ids: Optional[Set[int]] = None,
 ) -> List[Tuple[int, float, str]]:
     safe_limit = max(1, int(limit))
-    terms = _extract_lexical_query_terms(query)
-    cleaned = query.strip()
+    clean_query = _sanitize_query(query)
+    cleaned = clean_query.strip()
+    if not cleaned:
+        return []
+    if allowed_ids is not None and not allowed_ids:
+        return []
+    if _is_memory_db(db_path):
+        return _rank_lexical_like_fallback(primary_conn, cleaned, limit=safe_limit, allowed_ids=allowed_ids)
+
+    terms = _extract_lexical_query_terms(cleaned)
     with _INDEX_LOCK:
         for attempt in range(2):
             try:
                 sidecar = sync_fts_index(primary_conn, db_path)
+                if sidecar is None:
+                    return _rank_lexical_like_fallback(primary_conn, cleaned, limit=safe_limit, allowed_ids=allowed_ids)
+                has_fts5, has_trigram = _get_sidecar_caps(db_path)
+                if not has_fts5:
+                    return _rank_lexical_like_fallback(primary_conn, cleaned, limit=safe_limit, allowed_ids=allowed_ids)
+
                 ranked: Dict[int, Tuple[float, str]] = {}
+
+                def _exec_fts_tier(table: str, bm25_expr: str, match_expr: str, tier_name: str) -> None:
+                    if allowed_ids is None:
+                        rows = sidecar.execute(
+                            f"""
+                            SELECT rowid, -{bm25_expr} AS score
+                            FROM {table}
+                            WHERE {table} MATCH ?
+                            ORDER BY {bm25_expr} ASC
+                            LIMIT ?
+                            """,
+                            (match_expr, safe_limit),
+                        ).fetchall()
+                        for r in rows:
+                            rid = int(r["rowid"])
+                            if rid not in ranked:
+                                ranked[rid] = (_safe_bm25_score(r["score"]), tier_name)
+                        return
+
+                    if len(allowed_ids) <= 4000:
+                        sorted_allowed = sorted(allowed_ids)
+                        for start in range(0, len(sorted_allowed), _IN_CHUNK_SIZE):
+                            chunk = sorted_allowed[start : start + _IN_CHUNK_SIZE]
+                            placeholders = ",".join("?" for _ in chunk)
+                            rows = sidecar.execute(
+                                f"""
+                                SELECT rowid, -{bm25_expr} AS score
+                                FROM {table}
+                                WHERE {table} MATCH ? AND rowid IN ({placeholders})
+                                ORDER BY {bm25_expr} ASC
+                                LIMIT ?
+                                """,
+                                (match_expr, *chunk, safe_limit),
+                            ).fetchall()
+                            for r in rows:
+                                rid = int(r["rowid"])
+                                if rid not in ranked:
+                                    ranked[rid] = (_safe_bm25_score(r["score"]), tier_name)
+                    else:
+                        widened = max(safe_limit * 20, 5000)
+                        rows = sidecar.execute(
+                            f"""
+                            SELECT rowid, -{bm25_expr} AS score
+                            FROM {table}
+                            WHERE {table} MATCH ?
+                            ORDER BY {bm25_expr} ASC
+                            LIMIT ?
+                            """,
+                            (match_expr, widened),
+                        ).fetchall()
+                        for r in rows:
+                            rid = int(r["rowid"])
+                            if rid in allowed_ids and rid not in ranked:
+                                ranked[rid] = (_safe_bm25_score(r["score"]), tier_name)
+
                 if terms:
                     and_expr = " AND ".join(terms)
-                    rows = sidecar.execute(
-                        """
-                        SELECT rowid, -bm25(fts_lexical, 5.0, 1.5, 2.0) AS score
-                        FROM fts_lexical
-                        WHERE fts_lexical MATCH ?
-                        ORDER BY bm25(fts_lexical, 5.0, 1.5, 2.0) ASC
-                        LIMIT ?
-                        """,
-                        (and_expr, safe_limit),
-                    ).fetchall()
-                    for r in rows:
-                        ranked[int(r["rowid"])] = (_safe_bm25_score(r["score"]), "and")
+                    _exec_fts_tier("fts_lexical", "bm25(fts_lexical, 5.0, 1.5, 2.0)", and_expr, "and")
 
                     if len(terms) > 1 and len(ranked) < safe_limit:
                         or_expr = " OR ".join(terms)
-                        or_rows = sidecar.execute(
-                            """
-                            SELECT rowid, -bm25(fts_lexical, 5.0, 1.5, 2.0) AS score
-                            FROM fts_lexical
-                            WHERE fts_lexical MATCH ?
-                            ORDER BY bm25(fts_lexical, 5.0, 1.5, 2.0) ASC
-                            LIMIT ?
-                            """,
-                            (or_expr, safe_limit),
-                        ).fetchall()
-                        for r in or_rows:
-                            rid = int(r["rowid"])
-                            if rid not in ranked:
-                                ranked[rid] = (_safe_bm25_score(r["score"]), "or")
+                        _exec_fts_tier("fts_lexical", "bm25(fts_lexical, 5.0, 1.5, 2.0)", or_expr, "or")
 
                 if len(cleaned) >= 3 and len(ranked) < safe_limit:
-                    escaped = cleaned.replace('"', '""')
-                    tri_rows = sidecar.execute(
-                        """
-                        SELECT rowid, -bm25(fts_trigram) AS score
-                        FROM fts_trigram
-                        WHERE fts_trigram MATCH ?
-                        ORDER BY bm25(fts_trigram) ASC
-                        LIMIT ?
-                        """,
-                        (f'"{escaped}"', safe_limit),
-                    ).fetchall()
-                    for r in tri_rows:
-                        rid = int(r["rowid"])
-                        if rid not in ranked:
-                            ranked[rid] = (_safe_bm25_score(r["score"]), "trigram")
+                    if has_trigram:
+                        escaped = cleaned.replace('"', '""')
+                        _exec_fts_tier("fts_trigram", "bm25(fts_trigram)", f'"{escaped}"', "trigram")
+                    else:
+                        for rid, score, t_name in _rank_lexical_like_fallback(
+                            primary_conn,
+                            cleaned,
+                            limit=safe_limit,
+                            allowed_ids=allowed_ids,
+                            tier="trigram",
+                        ):
+                            if rid not in ranked:
+                                ranked[rid] = (score, t_name)
 
                 ordered = sorted(
                     ranked.items(),
@@ -517,6 +739,11 @@ def _rank_lexical_with_tiers(
                 if attempt == 0 and _is_corrupt_sqlite_error(exc):
                     _reset_sidecar_files(db_path)
                     continue
+                if _is_fts_unavailable_error(exc):
+                    logger.warning("FTS5 query unavailable; degrading cleanly to LIKE fallback (%s)", type(exc).__name__)
+                    return _rank_lexical_like_fallback(
+                        primary_conn, cleaned, limit=safe_limit, allowed_ids=allowed_ids
+                    )
                 raise
         return []
 
@@ -547,6 +774,8 @@ class _VectorCacheEntry:
         self.dim = dim
         self.max_id = 0
         self.emb_state: Optional[Tuple[int, int, int, int, int, int, int]] = None
+        self.max_bounds_dirty: Tuple[bool, bool, bool] = (False, False, False)
+        self.item_emb_meta: Dict[int, Tuple[int, int]] = {}
         self.item_ids: List[int] = []
         self.id_to_index: Dict[int, int] = {}
         self.np_matrix: Any = None
@@ -555,6 +784,32 @@ class _VectorCacheEntry:
 
 _VECTOR_CACHE_MAX_ENTRIES = 4
 _VECTOR_CACHE: "OrderedDict[str, _VectorCacheEntry]" = OrderedDict()
+
+
+def _emb_state_matches(
+    cached_state: Optional[Tuple[int, int, int, int, int, int, int]],
+    current_state: Tuple[int, int, int, int, int, int, int],
+    max_bounds_dirty: Tuple[bool, bool, bool],
+) -> bool:
+    if cached_state is None:
+        return False
+    # Exact check on all 4 additive invariants: (cnt, row_id_sum, item_id_sum, created_mod_sum).
+    if (
+        cached_state[0] != current_state[0]
+        or cached_state[1] != current_state[1]
+        or cached_state[3] != current_state[3]
+        or cached_state[6] != current_state[6]
+    ):
+        return False
+    # Max bounds (max_row_id, max_item_id, max_created_at): exact unless a max item was tombstoned.
+    for state_idx, is_dirty in zip((2, 4, 5), max_bounds_dirty):
+        if is_dirty:
+            if current_state[state_idx] > cached_state[state_idx]:
+                return False
+        else:
+            if current_state[state_idx] != cached_state[state_idx]:
+                return False
+    return True
 
 
 def invalidate_vector_cache(db_path: Path) -> None:
@@ -585,7 +840,7 @@ def evict_item_from_search_index(
             remove_search_index(db_path)
             return
 
-        # 1. O(1) surgical in-memory vector cache tombstone (force state re-check on next load)
+        # 1. O(1) surgical in-memory vector cache tombstone + exact emb_state update
         cache_key = _normalize_db_key(db_path)
         entry = _VECTOR_CACHE.get(cache_key)
         if entry is not None:
@@ -597,11 +852,34 @@ def evict_item_from_search_index(
                         entry.np_matrix[idx, :] = 0.0
                     elif entry.py_vectors:
                         entry.py_vectors[idx] = (0.0,) * entry.dim
+                meta_pair = entry.item_emb_meta.pop(item_id, None)
+                if entry.emb_state is not None and meta_pair is not None:
+                    emb_row_id, emb_created_at = meta_pair
+                    cnt, row_id_sum, max_row_id, item_id_sum, max_item_id, max_created_at, created_mod_sum = (
+                        entry.emb_state
+                    )
+                    dirty_row, dirty_item, dirty_created = entry.max_bounds_dirty
+                    entry.emb_state = (
+                        max(0, cnt - 1),
+                        row_id_sum - (emb_row_id % _EMB_CREATED_MOD),
+                        max_row_id,
+                        item_id_sum - (item_id % _EMB_CREATED_MOD),
+                        max_item_id,
+                        max_created_at,
+                        created_mod_sum - (emb_created_at % _EMB_CREATED_MOD),
+                    )
+                    entry.max_bounds_dirty = (
+                        dirty_row or (emb_row_id >= max_row_id),
+                        dirty_item or (item_id >= max_item_id),
+                        dirty_created or (emb_created_at >= max_created_at),
+                    )
                 entry.revision = new_revision
                 entry.max_id = min(entry.max_id, new_max_id)
-                entry.emb_state = None
             else:
                 _VECTOR_CACHE.pop(cache_key, None)
+
+        if _is_memory_db(db_path):
+            return
 
         # 2. Surgical sidecar FTS5 eviction (secure_delete = ON zeroes freed disk pages)
         sidecar_file = fts_sidecar_path(db_path)
@@ -609,6 +887,9 @@ def evict_item_from_search_index(
             return
         try:
             sidecar = _get_sidecar_conn(db_path)
+            has_fts5, has_trigram = _get_sidecar_caps(db_path)
+            if not has_fts5:
+                return
             meta = sidecar.execute(
                 "SELECT database_id, revision, max_id FROM index_meta WHERE singleton = 1"
             ).fetchone()
@@ -622,7 +903,8 @@ def evict_item_from_search_index(
 
             sidecar.execute("BEGIN IMMEDIATE")
             sidecar.execute("DELETE FROM fts_lexical WHERE rowid = ?", (int(item_id),))
-            sidecar.execute("DELETE FROM fts_trigram WHERE rowid = ?", (int(item_id),))
+            if has_trigram:
+                sidecar.execute("DELETE FROM fts_trigram WHERE rowid = ?", (int(item_id),))
             sidecar.execute(
                 """
                 UPDATE index_meta
@@ -753,9 +1035,11 @@ def _append_embedding_rows(entry: _VectorCacheEntry, rows: List[Any], target_dim
     new_ids: List[int] = []
     raw_blobs: List[bytes] = []
     for row in rows:
+        item_id = int(row["item_id"])
+        entry.item_emb_meta[item_id] = (int(row["id"]), int(row["created_at"]))
         blob = row["vector"]
         if isinstance(blob, (bytes, memoryview)) and len(blob) == expected_bytes:
-            new_ids.append(int(row["item_id"]))
+            new_ids.append(item_id)
             raw_blobs.append(bytes(blob))
     if not new_ids:
         return
@@ -810,8 +1094,10 @@ def _load_vector_cache(
         and entry.model == target_model
         and entry.dim == target_dim
         and entry.max_id == max_id
-        and entry.emb_state == emb_state
+        and _emb_state_matches(entry.emb_state, emb_state, entry.max_bounds_dirty)
     ):
+        entry.emb_state = emb_state
+        entry.max_bounds_dirty = (False, False, False)
         _VECTOR_CACHE.move_to_end(key)
         return entry
 
@@ -846,10 +1132,11 @@ def _load_vector_cache(
             max(base[5], delta[5]),
             base[6] + delta[6],
         )
-        if combined_state == emb_state:
+        if _emb_state_matches(combined_state, emb_state, entry.max_bounds_dirty):
             _append_embedding_rows(entry, rows, target_dim)
             entry.max_id = max_id
             entry.emb_state = emb_state
+            entry.max_bounds_dirty = (False, False, False)
             _VECTOR_CACHE.move_to_end(key)
             return entry
 
@@ -878,6 +1165,7 @@ def _score_vectors(
     query_vec: List[float],
     *,
     exclude_id: Optional[int] = None,
+    allowed_ids: Optional[Set[int]] = None,
     min_score: float = 0.02,
     top_k: int = 100,
 ) -> List[Tuple[int, float]]:
@@ -885,10 +1173,39 @@ def _score_vectors(
     n = len(entry.item_ids)
     if n == 0 or len(query_vec) != entry.dim:
         return []
+    if allowed_ids is not None and not allowed_ids:
+        return []
     if _np is not None and entry.np_matrix is not None and entry.np_matrix.shape[0] > 0:
         q = _np.asarray(query_vec, dtype=_np.float32)
         if not bool(_np.all(_np.isfinite(q))) or float(_np.dot(q, q)) == 0.0:
             return []
+        if allowed_ids is not None:
+            subset_indices = [
+                entry.id_to_index[iid]
+                for iid in allowed_ids
+                if iid in entry.id_to_index and iid != exclude_id
+            ]
+            if not subset_indices:
+                return []
+            sub_idx_arr = _np.asarray(subset_indices, dtype=_np.int64)
+            sub_scores = entry.np_matrix[sub_idx_arr] @ q
+            valid_pos = _np.flatnonzero(_np.isfinite(sub_scores) & (sub_scores >= min_score))
+            if valid_pos.size == 0:
+                return []
+            if valid_pos.size > safe_top_k:
+                vals = sub_scores[valid_pos]
+                part = _np.argpartition(-vals, safe_top_k - 1)[:safe_top_k]
+                chosen_pos = valid_pos[part]
+            else:
+                chosen_pos = valid_pos
+            pairs = [
+                (entry.item_ids[int(sub_idx_arr[int(p)])], float(sub_scores[int(p)]))
+                for p in chosen_pos
+                if entry.item_ids[int(sub_idx_arr[int(p)])] >= 0
+            ]
+            pairs.sort(key=lambda kv: (-kv[1], -kv[0]))
+            return pairs[:safe_top_k]
+
         scores = entry.np_matrix @ q
         if exclude_id is not None and exclude_id in entry.id_to_index:
             scores = scores.copy()
@@ -902,7 +1219,11 @@ def _score_vectors(
             chosen = mask[part]
         else:
             chosen = mask
-        pairs = [(entry.item_ids[int(idx)], float(scores[int(idx)])) for idx in chosen]
+        pairs = [
+            (entry.item_ids[int(idx)], float(scores[int(idx)]))
+            for idx in chosen
+            if entry.item_ids[int(idx)] >= 0
+        ]
         pairs.sort(key=lambda kv: (-kv[1], -kv[0]))
         return pairs[:safe_top_k]
 
@@ -914,13 +1235,42 @@ def _score_vectors(
     scored: List[Tuple[int, float]] = []
     for idx, vec in enumerate(entry.py_vectors):
         item_id = entry.item_ids[idx]
-        if item_id == exclude_id:
+        if item_id < 0 or item_id == exclude_id:
+            continue
+        if allowed_ids is not None and item_id not in allowed_ids:
             continue
         dot = math.fsum(vec[d] * w for d, w in nonzero)
         if math.isfinite(dot) and dot >= min_score:
             scored.append((item_id, dot))
     scored.sort(key=lambda kv: (-kv[1], -kv[0]))
     return scored[:safe_top_k]
+
+
+def _query_filtered_item_ids(
+    primary_conn: Any,
+    *,
+    source: Optional[str],
+    channel: Optional[str],
+    from_ts: Optional[int],
+    to_ts: Optional[int],
+) -> Set[int]:
+    clauses: List[str] = []
+    params: List[Any] = []
+    if source is not None:
+        clauses.append("source = ?")
+        params.append(source)
+    if channel is not None:
+        clauses.append("LOWER(TRIM(COALESCE(channel, ''))) = ?")
+        params.append(channel.strip().lower())
+    if from_ts is not None:
+        clauses.append("ts IS NOT NULL AND ts >= ?")
+        params.append(int(from_ts))
+    if to_ts is not None:
+        clauses.append("ts IS NOT NULL AND ts <= ?")
+        params.append(int(to_ts))
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    rows = primary_conn.execute(f"SELECT id FROM items {where_sql}", tuple(params)).fetchall()
+    return {int(r[0]) for r in rows}
 
 
 def _passes_metadata_filters(
@@ -963,18 +1313,38 @@ def search_items(
     decode_json_fn: Any,
 ) -> Dict[str, Any]:
     safe_limit = max(1, min(_FTS_MAX_LIMIT, int(limit)))
+    clean_query = _sanitize_query(query)
     candidate_cap = max(100, safe_limit * 8)
     fts_ranked_tiered: List[Tuple[int, float, str]] = []
     sem_ranked: List[Tuple[int, float]] = []
     used_embed_model: Optional[str] = None
 
+    has_filters = any(v is not None for v in (source, channel, from_ts, to_ts))
+    allowed_ids: Optional[Set[int]] = None
+    if has_filters:
+        allowed_ids = _query_filtered_item_ids(
+            primary_conn,
+            source=source,
+            channel=channel,
+            from_ts=from_ts,
+            to_ts=to_ts,
+        )
+        if not allowed_ids:
+            return {
+                "query": query,
+                "mode": mode,
+                "embedding_model": used_embed_model,
+                "total": 0,
+                "items": [],
+            }
+
     if mode in {"fts", "hybrid"}:
         fts_ranked_tiered = _rank_lexical_with_tiers(
-            primary_conn, db_path, query, limit=candidate_cap
+            primary_conn, db_path, clean_query, limit=candidate_cap, allowed_ids=allowed_ids
         )
 
     if mode in {"semantic", "hybrid"}:
-        q_norm = _embedding_input_text(None, query)
+        q_norm = _embedding_input_text(None, clean_query)
         # Compute query vector outside _INDEX_LOCK so ONNX load/inference never blocks FTS/evictions.
         target_model, target_dim, q_vec = _select_corpus_model_and_query_vec(
             primary_conn, db_path, q_norm
@@ -985,7 +1355,13 @@ def search_items(
                 primary_conn, db_path, target_model=target_model, target_dim=target_dim
             )
             sem_threshold = 0.08 if target_model == EMBEDDING_MODEL else 0.16
-            sem_ranked = _score_vectors(entry, q_vec, min_score=sem_threshold, top_k=candidate_cap)
+            sem_ranked = _score_vectors(
+                entry,
+                q_vec,
+                allowed_ids=allowed_ids,
+                min_score=sem_threshold,
+                top_k=candidate_cap,
+            )
 
     fts_scores = {item_id: score for item_id, score, _tier in fts_ranked_tiered}
     sem_scores = dict(sem_ranked)

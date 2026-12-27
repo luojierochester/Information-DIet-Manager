@@ -6,9 +6,12 @@ Markdown 构建与报告生成模块。
     1. 提供通用的 MarkdownBuilder，封装常见文档片段拼装能力；
     2. 基于评估结果对象生成结构化的健康评估报告。
 """
+import errno
 import html
 import math
+import os
 import re
+import secrets
 from pathlib import Path
 from typing import List, Dict, Any, Optional, TYPE_CHECKING
 
@@ -72,6 +75,59 @@ def escape_markdown_text(value: Any) -> str:
     text = html.escape(str(value), quote=False)
     text = text.replace("\\", "\\\\").replace("\r", " ").replace("\n", " ")
     return re.sub(r"([`*_{}\[\]()#+\-.!|>~])", r"\\\1", text)
+
+
+def _fsync_directory(dir_path: Path) -> None:
+    """Best-effort fsync of a directory entry on POSIX after atomic rename."""
+    if os.name == "nt":
+        return
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    try:
+        fd = os.open(str(dir_path), flags)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError as exc:
+        if exc.errno not in (errno.EINVAL, errno.EBADF, errno.EPERM, errno.EACCES, errno.EROFS):
+            raise
+    finally:
+        os.close(fd)
+
+
+def _atomic_write_private_text(path: Path, text: str, encoding: str = "utf-8") -> None:
+    """Atomically write a private file (0o600 on POSIX) with fsync + dir fsync."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.parent / f".{path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(str(tmp_path), flags, 0o600)
+    try:
+        if os.name != "nt":
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
+        handle = os.fdopen(fd, "w", encoding=encoding, newline="")
+        fd = -1
+        with handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+        _fsync_directory(path.parent)
+    except BaseException:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 class MarkdownBuilder:
@@ -194,10 +250,8 @@ class MarkdownBuilder:
         return "\n".join(self.lines)
 
     def save(self, filepath: str) -> None:
-        """保存到文件"""
-        Path(filepath).parent.mkdir(parents=True, exist_ok=True)
-        with open(filepath, 'w', encoding='utf-8') as f:
-            f.write(self.build())
+        """原子、私密保存到文件"""
+        _atomic_write_private_text(Path(filepath), self.build(), encoding="utf-8")
         logger.info(f"MarkdownBuilder 已保存文件: {filepath}")
 
 
@@ -261,9 +315,7 @@ class ReportMarkdownGenerator:
             detailed: 是否包含详细分析
         """
         content = self.generate(report, detailed)
-        Path(filepath).parent.mkdir(parents=True, exist_ok=True)
-        with open(filepath, 'w', encoding='utf-8') as f:
-            f.write(content)
+        _atomic_write_private_text(Path(filepath), content, encoding="utf-8")
         logger.info(f"Markdown 报告已保存: {filepath}")
 
     # ==================== 私有方法：各部分生成 ====================
@@ -481,14 +533,20 @@ class ReportMarkdownGenerator:
             self.md.add_line()
             self.md.add_paragraph("**具体情绪分布**:")
 
+            def _emotion_sort_key(item: Any) -> float:
+                coerced = _coerce_finite_float(item[1])
+                return coerced if coerced is not None else -math.inf
+
             sorted_emotions = sorted(
                 sentiment.emotion_distribution.items(),
-                key=lambda x: x[1],
-                reverse=True
+                key=_emotion_sort_key,
+                reverse=True,
             )
 
             for emotion, count in sorted_emotions[:5]:
-                self.md.add_list_item(f"{escape_markdown_text(emotion)}: {count} 次")
+                self.md.add_list_item(
+                    f"{escape_markdown_text(emotion)}: {_fmt_num(count, '.0f')} 次"
+                )
 
         self.md.add_line()
 

@@ -56,6 +56,16 @@ class PairingCoordinator:
         self._pairings: Dict[str, _ExtensionPairingTicket] = {}
         self._origin_requests: Dict[str, Deque[float]] = {}
 
+    def clear(self) -> None:
+        """Discard all ephemeral desktop bootstrap tickets, pending pairings, and rate history."""
+        with self._lock:
+            if self._desktop_ticket is not None:
+                self._desktop_ticket.used = True
+                self._desktop_ticket.nonce = ""
+                self._desktop_ticket = None
+            self._pairings.clear()
+            self._origin_requests.clear()
+
     def issue_desktop_bootstrap(self, origin: str, *, ttl_seconds: float = 45.0) -> str:
         nonce = secrets.token_urlsafe(32)
         with self._lock:
@@ -186,6 +196,16 @@ class PairingCoordinator:
                         "verification_code": t.verification_code,
                     }
             return None
+
+    def reset_native_prompt(self, request_id: str) -> bool:
+        """Allow a pending pairing request to be prompted again if a native OS dialog failed to display."""
+        with self._lock:
+            self._prune_expired_locked()
+            ticket = self._pairings.get(request_id)
+            if ticket is None or ticket.status != "pending":
+                return False
+            ticket.prompted_native = False
+            return True
 
     def resolve(self, request_id: str, *, approve: bool) -> bool:
         with self._lock:

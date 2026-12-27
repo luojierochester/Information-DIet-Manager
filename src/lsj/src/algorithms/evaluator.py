@@ -10,9 +10,12 @@
     - 生成结构化参考指标、提示信息与均衡摄入建议；
     - 支持 JSON / Markdown / HTML 报告导出。
 """
+import errno
 import hashlib
 import json
 import math
+import os
+import secrets
 from html import escape
 from pathlib import Path
 from dataclasses import dataclass, field, fields, is_dataclass
@@ -32,6 +35,84 @@ from similarity import SimilarityAnalyzer
 from markdown_builder import ReportMarkdownGenerator
 
 logger = setup_logger(__name__, "../../logs/evaluator.log")
+
+
+def _fsync_directory(path: Path) -> None:
+    """Flush directory entry metadata on POSIX (no-op on Windows)."""
+    if os.name == "nt":
+        return
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        if exc.errno in {errno.EINVAL, errno.EBADF, errno.EROFS}:
+            return
+        raise
+    try:
+        try:
+            os.fsync(fd)
+        except OSError as exc:
+            if exc.errno not in {errno.EINVAL, errno.EBADF, errno.EROFS}:
+                raise
+    finally:
+        os.close(fd)
+
+
+def _atomic_write_private_text(path: Path, content: str) -> None:
+    """Write UTF-8 text atomically via a private (0o600) temp file + fsync + fsync_directory."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    tmp_path: Optional[Path] = None
+    fd: Optional[int] = None
+    try:
+        for _ in range(32):
+            candidate = path.with_name(f".{path.name}.{secrets.token_hex(8)}.tmp")
+            try:
+                fd = os.open(candidate, flags, 0o600)
+                tmp_path = candidate
+                break
+            except FileExistsError:
+                continue
+        if fd is None or tmp_path is None:
+            raise RuntimeError(f"Failed to allocate temp file for {path.name}")
+        if os.name != "nt":
+            os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as stream:
+            fd = None
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp_path, path)
+        tmp_path = None
+        _fsync_directory(path.parent)
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _coerce_numeric_series_no_bool(series: pd.Series) -> pd.Series:
+    """Coerce a Series to finite-checked numeric float, rejecting booleans as NaN."""
+    if pd.api.types.is_bool_dtype(series):
+        return pd.Series(np.nan, index=series.index, dtype=float)
+    cleaned = series.map(lambda v: np.nan if isinstance(v, (bool, np.bool_)) else v)
+    return pd.to_numeric(cleaned, errors="coerce")
+
+
+def _strict_true_mask(series: pd.Series) -> pd.Series:
+    """Return a boolean mask that is True only for strict boolean True entries."""
+    return pd.Series(
+        [pd.api.types.is_bool(v) and bool(v) for v in series.tolist()],
+        index=series.index,
+        dtype=bool,
+    )
 
 
 def _safe_identifier_reference(value: Any) -> str:
@@ -54,7 +135,7 @@ def _json_safe(value: Any) -> Any:
         return int(value)
 
     if isinstance(value, dict):
-        return {key: _json_safe(item) for key, item in value.items()}
+        return {str(key): _json_safe(item) for key, item in value.items()}
 
     if isinstance(value, (list, tuple)):
         return [_json_safe(item) for item in value]
@@ -179,20 +260,20 @@ class ContentQualityMetrics:
 @dataclass
 class TimeAllocationMetrics:
     """时间分配维度指标"""
-    # 时间分配合理性
-    time_allocation_score: float  # 0-1
+    # 时间分配合理性（缺少时间戳时为 None，不伪造默认值）
+    time_allocation_score: Optional[float]  # 0-1
 
-    # 时段利用率
-    peak_hour_efficiency: float
-    off_hour_waste_ratio: float
+    # 时段利用率（09:00-18:00 无访问记录时为 None，不伪造 0.5）
+    peak_hour_efficiency: Optional[float]
+    off_hour_waste_ratio: Optional[float]
 
     # 碎片化程度（样本不足 2 条时为 None，不伪造默认值）
     fragmentation_score: Optional[float]  # 0-1，越高越碎片化
     avg_session_duration: Optional[float]  # 平均会话时长（分钟）
 
     # 时间浪费
-    low_efficiency_duration: float  # 小时
-    late_night_entertainment_duration: float  # 小时
+    low_efficiency_duration: Optional[float]  # 小时
+    late_night_entertainment_duration: Optional[float]  # 小时
 
     # 时间占比
     category_time_ratios: Dict[str, float] = field(default_factory=dict)
@@ -200,6 +281,27 @@ class TimeAllocationMetrics:
     # 原始数据
     hourly_distribution: Dict[int, int] = field(default_factory=dict)  # 24小时分布
     weekday_distribution: Dict[str, int] = field(default_factory=dict)
+
+    def to_dict(self) -> Dict[str, Any]:
+        """转换为字典，并将小时分布键转为字符串以符合严格 JSON 约束。"""
+        return {
+            "time_allocation_score": self.time_allocation_score,
+            "peak_hour_efficiency": self.peak_hour_efficiency,
+            "off_hour_waste_ratio": self.off_hour_waste_ratio,
+            "fragmentation_score": self.fragmentation_score,
+            "avg_session_duration": self.avg_session_duration,
+            "low_efficiency_duration": self.low_efficiency_duration,
+            "late_night_entertainment_duration": self.late_night_entertainment_duration,
+            "category_time_ratios": {
+                str(k): float(v) for k, v in self.category_time_ratios.items()
+            },
+            "hourly_distribution": {
+                str(k): int(v) for k, v in self.hourly_distribution.items()
+            },
+            "weekday_distribution": {
+                str(k): int(v) for k, v in self.weekday_distribution.items()
+            },
+        }
 
 
 @dataclass
@@ -566,6 +668,14 @@ class EvaluationReport:
             if isinstance(obj, datetime):
                 return obj.isoformat()
 
+            # 处理 numpy 标量
+            if isinstance(obj, np.bool_):
+                return bool(obj)
+            if isinstance(obj, np.integer):
+                return int(obj)
+            if isinstance(obj, np.floating):
+                return float(obj)
+
             # 处理列表
             if isinstance(obj, list):
                 return [dataclass_to_dict(item) for item in obj]
@@ -574,9 +684,9 @@ class EvaluationReport:
             if isinstance(obj, tuple):
                 return tuple(dataclass_to_dict(item) for item in obj)
 
-            # 处理字典
+            # 处理字典（JSON 键必须为字符串，兼容严格 JSON 校验）
             if isinstance(obj, dict):
-                return {key: dataclass_to_dict(value) for key, value in obj.items()}
+                return {str(key): dataclass_to_dict(value) for key, value in obj.items()}
 
             return obj
 
@@ -592,7 +702,7 @@ class EvaluationReport:
             indent=indent,
             allow_nan=False,
         )
-        Path(filepath).write_text(content, encoding="utf-8")
+        _atomic_write_private_text(Path(filepath), content)
 
         logger.info(f"报告导出到: {filepath}")
 
@@ -611,12 +721,13 @@ class EvaluationReport:
         valid = self.metadata.valid_records or 0  # 有效记录数
         valid_rate = (valid / total * 100) if total > 0 else 0.0  # 防止除零
         # ===== 2. 四个维度分数 =====
-        dimension_scores = {
+        dimension_scores: Dict[str, float] = {
             "多样性": self.metrics.diversity.category_diversity_score * 100,
             "情感健康": self.metrics.sentiment_health.sentiment_health_score * 100,
             "内容质量": self.metrics.content_quality.content_quality_score * 100,
-            "时间分配": self.metrics.time_allocation.time_allocation_score * 100,
         }
+        if self.metrics.time_allocation.time_allocation_score is not None:
+            dimension_scores["时间分配"] = self.metrics.time_allocation.time_allocation_score * 100
         # 取最好和最弱维度
         best_dim = max(dimension_scores, key=dimension_scores.get)
         worst_dim = min(dimension_scores, key=dimension_scores.get)
@@ -699,11 +810,15 @@ class InformationQualityEvaluator:
         to_lower: bool = True,
         strip: bool = True,
     ) -> pd.Series:
-        """标准化已存在列；若缺失则返回空 Series。"""
+        """标准化已存在列；先丢弃真实 None/NaN 再转字符串，绝不将缺失值变成 'none'/'nan'。"""
         if column not in df.columns:
             return pd.Series([], dtype=str)
 
-        series = df[column].astype(str)
+        non_null = df[column].dropna()
+        if non_null.empty:
+            return pd.Series([], index=non_null.index, dtype=str)
+
+        series = non_null.astype(str)
         if strip:
             series = series.str.strip()
         if to_lower:
@@ -719,16 +834,19 @@ class InformationQualityEvaluator:
         to_lower: bool = True,
         strip: bool = True,
     ) -> pd.Series:
-        """标准化列；若缺失则按默认值补齐到与 df 等长。"""
-        if column in df.columns:
-            return self._normalize_existing_column(df, column, to_lower=to_lower, strip=strip)
+        """标准化列；若缺失或含空值则按默认值补齐到与 df 等长。"""
+        fallback = str(default).strip()
+        if to_lower:
+            fallback = fallback.lower()
 
         if len(df) == 0:
             return pd.Series([], dtype=str)
 
-        fallback = str(default).strip()
-        if to_lower:
-            fallback = fallback.lower()
+        if column in df.columns:
+            norm = self._normalize_existing_column(df, column, to_lower=to_lower, strip=strip)
+            norm = norm.reindex(df.index, fill_value=fallback)
+            return norm.where(norm != "", fallback)
+
         return pd.Series([fallback] * len(df), index=df.index, dtype=str)
 
     def _compute_time_waste_severity(
@@ -868,21 +986,48 @@ class InformationQualityEvaluator:
 
     def _preprocess_data(self, df: pd.DataFrame) -> pd.DataFrame:
         """
-        数据预处理
+        数据预处理：
+        - 若存在 sentiment_valid 列，仅保留严格布尔 True 的有效情感记录；
+        - 若存在 similarity_valid 列，将非严格布尔 True 行的 similarity 置为 NaN；
+        - 在字符串化之前丢弃真实 None/NaN 的 category/sentiment；
+        - 拒绝布尔值参与极性与相似度数值计算；
+        - 保留相似度为 NaN 的行（如相邻比较的第 0 条记录），仅丢弃非有限 +/-inf 污染行，
+          同时要求预处理后至少存在 1 条有效有限相似度测量值。
         """
         processed_df = df.copy()
 
-        processed_df["title"] = self._normalize_existing_column(processed_df, "title", to_lower=False)
-        processed_df["url"] = self._normalize_existing_column(processed_df, "url", to_lower=False)
-        processed_df["category"] = self._normalize_existing_column(processed_df, "category")
-        processed_df["sentiment"] = self._normalize_existing_column(processed_df, "sentiment")
+        if "sentiment_valid" in processed_df.columns:
+            processed_df = processed_df.loc[
+                _strict_true_mask(processed_df["sentiment_valid"])
+            ].copy()
 
-        processed_df = processed_df.dropna(subset=["category", "sentiment", "polarity", "similarity"])
+        # 先丢弃真实缺失的 category / sentiment，避免 astype(str) 将 None/NaN 变成 "none"/"nan"。
+        processed_df = processed_df.dropna(subset=["category", "sentiment"]).copy()
 
-        processed_df['polarity'] = pd.to_numeric(processed_df['polarity'], errors='coerce').replace([np.inf, -np.inf], np.nan)
-        processed_df['similarity'] = pd.to_numeric(processed_df['similarity'], errors='coerce').replace([np.inf, -np.inf], np.nan)
+        processed_df["title"] = processed_df["title"].fillna("").astype(str).str.strip()
+        processed_df["url"] = processed_df["url"].fillna("").astype(str).str.strip()
+        processed_df["category"] = processed_df["category"].astype(str).str.strip().str.lower()
+        processed_df["sentiment"] = processed_df["sentiment"].astype(str).str.strip().str.lower()
+        processed_df = processed_df[
+            (processed_df["category"] != "") & (processed_df["sentiment"] != "")
+        ].copy()
 
-        processed_df = processed_df.dropna(subset=["polarity", "similarity"])
+        raw_polarity = _coerce_numeric_series_no_bool(processed_df["polarity"])
+        processed_df["polarity"] = raw_polarity.replace([np.inf, -np.inf], np.nan)
+
+        raw_similarity = _coerce_numeric_series_no_bool(processed_df["similarity"])
+        inf_sim_mask = pd.Series(
+            np.isinf(raw_similarity.to_numpy(dtype=float, na_value=0.0)),
+            index=processed_df.index,
+        )
+        processed_df["similarity"] = raw_similarity.replace([np.inf, -np.inf], np.nan)
+
+        if "similarity_valid" in processed_df.columns:
+            sim_valid_mask = _strict_true_mask(processed_df["similarity_valid"])
+            processed_df.loc[~sim_valid_mask, "similarity"] = np.nan
+
+        # 丢弃 polarity 无效行及显式 +/-inf 相似度污染行；合法的 NaN 相似度（如 Row 0）予以保留。
+        processed_df = processed_df.loc[~inf_sim_mask].dropna(subset=["polarity"]).copy()
 
         processed_df["polarity"] = processed_df["polarity"].clip(-1.0, 1.0)
         processed_df["similarity"] = processed_df["similarity"].clip(0.0, 1.0)
@@ -904,6 +1049,9 @@ class InformationQualityEvaluator:
             raise ValueError(
                 f"预处理后有效样本不足：当前 {len(processed_df)} 条，至少需要 {min_records} 条"
             )
+
+        if not processed_df["similarity"].notna().any():
+            raise ValueError("预处理后缺乏有效的相似度测量值")
 
         logger.info(f"数据预处理完成：原始 {len(df)} 条 -> 有效 {len(processed_df)} 条")
         return processed_df
@@ -932,10 +1080,27 @@ class InformationQualityEvaluator:
 
         if pd.isna(start) or pd.isna(end):
             raise ValueError(f"time_range 解析失败: {time_range}，请使用可识别时间格式")
-        if start > end:
-            raise ValueError(f"time_range 起始时间不能晚于结束时间: start={start}, end={end}")
 
         working_df = working_df.dropna(subset=["timestamp"]).copy()
+        if working_df.empty:
+            raise ValueError(
+                f"time_range 过滤后无数据: [{start}, {end}]。"
+                "请检查时间范围是否覆盖到你的数据。"
+            )
+
+        # 对齐时区：兼容 tz-aware 与 tz-naive 时间列和边界，避免 TypeError。
+        col_tz = working_df["timestamp"].dt.tz
+        if col_tz is not None:
+            start = start.tz_localize(col_tz) if start.tzinfo is None else start.tz_convert(col_tz)
+            end = end.tz_localize(col_tz) if end.tzinfo is None else end.tz_convert(col_tz)
+        else:
+            if start.tzinfo is not None:
+                start = start.tz_convert("UTC").tz_localize(None)
+            if end.tzinfo is not None:
+                end = end.tz_convert("UTC").tz_localize(None)
+
+        if start > end:
+            raise ValueError(f"time_range 起始时间不能晚于结束时间: start={start}, end={end}")
 
         mask = (working_df["timestamp"] >= start) & (working_df["timestamp"] <= end)
         filtered_df = working_df.loc[mask].copy()
@@ -993,7 +1158,7 @@ class InformationQualityEvaluator:
             raise ValueError("缺少 similarity 列，无法计算内容多样性")
 
         sim = (
-            pd.to_numeric(df["similarity"], errors="coerce")
+            _coerce_numeric_series_no_bool(df["similarity"])
             .replace([np.inf, -np.inf], np.nan)
             .dropna()
             .clip(0.0, 1.0)
@@ -1055,7 +1220,7 @@ class InformationQualityEvaluator:
         category_series = self._normalize_existing_column(df, "category")
 
         sim_series = (
-            pd.to_numeric(df["similarity"], errors="coerce")
+            _coerce_numeric_series_no_bool(df["similarity"])
             .replace([np.inf, -np.inf], np.nan)
             .dropna()
             .clip(0.0, 1.0)
@@ -1123,7 +1288,7 @@ class InformationQualityEvaluator:
         if s_valid.empty:
             return float(np.clip(empty_score, 0.0, 1.0))
 
-        s_num = pd.to_numeric(s_valid, errors='coerce')
+        s_num = _coerce_numeric_series_no_bool(s_valid).replace([np.inf, -np.inf], np.nan)
         if s_num.notna().all():
             total = len(s_num)
 
@@ -1175,13 +1340,15 @@ class InformationQualityEvaluator:
             return False, 0.0, []
 
         work = df.copy()
-        polarity = pd.to_numeric(
-            work.get("polarity", pd.Series(index=work.index, dtype=float)),
-            errors="coerce",
+        polarity = (
+            _coerce_numeric_series_no_bool(work["polarity"]).replace([np.inf, -np.inf], np.nan)
+            if "polarity" in work.columns
+            else pd.Series(index=work.index, dtype=float)
         )
-        similarity = pd.to_numeric(
-            work.get("similarity", pd.Series(index=work.index, dtype=float)),
-            errors="coerce",
+        similarity = (
+            _coerce_numeric_series_no_bool(work["similarity"]).replace([np.inf, -np.inf], np.nan)
+            if "similarity" in work.columns
+            else pd.Series(index=work.index, dtype=float)
         )
 
         neg_mask = polarity.notna() & (polarity < -0.4)
@@ -1189,8 +1356,12 @@ class InformationQualityEvaluator:
         flagged_mask = neg_mask | rep_neg_mask
         flagged_df = work.loc[flagged_mask].copy()
 
-        negative_ratio = float(neg_mask.mean()) if len(work) > 0 else 0.0
-        repetitive_negative_ratio = float(rep_neg_mask.mean()) if len(work) > 0 else 0.0
+        valid_pol_count = int(polarity.notna().sum())
+        valid_pair_count = int((similarity.notna() & polarity.notna()).sum())
+        negative_ratio = float(neg_mask.sum() / valid_pol_count) if valid_pol_count > 0 else 0.0
+        repetitive_negative_ratio = (
+            float(rep_neg_mask.sum() / valid_pair_count) if valid_pair_count > 0 else 0.0
+        )
 
         severity = float(np.clip(0.7 * negative_ratio + 0.3 * repetitive_negative_ratio, 0.0, 1.0))
         exists = bool((negative_ratio > 0.35) or (repetitive_negative_ratio > 0.35))
@@ -1219,7 +1390,11 @@ class InformationQualityEvaluator:
 
         work = df.copy()
         sentiment_series = self._normalize_existing_column(work, "sentiment")
-        polarity = pd.to_numeric(work.get("polarity", pd.Series(dtype=float)), errors="coerce")
+        polarity = (
+            _coerce_numeric_series_no_bool(work["polarity"]).replace([np.inf, -np.inf], np.nan)
+            if "polarity" in work.columns
+            else pd.Series(dtype=float)
+        )
 
         sentiment_distribution = sentiment_series.value_counts(dropna=True).to_dict()
         polarity_stats = {
@@ -1245,10 +1420,14 @@ class InformationQualityEvaluator:
             valid = work.dropna(subset=["timestamp"]).copy()
             if not valid.empty and "polarity" in valid.columns:
                 valid["date"] = valid["timestamp"].dt.date.astype(str)
+                valid["_pol_num"] = _coerce_numeric_series_no_bool(valid["polarity"]).replace([np.inf, -np.inf], np.nan)
                 g = valid.groupby("date").agg(
-                    mean_polarity=("polarity", "mean"),
-                    negative_ratio=("polarity", lambda x: float((pd.to_numeric(x, errors="coerce") < 0).mean())),
-                    count=("polarity", "count"),
+                    mean_polarity=("_pol_num", "mean"),
+                    negative_ratio=(
+                        "_pol_num",
+                        lambda x: float((x.dropna() < 0).mean()) if x.dropna().size > 0 else None,
+                    ),
+                    count=("_pol_num", "count"),
                 ).reset_index()
                 daily_sentiment = [
                     {str(k): v for k, v in row.items()}
@@ -1328,7 +1507,7 @@ class InformationQualityEvaluator:
             s = df[polarity_col].dropna()
 
             if not s.empty:
-                s_num = pd.to_numeric(s, errors="coerce")
+                s_num = _coerce_numeric_series_no_bool(s).replace([np.inf, -np.inf], np.nan)
                 if s_num.notna().all():
                     positive_ratio = float((s_num > 0).mean())
                     negative_ratio = float((s_num < 0).mean())
@@ -1375,7 +1554,7 @@ class InformationQualityEvaluator:
             valid = work.dropna(subset=["timestamp"]).copy()
             if not valid.empty:
                 valid["hour"] = valid["timestamp"].dt.hour
-                cat = self._normalize_existing_column(valid, "category")
+                cat = self._normalize_existing_column(valid, "category").reindex(valid.index, fill_value="")
 
                 work_mask = valid["hour"].between(9, 18)
                 off_mask = ~work_mask
@@ -1434,9 +1613,14 @@ class InformationQualityEvaluator:
         # 计算类别时间占比 在没有真实 duration 时 用记录数占比近似
         if "category" in working_df.columns:
             category_series = self._normalize_existing_column(working_df, "category")
-            category_time_ratios = category_series.value_counts(normalize=True).to_dict()
+            category_time_ratios = (
+                category_series.value_counts(normalize=True).to_dict()
+                if not category_series.empty
+                else {}
+            )
+            aligned_category = category_series.reindex(working_df.index, fill_value="")
         else:
-            category_series = pd.Series(["other"] * len(working_df), index=working_df.index)
+            aligned_category = pd.Series(["other"] * len(working_df), index=working_df.index)
             category_time_ratios = {"other": 1.0}
 
         # 时段分布
@@ -1466,7 +1650,7 @@ class InformationQualityEvaluator:
         off_hour_count = int(off_hour_mask.sum())
         off_hour_waste_ratio = float(off_hour_count / len(working_df))
 
-        entertainment_mask = category_series.eq("entertainment")
+        entertainment_mask = aligned_category.eq("entertainment")
         late_night_entertainment_count = int((off_hour_mask & entertainment_mask).sum())
 
         # 会话碎片化：仅在至少 2 条有效时间记录时估算，样本不足时返回 None 而非伪造默认值
@@ -1492,15 +1676,16 @@ class InformationQualityEvaluator:
                 # 平均会话越短，碎片化越高
                 fragmentation_score = float(np.clip(1.0 - (avg_session_duration / 30.0), 0.0, 1.0))
 
-        # 峰时效率（09:00-18:00 中高价值类别占比）
+        # 峰时效率（09:00-18:00 中高价值类别占比；无白天访问时返回 None，绝不伪造 0.5）
         productive_categories = {"learning", "news", "tools"}
         peak_mask = working_df["hour"].between(9, 18) if "hour" in working_df.columns else pd.Series(False, index=working_df.index)
         peak_total = int(peak_mask.sum())
+        peak_hour_efficiency: Optional[float]
         if peak_total > 0:
-            peak_productive = int((peak_mask & category_series.isin(productive_categories)).sum())
-            peak_hour_efficiency = float(peak_productive / peak_total)
+            peak_productive = int((peak_mask & aligned_category.isin(productive_categories)).sum())
+            peak_hour_efficiency = float(np.clip(peak_productive / peak_total, 0.0, 1.0))
         else:
-            peak_hour_efficiency = 0.5
+            peak_hour_efficiency = None
 
         # 时长近似：用“每条记录约 3 分钟”估算
         minutes_per_record = 3.0
@@ -1523,7 +1708,7 @@ class InformationQualityEvaluator:
 
         return {
             "time_allocation_score": time_allocation_score,
-            "peak_hour_efficiency": float(np.clip(peak_hour_efficiency, 0.0, 1.0)),
+            "peak_hour_efficiency": peak_hour_efficiency,
             "off_hour_waste_ratio": float(np.clip(off_hour_waste_ratio, 0.0, 1.0)),
             "fragmentation_score": (
                 None
@@ -1612,8 +1797,16 @@ class InformationQualityEvaluator:
 
         work["date"] = work["timestamp"].dt.date.astype(str)
         work["category_norm"] = self._normalize_column_with_default(work, "category", "other")
-        work["polarity_num"] = pd.to_numeric(work.get("polarity", pd.Series(dtype=float)), errors="coerce")
-        work["similarity_num"] = pd.to_numeric(work.get("similarity", pd.Series(dtype=float)), errors="coerce")
+        work["polarity_num"] = (
+            _coerce_numeric_series_no_bool(work["polarity"]).replace([np.inf, -np.inf], np.nan)
+            if "polarity" in work.columns
+            else pd.Series(np.nan, index=work.index, dtype=float)
+        )
+        work["similarity_num"] = (
+            _coerce_numeric_series_no_bool(work["similarity"]).replace([np.inf, -np.inf], np.nan)
+            if "similarity" in work.columns
+            else pd.Series(np.nan, index=work.index, dtype=float)
+        )
 
         records = []
         for date_key, g in work.groupby("date"):
@@ -1622,35 +1815,44 @@ class InformationQualityEvaluator:
             max_entropy = np.log2(len(cats)) if len(cats) > 1 else 1.0
             diversity = float(entropy / max_entropy) if max_entropy > 0 else 0.0
 
-            negative_ratio = float((g["polarity_num"] < 0).mean()) if g["polarity_num"].notna().any() else 0.0
+            valid_pol = g["polarity_num"].dropna()
+            negative_ratio: Optional[float] = (
+                float(np.clip((valid_pol < 0).mean(), 0.0, 1.0)) if not valid_pol.empty else None
+            )
             entertainment_ratio = float((g["category_norm"] == "entertainment").mean())
-            avg_similarity = float(g["similarity_num"].mean()) if g["similarity_num"].notna().any() else 0.0
+            valid_sim = g["similarity_num"].dropna()
+            avg_similarity: Optional[float] = (
+                float(np.clip(valid_sim.mean(), 0.0, 1.0)) if not valid_sim.empty else None
+            )
 
             records.append({
                 "date": date_key,
                 "count": int(len(g)),
                 "diversity": float(np.clip(diversity, 0.0, 1.0)),
-                "negative_ratio": float(np.clip(negative_ratio, 0.0, 1.0)),
+                "negative_ratio": negative_ratio,
                 "entertainment_ratio": float(np.clip(entertainment_ratio, 0.0, 1.0)),
-                "avg_similarity": float(np.clip(avg_similarity, 0.0, 1.0)),
+                "avg_similarity": avg_similarity,
             })
 
         trend_df = pd.DataFrame(records).sort_values("date").reset_index(drop=True)
         if trend_df.empty:
             return {"series": [], "summary": {}, "predictions": []}
 
+        neg_valid = trend_df["negative_ratio"].dropna()
+        sim_valid = trend_df["avg_similarity"].dropna()
         summary = {
             "periods": int(len(trend_df)),
             "avg_diversity": float(trend_df["diversity"].mean()),
-            "avg_negative_ratio": float(trend_df["negative_ratio"].mean()),
+            "avg_negative_ratio": float(neg_valid.mean()) if not neg_valid.empty else None,
             "avg_entertainment_ratio": float(trend_df["entertainment_ratio"].mean()),
-            "avg_similarity": float(trend_df["avg_similarity"].mean()),
+            "avg_similarity": float(sim_valid.mean()) if not sim_valid.empty else None,
         }
 
         predictions: List[str] = []
         if len(trend_df) >= 3:
             last3 = trend_df.tail(3)
-            if float(last3["negative_ratio"].mean()) > 0.4:
+            last3_neg = last3["negative_ratio"].dropna()
+            if not last3_neg.empty and float(last3_neg.mean()) > 0.4:
                 predictions.append("（实验性提示）近期负面情绪暴露偏高，可适当穿插轻松或中性内容以缓冲情绪负荷。")
             if float(last3["entertainment_ratio"].mean()) > 0.5:
                 predictions.append("（实验性提示）近期休闲娱乐占比较高，如希望信息饮食更均衡，可按兴趣搭配深度长文、资讯或科普。")
@@ -1842,23 +2044,30 @@ class InformationQualityEvaluator:
                 )
             )
 
-        # 浏览节奏失衡：深夜浏览或碎片化切换显著
-        off_hour_waste_ratio = float(metrics.time_allocation.off_hour_waste_ratio)
+        # 浏览节奏失衡：深夜浏览或碎片化切换显著（缺少时间戳数据时不误报）
+        off_raw = metrics.time_allocation.off_hour_waste_ratio
+        off_hour_waste_ratio = None if off_raw is None else float(off_raw)
         fragmentation_raw = metrics.time_allocation.fragmentation_score
         fragmentation_score = None if fragmentation_raw is None else float(fragmentation_raw)
-        late_night_ent_duration = float(metrics.time_allocation.late_night_entertainment_duration)
+        late_raw = metrics.time_allocation.late_night_entertainment_duration
+        late_night_ent_duration = None if late_raw is None else float(late_raw)
         if (
-            off_hour_waste_ratio > self._get_threshold("time_waste_off_hour_warning")
+            (off_hour_waste_ratio is not None and off_hour_waste_ratio > self._get_threshold("time_waste_off_hour_warning"))
             or (
                 fragmentation_score is not None
                 and fragmentation_score > self._get_threshold("time_waste_fragment_warning")
             )
-            or late_night_ent_duration > self._get_threshold("time_waste_late_night_warning_hours")
+            or (
+                late_night_ent_duration is not None
+                and late_night_ent_duration > self._get_threshold("time_waste_late_night_warning_hours")
+            )
         ):
+            eff_off = 0.0 if off_hour_waste_ratio is None else off_hour_waste_ratio
+            eff_late = 0.0 if late_night_ent_duration is None else late_night_ent_duration
             severity = self._compute_time_waste_severity(
-                off_hour_waste_ratio,
+                eff_off,
                 fragmentation_score,
-                late_night_ent_duration,
+                eff_late,
             )
             frag_text = f"{fragmentation_score:.2f}" if fragmentation_score is not None else "样本不足"
 
@@ -1868,9 +2077,9 @@ class InformationQualityEvaluator:
                     severity=severity,
                     brief_description="浏览节奏偏碎片化或深夜偏多（实验性提示）",
                     detailed_description=(
-                        f"深夜/非活跃时段占比 {off_hour_waste_ratio:.1%}，"
+                        f"深夜/非活跃时段占比 {eff_off:.1%}，"
                         f"碎片化评分 {frag_text}，"
-                        f"深夜休闲浏览估算约 {late_night_ent_duration:.2f} 小时。"
+                        f"深夜休闲浏览估算约 {eff_late:.2f} 小时。"
                     ),
                     impact_analysis="过于碎片化或深夜连续浏览可能影响信息消化深度与作息休息。",
                     key_statistics={
@@ -2008,7 +2217,10 @@ class InformationQualityEvaluator:
                 add_suggestion("适度减少高负面信息源暴露，穿插中性与温和积极内容。")
             if metrics.content_quality.entertainment_ratio > 0.45:
                 add_suggestion("（实验性提示）若希望信息饮食更均衡，可按兴趣搭配不同题材与深度阅读。")
-            if metrics.time_allocation.off_hour_waste_ratio > 0.35:
+            if (
+                metrics.time_allocation.off_hour_waste_ratio is not None
+                and metrics.time_allocation.off_hour_waste_ratio > 0.35
+            ):
                 add_suggestion("深夜浏览占比较高，可适当留出睡前缓冲并保持从容的阅读节奏。")
 
         if not merged:
@@ -2064,7 +2276,8 @@ class InformationQualityEvaluator:
         frag_raw = time_info.get("fragmentation_score")
         frag = None if frag_raw is None else float(frag_raw)
         late_night_ent = float(time_info.get("late_night_entertainment_duration", 0.0))
-        peak_eff = float(time_info.get("peak_hour_efficiency", 0.0))
+        peak_eff_raw = time_info.get("peak_hour_efficiency")
+        peak_eff = None if peak_eff_raw is None else float(peak_eff_raw)
 
         if off_ratio > self._get_threshold("time_waste_off_hour_warning"):
             suggestions.append("深夜时段浏览偏高，建议 23:00 后留出休息缓冲。")
@@ -2072,7 +2285,7 @@ class InformationQualityEvaluator:
             suggestions.append("单次浏览间隔较短、切换偏频繁（实验性参考），如想更好消化内容可留出 20-30 分钟阅读块。")
         if late_night_ent > self._get_threshold("time_waste_late_night_warning_hours"):
             suggestions.append("深夜休闲浏览估算偏多（实验性参考），可为睡前留出屏幕冷却时间。")
-        if peak_eff < 0.4:
+        if peak_eff is not None and peak_eff < 0.4:
             suggestions.append("（实验性参考）白天时段深度/资讯类占比相对较少，可根据自己的精力节奏安排想仔细消化的话题。")
 
         if not suggestions:
@@ -2108,7 +2321,11 @@ class InformationQualityEvaluator:
         """将各维度计算结果组装为 EvaluationMetrics。"""
         category_counts = self._normalize_existing_column(processed_df, "category").value_counts()
         sentiment_counts = self._normalize_existing_column(processed_df, "sentiment").value_counts()
-        polarity_series = pd.to_numeric(processed_df["polarity"], errors="coerce").dropna()
+        polarity_series = (
+            _coerce_numeric_series_no_bool(processed_df["polarity"])
+            .replace([np.inf, -np.inf], np.nan)
+            .dropna()
+        )
 
         # 1) DiversityMetrics
         content_div_details = content_diversity_details if isinstance(content_diversity_details, dict) else {}
@@ -2179,28 +2396,45 @@ class InformationQualityEvaluator:
         )
 
         # 4) TimeAllocationMetrics
+        t_score_val = time_alloc.get("time_allocation_score")
+        peak_eff_val = time_alloc.get("peak_hour_efficiency")
+        off_val = time_alloc.get("off_hour_waste_ratio")
         frag_val = time_alloc.get("fragmentation_score")
         avg_sess_val = time_alloc.get("avg_session_duration")
+        low_eff_val = time_alloc.get("low_efficiency_duration")
+        late_night_val = time_alloc.get("late_night_entertainment_duration")
         time_metrics = TimeAllocationMetrics(
-            time_allocation_score=float(time_alloc.get("time_allocation_score", 0.0)),
-            peak_hour_efficiency=float(time_alloc.get("peak_hour_efficiency", 0.0)),
-            off_hour_waste_ratio=float(time_alloc.get("off_hour_waste_ratio", 0.0)),
+            time_allocation_score=None if t_score_val is None else float(t_score_val),
+            peak_hour_efficiency=None if peak_eff_val is None else float(peak_eff_val),
+            off_hour_waste_ratio=None if off_val is None else float(off_val),
             fragmentation_score=None if frag_val is None else float(frag_val),
             avg_session_duration=None if avg_sess_val is None else float(avg_sess_val),
-            low_efficiency_duration=float(time_alloc.get("low_efficiency_duration", 0.0)),
-            late_night_entertainment_duration=float(time_alloc.get("late_night_entertainment_duration", 0.0)),
-            category_time_ratios=dict(time_alloc.get("category_time_ratios", {})),
-            hourly_distribution=dict(time_alloc.get("hourly_distribution", {})),
-            weekday_distribution=dict(time_alloc.get("weekday_distribution", {})),
+            low_efficiency_duration=None if low_eff_val is None else float(low_eff_val),
+            late_night_entertainment_duration=None if late_night_val is None else float(late_night_val),
+            category_time_ratios={
+                str(k): float(v) for k, v in time_alloc.get("category_time_ratios", {}).items()
+            },
+            hourly_distribution={
+                int(k): int(v) for k, v in time_alloc.get("hourly_distribution", {}).items()
+            },
+            weekday_distribution={
+                str(k): int(v) for k, v in time_alloc.get("weekday_distribution", {}).items()
+            },
         )
 
-        dimension_scores = {
+        raw_dimension_scores: Dict[str, Optional[float]] = {
             "diversity": float(diversity_metrics.category_diversity_score),
             "sentiment_health": float(sentiment_metrics.sentiment_health_score),
             "content_quality": float(content_metrics.content_quality_score),
-            "time_allocation": float(time_metrics.time_allocation_score),
+            "time_allocation": time_metrics.time_allocation_score,
         }
-        overall_score = float(weighted_average(dimension_scores, self.config.weights) * 100)
+        measured_scores = {k: v for k, v in raw_dimension_scores.items() if v is not None}
+        active_weights = {k: self.config.weights.get(k, 0.0) for k in measured_scores}
+        weight_sum = math.fsum(active_weights.values())
+        if not math.isfinite(weight_sum) or weight_sum <= 0:
+            raise ValueError("已测维度权重之和必须是有限正数")
+        norm_weights = {k: w / weight_sum for k, w in active_weights.items()}
+        overall_score = float(weighted_average(measured_scores, norm_weights) * 100)
 
         return EvaluationMetrics(
             diversity=diversity_metrics,
@@ -2295,7 +2529,7 @@ class InformationQualityEvaluator:
         # 实验性跨题材中性指标：不按题材高低打分，改用均衡度与新颖度（1 - 平均相似度）。
         variety_score = float(np.clip(entropy / 2.0, 0.0, 1.0))
         sim_series = (
-            pd.to_numeric(processed_df["similarity"], errors="coerce")
+            _coerce_numeric_series_no_bool(processed_df["similarity"])
             .replace([np.inf, -np.inf], np.nan)
             .dropna()
             .clip(0.0, 1.0)
@@ -2338,6 +2572,13 @@ class InformationQualityEvaluator:
 
         processed_df = self._preprocess_data(df)
         processed_df = self._filter_by_time_range(processed_df, time_range=time_range)
+        min_records = int(self.config.min_records)
+        if len(processed_df) < min_records:
+            raise ValueError(
+                f"时间范围过滤后有效样本不足：当前 {len(processed_df)} 条，至少需要 {min_records} 条"
+            )
+        if not processed_df["similarity"].notna().any():
+            raise ValueError("时间范围过滤后缺乏有效的相似度测量值")
 
         category_diversity_score = self._calculate_category_diversity(df=processed_df)
         content_diversity_score, content_diversity_details = (
@@ -2345,7 +2586,21 @@ class InformationQualityEvaluator:
         )
         content_quality_score = self._calculate_content_quality(df=processed_df)
         sentiment_health_score = self._calculate_sentiment_health(df=processed_df)
-        time_alloc = self._analyze_time_allocation(df=processed_df)
+        if "timestamp" in processed_df.columns and processed_df["timestamp"].notna().any():
+            time_alloc = self._analyze_time_allocation(df=processed_df)
+        else:
+            time_alloc = {
+                "time_allocation_score": None,
+                "peak_hour_efficiency": None,
+                "off_hour_waste_ratio": None,
+                "fragmentation_score": None,
+                "avg_session_duration": None,
+                "low_efficiency_duration": None,
+                "late_night_entertainment_duration": None,
+                "category_time_ratios": {},
+                "hourly_distribution": {},
+                "weekday_distribution": {},
+            }
 
         metrics = self._build_metrics(
             processed_df=processed_df,
@@ -2359,6 +2614,11 @@ class InformationQualityEvaluator:
 
         overall_score = float(metrics.overall_score)
         level = self._determine_health_level(overall_score)
+        time_score_text = (
+            f"{metrics.time_allocation.time_allocation_score * 100:.1f}"
+            if metrics.time_allocation.time_allocation_score is not None
+            else "N/A"
+        )
         health_status = HealthStatus(
             level=level,
             score=round(overall_score, 2),
@@ -2367,7 +2627,7 @@ class InformationQualityEvaluator:
                 f"多样性 {metrics.diversity.category_diversity_score * 100:.1f}，"
                 f"情感健康 {metrics.sentiment_health.sentiment_health_score * 100:.1f}，"
                 f"内容质量 {metrics.content_quality.content_quality_score * 100:.1f}，"
-                f"时间分配 {metrics.time_allocation.time_allocation_score * 100:.1f}"
+                f"时间分配 {time_score_text}"
             )
         )
 
@@ -2564,10 +2824,12 @@ class InformationQualityEvaluator:
         )
 
         sim = (
-            pd.to_numeric(work.get("similarity", pd.Series(dtype=float)), errors="coerce")
+            _coerce_numeric_series_no_bool(work["similarity"])
             .replace([np.inf, -np.inf], np.nan)
             .dropna()
             .clip(0.0, 1.0)
+            if "similarity" in work.columns
+            else pd.Series(dtype=float)
         )
         similarity_histogram = {}
         if not sim.empty:
@@ -2644,7 +2906,7 @@ class InformationQualityEvaluator:
                 "</body>\n"
                 "</html>\n"
             )
-            output.write_text(html_content, encoding="utf-8")
+            _atomic_write_private_text(output, html_content)
             logger.info(f"HTML 报告已保存到: {output}")
             return
 
@@ -2760,16 +3022,26 @@ def calculate_shannon_entropy(distribution: List[float]) -> float:
 
 def normalize_score(value: float, min_val: float, max_val: float) -> float:
     """
-    标准化分数到 0-1 区间
+    标准化分数到 0-1 区间；拒绝布尔值与非有限值（NaN/Inf）。
     """
-    if max_val == min_val:  # 如果最大值和最小值相同
+    if isinstance(value, bool) or isinstance(min_val, bool) or isinstance(max_val, bool):
+        raise ValueError("normalize_score 参数不能是布尔值")
+    val_f = float(value)
+    min_f = float(min_val)
+    max_f = float(max_val)
+    if not (math.isfinite(val_f) and math.isfinite(min_f) and math.isfinite(max_f)):
+        raise ValueError("normalize_score 参数必须是有限数值")
+    if max_f < min_f:
+        raise ValueError("max_val 不能小于 min_val")
+    if max_f == min_f:  # 如果最大值和最小值相同
         return 0.0  # 无法归一化，直接返回 0
 
-    normalized = (value - min_val) / (max_val - min_val)
-
-    if normalized < 0:
+    normalized = (val_f - min_f) / (max_f - min_f)
+    if not math.isfinite(normalized):
+        raise ValueError("归一化结果非有限")
+    if normalized < 0.0:
         return 0.0
-    if normalized > 1:
+    if normalized > 1.0:
         return 1.0
 
     return normalized
@@ -2777,23 +3049,41 @@ def normalize_score(value: float, min_val: float, max_val: float) -> float:
 
 def weighted_average(scores: Dict[str, float], weights: Dict[str, float]) -> float:
     """
-    计算加权平均
+    计算加权平均；忽略零权重项避免 0.0 * NaN 污染，拒绝非零权重上的非有限或布尔值。
     """
+    cleaned_weights: Dict[str, float] = {}
+    for k, w in weights.items():
+        if isinstance(w, bool) or not isinstance(w, (int, float)):
+            raise ValueError(f"权重 '{k}' 必须是有限数值")
+        wf = float(w)
+        if not math.isfinite(wf):
+            raise ValueError(f"权重 '{k}' 必须是有限数值")
+        cleaned_weights[k] = wf
+
     try:
-        total_weight = math.fsum(weights.values())
+        total_weight = math.fsum(cleaned_weights.values())
     except OverflowError as exc:
         raise ValueError("权重之和必须为 1") from exc
 
     if not math.isfinite(total_weight) or abs(total_weight - 1.0) > 1e-6:
         raise ValueError("权重之和必须为 1")
 
-    weighted_sum = 0.0
-
+    terms: List[float] = []
     for key, score in scores.items():
-        weight = weights.get(key, 0.0)
-        weighted_sum += score * weight
+        weight = cleaned_weights.get(key, 0.0)
+        if weight == 0.0:
+            continue
+        if isinstance(score, bool) or not isinstance(score, (int, float)):
+            raise ValueError(f"分数 '{key}' 必须是有限数值")
+        sf = float(score)
+        if not math.isfinite(sf):
+            raise ValueError(f"分数 '{key}' 必须是有限数值")
+        terms.append(sf * weight)
 
-    return weighted_sum
+    result = math.fsum(terms)
+    if not math.isfinite(result):
+        raise ValueError("加权平均结果非有限")
+    return result
 
 
 

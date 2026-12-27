@@ -333,7 +333,17 @@ test('P1-1: analysisSnapshot and librarySummary harden categories, prototype key
       },
     })
     assert.deepEqual(plainProtoSnap.similarityHistogram, { '0.2-0.4': 4 })
-    assert.deepEqual(plainProtoSnap.sentimentDistribution, { neutral: 50 })
+    // C1: Partial sentiment_distribution must never inherit Object.prototype keys or fabricate missing labels
+    assert.deepEqual(plainProtoSnap.sentimentDistribution, {})
+
+    const completeSentSnap = analysisSnapshot({
+      ...ready(),
+      global: {
+        time_series: [day('2026-09-24')],
+        sentiment_distribution: { positive: 0.25, neutral: 0.5, negative: 0.25 },
+      },
+    })
+    assert.deepEqual(completeSentSnap.sentimentDistribution, { positive: 25, neutral: 50, negative: 25 })
 
     const sum = librarySummary({
       total_count: 2, repeat_sample_count: 2, repeat_ratio: 0,
@@ -406,4 +416,137 @@ test('P2: ratioPercent(-0), dailySeries null rows, timezone bounds, array window
   ]) {
     assert.equal(safeHttpUrl(credUrl), null)
   }
+})
+
+test('C1 & C3: sentiment_distribution rejects incomplete/corrupt sums while honoring complete backend subsets; constellation/serendipity/similar drop malformed entries', () => {
+  // Incomplete sums, unknown keys, non-finite values, or negative ratios stay empty instead of fabricating 0%
+  for (const badDist of [
+    {},
+    { positive: 0.6 },
+    { positive: 0.5, neutral: 0.2 },
+    { positive: 0.5, neutral: 0.5, negative: 0.5 },
+    { positive: 0.5, neutral: NaN, negative: 0.5 },
+    { positive: 1, neutral: 0, negative: -0.1 },
+    { positive: 0.3, neutral: 0.3, negative: 0.2 },
+    { positive: 0.6, unknown: 0.4 },
+  ]) {
+    const snap = analysisSnapshot({
+      ...ready(),
+      global: { time_series: [day('2026-09-24')], sentiment_distribution: badDist },
+    })
+    assert.deepEqual(snap.sentimentDistribution, {})
+  }
+  // Backend omits 0-count labels when total sums to 1.0 (proven 0% remaining class)
+  const twoClassComplete = analysisSnapshot({
+    ...ready(),
+    global: { time_series: [day('2026-09-24')], sentiment_distribution: { positive: 0.6, neutral: 0.4 } },
+  })
+  assert.deepEqual(twoClassComplete.sentimentDistribution, { positive: 60, neutral: 40, negative: 0 })
+  const goodDist = analysisSnapshot({
+    ...ready(),
+    global: { time_series: [day('2026-09-24')], sentiment_distribution: { positive: 0.3333, neutral: 0.3334, negative: 0.3333 } },
+  })
+  assert.deepEqual(goodDist.sentimentDistribution, { positive: 33.33, neutral: 33.34, negative: 33.33 })
+
+  const metab = cognitiveMetabolismSnapshot({
+    generated_at: 1700000000000,
+    window_days: 7,
+    diet_mode: { mode: 'balanced' },
+    rings: {
+      deep_signal: { score: 50, target: 50 },
+      focus_calm: { score: 80, target: 80 },
+      perspective_entropy: { score: 40, target: 40 },
+    },
+    circadian_hours: Array.from({ length: 24 }, (_, hour) => ({
+      hour, item_count: 0, visit_count: 0, dwell_ms: 0, deep_dwell_ms: 0, feed_dwell_ms: 0,
+    })),
+    constellation: {
+      dim: 256,
+      node_count: 2,
+      edge_count: 1,
+      cross_domain_bridges: 0,
+      nodes: [
+        null,
+        'bad',
+        { id: 1, title: 'Valid A', x: 0.1, y: 0.2, dwell_ms: 60000, scroll_pct: 80 },
+        { id: 2, title: 'Valid B', x: -0.3, y: 0.4, dwell_ms: NaN, scroll_pct: NaN },
+        { id: 3, title: 'NonFiniteCoord', x: NaN, y: 0.5, dwell_ms: 1000 },
+        { id: null, title: 'NoId', x: 0.1, y: 0.1 },
+      ],
+      edges: [
+        null,
+        { source: 1, target: 2, similarity: 0.77, bridge: true },
+        { source: 1, target: 3, similarity: 0.8 },
+        { source: 1, target: 2, similarity: NaN },
+      ],
+    },
+    serendipity: [
+      null,
+      42,
+      { id: 10, title: 'Gem', dwell_ms: 50000, scroll_pct: NaN, similarity_pct: Infinity },
+      { id: null, title: 'Missing ID' },
+    ],
+    feed_snacking: {
+      total_dwell_ms: 10000,
+      session_count: 1,
+      scroll_bursts: 2,
+      top_hosts: [null, { host: '', dwell_ms: 5000 }, { host: 'x.com', dwell_ms: NaN }, { host: 'weibo.com', dwell_ms: 10000 }],
+    },
+  })
+  assert.deepEqual(metab.constellation.nodes.map(n => n.id), [1, 2])
+  assert.equal(metab.constellation.nodes[1].dwell_ms, 0)
+  assert.equal(metab.constellation.nodes[1].scroll_pct, null)
+  assert.equal(metab.constellation.edges.length, 1)
+  assert.equal(metab.serendipity.length, 1)
+  assert.equal(metab.serendipity[0].scroll_pct, null)
+  assert.equal(metab.serendipity[0].similarity_pct, null)
+  assert.deepEqual(metab.feed_snacking.top_hosts, [{ host: 'weibo.com', dwell_ms: 10000 }])
+
+  const sim = similarItemsList({
+    item_id: 1,
+    items: [null, { id: 2, title: 'Ok', similarity_score: NaN }, { id: 3, title: 'Fine', similarity_score: 0.62 }],
+  })
+  assert.equal(sim.items.length, 2)
+  assert.equal(sim.items[0].similarity_score, null)
+  assert.equal(sim.items[1].similarity_score, 0.62)
+})
+
+test('R20.1 P2 #12: cognitiveMetabolismSnapshot aligns constellation nodeCount/edgeCount with filtered cleanNodes/cleanEdges', () => {
+  const metab = cognitiveMetabolismSnapshot({
+    generated_at: 1700000000000,
+    window_days: 7,
+    diet_mode: { mode: 'balanced' },
+    rings: {
+      deep_signal: { score: 60, target: 50 },
+      focus_calm: { score: 82, target: 80 },
+      perspective_entropy: { score: 45, target: 40 },
+    },
+    circadian_hours: Array.from({ length: 24 }, (_, hour) => ({
+      hour, item_count: 0, visit_count: 0, dwell_ms: 0, deep_dwell_ms: 0, feed_dwell_ms: 0,
+    })),
+    constellation: {
+      dim: 256,
+      node_count: 5,
+      edge_count: 4,
+      cross_domain_bridges: 1,
+      nodes: [
+        { id: 1, title: 'Valid 1', x: 0.1, y: 0.2, dwell_ms: 30000 },
+        { id: 2, title: 'Valid 2', x: -0.2, y: 0.3, dwell_ms: 40000 },
+        { id: 3, title: 'Bad Coord', x: Infinity, y: 0.1 },
+        null,
+        { id: '', title: 'Empty ID', x: 0.4, y: 0.5 },
+      ],
+      edges: [
+        { source: 1, target: 2, similarity: 0.82, bridge: true },
+        { source: 1, target: 3, similarity: 0.75, bridge: false },
+        { source: 1, target: 2, similarity: NaN },
+        null,
+      ],
+    },
+    serendipity: [],
+  })
+  assert.equal(metab.constellation.nodes.length, 2)
+  assert.equal(metab.constellation.edges.length, 1)
+  assert.equal(metab.constellation.nodeCount, 2, 'nodeCount must equal cleanNodes.length so App.vue and cyber-charts.js agree')
+  assert.equal(metab.constellation.edgeCount, 1, 'edgeCount must equal cleanEdges.length')
 })

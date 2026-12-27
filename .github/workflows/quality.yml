@@ -199,9 +199,9 @@ jobs:
         run: |
           $cwsTmp1 = Join-Path $env:RUNNER_TEMP 'idm-cws-build-1'
           $cwsTmp2 = Join-Path $env:RUNNER_TEMP 'idm-cws-build-2'
-          python scripts/build_extension_cws.py --normalize-readability-lf --output-dir $cwsTmp1
+          python scripts/build_extension_cws.py --normalize-readability-lf --normalize-text-lf --output-dir $cwsTmp1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python scripts/build_extension_cws.py --normalize-readability-lf --output-dir $cwsTmp2
+          python scripts/build_extension_cws.py --normalize-readability-lf --normalize-text-lf --output-dir $cwsTmp2
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $zips1 = @(Get-ChildItem -LiteralPath $cwsTmp1 -Filter '*.zip')
           $zips2 = @(Get-ChildItem -LiteralPath $cwsTmp2 -Filter '*.zip')
@@ -217,18 +217,24 @@ jobs:
 
       - name: Verify desktop headless self-check and portable app layout
         shell: pwsh
+        env:
+          PYTHONNOUSERSITE: '1'
+          PYTHONPATH: ''
         run: |
-          python scripts/run_desktop.py --headless-check
+          & $env:IDM_TEST_PYTHON scripts/run_desktop.py --headless-check
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $portableTmp = Join-Path $env:RUNNER_TEMP 'idm-portable-layout'
-          python scripts/build_portable_windows.py --layout-only --output-dir $portableTmp
+          & $env:IDM_TEST_PYTHON scripts/build_portable_windows.py --layout-only --output-dir $portableTmp
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Smoke-test Route B paper experiment CLI
         shell: pwsh
+        env:
+          PYTHONNOUSERSITE: '1'
+          PYTHONPATH: ''
         run: |
           $paperTmp = Join-Path $env:RUNNER_TEMP 'idm-paper-smoke'
-          python scripts/run_paper_experiments.py --smoke-synthetic --out-dir $paperTmp
+          & $env:IDM_TEST_PYTHON scripts/run_paper_experiments.py --smoke-synthetic --out-dir $paperTmp
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $provPath = Join-Path $paperTmp 'provenance.json'
           $resPath = Join-Path $paperTmp 'results.json'
@@ -270,3 +276,133 @@ jobs:
           path: ${{ runner.temp }}/idm-dependency-inventory.json
           if-no-files-found: error
           retention-days: 30
+
+  cross-platform-posix-checks:
+    name: ${{ matrix.os }} / Python 3.12 / Node 24
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    env:
+      PYTHONUTF8: '1'
+      HF_HUB_OFFLINE: '1'
+      TRANSFORMERS_OFFLINE: '1'
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: |
+            requirements/locks/*.txt
+
+      - name: Reject tracked runtime data and local dependencies
+        run: python3 scripts/check_repository_hygiene.py
+
+      - name: Verify repository gate using temporary Git repositories
+        run: python3 -m unittest discover -s scripts/tests -p test_repository_hygiene.py -v
+
+      - name: Validate POSIX launcher permissions, syntax, and help CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -x start-idm-desktop.sh
+          test -x start-idm-demo.sh
+          bash -n start-idm-desktop.sh start-idm-demo.sh
+          /bin/bash -n start-idm-desktop.sh start-idm-demo.sh
+          /bin/bash -euo pipefail -c 'for arg; do :; done; set -- ${1+"$@"}'
+          bash start-idm-desktop.sh --help >/dev/null
+          bash start-idm-demo.sh --help >/dev/null
+          /bin/bash start-idm-desktop.sh --help >/dev/null
+          /bin/bash start-idm-demo.sh --help >/dev/null
+          ./start-idm-desktop.sh --help >/dev/null
+          ./start-idm-demo.sh --help >/dev/null
+          test ! -d .venv
+
+      - name: Set up Node
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: |
+            frontend/package-lock.json
+            chrome-extension/package-lock.json
+
+      - name: Install hashed Python test dependencies in an isolated environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PYTHONNOUSERSITE=1
+          export PIP_CONFIG_FILE=/dev/null
+          unset PYTHONPATH
+          TEST_VENV="$RUNNER_TEMP/idm-python-test"
+          python3 -I -m venv "$TEST_VENV"
+          PY_TEST="$TEST_VENV/bin/python"
+          "$PY_TEST" -I -m pip --isolated install --disable-pip-version-check --index-url https://pypi.org/simple --only-binary=:all: --require-hashes -r requirements/locks/installer.txt
+          "$PY_TEST" -I -m pip --isolated install --disable-pip-version-check --index-url https://pypi.org/simple --only-binary=:all: --require-hashes -r requirements/locks/test-windows-py312.txt
+          "$PY_TEST" -I -m pip --isolated check
+          "$PY_TEST" -m pytest src/hyh/tests src/lsj/tests scripts/tests -q
+
+      - name: Verify minimal runtime environment on POSIX
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PYTHONNOUSERSITE=1
+          export PIP_CONFIG_FILE=/dev/null
+          unset PYTHONPATH
+          RUNTIME_VENV="$RUNNER_TEMP/idm-python-runtime"
+          python3 -I -m venv "$RUNTIME_VENV"
+          PY_RUNTIME="$RUNTIME_VENV/bin/python"
+          "$PY_RUNTIME" -I -m pip --isolated install --disable-pip-version-check --index-url https://pypi.org/simple --only-binary=:all: --require-hashes -r requirements/locks/installer.txt
+          "$PY_RUNTIME" -I -m pip --isolated install --disable-pip-version-check --index-url https://pypi.org/simple --only-binary=:all: --require-hashes -r requirements/locks/runtime-windows-py312.txt
+          "$PY_RUNTIME" -I -m pip --isolated check
+          "$PY_RUNTIME" scripts/run_desktop.py --headless-check
+          PAPER_TMP="$RUNNER_TEMP/idm-paper-smoke"
+          "$PY_RUNTIME" scripts/run_paper_experiments.py --smoke-synthetic --out-dir "$PAPER_TMP"
+          "$PY_RUNTIME" - "$PAPER_TMP" <<'PY'
+          import pathlib
+          import sys
+
+          out_dir = pathlib.Path(sys.argv[1])
+          for name in ("provenance.json", "results.json"):
+              path = out_dir / name
+              if not path.is_file() or "SYNTHETIC_SMOKE_ONLY" not in path.read_text(encoding="utf-8"):
+                  raise SystemExit(f"Missing SYNTHETIC_SMOKE_ONLY in {path}")
+          PY
+
+      - name: Run extension tests and verify deterministic CWS archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --test chrome-extension/tests/*.test.cjs
+          CWS_TMP1="$RUNNER_TEMP/idm-cws-build-1"
+          CWS_TMP2="$RUNNER_TEMP/idm-cws-build-2"
+          python3 scripts/build_extension_cws.py --normalize-readability-lf --normalize-text-lf --output-dir "$CWS_TMP1"
+          python3 scripts/build_extension_cws.py --normalize-readability-lf --normalize-text-lf --output-dir "$CWS_TMP2"
+          python3 - "$CWS_TMP1" "$CWS_TMP2" <<'PY'
+          import hashlib
+          import pathlib
+          import sys
+
+          z1 = list(pathlib.Path(sys.argv[1]).glob("*.zip"))
+          z2 = list(pathlib.Path(sys.argv[2]).glob("*.zip"))
+          assert len(z1) == 1 and len(z2) == 1, (z1, z2)
+          h1 = hashlib.sha256(z1[0].read_bytes()).hexdigest()
+          h2 = hashlib.sha256(z2[0].read_bytes()).hexdigest()
+          assert h1 == h2, f"CWS archive non-deterministic: {h1} != {h2}"
+          print(f"POSIX CWS archive SHA256: {h1}")
+          PY
+
+      - name: Install, test, and build frontend
+        working-directory: frontend
+        run: |
+          npm ci
+          npm test
+          npm run build

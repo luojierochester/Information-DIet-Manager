@@ -3,12 +3,15 @@ from __future__ import annotations
 
 import asyncio
 import ctypes
+import errno
 import ipaddress
 import json
 import logging
 import os
 import re
 import secrets
+import stat
+import sys
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -24,7 +27,10 @@ from .static_ui import desktop_mode_enabled, is_public_ui_asset_request
 
 TOKEN_PATTERN = re.compile(r"[A-Za-z0-9_-]{43,128}\Z")
 EXTENSION_ORIGIN = r"chrome-extension://[a-p]{32}"
-DEFAULT_ORIGINS = "http://127.0.0.1:5173,http://localhost:5173,http://127.0.0.1:4173,http://localhost:4173"
+DEFAULT_ORIGINS = (
+    "http://127.0.0.1:5173,http://localhost:5173,http://[::1]:5173,"
+    "http://127.0.0.1:4173,http://localhost:4173,http://[::1]:4173"
+)
 BODY_LIMITS = {
     "/collect": 64 * 1024,
     "/collect/batch": 256 * 1024,
@@ -49,19 +55,81 @@ COLLECTOR_ROUTES = frozenset({
     ("/session", "GET"),
 })
 EXPORT_PATHS = frozenset({"/export/lsj", "/export/lsj/training", "/data/backup"})
-_NUTRITION_ANALYZE_ITEM_RE = re.compile(r"/nutrition/analyze/[0-9]+")
+_NUTRITION_ANALYZE_ITEM_RE = re.compile(r"/nutrition/analyze/\s*[+-]?\d+(?:_\d+)*\s*")
+
+
+def fsync_directory(path: Path) -> None:
+    """Flush directory entry metadata to durable storage on POSIX (no-op on Windows)."""
+    if os.name == "nt":
+        return
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        if exc.errno in {errno.EINVAL, errno.EBADF, errno.EROFS}:
+            return
+        raise
+    try:
+        try:
+            os.fsync(fd)
+        except OSError as exc:
+            if exc.errno not in {errno.EINVAL, errno.EBADF, errno.EROFS}:
+                raise
+    finally:
+        os.close(fd)
+
+
+def open_private_file_nofollow(path: Path, flags: int, mode: int = 0o600) -> int:
+    """Open a regular private file without following symlinks or reparse points."""
+    if os.name != "nt":
+        open_flags = flags | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(path, open_flags, mode)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise RuntimeError("Could not open private file; symlinks are not allowed.") from None
+            raise
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise RuntimeError("Could not open private file; expected a regular file.")
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd
+
+    if os.path.lexists(path):
+        st_before = os.lstat(path)
+        if (
+            stat.S_ISLNK(st_before.st_mode)
+            or bool(getattr(st_before, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT)
+        ):
+            raise RuntimeError("Could not open private file; symlinks and reparse points are not allowed.")
+        if not stat.S_ISREG(st_before.st_mode):
+            raise RuntimeError("Could not open private file; expected a regular file.")
+    fd = os.open(path, flags, mode)
+    try:
+        st_after = os.fstat(fd)
+        if not stat.S_ISREG(st_after.st_mode):
+            raise RuntimeError("Could not open private file; expected a regular file.")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
 
 
 def _database_lock_path(db_path: Path) -> Path:
     lock_path = db_path.with_suffix(".lock")
     # with_suffix keeps the parent; compare only the two final names. Normal
     # Win32 file opens discard trailing ASCII spaces/dots, while \\?\ paths
-    # preserve them. Keep the actual paths and existing sidecar names unchanged.
+    # preserve them. macOS APFS is case-insensitive by default.
     database_name, lock_name = db_path.name, lock_path.name
     if os.name == "nt":
         if not str(db_path).startswith("\\\\?\\"):
             database_name = database_name.rstrip(" .")
             lock_name = lock_name.rstrip(" .")
+        database_name, lock_name = database_name.lower(), lock_name.lower()
+    elif sys.platform == "darwin":
         database_name, lock_name = database_name.lower(), lock_name.lower()
     if database_name == lock_name:
         raise RuntimeError("Database path conflicts with its process lock file; choose a different database filename.")
@@ -72,9 +140,26 @@ def _database_lock_path(db_path: Path) -> Path:
 def process_ownership(db_path: Path):
     """One API process per DB; also used by offline credential rotation."""
     lock_path = _database_lock_path(db_path)
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    lock = open(lock_path, "a+b")
+    parent_created = not db_path.parent.exists()
+    db_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if parent_created:
+        protect_private_directory(db_path.parent)
+    open_flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0)
     try:
+        fd = open_private_file_nofollow(lock_path, open_flags, 0o600)
+    except OSError as exc:
+        raise RuntimeError(f"Could not open database lock file ({type(exc).__name__}).") from None
+    try:
+        lock = os.fdopen(fd, "r+b")
+    except BaseException:
+        os.close(fd)
+        raise
+    try:
+        if os.name != "nt":
+            try:
+                os.fchmod(lock.fileno(), 0o600)
+            except OSError as exc:
+                raise RuntimeError(f"Could not secure database lock file permissions ({type(exc).__name__}).") from None
         if lock.seek(0, 2) == 0:
             lock.write(b"0")
             lock.flush()
@@ -86,8 +171,15 @@ def process_ownership(db_path: Path):
             else:
                 import fcntl
                 fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            raise RuntimeError("Another IDM process owns this database; stop it before continuing.") from None
+        except OSError as exc:
+            contention_errnos = (
+                {errno.EACCES, errno.EDEADLK}
+                if os.name == "nt"
+                else {errno.EAGAIN, errno.EWOULDBLOCK}
+            )
+            if exc.errno in contention_errnos:
+                raise RuntimeError("Another IDM process owns this database; stop it before continuing.") from None
+            raise RuntimeError(f"Could not lock database ownership file ({type(exc).__name__}).") from None
         yield
     finally:
         lock.close()  # Closing releases the OS lock, including after a failed operation.
@@ -375,17 +467,47 @@ def _apply_win32_private_acl(
         api.kernel32.CloseHandle(handle)
 
 
+def _apply_posix_private_mode(path: Path, *, is_dir: bool, kind: str) -> None:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise RuntimeError(
+                f"Could not secure private {kind} permissions; symlinks are not allowed."
+            ) from None
+        raise RuntimeError(
+            f"Could not secure private {kind} permissions ({type(exc).__name__})."
+        ) from None
+    try:
+        st = os.fstat(fd)
+        if is_dir:
+            if not stat.S_ISDIR(st.st_mode):
+                raise RuntimeError("Could not secure private directory permissions; expected a directory.")
+            target_mode = 0o700
+        else:
+            if not stat.S_ISREG(st.st_mode):
+                raise RuntimeError("Could not secure private file permissions; expected a regular file.")
+            target_mode = 0o600
+        os.fchmod(fd, target_mode)
+    except RuntimeError:
+        raise
+    except OSError as exc:
+        raise RuntimeError(
+            f"Could not secure private {kind} permissions ({type(exc).__name__})."
+        ) from None
+    finally:
+        os.close(fd)
+
+
 def protect_private_files(paths: list[Path] | tuple[Path, ...]) -> None:
-    if os.name != "nt":
-        existing = [p for p in paths if p.exists()]
-        if not existing:
-            return
-        for p in existing:
-            p.chmod(0o600)
-        return
     # Use lexists so dangling symlinks are detected and rejected rather than skipped.
     existing = [p for p in paths if os.path.lexists(p)]
     if not existing:
+        return
+    if os.name != "nt":
+        for target in existing:
+            _apply_posix_private_mode(target, is_dir=False, kind="file")
         return
     api = _win32_acl_api()
     # Keep SID/ACL buffers alive for the full batch.
@@ -400,7 +522,7 @@ def protect_credential_file(path: Path) -> None:
 
 def protect_private_directory(path: Path) -> None:
     if os.name != "nt":
-        path.chmod(0o700)
+        _apply_posix_private_mode(path, is_dir=True, kind="directory")
         return
     api = _win32_acl_api()
     owner_buf, acl_buf, _sid_bufs = _build_private_win32_dacl(api, is_dir=True, kind="directory")
@@ -413,7 +535,11 @@ def write_new_credentials(path: Path, *, replace: bool = False) -> None:
     created = False
     # The caller holds process_ownership. A leftover temporary file is never treated as valid credentials.
     try:
-        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        fd = os.open(
+            temporary,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
         created = True
         try:
             stream = os.fdopen(fd, "w", encoding="utf-8")
@@ -425,9 +551,10 @@ def write_new_credentials(path: Path, *, replace: bool = False) -> None:
             json.dump(payload, stream)
             stream.flush()
             os.fsync(stream.fileno())
-        if path.exists() and not replace:
+        if os.path.lexists(path) and not replace:
             raise RuntimeError("Credential file already exists.")
         os.replace(temporary, path)
+        fsync_directory(path.parent)
     finally:
         if created:
             try:
@@ -468,18 +595,30 @@ class LocalSecurity:
         admin, collector = os.getenv("IDM_ADMIN_TOKEN"), os.getenv("IDM_COLLECTOR_TOKEN")
         if admin is None and collector is None:
             path = credential_path(db_path)
-            if not path.exists():
+            if not os.path.lexists(path):
                 write_new_credentials(path)
             try:
                 protect_credential_file(path)
-                if path.stat().st_size > 4096:
+                fd = open_private_file_nofollow(path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+                try:
+                    stream = os.fdopen(fd, "rb")
+                except BaseException:
+                    os.close(fd)
+                    raise
+                with stream:
+                    if os.fstat(stream.fileno()).st_size > 4096:
+                        raise ValueError()
+                    raw = stream.read(4097)
+                if len(raw) > 4096:
                     raise ValueError()
-                payload = json.loads(path.read_text(encoding="utf-8"))
+                payload = json.loads(raw.decode("utf-8"))
                 if (not isinstance(payload, dict)
                         or type(payload.get("version")) is not int
                         or payload.get("version") != 1):
                     raise ValueError()
                 admin, collector = payload["admin_token"], payload["collector_token"]
+            except RuntimeError:
+                raise
             except (OSError, ValueError, KeyError, AttributeError):
                 raise RuntimeError("Invalid local credential file; repair or rotate it while the service is stopped.") from None
             logging.getLogger("uvicorn.error").info("Local access keys: %s (keep this file private)", path)
@@ -530,7 +669,13 @@ class LocalAccessMiddleware:
         async def authorized(scope, receive, send):
             async def protected_send(message):
                 if message["type"] == "http.response.start":
-                    message["headers"] = list(message["headers"]) + [(b"cache-control", b"no-store"), (b"x-content-type-options", b"nosniff")]
+                    existing_headers = list(message["headers"])
+                    present = {key.lower() for key, _ in existing_headers}
+                    if b"cache-control" not in present:
+                        existing_headers.append((b"cache-control", b"no-store"))
+                    if b"x-content-type-options" not in present:
+                        existing_headers.append((b"x-content-type-options", b"nosniff"))
+                    message["headers"] = existing_headers
                 await send(message)
 
             if scope["path"] == "/health" and scope["method"] == "GET":
@@ -558,7 +703,11 @@ class LocalAccessMiddleware:
             if work_owner.closing:
                 return await JSONResponse({"detail": "Service is shutting down; retry later"}, status_code=503,
                                           headers={"Retry-After": "5"})(scope, receive, protected_send)
-            slots = scope["app"].state.request_slots
+            slots = (
+                scope["app"].state.pairing_slots
+                if role == "pairing_handshake"
+                else scope["app"].state.request_slots
+            )
             try:
                 await asyncio.wait_for(slots.acquire(), timeout=0.1)
             except TimeoutError:
@@ -614,14 +763,17 @@ class LocalAccessMiddleware:
             # Both analysis routes check transactional versions before and
             # after inference. Keep them single-flight without blocking collection
             # and recovery for the duration of optional model loading/inference.
+            # Embedding reindex also runs chunked outside write transactions.
             # Other data operations retain their shared ordering boundary.
             state = scope["app"].state
-            if scope["path"] in {"/dashboard/visualization", "/analyze/run_full"}:
+            if scope["path"] in {"/dashboard/visualization", "/analyze/run_full", "/embeddings/reindex"}:
                 gates = [state.analysis_lock]
-            elif (scope["path"] == "/nutrition/analyze_batch"
+            elif (scope.get("idm_role") == "pairing_handshake"
+                  or scope["path"] == "/nutrition/analyze_batch"
                   or _NUTRITION_ANALYZE_ITEM_RE.fullmatch(scope["path"])):
-                # Nutrition routes acquire state.nutrition_lock themselves so slow
-                # outbound LLM calls never block collection, reads, health, or deletes.
+                # Pairing uses its own in-memory lock; nutrition routes acquire
+                # state.nutrition_lock themselves so slow outbound LLM calls never
+                # block collection, reads, health, or deletes.
                 gates = []
             else:
                 gates = [state.operation_lock]

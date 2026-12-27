@@ -747,3 +747,396 @@ test('bounded 4096-byte response reads cancel oversized streams and reject overs
   assert.equal(pulseStream.released, true);
   assert.equal((await fPulse.collector.status()).serverDietMode, null);
 });
+
+test('B4: flush proceeds and frees quota when pre-flush metadata write hits storage_quota_exceeded', async () => {
+  const backing = memory();
+  let enforceQuota = false;
+  const quotaCappedStorage = {
+    get: keys => backing.get(keys),
+    remove: keys => backing.remove(keys),
+    data: () => backing.data(),
+    async set(update) {
+      const nextQueueLen = update?.[STATE_KEY]?.queue?.length ?? 0;
+      if (enforceQuota && nextQueueLen >= 2) {
+        throw new Error('QUOTA_BYTES quota exceeded');
+      }
+      return backing.set(update);
+    },
+  };
+  const sent = [];
+  const f = await active({
+    storage: quotaCappedStorage,
+    fetchImpl: async (_url, init) => {
+      sent.push(JSON.parse(init.body).url);
+      return response();
+    },
+  });
+  await f.collector.enqueue(record(1));
+  await f.collector.enqueue(record(2));
+  // Storage is now completely at quota: any write with >= 2 queued items fails with QUOTA_BYTES!
+  enforceQuota = true;
+  const res = await f.collector.flush({ force: true });
+  assert.equal(res.ok, true, 'flush must succeed by delivering & removing items to free quota');
+  assert.equal(res.inserted, 2);
+  assert.equal(res.queueSize, 0);
+  assert.equal(sent.length, 2);
+});
+
+test('B6: telemetry 401/403 records lastError without masking, stops hammering, and recovers on re-pair; offline uses exponential backoff', async () => {
+  const sessionStorage = memory();
+  const storage = memory();
+  let mode = '401';
+  let calls = 0;
+  const f = fixture({
+    storage,
+    sessionStorage,
+    fetchImpl: async () => {
+      calls++;
+      if (mode === '401') return response({}, 401);
+      if (mode === 'offline') throw new Error('offline');
+      return response({ recorded: 1 });
+    },
+  });
+  await f.collector.initialize();
+  await f.collector.updateSettings({ enabled: true, apiToken: 'a'.repeat(43) });
+
+  // First visit hits 401 -> retained in visitQueue, authBlocked set, lastError recorded
+  const r1 = await f.collector.recordVisit({ url: 'https://example.test/v1', visitedAt: 1000, activeDwellMs: 5000 });
+  assert.equal(r1.ok, false);
+  assert.equal(r1.reason, 'http_401');
+  assert.equal(r1.queued, true);
+  assert.equal((await f.collector.status()).stats.lastError, 'http_401');
+  assert.equal(calls, 1);
+
+  // Subsequent visit & feed calls while authBlocked enqueue locally WITHOUT hammering backend
+  const r2 = await f.collector.recordVisit({ url: 'https://example.test/v2', visitedAt: 2000, activeDwellMs: 6000 });
+  const r3 = await f.collector.recordFeedSession({ url: 'https://www.zhihu.com/hot', channel: 'soc', startedAt: 3000, activeDwellMs: 7000, scrollBursts: 2 });
+  assert.equal(r2.queued, true);
+  assert.equal(r3.queued, true);
+  assert.equal(calls, 1, 'authBlocked telemetry must not hammer endpoint on subsequent events');
+
+  // Flush does NOT erase lastError and does NOT hammer endpoint
+  const flushBlocked = await f.collector.flush();
+  assert.equal(flushBlocked.ok, false);
+  assert.equal(calls, 1);
+  assert.equal((await f.collector.status()).stats.lastError, 'http_401');
+
+  // Updating apiToken clears authBlocked and drains queued telemetry cleanly
+  mode = 'ok';
+  await f.collector.updateSettings({ apiToken: 'b'.repeat(43) });
+  const flushRecovered = await f.collector.flush();
+  assert.equal(flushRecovered.ok, true);
+  assert.equal(calls, 4); // 1 initial + 3 drained telemetry records
+  assert.equal((await f.collector.status()).visitQueueSize, 0);
+  assert.equal((await f.collector.status()).feedQueueSize, 0);
+  assert.equal((await f.collector.status()).stats.lastError, null);
+
+  // Offline exponential backoff prevents hammering on rapid ticks & persists across worker restart
+  mode = 'offline';
+  calls = 0;
+  await f.collector.recordVisit({ url: 'https://example.test/off1', visitedAt: 4000, activeDwellMs: 5000 });
+  assert.equal(calls, 1);
+  // Within 5s backoff window: neither new recordVisit nor non-force flush hammers backend
+  await f.collector.recordVisit({ url: 'https://example.test/off2', visitedAt: 5000, activeDwellMs: 5000 });
+  await f.collector.flush();
+  assert.equal(calls, 1, 'backoff must suppress rapid retries');
+  // Advance past 5s backoff -> 2nd attempt fires and backs off 10s
+  f.advance(5001);
+  const f2 = fixture({ storage, sessionStorage, clock: () => 1790208005001, random: () => 0, fetchImpl: async () => { calls++; throw new Error('offline'); } });
+  await f2.collector.initialize();
+  const offFlush = await f2.collector.flush();
+  assert.equal(calls, 2);
+  assert.equal(offFlush.ok, false);
+  assert.equal((await f2.collector.status()).stats.lastError, 'network_error');
+});
+
+test('B8: snoozeNudge is async and awaits session persistence; concurrent hydrateSessionState shares one in-flight promise', async () => {
+  let releaseGet, releaseSet;
+  const sessionData = {
+    idm_session_state_v1: {
+      snoozedUntil: 1790208000000 + 600000,
+      recentVisits: [],
+      cachedPulse: { mode: null, restrictedChannels: [], fetchedAt: 0 },
+      visitQueue: [{ url: 'https://example.test/hydrated', visitedAt: 999, activeDwellMs: 4000, maxScrollPct: 50 }],
+      feedQueue: [],
+    },
+  };
+  let setCompleted = false;
+  let getCalls = 0;
+  const slowSession = {
+    get: async () => {
+      getCalls++;
+      await new Promise(r => { releaseGet = r; });
+      return structuredClone(sessionData);
+    },
+    set: async val => {
+      await new Promise(r => { releaseSet = r; });
+      Object.assign(sessionData, structuredClone(val));
+      setCompleted = true;
+    },
+    remove: async () => {},
+  };
+  const f = fixture({ sessionStorage: slowSession });
+  // Trigger two concurrent callers BEFORE initialize() so both hit hydrateSessionState() concurrently
+  const pStatus1 = f.collector.status();
+  const pStatus2 = f.collector.status();
+  await until(() => typeof releaseGet === 'function');
+  assert.equal(getCalls, 1, 'concurrent hydrateSessionState calls must share one sessionStorage.get');
+  releaseGet();
+  const [s1, s2] = await Promise.all([pStatus1, pStatus2]);
+  assert.equal(s1.visitQueueSize, 1);
+  assert.equal(s2.visitQueueSize, 1, 'concurrent caller must await shared sessionHydratePromise');
+
+  // snoozeNudge awaits persistSessionState before resolving
+  const snoozePromise = f.collector.snoozeNudge(20);
+  await until(() => typeof releaseSet === 'function');
+  assert.equal(setCompleted, false);
+  releaseSet();
+  const snoozeRes = await snoozePromise;
+  assert.equal(setCompleted, true);
+  assert.equal(snoozeRes.ok, true);
+  assert.equal(sessionData.idm_session_state_v1.snoozedUntil, snoozeRes.snoozedUntil);
+});
+
+test('B11: force-flush chains behind in-flight non-force flush, pairing preserves storage errors, unpaired queues telemetry, empty flush writes zero times', async () => {
+  // 1) Force flush during in-flight non-force flush schedules immediate follow-up forced flush
+  const wait = gate();
+  const sentUrls = [];
+  let failItem1 = true;
+  const f1 = await active({
+    fetchImpl: async (_url, init) => {
+      const u = JSON.parse(init.body).url;
+      sentUrls.push(u);
+      if (u.endsWith('/1') && failItem1) return response({}, 503);
+      if (u.endsWith('/2') && sentUrls.length === 2) return wait.promise;
+      return response();
+    },
+  });
+  await f1.collector.enqueue(record(1));
+  await f1.collector.flush(); // item 1 fails 503 -> enters 5s backoff
+  assert.equal(sentUrls.length, 1);
+  failItem1 = false;
+  await f1.collector.enqueue(record(2));
+  const bgFlush = f1.collector.flush(); // non-force: only item 2 is due; item 1 is in backoff
+  await until(() => sentUrls.length === 2);
+  const forcedFlush = f1.collector.flush({ force: true }); // must chain behind bgFlush and flush item 1!
+  assert.notEqual(forcedFlush, bgFlush);
+  wait.resolve(response());
+  const [resBg, resForced] = await Promise.all([bgFlush, forcedFlush]);
+  assert.equal(resBg.inserted, 1);
+  assert.equal(resForced.inserted, 1);
+  assert.equal(resForced.queueSize, 0);
+
+  // 2) pollPairing preserves storage_quota_exceeded instead of misclassifying as network_error
+  let failQuotaOnSave = false;
+  const baseStore = memory();
+  const quotaStore = {
+    get: keys => baseStore.get(keys),
+    remove: keys => baseStore.remove(keys),
+    async set(val) {
+      if (failQuotaOnSave) throw new Error('QUOTA_BYTES quota exceeded');
+      return baseStore.set(val);
+    },
+  };
+  const fPair = fixture({
+    storage: quotaStore,
+    fetchImpl: async url => {
+      if (url.endsWith('/pair/request')) return response({ request_id: 'req_q', verification_code: '111-222', expires_in: 120 });
+      return response({ status: 'approved', collector_token: 'z'.repeat(43) });
+    },
+  });
+  await fPair.collector.initialize();
+  assert.equal((await fPair.collector.requestPairing('http://127.0.0.1:8000/collect')).ok, true);
+  failQuotaOnSave = true;
+  const pairRes = await fPair.collector.pollPairing();
+  assert.deepEqual(pairRes, { ok: false, reason: 'storage_quota_exceeded' });
+
+  // 3) Enabled but unpaired queues visitQueue and feedQueue locally and drains after pairing
+  const posted = [];
+  const fUnpaired = fixture({
+    sessionStorage: memory(),
+    fetchImpl: async (url, init) => { posted.push({ url, body: JSON.parse(init.body) }); return response({ recorded: 1 }); },
+  });
+  await fUnpaired.collector.initialize();
+  await fUnpaired.collector.updateSettings({ enabled: true });
+  const uv = await fUnpaired.collector.recordVisit({ url: 'https://example.test/unpaired', visitedAt: 1000, activeDwellMs: 9000, maxScrollPct: 40 });
+  const uf = await fUnpaired.collector.recordFeedSession({ url: 'https://www.zhihu.com/hot', channel: 'soc', startedAt: 2000, activeDwellMs: 8000, scrollBursts: 3 });
+  assert.deepEqual(uv, { ok: false, reason: 'not_paired', queued: true });
+  assert.deepEqual(uf, { ok: false, reason: 'not_paired', queued: true });
+  assert.equal((await fUnpaired.collector.status()).visitQueueSize, 1);
+  assert.equal((await fUnpaired.collector.status()).feedQueueSize, 1);
+  assert.equal(posted.length, 0);
+  await fUnpaired.collector.updateSettings({ apiToken: 'p'.repeat(43) });
+  await fUnpaired.collector.flush();
+  assert.equal(posted.length, 2);
+  assert.equal((await fUnpaired.collector.status()).visitQueueSize, 0);
+  assert.equal((await fUnpaired.collector.status()).feedQueueSize, 0);
+
+  // 4) Empty 1-minute alarm tick skips chrome.storage.local.set completely (0 writes)
+  let writes = 0;
+  const emptyBase = memory();
+  const countedStore = {
+    get: keys => emptyBase.get(keys),
+    remove: keys => emptyBase.remove(keys),
+    async set(val) { writes++; return emptyBase.set(val); },
+  };
+  const fEmpty = await active({ storage: countedStore, sessionStorage: memory() });
+  writes = 0;
+  const emptyRes = await fEmpty.collector.flush();
+  assert.equal(emptyRes.empty, true);
+  assert.equal(writes, 0, 'empty flush must perform zero storage.set writes');
+});
+
+test('B12: expanded PRIVATE_PARAMS, private LAN/intranet CIDR & mDNS blocking, and broadened UTILITY_PATH_RE', () => {
+  // 1) Expanded PRIVATE_PARAMS
+  const dirtyUrl = 'https://example.test/doc?ossaccesskeyid=1&x-oss-signature=2&x-oss-security-token=3&q-signature=4&googleaccessid=5&awsaccesskeyid=6&pwd=7&pass=8&bearer=9&cookie=10&credential=11&oauth_token=12&oauth_verifier=13&verify_token=14&confirm_token=15&keep=ok';
+  assert.equal(normalizeUrl(dirtyUrl), 'https://example.test/doc?keep=ok');
+
+  // 2) Private LAN, link-local, ULA, CGNAT, ::ffff:, and mDNS/intranet host blocking
+  const openSettings = validateSettings({ blockedDomains: [], smartFilter: true });
+  const blockedPrivateUrls = [
+    'http://10.0.0.1/admin',
+    'http://10.255.255.254/intranet',
+    'http://172.16.0.1/app',
+    'http://172.31.255.254/app',
+    'http://192.168.1.1/router',
+    'http://169.254.169.254/latest/meta-data/',
+    'http://100.64.0.1/cgnat',
+    'http://100.127.255.254/cgnat',
+    'http://[fe80::1]/link',
+    'http://[febf::abcd]/link',
+    'http://[fc00::1]/ula',
+    'http://[fd12:3456::1]/ula',
+    'http://[::ffff:192.168.1.1]/mapped',
+    'http://[::ffff:0:0]/mapped-zero',
+    'http://printer.local/status',
+    'http://wiki.internal/handbook',
+    'http://nas.lan/files',
+  ];
+  for (const url of blockedPrivateUrls) {
+    assert.equal(allowedUrl(url, openSettings), false, `expected private/intranet URL blocked: ${url}`);
+    assert.equal(isFeedTrackingAllowed(url, openSettings), false, `expected private/intranet feed URL blocked: ${url}`);
+  }
+  const publicUrls = [
+    'https://8.8.8.8/dns',
+    'https://172.15.0.1/public',
+    'https://172.32.0.1/public',
+    'https://100.63.0.1/public',
+    'https://100.128.0.1/public',
+    'https://[2606:4700::1]/public',
+    'https://example.localnews.org/story',
+  ];
+  for (const url of publicUrls) {
+    assert.equal(allowedUrl(url, openSettings), true, `expected public URL allowed: ${url}`);
+  }
+
+  // 3) Broadened UTILITY_PATH_RE without false-positiving on real content paths
+  const utilityUrls = [
+    'https://example.test/en/login',
+    'https://example.test/zh-cn/signin',
+    'https://example.test/users/sign_in',
+    'https://example.test/auth/login',
+    'https://example.test/v2/oauth/authorize',
+    'https://example.test/shop/checkout',
+    'https://example.test/order/pay',
+    'https://example.test/billing',
+    'https://example.test/2fa',
+    'https://example.test/mfa',
+    'https://example.test/en/settings/2fa',
+  ];
+  for (const url of utilityUrls) {
+    assert.equal(isNoiseUrl(url), true, `expected utility path skipped: ${url}`);
+  }
+  const readingUrls = [
+    'https://en.wikipedia.org/wiki/OAuth',
+    'https://example.test/blog/2fa',
+    'https://example.test/docs/billing',
+    'https://example.test/articles/how-oauth-works',
+  ];
+  for (const url of readingUrls) {
+    assert.equal(isNoiseUrl(url), false, `expected reading content preserved: ${url}`);
+  }
+});
+
+test('R20.1 P1 #3: isLoopbackHost strictly validates 4-octet 127.x.x.x & IPv6 loopback without false-positiving on 127.com', () => {
+  const { isLoopbackHost, isBlockedHost } = core;
+  for (const loopback of [
+    'localhost', 'LOCALHOST.', 'app.localhost', '0.0.0.0', '::1', '[::1]', '::', '[::]',
+    '0:0:0:0:0:0:0:1', '0:0:0:0:0:0:0:0', '127.0.0.1', '127.0.0.2', '127.255.255.254',
+    '::ffff:7f00:1', '[::ffff:7f00:1]', '::ffff:7fff:ffff', '::ffff:0:0', '::ffff:0000:0001',
+    '::ffff:127.0.0.1', '::ffff:0.0.0.0',
+  ]) {
+    assert.equal(isLoopbackHost(loopback), true, `expected loopback: ${loopback}`);
+    assert.equal(isBlockedHost(loopback), true, `expected blocked: ${loopback}`);
+  }
+  for (const nonLoopback of [
+    '127.com', '127.example.org', '127.256.0.1', '127.0.0.1.example.com',
+    '192.168.1.1', '10.0.0.1', '8.8.8.8', '::ffff:c0a8:101', '', null,
+  ]) {
+    assert.equal(isLoopbackHost(nonLoopback), false, `expected non-loopback: ${nonLoopback}`);
+  }
+  assert.equal(isBlockedHost('127.com'), false, 'public domain 127.com must remain allowed');
+});
+
+test('R20.1 P1 #6 & P2 #9: telemetryAuthBlocked status, flush empty/reason gating, updateSettings session hydration, and final lastFlushResult quota guard', async () => {
+  // 1) telemetryAuthBlocked exposed in status() and flush() sets reason + omits empty when telemetry is pending
+  const sessionStorage = memory();
+  const storage = memory();
+  const fAuth = fixture({
+    storage,
+    sessionStorage,
+    fetchImpl: async () => response({}, 403),
+  });
+  await fAuth.collector.initialize();
+  await fAuth.collector.updateSettings({ enabled: true, apiToken: 'a'.repeat(43) });
+  await fAuth.collector.recordVisit({ url: 'https://example.test/v-403', visitedAt: 1000, activeDwellMs: 5000 });
+  const stBlocked = await fAuth.collector.status();
+  assert.equal(stBlocked.telemetryAuthBlocked, true);
+  assert.equal(stBlocked.visitQueueSize, 1);
+
+  const flushRes = await fAuth.collector.flush({ force: true });
+  assert.equal(flushRes.ok, false);
+  assert.equal(flushRes.reason, 'http_403');
+  assert.equal(flushRes.empty, undefined, 'flush with pending visitQueue must not report empty: true');
+
+  // 2) Cold worker updateSettings({ apiToken }) hydrates sessionStorage BEFORE persisting so queued telemetry & snooze survive!
+  const fRestarted = fixture({
+    storage,
+    sessionStorage,
+    fetchImpl: async () => response({ recorded: 1 }),
+  });
+  // Deliberately do NOT call fRestarted.collector.initialize() before updateSettings!
+  await fRestarted.collector.updateSettings({ apiToken: 'b'.repeat(43) });
+  const stAfterRotate = await fRestarted.collector.status();
+  assert.equal(stAfterRotate.telemetryAuthBlocked, false);
+  assert.equal(stAfterRotate.visitQueueSize, 1, 'updateSettings must hydrate sessionStorage before persisting so visitQueue is not wiped');
+  const drained = await fRestarted.collector.flush({ force: true });
+  assert.equal(drained.ok, true);
+  assert.equal((await fRestarted.collector.status()).visitQueueSize, 0);
+
+  // 3) Final lastFlushResult write hitting storage_quota_exceeded after item deletion must NOT throw or discard inserted count
+  const backing = memory();
+  let failFinalStatsWrite = false;
+  const quotaOnFinalWriteStorage = {
+    get: keys => backing.get(keys),
+    remove: keys => backing.remove(keys),
+    async set(update) {
+      const st = update?.[STATE_KEY];
+      if (failFinalStatsWrite && st?.queue?.length === 0 && st?.stats?.lastFlushResult) {
+        throw new Error('QUOTA_BYTES quota exceeded');
+      }
+      return backing.set(update);
+    },
+  };
+  const fQuota = await active({
+    storage: quotaOnFinalWriteStorage,
+    fetchImpl: async () => response({ inserted: 1, duplicates: 0, failed: 0 }),
+  });
+  await fQuota.collector.enqueue(record(1));
+  failFinalStatsWrite = true;
+  const qRes = await fQuota.collector.flush({ force: true });
+  assert.equal(qRes.ok, false);
+  assert.equal(qRes.reason, 'storage_quota_exceeded');
+  assert.equal(qRes.inserted, 1, 'already-acknowledged inserted count must be preserved when final stats write hits quota');
+  assert.equal(qRes.queueSize, 0);
+});

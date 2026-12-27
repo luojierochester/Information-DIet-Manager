@@ -104,6 +104,7 @@ class RepositoryHygieneTests(unittest.TestCase):
             "idm.credentials.json", "idm.credentials.json.new", "credentials.json",
             "idm.credentials.json.deadbeef1234.new", "credentials.json.a1b2c3.new",
             "data/idm.sqlite3.diet_mode.json", "diet_mode.json",
+            "data/idm.sqlite3.diet_mode.json.deadbeef1234.tmp", "diet_mode.json.a1b2c3.tmp",
         ])
 
     def test_caches_environments_and_generated_outputs_are_rejected(self):

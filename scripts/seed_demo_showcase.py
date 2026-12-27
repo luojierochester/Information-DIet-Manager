@@ -7,6 +7,7 @@ Safety Invariant:
 from __future__ import annotations
 
 import glob
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -15,45 +16,52 @@ import tempfile
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
-from src.hyh import db
-from src.hyh.app import insert_items
-from src.hyh.attention_metrics import upsert_page_visit
-from src.hyh.cognitive_metabolism import remove_diet_mode_sidecar
-from src.hyh.db import _default_db_path, get_conn, init_db
-from src.hyh.llm_nutrition import _get_nutrition_conn, close_nutrition_sidecar, remove_nutrition_sidecar
-from src.hyh.models import IngestItem
-from src.hyh.search_engine import close_search_sidecar
-from src.hyh.security import credential_path, process_ownership
-from src.hyh.taste_curation import (
-    close_curation_sidecar,
-    record_feed_session,
-    remove_curation_sidecar,
-    upsert_item_curation,
-)
-from src.hyh.utils import normalize_text, sha256_hex
-
 _DEMO_FILENAME_MARKER_RE = re.compile(r"(?:^|[_.-])demo(?:[_.-]|\.)", re.IGNORECASE)
 
 
+def _demo_user_scope() -> str:
+    if hasattr(os, "getuid"):
+        try:
+            return f"uid-{os.getuid()}"
+        except OSError:
+            pass
+    raw_user = (
+        os.environ.get("USERNAME")
+        or os.environ.get("USER")
+        or os.environ.get("LOGNAME")
+        or "user"
+    ).strip()
+    digest = hashlib.sha256(raw_user.encode("utf-8", errors="replace")).hexdigest()[:12]
+    safe_prefix = re.sub(r"[^A-Za-z0-9_-]+", "", raw_user)[:16]
+    return f"{safe_prefix}-{digest}" if safe_prefix else f"user-{digest}"
+
+
 def default_demo_db_path() -> Path:
-    return (Path(tempfile.gettempdir()) / "InformationDietManager-Demo" / "idm_demo_showcase.sqlite3").resolve()
+    return (
+        Path(tempfile.gettempdir())
+        / f"InformationDietManager-Demo-{_demo_user_scope()}"
+        / "idm_demo_showcase.sqlite3"
+    ).resolve()
 
 
 def _assert_safe_demo_path(target: Path) -> Path:
+    from src.hyh.db import default_app_data_dir
+
     resolved = target.expanduser().resolve()
-    personal_default = _default_db_path().resolve()
+    personal_default = (default_app_data_dir() / "idm.sqlite3").resolve()
     if resolved == personal_default:
         raise RuntimeError("Refusing to seed synthetic demo data into the personal default database.")
-    env_db_raw = os.environ.get("IDM_DB_PATH", "").strip()
-    if env_db_raw:
-        env_db = Path(env_db_raw).expanduser().resolve()
-        if resolved == env_db and resolved != default_demo_db_path():
-            raise RuntimeError("Refusing to seed synthetic demo data into the configured IDM_DB_PATH database.")
     temp_root = Path(tempfile.gettempdir()).resolve()
     in_temp = resolved.is_relative_to(temp_root)
     has_demo_marker = bool(_DEMO_FILENAME_MARKER_RE.search(resolved.name))
     if not (in_temp and has_demo_marker):
         raise RuntimeError("Demo database path must reside in OS temp directory AND include 'demo' as a dedicated filename marker.")
+    env_db_raw = os.environ.get("IDM_DB_PATH", "").strip()
+    demo_mode_active = os.environ.get("IDM_DEMO_MODE", "").strip().lower() in {"1", "true", "yes"}
+    if env_db_raw:
+        env_db = Path(env_db_raw).expanduser().resolve()
+        if resolved == env_db and resolved != default_demo_db_path() and not demo_mode_active:
+            raise RuntimeError("Refusing to seed synthetic demo data into the configured IDM_DB_PATH database.")
     return resolved
 
 
@@ -138,7 +146,28 @@ def seed_isolated_demo_database(
     force_reset: bool = True,
 ) -> Dict[str, Any]:
     demo_db = _assert_safe_demo_path(target_db or default_demo_db_path())
-    demo_db.parent.mkdir(parents=True, exist_ok=True)
+
+    from src.hyh import db
+    from src.hyh.app import insert_items
+    from src.hyh.attention_metrics import upsert_page_visit
+    from src.hyh.cognitive_metabolism import remove_diet_mode_sidecar
+    from src.hyh.db import get_conn, init_db
+    from src.hyh.llm_nutrition import _get_nutrition_conn, close_nutrition_sidecar, remove_nutrition_sidecar
+    from src.hyh.models import IngestItem
+    from src.hyh.search_engine import close_search_sidecar
+    from src.hyh.security import credential_path, process_ownership, protect_private_directory
+    from src.hyh.taste_curation import (
+        close_curation_sidecar,
+        record_feed_session,
+        remove_curation_sidecar,
+        upsert_item_curation,
+    )
+    from src.hyh.utils import normalize_text, sha256_hex
+
+    parent_created = not demo_db.parent.exists()
+    demo_db.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if parent_created or demo_db.parent.name.startswith(("InformationDietManager-Demo", "idm-demo-")):
+        protect_private_directory(demo_db.parent)
 
     prev_db = db.DB_PATH
     base_now = int(now_ms if now_ms is not None else time.time() * 1000)
@@ -170,6 +199,8 @@ def seed_isolated_demo_database(
                 stale_cred_tmp.unlink(missing_ok=True)
             for stale_llm_tmp in demo_db.parent.glob(f"{glob.escape(demo_db.name)}.llm_config.json.*.tmp"):
                 stale_llm_tmp.unlink(missing_ok=True)
+            for stale_dm_tmp in demo_db.parent.glob(f"{glob.escape(demo_db.name)}.diet_mode.json.*.tmp"):
+                stale_dm_tmp.unlink(missing_ok=True)
 
         try:
             db.DB_PATH = demo_db

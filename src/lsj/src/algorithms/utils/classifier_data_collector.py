@@ -43,6 +43,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import csv
+import errno
 import hashlib
 import json
 import logging
@@ -82,8 +83,32 @@ def setup_logger(level: str = "INFO") -> logging.Logger:
 
 def log_event(logger: logging.Logger, level: str, event: str, **kwargs):
     payload = {"event": event, **kwargs}
-    msg = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+    msg = json.dumps(payload, ensure_ascii=False, sort_keys=True, allow_nan=False)
     getattr(logger, level.lower(), logger.info)(msg)
+
+
+def _fsync_directory(dir_path: Path) -> None:
+    """Best-effort fsync of a directory entry on POSIX after atomic rename."""
+    if os.name == "nt":
+        return
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    try:
+        fd = os.open(str(dir_path), flags)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError as exc:
+        if exc.errno not in (errno.EINVAL, errno.EBADF, errno.EPERM, errno.EACCES, errno.EROFS):
+            raise
+    finally:
+        os.close(fd)
+
+
+def _clamp_positive_int(name: str, value: Any) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be an integer, not bool")
+    return max(1, int(value))
 
 
 class InvalidConfidenceError(ValueError):
@@ -407,10 +432,16 @@ class AtomicFileIO:
         try:
             with tempfile.NamedTemporaryFile("w", delete=False, encoding=encoding, dir=str(path_obj.parent)) as tf:
                 temp_path = tf.name
+                if os.name != "nt":
+                    try:
+                        os.fchmod(tf.fileno(), 0o600)
+                    except OSError:
+                        pass
                 tf.write(content)
                 tf.flush()
                 os.fsync(tf.fileno())
             os.replace(temp_path, path)
+            _fsync_directory(path_obj.parent)
             temp_path = None
         finally:
             if temp_path is not None:
@@ -447,7 +478,7 @@ class ProgressTracker:
             state.last_update_ts = time.time()
             AtomicFileIO.atomic_write_text(
                 self.progress_path,
-                json.dumps(asdict(state), ensure_ascii=False, indent=2),
+                json.dumps(asdict(state), ensure_ascii=False, indent=2, allow_nan=False),
             )
             log_event(
                 self.logger,
@@ -573,7 +604,7 @@ class DataStore:
                     if needs_separator:
                         f.write("\n")
                     for r in records:
-                        f.write(json.dumps(r.to_dict(), ensure_ascii=False) + "\n")
+                        f.write(json.dumps(r.to_dict(), ensure_ascii=False, allow_nan=False) + "\n")
             else:
                 existing, _ = self.load_existing_records()
                 merged = {r.entry_id: r for r in existing}
@@ -633,6 +664,11 @@ class DataStore:
         try:
             with tempfile.NamedTemporaryFile("w", delete=False, encoding="utf-8", newline="", dir=str(parent)) as tf:
                 temp_path = tf.name
+                if os.name != "nt":
+                    try:
+                        os.fchmod(tf.fileno(), 0o600)
+                    except OSError:
+                        pass
                 writer = csv.DictWriter(
                     tf,
                     fieldnames=["entry_id", "input", "label", "confidence", "model", "created_at"],
@@ -643,6 +679,7 @@ class DataStore:
                 tf.flush()
                 os.fsync(tf.fileno())
             os.replace(temp_path, self.output_path)
+            _fsync_directory(parent)
             temp_path = None
         finally:
             if temp_path is not None:
@@ -652,7 +689,7 @@ class DataStore:
                     pass
 
     def _write_jsonl(self, records: List[Record]):
-        content = "\n".join(json.dumps(r.to_dict(), ensure_ascii=False) for r in records)
+        content = "\n".join(json.dumps(r.to_dict(), ensure_ascii=False, allow_nan=False) for r in records)
         if content:
             content += "\n"
         AtomicFileIO.atomic_write_text(self.output_path, content)
@@ -660,7 +697,7 @@ class DataStore:
     def _write_json(self, records: List[Record]):
         AtomicFileIO.atomic_write_text(
             self.output_path,
-            json.dumps([r.to_dict() for r in records], ensure_ascii=False, indent=2),
+            json.dumps([r.to_dict() for r in records], ensure_ascii=False, indent=2, allow_nan=False),
         )
 
 
@@ -675,7 +712,7 @@ class CircuitBreaker:
         self.open_until = 0.0
 
     def is_open(self) -> bool:
-        return time.time() < self.open_until
+        return time.monotonic() < self.open_until
 
     def on_success(self):
         self.fail_count = 0
@@ -684,7 +721,7 @@ class CircuitBreaker:
     def on_failure(self):
         self.fail_count += 1
         if self.fail_count >= self.fail_threshold:
-            self.open_until = time.time() + self.reset_timeout
+            self.open_until = time.monotonic() + self.reset_timeout
 
 
 class BaseModelClient:
@@ -694,7 +731,7 @@ class BaseModelClient:
         self._closed = False
         self._close_failed = False
         self._close_lock = asyncio.Lock()
-        self.last_request_ts = 0.0
+        self.last_request_ts: Optional[float] = None
         self.min_interval = 1.0 / max(0.1, cfg.qps_limit)
         self._rate_limit_lock = asyncio.Lock()
 
@@ -709,11 +746,12 @@ class BaseModelClient:
 
     async def _rate_limit_wait(self):
         async with self._rate_limit_lock:
-            now = time.time()
-            delta = now - self.last_request_ts
-            if delta < self.min_interval:
-                await asyncio.sleep(self.min_interval - delta)
-            self.last_request_ts = time.time()
+            now = time.monotonic()
+            if self.last_request_ts is not None:
+                delta = now - self.last_request_ts
+                if delta < self.min_interval:
+                    await asyncio.sleep(self.min_interval - delta)
+            self.last_request_ts = time.monotonic()
 
     async def generate(self, prompt: str, temperature: float, max_tokens: int) -> str:
         raise NotImplementedError
@@ -915,10 +953,10 @@ class ModelPool:
                 try:
                     async with sem:
                         st.total_calls += 1
-                        t0 = time.time()
+                        t0 = time.monotonic()
                         coro = client.generate(prompt, temperature, max_tokens)
                         resp = await (asyncio.wait_for(coro, timeout=req_timeout) if req_timeout is not None else coro)
-                        latency = time.time() - t0
+                        latency = max(0.0, time.monotonic() - t0)
                     st.success_calls += 1
                     st.total_latency += latency
                     st.latencies.append(latency)
@@ -987,11 +1025,11 @@ class ClassifierDataCollector:
         self.target_count = runtime_cfg.target_count
         self.temperature = runtime_cfg.temperature
         self.max_tokens = runtime_cfg.max_tokens
-        self.batch_size = max(1, runtime_cfg.batch_size)
-        self.max_workers = max(1, runtime_cfg.max_workers)
+        self.batch_size = _clamp_positive_int("batch_size", runtime_cfg.batch_size)
+        self.max_workers = _clamp_positive_int("max_workers", runtime_cfg.max_workers)
         self.similarity_threshold = runtime_cfg.similarity_threshold
         self.enable_semantic_dedup = bool(runtime_cfg.enable_semantic_dedup)
-        self.flush_every = max(1, runtime_cfg.flush_every)
+        self.flush_every = _clamp_positive_int("flush_every", runtime_cfg.flush_every)
         self.enable_relabel_check = bool(runtime_cfg.enable_relabel_check)
         self.min_confidence = min_confidence
 
@@ -1073,7 +1111,7 @@ class ClassifierDataCollector:
             language_mix_counts={k: 0 for k in self.language_mix_targets},
             status="initializing",
         )
-        self.start_ts = time.time()
+        self.start_ts = time.monotonic()
         self.initial_existing_count = 0
 
     def _try_load_sbert(self):
@@ -1301,6 +1339,18 @@ class ClassifierDataCollector:
             self.bloom.add(text)
             return True
 
+    async def _rollback_dedup(self, entry_id: str, text: str) -> None:
+        """Undo provisional dedup state when a candidate is rejected before acceptance."""
+        async with self._embed_lock:
+            self.id_set.discard(entry_id)
+            self.exact_set.discard(text)
+            if text in self.embedding_texts:
+                idx = len(self.embedding_texts) - 1 - self.embedding_texts[::-1].index(text)
+                self.embedding_texts.pop(idx)
+                if self.embeddings is not None and idx < len(self.embeddings):
+                    remaining = np.delete(self.embeddings, idx, axis=0)
+                    self.embeddings = remaining if len(remaining) > 0 else None
+
     async def _load_existing_state(self):
         log_event(self.logger, "info", "history_load_start", output=self.cfg.output)
         records, stats = self.store.load_existing_records()
@@ -1492,28 +1542,35 @@ class ClassifierDataCollector:
             return False
 
         # Deduplication may have yielded while another worker failed to persist.
-        # Do not start a new relabel request after that failure.
+        # Do not start a new relabel request after that failure; rollback provisional dedup state.
         if self._persistence_error is not None:
+            await self._rollback_dedup(record.entry_id, record.input)
             raise self._persistence_error
         if self._stop_requested:
+            await self._rollback_dedup(record.entry_id, record.input)
             return False
         if not await self._relabel_check(record):
+            await self._rollback_dedup(record.entry_id, record.input)
             async with self._state_lock:
                 self.state.relabel_rejected_count += 1
             return False
 
-        await self._append_record(record, spec)
+        accepted = await self._append_record(record, spec)
+        if not accepted:
+            return False
         return True
 
-    async def _append_record(self, record: Record, spec: Dict[str, str]):
+    async def _append_record(self, record: Record, spec: Dict[str, str]) -> bool:
         async with self._writer_lock:
             if self._persistence_error is not None:
+                await self._rollback_dedup(record.entry_id, record.input)
                 raise self._persistence_error
             if self._stop_requested or self._remaining_target() == 0:
-                return
+                await self._rollback_dedup(record.entry_id, record.input)
+                return False
             if record.entry_id in self._pending_flush_ids:
                 self.state.duplicate_count += 1
-                return
+                return False
 
             self._pending_flush.append(record)
             self._pending_flush_specs.append(spec)
@@ -1526,6 +1583,7 @@ class ClassifierDataCollector:
             if self.state.total_effective_count - self._last_progress_log >= max(200, self.flush_every):
                 self._last_progress_log = self.state.total_effective_count
                 self._log_progress()
+            return True
 
     def _flush_pending_sync(self):
         if self._persistence_error is not None:
@@ -1688,7 +1746,7 @@ class ClassifierDataCollector:
         self._log_summary(final=True)
 
     def _log_progress(self):
-        elapsed = max(1e-6, time.time() - self.start_ts)
+        elapsed = max(1e-6, time.monotonic() - self.start_ts)
         speed = self.state.accepted_new_count / elapsed
         dedup_rate = self.state.duplicate_count / max(1, self.state.attempt_count)
         filter_rate = self.state.filtered_count / max(1, self.state.attempt_count)
@@ -1721,7 +1779,7 @@ class ClassifierDataCollector:
             )
 
     def _log_summary(self, final: bool = False):
-        elapsed = max(1e-6, time.time() - self.start_ts)
+        elapsed = max(1e-6, time.monotonic() - self.start_ts)
         log_event(
             self.logger,
             "info",
@@ -1746,7 +1804,7 @@ class ClassifierDataCollector:
 def parse_model_configs(args) -> List[ModelConfig]:
     if args.model_config:
         raw = args.model_config.strip()
-        if (raw.endswith(".json") or os.path.sep in raw) and os.path.isfile(raw):
+        if (raw.endswith(".json") or os.path.sep in raw or "/" in raw) and os.path.isfile(raw):
             try:
                 with open(raw, "r", encoding="utf-8") as f:
                     raw = f.read()
@@ -1968,11 +2026,11 @@ def cli_main() -> int:
         asyncio.run(async_main())
     except (KeyboardInterrupt, asyncio.CancelledError) as exc:
         print(json.dumps({"success": False, "error": "Collector interrupted; inspect output before resuming.",
-                          "error_type": type(exc).__name__}), file=sys.stderr)
+                          "error_type": type(exc).__name__}, allow_nan=False), file=sys.stderr)
         return 130
     except Exception as exc:
         print(json.dumps({"success": False, "error": "Collector failed; inspect output before resuming.",
-                          "error_type": type(exc).__name__}), file=sys.stderr)
+                          "error_type": type(exc).__name__}, allow_nan=False), file=sys.stderr)
         return 1
     return 0
 

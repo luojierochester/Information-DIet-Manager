@@ -12,10 +12,13 @@ from __future__ import annotations
     - 兼容 sentiment.py 的旧版推理加载方式。
 """
 
+import errno
+import inspect
 import json
 import math
 import os
 import random
+import secrets
 from abc import ABC, abstractmethod
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -152,6 +155,58 @@ def _sanitize_model_cache_name(model_name: str) -> str:
     return sanitized
 
 
+def _fsync_directory(dir_path: Path) -> None:
+    """Best-effort fsync of a directory entry on POSIX after atomic rename."""
+    if os.name == "nt":
+        return
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    try:
+        fd = os.open(str(dir_path), flags)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError as exc:
+        if exc.errno not in (errno.EINVAL, errno.EBADF, errno.EPERM, errno.EACCES, errno.EROFS):
+            raise
+    finally:
+        os.close(fd)
+
+
+def _atomic_write_private_text(path: Path, text: str, encoding: str = "utf-8") -> None:
+    """Atomically write a private file (0o600 on POSIX) with fsync + dir fsync."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.parent / f".{path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(str(tmp_path), flags, 0o600)
+    try:
+        if os.name != "nt":
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
+        handle = os.fdopen(fd, "w", encoding=encoding, newline="")
+        fd = -1
+        with handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+        _fsync_directory(path.parent)
+    except BaseException:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
 
 def ensure_model_cached(model_name_or_path: str, token: Optional[str] = None) -> str:
     """
@@ -188,14 +243,25 @@ def ensure_model_cached(model_name_or_path: str, token: Optional[str] = None) ->
     logger.info("Persistent Hugging Face cache miss, preparing download: %s", model_name_or_path)
 
     if snapshot_download is not None:
-        snapshot_download(
-            repo_id=model_name_or_path,
-            cache_dir=str(HF_HUB_CACHE_DIR),
-            local_dir=str(persistent_dir),
-            local_dir_use_symlinks=False,
-            token=token,
-            resume_download=True,
-        )
+        dl_kwargs: Dict[str, Any] = {
+            "repo_id": model_name_or_path,
+            "cache_dir": str(HF_HUB_CACHE_DIR),
+            "local_dir": str(persistent_dir),
+        }
+        try:
+            sig = inspect.signature(snapshot_download)
+            params = sig.parameters
+            accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        except (TypeError, ValueError):
+            params = {}
+            accepts_var_kw = False
+        if accepts_var_kw or "local_dir_use_symlinks" in params:
+            dl_kwargs["local_dir_use_symlinks"] = False
+        if accepts_var_kw or "resume_download" in params:
+            dl_kwargs["resume_download"] = True
+        if accepts_var_kw or "token" in params:
+            dl_kwargs["token"] = token
+        snapshot_download(**dl_kwargs)
         logger.info("Model snapshot downloaded to persistent cache: %s", persistent_dir)
         return str(persistent_dir)
 
@@ -387,22 +453,80 @@ class SentimentTrainer(BaseTrainer, BasePredictor):
         return df
 
     def split_data(self, df: pd.DataFrame) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-        """按配置将数据稳定拆分为训练、验证和测试集合。"""
+        """按配置将数据稳定拆分为训练、验证和测试集合，稀有类不足时回退非分层拆分。"""
         cfg = self.config
-        train_df, temp_df = train_test_split(
-            df,
-            test_size=cfg.test_size + cfg.val_size,
-            random_state=cfg.random_seed,
-            stratify=df[cfg.label_column],
-        )
+        if isinstance(cfg.test_size, bool) or isinstance(cfg.val_size, bool):
+            raise ValueError("test_size and val_size must be finite numbers, not bool")
+        try:
+            test_size = float(cfg.test_size)
+            val_size = float(cfg.val_size)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("test_size and val_size must be finite numbers") from exc
+        if not math.isfinite(test_size) or not math.isfinite(val_size):
+            raise ValueError("test_size and val_size must be finite numbers")
+        if test_size < 0.0 or val_size < 0.0:
+            raise ValueError(f"test_size and val_size must be >= 0, got test_size={test_size}, val_size={val_size}")
+        holdout_size = test_size + val_size
+        if holdout_size <= 0.0 or holdout_size >= 1.0:
+            raise ValueError(
+                f"test_size + val_size must be strictly between 0 and 1, got {holdout_size}"
+            )
+        if len(df) < 2:
+            raise ValueError(f"Dataset too small to split: rows={len(df)}")
 
-        test_ratio_in_temp = cfg.test_size / (cfg.test_size + cfg.val_size)
-        val_df, test_df = train_test_split(
-            temp_df,
-            test_size=test_ratio_in_temp,
-            random_state=cfg.random_seed,
-            stratify=temp_df[cfg.label_column],
-        )
+        def _can_stratify(frame: pd.DataFrame, ratio: float) -> bool:
+            counts = frame[cfg.label_column].value_counts()
+            n_classes = len(counts)
+            if n_classes < 2 or int(counts.min()) < 2:
+                return False
+            n_right = math.ceil(len(frame) * ratio)
+            n_left = len(frame) - n_right
+            return n_right >= n_classes and n_left >= n_classes
+
+        def _safe_split(frame: pd.DataFrame, ratio: float, stage: str) -> Tuple[pd.DataFrame, pd.DataFrame]:
+            stratify_col = frame[cfg.label_column] if _can_stratify(frame, ratio) else None
+            if stratify_col is None:
+                logger.warning(
+                    "Falling back to non-stratified split at stage=%s because a class has <2 samples or split is too small.",
+                    stage,
+                )
+                return train_test_split(
+                    frame,
+                    test_size=ratio,
+                    random_state=cfg.random_seed,
+                    stratify=None,
+                )
+            try:
+                return train_test_split(
+                    frame,
+                    test_size=ratio,
+                    random_state=cfg.random_seed,
+                    stratify=stratify_col,
+                )
+            except ValueError as exc:
+                logger.warning(
+                    "Stratified split failed at stage=%s (%s); falling back to non-stratified split.",
+                    stage,
+                    exc,
+                )
+                return train_test_split(
+                    frame,
+                    test_size=ratio,
+                    random_state=cfg.random_seed,
+                    stratify=None,
+                )
+
+        train_df, temp_df = _safe_split(df, holdout_size, "train/holdout")
+
+        if test_size == 0.0:
+            val_df = temp_df.copy()
+            test_df = temp_df.iloc[0:0].copy()
+        elif val_size == 0.0:
+            val_df = temp_df.iloc[0:0].copy()
+            test_df = temp_df.copy()
+        else:
+            test_ratio_in_temp = test_size / holdout_size
+            val_df, test_df = _safe_split(temp_df, test_ratio_in_temp, "val/test")
 
         logger.info("Split done. train=%d val=%d test=%d", len(train_df), len(val_df), len(test_df))
         return train_df, val_df, test_df
@@ -542,14 +666,26 @@ class SentimentTrainer(BaseTrainer, BasePredictor):
             raise RuntimeError("Torch runtime is unavailable.")
 
         cfg = self.config
-        if not (0.0 <= float(cfg.label_smoothing) < 1.0):
-            raise ValueError(f"label_smoothing must be in [0.0, 1.0), got {cfg.label_smoothing}")
-        if cfg.max_grad_norm < 0:
-            raise ValueError(f"max_grad_norm must be >= 0, got {cfg.max_grad_norm}")
-        if cfg.warmup_steps < 0:
-            raise ValueError(f"warmup_steps must be >= 0, got {cfg.warmup_steps}")
+        if isinstance(cfg.batch_size, bool) or not isinstance(cfg.batch_size, int) or cfg.batch_size <= 0:
+            raise ValueError(f"batch_size must be a positive int, got {cfg.batch_size!r}")
+        if isinstance(cfg.max_length, bool) or not isinstance(cfg.max_length, int) or cfg.max_length <= 0:
+            raise ValueError(f"max_length must be a positive int, got {cfg.max_length!r}")
+        if isinstance(cfg.epochs, bool) or not isinstance(cfg.epochs, int) or cfg.epochs < 0:
+            raise ValueError(f"epochs must be a non-negative int, got {cfg.epochs!r}")
+        if isinstance(cfg.label_smoothing, bool) or not math.isfinite(float(cfg.label_smoothing)) or not (0.0 <= float(cfg.label_smoothing) < 1.0):
+            raise ValueError(f"label_smoothing must be finite in [0.0, 1.0), got {cfg.label_smoothing!r}")
+        if isinstance(cfg.max_grad_norm, bool) or not math.isfinite(float(cfg.max_grad_norm)) or float(cfg.max_grad_norm) < 0:
+            raise ValueError(f"max_grad_norm must be finite and >= 0, got {cfg.max_grad_norm!r}")
+        if isinstance(cfg.warmup_steps, bool) or not isinstance(cfg.warmup_steps, int) or cfg.warmup_steps < 0:
+            raise ValueError(f"warmup_steps must be a non-negative int, got {cfg.warmup_steps!r}")
+        if cfg.epochs == 0:
+            raise RuntimeError("No valid best checkpoint recorded during training (epochs=0); refusing to continue")
 
-        self._build_label_mapping(train_df[cfg.label_column].tolist())
+        # Preserve full-dataset label mapping if already built (e.g. from run_training_pipeline),
+        # and ensure both train_df and val_df labels are always covered.
+        seen_labels = train_df[cfg.label_column].tolist() + val_df[cfg.label_column].tolist()
+        if not self.label2id or not set(seen_labels).issubset(self.label2id.keys()):
+            self._build_label_mapping(list(self.label2id.keys()) + seen_labels)
 
         if BertTokenizer is None or BertForSequenceClassification is None:
             raise RuntimeError("Transformers runtime is unavailable.")
@@ -798,11 +934,17 @@ class SentimentTrainer(BaseTrainer, BasePredictor):
             "visualization_files": visualization_files,
             "api_version": MODEL_API_VERSION,
         }
-        with open(save_dir / "metadata.json", "w", encoding="utf-8") as f:
-            json.dump(metadata, f, ensure_ascii=False, indent=2)
+        _atomic_write_private_text(
+            save_dir / "metadata.json",
+            json.dumps(metadata, ensure_ascii=False, indent=2, allow_nan=False),
+            encoding="utf-8",
+        )
 
-        with open(save_dir / "train_config.json", "w", encoding="utf-8") as f:
-            json.dump(asdict(cfg), f, ensure_ascii=False, indent=2)
+        _atomic_write_private_text(
+            save_dir / "train_config.json",
+            json.dumps(asdict(cfg), ensure_ascii=False, indent=2, allow_nan=False),
+            encoding="utf-8",
+        )
 
         model_card = (
             f"# sentiment_train\n\n"
@@ -812,8 +954,7 @@ class SentimentTrainer(BaseTrainer, BasePredictor):
             f"- epochs: {cfg.epochs}\n"
             f"- learning_rate: {cfg.learning_rate}\n"
         )
-        with open(save_dir / "model_card.md", "w", encoding="utf-8") as f:
-            f.write(model_card)
+        _atomic_write_private_text(save_dir / "model_card.md", model_card, encoding="utf-8")
 
         logger.info("Model artifacts saved to: %s", save_dir)
         return save_dir
@@ -836,6 +977,7 @@ def run_training_pipeline(
     """一站式训练入口：清洗、切分、训练、测试评估并保存产物。"""
     trainer = SentimentTrainer(config=config)
     clean_df = trainer.load_and_clean_data(df)
+    trainer._build_label_mapping(clean_df[trainer.config.label_column].tolist())
     train_df, val_df, test_df = trainer.split_data(clean_df)
     train_summary = trainer.train(train_df, val_df)
     test_summary = trainer.evaluate_test(test_df)

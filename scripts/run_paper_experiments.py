@@ -63,25 +63,44 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def _git_environment() -> Dict[str, str]:
+    env = os.environ.copy()
+    for name in tuple(env):
+        if (
+            name == "GIT_CONFIG_COUNT"
+            or name.startswith("GIT_CONFIG_KEY_")
+            or name.startswith("GIT_CONFIG_VALUE_")
+        ):
+            env.pop(name, None)
+    env.pop("GIT_CONFIG_PARAMETERS", None)
+    return env
+
+
 def _git_provenance() -> Dict[str, Any]:
     sha: Optional[str] = None
     dirty: Optional[bool] = None
+    git_env = _git_environment()
+    safe_dir = f"safe.directory={ROOT.as_posix()}"
     try:
         sha_res = subprocess.run(
-            ["git", "rev-parse", "HEAD"],
-            cwd=str(ROOT),
+            ["git", "-c", safe_dir, "-C", str(ROOT), "rev-parse", "HEAD"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=git_env,
             timeout=5,
             check=False,
         )
         if sha_res.returncode == 0 and sha_res.stdout.strip():
             sha = sha_res.stdout.strip()
         st_res = subprocess.run(
-            ["git", "status", "--porcelain"],
-            cwd=str(ROOT),
+            ["git", "-c", safe_dir, "-C", str(ROOT), "status", "--porcelain"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=git_env,
             timeout=5,
             check=False,
         )
@@ -188,6 +207,7 @@ def _write_json(path: Path, payload: Any) -> None:
     path.write_text(
         json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True, allow_nan=False) + "\n",
         encoding="utf-8",
+        newline="\n",
     )
 
 
@@ -255,7 +275,7 @@ def _write_booktabs_tex(
 
 def _read_jsonl(path: Path) -> List[Dict[str, Any]]:
     items: List[Dict[str, Any]] = []
-    with path.open("r", encoding="utf-8") as fh:
+    with path.open("r", encoding="utf-8-sig") as fh:
         for line_no, line in enumerate(fh, start=1):
             s = line.strip()
             if not s:
@@ -2605,13 +2625,27 @@ def run_experiments(args: argparse.Namespace) -> Dict[str, Any]:
         inputs_sha256[str(splits_path)] = _sha256_file(splits_path)
 
         gold_by_uid = {str(r["doc_uid"]): r for r in _read_jsonl(gold_path)}
-        splits_obj = json.loads(splits_path.read_text(encoding="utf-8"))
-        audit_obj = splits_obj.get("leakage_audit")
-        if isinstance(audit_obj, dict) and not bool(audit_obj.get("all_checks_passed", False)):
-            raise ValueError(f"splits.json failed leakage_audit check: {audit_obj}")
-        cert_obj = splits_obj.get("leakage_certificate")
-        if isinstance(cert_obj, dict) and not bool(cert_obj.get("passed", False)):
-            raise ValueError(f"splits.json failed leakage_certificate check: {cert_obj}")
+        splits_obj = json.loads(splits_path.read_text(encoding="utf-8-sig"))
+        if not isinstance(splits_obj, dict):
+            raise ValueError(f"Splits file {splits_path} must contain a JSON object.")
+        audit_present = "leakage_audit" in splits_obj and splits_obj["leakage_audit"] is not None
+        cert_present = "leakage_certificate" in splits_obj and splits_obj["leakage_certificate"] is not None
+        if audit_present:
+            audit_obj = splits_obj["leakage_audit"]
+            if not isinstance(audit_obj, dict) or audit_obj.get("all_checks_passed") is not True:
+                raise ValueError(f"splits.json failed leakage_audit check: {audit_obj}")
+        if cert_present:
+            cert_obj = splits_obj["leakage_certificate"]
+            if not isinstance(cert_obj, dict):
+                raise ValueError(f"splits.json failed leakage_certificate check: {cert_obj}")
+            if "passed" in cert_obj:
+                cert_passed = cert_obj.get("passed") is True
+            elif "all_checks_passed" in cert_obj:
+                cert_passed = cert_obj.get("all_checks_passed") is True
+            else:
+                cert_passed = False
+            if not cert_passed:
+                raise ValueError(f"splits.json failed leakage_certificate check: {cert_obj}")
         expected_gold_sha = splits_obj.get("gold_sha256")
         if expected_gold_sha and str(expected_gold_sha).lower() != inputs_sha256[str(gold_path)].lower():
             raise ValueError(
@@ -2619,6 +2653,18 @@ def run_experiments(args: argparse.Namespace) -> Dict[str, Any]:
             )
         cal_uids = [str(u) for u in splits_obj["splits"]["cal"]]
         test_uids = [str(u) for u in splits_obj["splits"]["test"]]
+        if len(cal_uids) != len(set(cal_uids)):
+            raise ValueError("cal split contains duplicate doc_uid entries.")
+        if len(test_uids) != len(set(test_uids)):
+            raise ValueError("test split contains duplicate doc_uid entries.")
+        if not set(cal_uids).isdisjoint(test_uids):
+            overlap_sample = ", ".join(sorted(set(cal_uids) & set(test_uids))[:5])
+            raise ValueError(f"cal and test splits must be disjoint; overlapping doc_uid(s): {overlap_sample}")
+        if not audit_present and not cert_present:
+            raise ValueError(
+                "splits.json must contain a valid leakage certificate "
+                "('leakage_audit' with all_checks_passed=True or 'leakage_certificate' with passed=True)."
+            )
 
         if args.predictions_dir:
             pred_dir = Path(args.predictions_dir)
@@ -2628,7 +2674,7 @@ def run_experiments(args: argparse.Namespace) -> Dict[str, Any]:
             if harness_prov_path.is_file():
                 inputs_sha256[str(harness_prov_path)] = _sha256_file(harness_prov_path)
                 try:
-                    harness_prov = json.loads(harness_prov_path.read_text(encoding="utf-8"))
+                    harness_prov = json.loads(harness_prov_path.read_text(encoding="utf-8-sig"))
                 except json.JSONDecodeError as exc:
                     raise ValueError(f"Invalid JSON in {harness_prov_path}: {exc}") from exc
                 if not isinstance(harness_prov, dict):
@@ -2670,7 +2716,7 @@ def run_experiments(args: argparse.Namespace) -> Dict[str, Any]:
         if args.qrels:
             qrels_path = Path(args.qrels)
             inputs_sha256[str(qrels_path)] = _sha256_file(qrels_path)
-            qrels_payload = json.loads(qrels_path.read_text(encoding="utf-8"))
+            qrels_payload = json.loads(qrels_path.read_text(encoding="utf-8-sig"))
 
     if len(cal_uids) != len(set(cal_uids)):
         raise ValueError("cal split contains duplicate doc_uid entries.")

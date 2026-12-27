@@ -4,6 +4,8 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
+from pathlib import Path
 import secrets
 import sqlite3
 import time
@@ -20,8 +22,8 @@ from .ingestion_parsers import _reject_json_constant
 from .models import IngestItem, MAX_INGEST_TS
 from .owned_work import run_owned_sync
 from .llm_nutrition import evict_item_nutrition, remove_nutrition_sidecar
-from .search_engine import evict_item_from_search_index, remove_search_index
-from .taste_curation import evict_item_curation, remove_curation_sidecar
+from .search_engine import evict_item_from_search_index, fts_sidecar_path, remove_search_index
+from .taste_curation import curation_sidecar_path, evict_item_curation, remove_curation_sidecar
 from .utils import normalize_url, sanitize_ingest_url, sha256_hex
 
 MAX_BACKUP_RECORDS = 10000
@@ -232,6 +234,21 @@ def _prepare_backup_response(*, from_ts: Optional[int] = None, to_ts: Optional[i
         raise
 
 
+def _has_sidecar_state() -> bool:
+    base = str(db.DB_PATH or "").strip()
+    if not base or base == ":memory:" or base.startswith("file::memory:"):
+        return False
+    sidecar_bases = (
+        str(fts_sidecar_path(db.DB_PATH)),
+        f"{base}.nutrition.sqlite3",
+        str(curation_sidecar_path(db.DB_PATH)),
+    )
+    candidates = [Path(f"{base}.diet_mode.json")]
+    for sidecar in sidecar_bases:
+        candidates.extend(Path(f"{sidecar}{suffix}") for suffix in ("", "-wal", "-shm", "-journal"))
+    return any(os.path.lexists(candidate) for candidate in candidates)
+
+
 def _delete_item_sync(item_id: int):
     with get_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -251,16 +268,30 @@ def _delete_item_sync(item_id: int):
             conn.execute("SELECT COALESCE(MAX(id), 0) FROM items").fetchone()[0]
         )
         is_wal = _is_wal_mode(conn)
-    evict_item_from_search_index(
-        db.DB_PATH,
-        item_id=item_id,
-        database_id=str(rev_before["database_id"]),
-        old_revision=int(rev_before["revision"]),
-        new_revision=rev_after,
-        new_max_id=new_max_id,
-    )
-    evict_item_nutrition(db.DB_PATH, item_id=item_id)
-    evict_item_curation(db.DB_PATH, item_id=item_id)
+    err_log = logging.getLogger("uvicorn.error")
+    for name, fn in (
+        (
+            "search_index",
+            lambda: evict_item_from_search_index(
+                db.DB_PATH,
+                item_id=item_id,
+                database_id=str(rev_before["database_id"]),
+                old_revision=int(rev_before["revision"]),
+                new_revision=rev_after,
+                new_max_id=new_max_id,
+            ),
+        ),
+        ("nutrition_sidecar", lambda: evict_item_nutrition(db.DB_PATH, item_id=item_id)),
+        ("curation_sidecar", lambda: evict_item_curation(db.DB_PATH, item_id=item_id)),
+    ):
+        try:
+            fn()
+        except Exception as exc:
+            err_log.warning(
+                "Failed to evict deleted item from %s (%s)",
+                name,
+                type(exc).__name__,
+            )
     if is_wal:
         _checkpoint_wal_after_delete()
     return {"deleted": 1, "analysis_cleared": True}
@@ -285,11 +316,12 @@ def _cleanup_sidecars_after_replace() -> None:
 
 
 def _delete_all_sync():
+    had_sidecars = _has_sidecar_state()
     with get_conn() as conn:
         conn.execute("BEGIN IMMEDIATE")
         count = conn.execute("SELECT COUNT(*) FROM items").fetchone()[0]
         clear_all(conn)
-        if count > 0:
+        if count > 0 or had_sidecars:
             conn.execute(
                 "UPDATE items_revision SET database_id = ?, revision = revision + 1 WHERE singleton = 1",
                 (secrets.token_hex(16),),
@@ -343,16 +375,17 @@ def install_data_routes(app, insert_items):
                 digest = hashlib.sha256(canonical_items(raw["items"])).hexdigest()
                 if digest != backup.sha256:
                     raise ValueError()
+                seen_url_hashes = {
+                    sha256_hex(normalize_url(sanitize_ingest_url(str(item.url))))
+                    for item in backup.items
+                }
             except (ValueError, TypeError, KeyError, UnicodeError, RecursionError):
                 raise HTTPException(422, "Invalid, unsupported or damaged page-record backup") from None
 
-            seen_url_hashes = {
-                sha256_hex(normalize_url(sanitize_ingest_url(str(item.url))))
-                for item in backup.items
-            }
             if len(seen_url_hashes) != len(backup.items):
                 raise HTTPException(422, "Backup contains duplicate normalized page URLs; nothing changed")
 
+            had_sidecars = _has_sidecar_state() if mode == "replace" else False
             with get_conn() as conn:
                 conn.execute("BEGIN IMMEDIATE")
                 had_items = False
@@ -362,7 +395,7 @@ def install_data_routes(app, insert_items):
                 inserted, duplicates = insert_items(backup.items, connection=conn, preserve_text=True)
                 if mode == "replace" and duplicates:
                     raise HTTPException(422, "Backup contains duplicate normalized page URLs; nothing changed")
-                if mode == "replace" and (had_items or inserted > 0):
+                if mode == "replace" and (had_items or inserted > 0 or had_sidecars):
                     # Rotate database_id so stale sidecars self-reset even if process crashes before unlink.
                     conn.execute(
                         "UPDATE items_revision SET database_id = ?, revision = revision + 1 WHERE singleton = 1",

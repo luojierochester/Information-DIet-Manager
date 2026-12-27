@@ -1,24 +1,30 @@
-"""Product-grade single-process Windows Desktop Launcher & System Tray Supervisor.
+"""Product-grade single-process Cross-Platform Desktop Launcher & Supervisor.
 
 Capabilities:
-1. Single-process unified FastAPI + compiled Vue frontend hosting on loopback.
+1. Single-process unified FastAPI + compiled Vue frontend hosting on loopback
+   across Windows, macOS, and Linux.
 2. Zero-copy-paste auto-unlock via a single-use 256-bit ephemeral bootstrap nonce
-   delivered to a native Edge/Chrome ``--app=...`` desktop window (never exposing
-   capability keys in URLs, browser storage, or logs).
-3. Pure-stdlib 64-bit Win32 system tray icon (``Shell_NotifyIconW``) with right-click
-   menu ("打开信息饮食控制台", "打开本地数据目录", "安全退出服务") and native ``MessageBoxW``
-   1-click confirmation prompts when the Chrome extension requests PKCE pairing.
+   delivered to a native Edge/Chrome/Brave/Chromium ``--app=...`` window (never
+   exposing capability keys in URLs, browser storage, stdout, or logs).
+3. Windows: pure-stdlib 64-bit Win32 system tray icon (``Shell_NotifyIconW``) with
+   right-click menu, ``TaskbarCreated`` auto-recovery, ``WM_ENDSESSION`` clean
+   drain, and native ``MessageBoxW`` 1-click PKCE extension pairing confirmation.
+4. macOS & Linux: ``SIGTERM``/``SIGINT`` clean-drain service loop, headless/SSH
+   safety (never hijacking SSH with a terminal browser), native ``osascript`` /
+   ``zenity`` / ``kdialog`` PKCE extension pairing dialogs, and isolated ephemeral
+   ``--demo`` sandboxes cleaned up after server shutdown.
 """
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable, Mapping, Sequence
 import copy
 import ctypes
-from ctypes import wintypes
 import hashlib
 import os
 from pathlib import Path
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -36,6 +42,32 @@ if str(PROJECT_ROOT) not in sys.path:
 _DEVNULL_STREAMS: list[object] = []
 _LOOPBACK_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
+_MACOS_PAIRING_APPLESCRIPT = "\n".join(
+    [
+        "on run argv",
+        "    set clientName to item 1 of argv",
+        "    set originStr to item 2 of argv",
+        "    set verifyCode to item 3 of argv",
+        '    set promptText to "Browser extension pairing request:" & return & return & '
+        '"Client: " & clientName & return & '
+        '"Origin: " & originStr & return & '
+        '"Verification code: " & verifyCode & return & return & '
+        '"Allow write-only collector pairing? (Cannot read or delete your data)"',
+        '    display dialog promptText with title "Information Diet Manager" '
+        'buttons {"Deny", "Allow"} default button "Deny"',
+        "    return button returned of result",
+        "end run",
+    ]
+)
+
+
+def _is_windowless_python() -> bool:
+    """Detect Windows pythonw.exe BEFORE _ensure_stdio_streams() replaces None streams."""
+    if os.name != "nt":
+        return False
+    exe_name = Path(sys.executable or "").name.lower()
+    return exe_name == "pythonw.exe" or (sys.stdout is None and sys.stderr is None)
+
 
 def _ensure_stdio_streams() -> None:
     """Prevent pythonw.exe (where sys.stdout/sys.stderr are None) from crashing logging."""
@@ -46,11 +78,31 @@ def _ensure_stdio_streams() -> None:
             setattr(sys, name, stream)
 
 
+def _show_windows_error_box(title: str, message: str) -> None:
+    """Display a modal Win32 error dialog when running under pythonw.exe."""
+    if os.name != "nt":
+        return
+    try:
+        from ctypes import wintypes
+
+        MB_OK = 0x00000000
+        MB_ICONERROR = 0x00000010
+        MB_TOPMOST = 0x00040000
+        user32 = ctypes.windll.user32
+        user32.MessageBoxW.argtypes = [wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.UINT]
+        user32.MessageBoxW.restype = ctypes.c_int
+        user32.MessageBoxW(None, message, title, MB_OK | MB_ICONERROR | MB_TOPMOST)
+    except Exception:
+        pass
+
+
 def _enable_windows_high_dpi() -> None:
     """Enable Per-Monitor V2 High-DPI awareness so Win32 tray menus & dialogs stay crisp on 2K/4K screens."""
     if os.name != "nt":
         return
     try:
+        from ctypes import wintypes
+
         # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
         ctypes.windll.user32.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
         ctypes.windll.user32.SetProcessDpiAwarenessContext.restype = wintypes.BOOL
@@ -69,13 +121,21 @@ def _enable_windows_high_dpi() -> None:
         pass
 
 
+def _configure_loopback_socket(sock: socket.socket) -> None:
+    """Apply platform-appropriate socket reuse/exclusivity flags before bind()."""
+    if os.name == "nt":
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+    else:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+
+
 def _bind_loopback_socket(preferred: int = 8000) -> tuple[socket.socket, int]:
     """Bind a loopback listening socket atomically to eliminate port-probe TOCTOU."""
     if preferred > 0:
         s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
-            if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
-                s.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            _configure_loopback_socket(s)
             s.bind(("127.0.0.1", preferred))
             s.listen(128)
             return s, preferred
@@ -83,8 +143,7 @@ def _bind_loopback_socket(preferred: int = 8000) -> tuple[socket.socket, int]:
             s.close()
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
-        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
-            s.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        _configure_loopback_socket(s)
         s.bind(("127.0.0.1", 0))
         s.listen(128)
         return s, int(s.getsockname()[1])
@@ -125,7 +184,10 @@ def _ensure_frontend_dist() -> Path:
         return dist_dir
     npm_cmd = shutil.which("npm")
     if not npm_cmd:
-        raise RuntimeError("frontend/dist is missing and npm was not found on PATH; run 'npm --prefix frontend run build' first.")
+        raise RuntimeError(
+            "frontend/dist is missing and npm was not found on PATH; "
+            "run 'npm --prefix frontend run build' first."
+        )
     flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
     if not (PROJECT_ROOT / "frontend" / "node_modules").is_dir():
         subprocess.check_call(
@@ -139,41 +201,176 @@ def _ensure_frontend_dist() -> Path:
     return dist_dir
 
 
-def _find_app_mode_browser() -> str | None:
-    if os.name != "nt":
+def _has_gui_display(
+    *,
+    os_name: str | None = None,
+    platform: str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    """Return True when an interactive local desktop display is available."""
+    effective_os = os.name if os_name is None else os_name
+    effective_platform = sys.platform if platform is None else platform
+    effective_env = os.environ if env is None else env
+    if effective_os == "nt":
+        return True
+    if effective_platform == "darwin":
+        return not bool(
+            (effective_env.get("SSH_CONNECTION") or "").strip()
+            or (effective_env.get("SSH_TTY") or "").strip()
+        )
+    return bool(
+        (effective_env.get("DISPLAY") or "").strip()
+        or (effective_env.get("WAYLAND_DISPLAY") or "").strip()
+    )
+
+
+def _find_app_mode_browser(
+    *,
+    os_name: str | None = None,
+    platform: str | None = None,
+    env: Mapping[str, str] | None = None,
+    home: Path | None = None,
+    which: Callable[[str], str | None] | None = None,
+) -> str | None:
+    """Locate a Chromium-family browser supporting ``--app=...`` on Windows, macOS, or Linux."""
+    effective_os = os.name if os_name is None else os_name
+    effective_platform = sys.platform if platform is None else platform
+    effective_env = os.environ if env is None else env
+    effective_home = Path.home() if home is None else Path(home)
+    effective_which = shutil.which if which is None else which
+
+    if effective_os == "nt":
+        pf_x86 = effective_env.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
+        pf = effective_env.get("ProgramFiles", r"C:\Program Files")
+        local_app_data = effective_env.get("LOCALAPPDATA", "")
+        candidates = [
+            Path(pf_x86) / "Microsoft" / "Edge" / "Application" / "msedge.exe",
+            Path(pf) / "Microsoft" / "Edge" / "Application" / "msedge.exe",
+            Path(pf) / "Google" / "Chrome" / "Application" / "chrome.exe",
+            Path(pf_x86) / "Google" / "Chrome" / "Application" / "chrome.exe",
+            Path(pf) / "BraveSoftware" / "Brave-Browser" / "Application" / "brave.exe",
+            Path(pf_x86) / "BraveSoftware" / "Brave-Browser" / "Application" / "brave.exe",
+            Path(pf) / "Chromium" / "Application" / "chrome.exe",
+        ]
+        if local_app_data:
+            candidates.extend(
+                [
+                    Path(local_app_data) / "Google" / "Chrome" / "Application" / "chrome.exe",
+                    Path(local_app_data) / "BraveSoftware" / "Brave-Browser" / "Application" / "brave.exe",
+                    Path(local_app_data) / "Chromium" / "Application" / "chrome.exe",
+                ]
+            )
+        for path in candidates:
+            if path.is_file():
+                return str(path)
+        for name in ("msedge", "chrome", "brave", "chromium"):
+            found = effective_which(name)
+            if found:
+                return found
         return None
-    candidates = [
-        Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "Microsoft" / "Edge" / "Application" / "msedge.exe",
-        Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Microsoft" / "Edge" / "Application" / "msedge.exe",
-        Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Google" / "Chrome" / "Application" / "chrome.exe",
-        Path(os.environ.get("LOCALAPPDATA", "")) / "Google" / "Chrome" / "Application" / "chrome.exe",
-    ]
-    for path in candidates:
-        if path.is_file():
-            return str(path)
-    return shutil.which("msedge") or shutil.which("chrome")
+
+    if effective_platform == "darwin":
+        app_bundles = (
+            ("Google Chrome.app", "Google Chrome"),
+            ("Microsoft Edge.app", "Microsoft Edge"),
+            ("Brave Browser.app", "Brave Browser"),
+            ("Chromium.app", "Chromium"),
+        )
+        for base in (Path("/Applications"), effective_home / "Applications"):
+            for bundle_name, binary_name in app_bundles:
+                candidate = base / bundle_name / "Contents" / "MacOS" / binary_name
+                if candidate.is_file():
+                    return str(candidate)
+        return None
+
+    for name in (
+        "google-chrome",
+        "google-chrome-stable",
+        "chromium",
+        "chromium-browser",
+        "microsoft-edge",
+        "brave-browser",
+    ):
+        found = effective_which(name)
+        if found:
+            return found
+    return None
 
 
-def open_desktop_console(port: int) -> None:
+def open_desktop_console(port: int) -> bool:
+    """Open the unified UI with single-use bootstrap nonce, or print a safe headless banner."""
+    origin = f"http://127.0.0.1:{port}"
+    if not _has_gui_display():
+        from src.hyh import db
+        from src.hyh.security import credential_path
+
+        cred_file = credential_path(db.DB_PATH)
+        print(
+            f"[IDM] Headless session detected (no GUI display). Open {origin} via port-forwarding.\n"
+            f"[IDM] Local access key file: {cred_file} (keys are never printed to stdout/logs)."
+        )
+        return False
+
     from src.hyh.pairing import GLOBAL_PAIRING
 
-    origin = f"http://127.0.0.1:{port}"
     nonce = GLOBAL_PAIRING.issue_desktop_bootstrap(origin, ttl_seconds=45.0)
     launch_url = f"{origin}/#idm-bootstrap={nonce}"
     browser_exe = _find_app_mode_browser()
     if browser_exe:
-        flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-        subprocess.Popen(
-            [browser_exe, f"--app={launch_url}", "--window-size=1360,900"],
-            creationflags=flags,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-    else:
-        webbrowser.open(launch_url)
+        popen_kwargs: dict[str, object] = {
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+        }
+        if os.name == "nt":
+            popen_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+        else:
+            popen_kwargs["start_new_session"] = True
+        try:
+            subprocess.Popen(
+                [browser_exe, f"--app={launch_url}", "--window-size=1360,900"],
+                **popen_kwargs,
+            )
+            return True
+        except OSError as exc:
+            print(f"[IDM] Failed to launch app-mode browser ({exc}); falling back to default browser.", file=sys.stderr)
+    webbrowser.open(launch_url)
+    return True
 
 
-def open_data_directory() -> None:
+def _open_folder_in_file_manager(folder: Path) -> bool:
+    if os.name == "nt":
+        os.startfile(str(folder))  # type: ignore[attr-defined]
+        return True
+    if not _has_gui_display():
+        print(f"[IDM] Directory path: {folder}")
+        return False
+    if sys.platform == "darwin":
+        opener = shutil.which("open") or "open"
+        try:
+            subprocess.Popen(
+                [opener, str(folder)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            return True
+        except OSError:
+            return False
+    xdg_open = shutil.which("xdg-open")
+    if xdg_open:
+        try:
+            subprocess.Popen(
+                [xdg_open, str(folder)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            return True
+        except OSError:
+            return False
+    print(f"[IDM] Directory path: {folder}")
+    return False
+
+
+def open_data_directory() -> bool:
     from src.hyh import db
     from src.hyh.security import protect_private_directory
 
@@ -182,20 +379,184 @@ def open_data_directory() -> None:
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     if created:
         protect_private_directory(folder)
-    if os.name == "nt":
-        os.startfile(str(folder))  # type: ignore[attr-defined]
-    else:
-        webbrowser.open(folder.as_uri())
+    return _open_folder_in_file_manager(folder)
 
 
-def open_extension_directory() -> None:
+def open_extension_directory() -> bool:
     ext_dir = PROJECT_ROOT / "chrome-extension"
     if not ext_dir.is_dir():
-        return
+        return False
+    return _open_folder_in_file_manager(ext_dir)
+
+
+def _format_pairing_prompt_text(candidate: Mapping[str, str]) -> str:
+    return (
+        f"检测到浏览器扩展请求连接本机服务：\n\n"
+        f"客户端名称：{candidate['client_name']}\n"
+        f"扩展来源（请核对）：{candidate['origin']}\n"
+        f"安全校验码：{candidate['verification_code']}\n\n"
+        f"是否允许配对？（默认“否”；仅授予只写页面采集 collector 权限，无法读取或删除数据）"
+    )
+
+
+def _has_native_pairing_dialog_support() -> bool:
     if os.name == "nt":
-        os.startfile(str(ext_dir))  # type: ignore[attr-defined]
-    else:
-        webbrowser.open(ext_dir.as_uri())
+        return True
+    if not _has_gui_display():
+        return False
+    if sys.platform == "darwin":
+        return bool(shutil.which("osascript"))
+    return bool(shutil.which("zenity") or shutil.which("kdialog"))
+
+
+def prompt_native_pairing_dialog(
+    candidate: Mapping[str, str],
+    *,
+    timeout: float = 90.0,
+) -> bool | None:
+    """Show a native OS confirmation dialog for extension PKCE pairing.
+
+    Returns:
+        ``True`` if explicitly approved, ``False`` if explicitly denied/cancelled,
+        or ``None`` if the dialog could not be displayed or timed out (caller MUST
+        call ``GLOBAL_PAIRING.reset_native_prompt(request_id)``).
+    """
+    if os.name == "nt":
+        try:
+            from ctypes import wintypes
+
+            MB_YESNO = 0x00000004
+            MB_ICONQUESTION = 0x00000020
+            MB_DEFBUTTON2 = 0x00000100
+            MB_TOPMOST = 0x00040000
+            IDYES = 6
+            user32 = ctypes.windll.user32
+            user32.MessageBoxW.argtypes = [wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.UINT]
+            user32.MessageBoxW.restype = ctypes.c_int
+            ans = user32.MessageBoxW(
+                None,
+                _format_pairing_prompt_text(candidate),
+                "Information Diet Manager · 扩展一键配对授权",
+                MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_TOPMOST,
+            )
+            if ans == 0:
+                return None
+            return ans == IDYES
+        except Exception:
+            return None
+
+    if not _has_gui_display():
+        return None
+
+    if sys.platform == "darwin":
+        osascript_bin = shutil.which("osascript")
+        if not osascript_bin:
+            return None
+        try:
+            res = subprocess.run(
+                [
+                    osascript_bin,
+                    "-e",
+                    _MACOS_PAIRING_APPLESCRIPT,
+                    "--",
+                    str(candidate["client_name"]),
+                    str(candidate["origin"]),
+                    str(candidate["verification_code"]),
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if res.returncode == 0:
+            choice = (res.stdout or "").strip()
+            if choice == "Allow":
+                return True
+            if choice == "Deny":
+                return False
+            return None
+        stderr_lower = (res.stderr or "").lower()
+        if "-128" in stderr_lower or "user canceled" in stderr_lower:
+            return False
+        return None
+
+    msg = _format_pairing_prompt_text(candidate)
+    zenity_bin = shutil.which("zenity")
+    if zenity_bin:
+        try:
+            res = subprocess.run(
+                [
+                    zenity_bin,
+                    "--question",
+                    "--no-markup",
+                    "--title",
+                    "Information Diet Manager · Pairing Request",
+                    "--text",
+                    msg,
+                    "--default-cancel",
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if res.returncode == 0:
+            return True
+        if res.returncode == 1:
+            return False
+        return None
+
+    kdialog_bin = shutil.which("kdialog")
+    if kdialog_bin:
+        try:
+            res = subprocess.run(
+                [
+                    kdialog_bin,
+                    "--yesno",
+                    msg,
+                    "--title",
+                    "Information Diet Manager · Pairing Request",
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if res.returncode == 0:
+            return True
+        if res.returncode == 1:
+            return False
+        return None
+
+    return None
+
+
+def _dispatch_native_pairing_prompt(candidate: Mapping[str, str], *, timeout: float = 90.0) -> bool | None:
+    from src.hyh.pairing import GLOBAL_PAIRING
+
+    request_id = str(candidate["request_id"])
+    try:
+        decision = prompt_native_pairing_dialog(candidate, timeout=timeout)
+    except Exception:
+        GLOBAL_PAIRING.reset_native_prompt(request_id)
+        return None
+    if decision is None:
+        GLOBAL_PAIRING.reset_native_prompt(request_id)
+        return None
+    GLOBAL_PAIRING.resolve(request_id, approve=decision)
+    return decision
 
 
 def create_windows_desktop_shortcut() -> bool:
@@ -241,68 +602,72 @@ def create_windows_desktop_shortcut() -> bool:
 
 
 def _start_embedded_server(port: int, *, listen_socket: socket.socket | None = None):
-    import uvicorn
-    import uvicorn.config
+    started = False
+    server = None
+    thread = None
+    try:
+        import uvicorn
+        import uvicorn.config
 
-    _ensure_stdio_streams()
-    os.environ["IDM_SERVE_FRONTEND"] = "1"
-    os.environ["IDM_DESKTOP_MODE"] = "1"
-    default_origins = (
-        "http://127.0.0.1:5173,http://localhost:5173,"
-        "http://127.0.0.1:4173,http://localhost:4173"
-    )
-    existing = os.environ.get("IDM_FRONTEND_ORIGINS", default_origins)
-    os.environ["IDM_FRONTEND_ORIGINS"] = _merge_frontend_origins(existing, port)
+        _ensure_stdio_streams()
+        os.environ["IDM_SERVE_FRONTEND"] = "1"
+        os.environ["IDM_DESKTOP_MODE"] = "1"
+        from src.hyh.security import DEFAULT_ORIGINS
 
-    log_config = copy.deepcopy(uvicorn.config.LOGGING_CONFIG)
-    for formatter in log_config.get("formatters", {}).values():
-        if isinstance(formatter, dict) and "use_colors" in formatter:
-            formatter["use_colors"] = False
-        elif isinstance(formatter, dict) and "()" in formatter:
-            formatter["use_colors"] = False
+        existing = os.environ.get("IDM_FRONTEND_ORIGINS", DEFAULT_ORIGINS)
+        os.environ["IDM_FRONTEND_ORIGINS"] = _merge_frontend_origins(existing, port)
 
-    config = uvicorn.Config(
-        "src.backend_api.app:app",
-        host="127.0.0.1",
-        port=port,
-        log_level="warning",
-        log_config=log_config,
-        proxy_headers=False,
-        timeout_keep_alive=1,
-    )
-    server = uvicorn.Server(config)
-    sockets = [listen_socket] if listen_socket is not None else None
-    thread = threading.Thread(
-        target=lambda: server.run(sockets=sockets),
-        name="idm-uvicorn-desktop",
-        daemon=True,
-    )
-    thread.start()
+        log_config = copy.deepcopy(uvicorn.config.LOGGING_CONFIG)
+        for formatter in log_config.get("formatters", {}).values():
+            if isinstance(formatter, dict) and "use_colors" in formatter:
+                formatter["use_colors"] = False
+            elif isinstance(formatter, dict) and "()" in formatter:
+                formatter["use_colors"] = False
 
-    deadline = time.monotonic() + 15.0
-    health_url = f"http://127.0.0.1:{port}/health"
-    while time.monotonic() < deadline:
-        if not thread.is_alive():
-            if listen_socket is not None:
-                try:
-                    listen_socket.close()
-                except OSError:
-                    pass
-            raise RuntimeError("Embedded IDM backend exited during startup (check if another instance holds the DB lock).")
-        try:
-            with _LOOPBACK_OPENER.open(health_url, timeout=1.0) as resp:
-                if resp.status == 200:
-                    return server, thread
-        except Exception:
-            time.sleep(0.1)
-    server.should_exit = True
-    thread.join(timeout=2.0)
-    if listen_socket is not None:
-        try:
-            listen_socket.close()
-        except OSError:
-            pass
-    raise RuntimeError("Timed out waiting for embedded IDM server startup.")
+        config = uvicorn.Config(
+            "src.backend_api.app:app",
+            host="127.0.0.1",
+            port=port,
+            log_level="warning",
+            log_config=log_config,
+            proxy_headers=False,
+            timeout_keep_alive=1,
+        )
+        server = uvicorn.Server(config)
+        sockets = [listen_socket] if listen_socket is not None else None
+        thread = threading.Thread(
+            target=lambda: server.run(sockets=sockets),
+            name="idm-uvicorn-desktop",
+            daemon=True,
+        )
+        thread.start()
+        started = True
+
+        deadline = time.monotonic() + 15.0
+        health_url = f"http://127.0.0.1:{port}/health"
+        while time.monotonic() < deadline:
+            if not thread.is_alive():
+                raise RuntimeError(
+                    "Embedded IDM backend exited during startup (check if another instance holds the DB lock)."
+                )
+            try:
+                with _LOOPBACK_OPENER.open(health_url, timeout=1.0) as resp:
+                    if resp.status == 200:
+                        return server, thread
+            except Exception:
+                time.sleep(0.1)
+        raise RuntimeError("Timed out waiting for embedded IDM server startup.")
+    except BaseException:
+        if started and server is not None:
+            server.should_exit = True
+        if started and thread is not None and thread.is_alive():
+            thread.join(timeout=2.0)
+        if listen_socket is not None:
+            try:
+                listen_socket.close()
+            except OSError:
+                pass
+        raise
 
 
 def _run_headless_self_check(port: int) -> int:
@@ -325,6 +690,7 @@ def _run_headless_self_check(port: int) -> int:
             os.environ["IDM_FRONTEND_DIST"] = str(synth_dist)
         else:
             _ensure_frontend_dist()
+        os.environ["IDM_DEMO_MODE"] = "0"
         os.environ["IDM_DB_PATH"] = str(Path(temp_dir) / "desktop-check.sqlite3")
         from src.hyh import db
 
@@ -436,8 +802,105 @@ def _run_headless_self_check(port: int) -> int:
             thread.join(timeout=8.0)
 
 
-def _run_windows_tray_loop(port: int, server) -> None:
+def _run_posix_service_loop(
+    port: int,
+    server,
+    thread: threading.Thread,
+    *,
+    demo_mode: bool = False,
+    data_dir: Path | None = None,
+    poll_interval: float = 0.5,
+) -> int:
+    """macOS & Linux service loop with SIGTERM/SIGINT clean drain and native pairing prompts."""
+    from src.hyh.pairing import GLOBAL_PAIRING
+
+    stop_event = threading.Event()
+    mode_label = "Isolated Demo Sandbox (ephemeral)" if demo_mode else "Personal Local Data"
+    resolved_dir = data_dir
+    if resolved_dir is None:
+        from src.hyh import db
+
+        resolved_dir = db.DB_PATH.parent
+
+    print(
+        f"\n"
+        f"============================================================\n"
+        f"  Information Diet Manager · Desktop Service Ready\n"
+        f"  Local URL : http://127.0.0.1:{port}\n"
+        f"  Mode      : {mode_label}\n"
+        f"  Data Dir  : {resolved_dir}\n"
+        f"  Stop Hint : Press Ctrl+C (or send SIGTERM) to exit cleanly\n"
+        f"============================================================",
+        flush=True,
+    )
+
+    prev_handlers: dict[int, object] = {}
+    if threading.current_thread() is threading.main_thread():
+        def _handle_stop_signal(_signum, _frame) -> None:
+            server.should_exit = True
+            stop_event.set()
+
+        for sig_name in ("SIGINT", "SIGTERM"):
+            sig = getattr(signal, sig_name, None)
+            if sig is not None:
+                try:
+                    prev_handlers[int(sig)] = signal.getsignal(sig)
+                    signal.signal(sig, _handle_stop_signal)
+                except (OSError, ValueError):
+                    pass
+
+    prompt_lock = threading.Lock()
+    prompt_state = {"busy": False, "retry_after": 0.0}
+
+    def _poll_pairing_dialog() -> None:
+        if not _has_native_pairing_dialog_support():
+            return
+        with prompt_lock:
+            if prompt_state["busy"] or time.monotonic() < prompt_state["retry_after"]:
+                return
+            candidate = GLOBAL_PAIRING.next_unprompted_for_native_dialog()
+            if candidate is None:
+                return
+            prompt_state["busy"] = True
+
+        def _ask() -> None:
+            try:
+                decision = _dispatch_native_pairing_prompt(candidate)
+                if decision is None:
+                    with prompt_lock:
+                        prompt_state["retry_after"] = time.monotonic() + 5.0
+            finally:
+                with prompt_lock:
+                    prompt_state["busy"] = False
+
+        try:
+            threading.Thread(target=_ask, name="idm-pairing-dialog", daemon=True).start()
+        except Exception:
+            GLOBAL_PAIRING.reset_native_prompt(str(candidate["request_id"]))
+            with prompt_lock:
+                prompt_state["busy"] = False
+
+    try:
+        while not stop_event.is_set():
+            if not thread.is_alive():
+                print("[IDM] Embedded backend server exited unexpectedly.", file=sys.stderr, flush=True)
+                return 1
+            _poll_pairing_dialog()
+            stop_event.wait(timeout=poll_interval)
+        server.should_exit = True
+        return 0
+    finally:
+        for sig_num, handler in prev_handlers.items():
+            try:
+                signal.signal(sig_num, handler)  # type: ignore[arg-type]
+            except (OSError, ValueError):
+                pass
+
+
+def _run_windows_tray_loop(port: int, server, thread: threading.Thread | None = None) -> int:
     """64-bit Win32 system tray icon + native MessageBoxW extension pairing prompt."""
+    from ctypes import wintypes
+
     from src.hyh.pairing import GLOBAL_PAIRING
 
     user32 = ctypes.windll.user32
@@ -446,6 +909,8 @@ def _run_windows_tray_loop(port: int, server) -> None:
 
     WM_NULL = 0x0000
     WM_DESTROY = 0x0002
+    WM_QUERYENDSESSION = 0x0011
+    WM_ENDSESSION = 0x0016
     WM_TIMER = 0x0113
     WM_USER = 0x0400
     WM_TRAYICON = WM_USER + 20
@@ -465,11 +930,6 @@ def _run_windows_tray_loop(port: int, server) -> None:
     MF_CHECKED = 0x0008
     MF_SEPARATOR = 0x0800
     IDI_INFORMATION = 32516
-    MB_YESNO = 0x00000004
-    MB_ICONQUESTION = 0x00000020
-    MB_DEFBUTTON2 = 0x00000100
-    MB_TOPMOST = 0x00040000
-    IDYES = 6
 
     CMD_OPEN_UI = 1001
     CMD_OPEN_DATA = 1002
@@ -521,6 +981,8 @@ def _run_windows_tray_loop(port: int, server) -> None:
     kernel32.GetModuleHandleW.restype = wintypes.HMODULE
     user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
     user32.DefWindowProcW.restype = LRESULT
+    user32.RegisterWindowMessageW.argtypes = [wintypes.LPCWSTR]
+    user32.RegisterWindowMessageW.restype = wintypes.UINT
     user32.RegisterClassExW.argtypes = [ctypes.POINTER(WNDCLASSEXW)]
     user32.RegisterClassExW.restype = wintypes.ATOM
     user32.CreateWindowExW.argtypes = [
@@ -587,13 +1049,16 @@ def _run_windows_tray_loop(port: int, server) -> None:
     user32.TranslateMessage.restype = wintypes.BOOL
     user32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
     user32.DispatchMessageW.restype = LRESULT
-    user32.MessageBoxW.argtypes = [wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.UINT]
-    user32.MessageBoxW.restype = ctypes.c_int
     shell32.Shell_NotifyIconW.argtypes = [wintypes.DWORD, ctypes.POINTER(NOTIFYICONDATAW)]
     shell32.Shell_NotifyIconW.restype = wintypes.BOOL
 
+    WM_TASKBARCREATED = user32.RegisterWindowMessageW("TaskbarCreated")
+
     prompt_busy = False
     prompt_lock = threading.Lock()
+    exiting_cleanly = False
+    server_crashed = False
+    nid_ref: list[NOTIFYICONDATAW] = []
 
     def check_native_pairing_prompt() -> None:
         nonlocal prompt_busy
@@ -608,33 +1073,27 @@ def _run_windows_tray_loop(port: int, server) -> None:
         def _ask() -> None:
             nonlocal prompt_busy
             try:
-                msg = (
-                    f"检测到浏览器扩展请求连接本机服务：\n\n"
-                    f"客户端名称：{candidate['client_name']}\n"
-                    f"扩展来源（请核对）：{candidate['origin']}\n"
-                    f"安全校验码：{candidate['verification_code']}\n\n"
-                    f"是否允许配对？（默认“否”；仅授予只写页面采集 collector 权限，无法读取或删除数据）"
-                )
-                ans = user32.MessageBoxW(
-                    None,
-                    msg,
-                    "Information Diet Manager · 扩展一键配对授权",
-                    MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_TOPMOST,
-                )
-                if ans != 0:
-                    GLOBAL_PAIRING.resolve(candidate["request_id"], approve=(ans == IDYES))
+                _dispatch_native_pairing_prompt(candidate)
             finally:
                 with prompt_lock:
                     prompt_busy = False
 
         try:
-            threading.Thread(target=_ask, daemon=True).start()
+            threading.Thread(target=_ask, name="idm-win32-pairing", daemon=True).start()
         except Exception:
+            GLOBAL_PAIRING.reset_native_prompt(str(candidate["request_id"]))
             with prompt_lock:
                 prompt_busy = False
             raise
 
+    def _create_shortcut_async() -> None:
+        try:
+            create_windows_desktop_shortcut()
+        except Exception as exc:
+            print(f"[IDM tray] Shortcut creation failed: {exc}", file=sys.stderr)
+
     def show_tray_menu(hwnd: int) -> None:
+        nonlocal exiting_cleanly
         from src.hyh import db
         from src.hyh.cognitive_metabolism import get_active_diet_mode, set_active_diet_mode
 
@@ -681,8 +1140,9 @@ def _run_windows_tray_loop(port: int, server) -> None:
             elif cmd == CMD_OPEN_DATA:
                 open_data_directory()
             elif cmd == CMD_SHORTCUT:
-                create_windows_desktop_shortcut()
+                threading.Thread(target=_create_shortcut_async, name="idm-shortcut", daemon=True).start()
             elif cmd == CMD_QUIT:
+                exiting_cleanly = True
                 user32.DestroyWindow(hwnd)
         except Exception as exc:
             print(f"[IDM tray] Menu action {cmd} failed: {exc}", file=sys.stderr)
@@ -691,7 +1151,11 @@ def _run_windows_tray_loop(port: int, server) -> None:
 
     @WNDPROC
     def wnd_proc(hwnd, msg, wparam, lparam):
-        nonlocal window_destroyed
+        nonlocal window_destroyed, exiting_cleanly, server_crashed
+        if WM_TASKBARCREATED and msg == WM_TASKBARCREATED:
+            if nid_ref:
+                shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid_ref[0]))
+            return 0
         if msg == WM_TRAYICON:
             if lparam == WM_LBUTTONDBLCLK:
                 try:
@@ -703,7 +1167,19 @@ def _run_windows_tray_loop(port: int, server) -> None:
                 show_tray_menu(hwnd)
                 return 0
         elif msg == WM_TIMER and wparam == TIMER_PAIRING:
+            if thread is not None and not thread.is_alive() and not exiting_cleanly:
+                server_crashed = True
+                user32.DestroyWindow(hwnd)
+                return 0
             check_native_pairing_prompt()
+            return 0
+        elif msg == WM_QUERYENDSESSION:
+            return 1
+        elif msg == WM_ENDSESSION:
+            if wparam:
+                exiting_cleanly = True
+                server.should_exit = True
+                user32.DestroyWindow(hwnd)
             return 0
         elif msg == WM_DESTROY:
             window_destroyed = True
@@ -754,6 +1230,7 @@ def _run_windows_tray_loop(port: int, server) -> None:
     nid.hIcon = hicon
     tray_tag = " · 演示沙盒" if demo_mode_enabled() else ""
     nid.szTip = f"Information Diet Manager{tray_tag} (127.0.0.1:{port})"[:63]
+    nid_ref.append(nid)
     if not shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid)):
         if loaded_custom_icon:
             user32.DestroyIcon(loaded_custom_icon)
@@ -772,6 +1249,7 @@ def _run_windows_tray_loop(port: int, server) -> None:
         while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
             user32.TranslateMessage(ctypes.byref(msg))
             user32.DispatchMessageW(ctypes.byref(msg))
+        return 1 if server_crashed else 0
     finally:
         user32.KillTimer(hwnd, TIMER_PAIRING)
         shell32.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(nid))
@@ -781,52 +1259,88 @@ def _run_windows_tray_loop(port: int, server) -> None:
             user32.DestroyIcon(loaded_custom_icon)
 
 
-def main() -> int:
+def _create_ephemeral_demo_dir() -> Path:
+    demo_dir = Path(tempfile.mkdtemp(prefix="idm-demo-")).resolve()
+    if os.name != "nt":
+        os.chmod(demo_dir, 0o700)
+    return demo_dir
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    windowless = _is_windowless_python()
     _ensure_stdio_streams()
     parser = argparse.ArgumentParser(description="Launch Information Diet Manager Desktop App & System Tray")
-    parser.add_argument("--port", type=int, default=8000)
-    parser.add_argument("--no-open", action="store_true", help="Start tray service without opening initial window")
+    parser.add_argument("--port", type=int, default=None, help="Loopback port (defaults to 8010 in --demo mode, else 8000)")
+    parser.add_argument("--no-open", action="store_true", help="Start desktop service without opening initial window")
     parser.add_argument("--demo", action="store_true", help="Launch in an isolated temporary demo sandbox without touching personal data")
     parser.add_argument("--headless-check", action="store_true", help="Run automated unified desktop self-verification and exit")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
-    if not (1 <= args.port <= 65535):
+    if args.port is not None and not (1 <= args.port <= 65535):
         parser.error("--port must be between 1 and 65535.")
 
-    if args.headless_check:
-        return _run_headless_self_check(0 if args.port == 8000 else args.port)
-
-    if args.demo:
-        os.environ["IDM_DEMO_MODE"] = "1"
-        from scripts.seed_demo_showcase import default_demo_db_path, seed_isolated_demo_database
-        from src.hyh import db
-
-        demo_db = default_demo_db_path()
-        os.environ["IDM_DB_PATH"] = str(demo_db)
-        db.DB_PATH = demo_db
-        seed_isolated_demo_database(demo_db, force_reset=True)
-    else:
-        os.environ["IDM_DEMO_MODE"] = "0"
-
-    _enable_windows_high_dpi()
-    _ensure_frontend_dist()
-    preferred_port = 8010 if (args.demo and args.port == 8000) else args.port
-    listen_sock, port = _bind_loopback_socket(preferred_port)
-    server, thread = _start_embedded_server(port, listen_socket=listen_sock)
+    demo_temp_dir: Path | None = None
+    server = None
+    thread: threading.Thread | None = None
     try:
+        if args.headless_check:
+            return _run_headless_self_check(0 if args.port is None else args.port)
+
+        if args.demo:
+            demo_temp_dir = _create_ephemeral_demo_dir()
+            demo_db = demo_temp_dir / "idm_demo_showcase.sqlite3"
+            # Configure env BEFORE importing src.hyh.db so invalid shell IDM_DB_PATH never crashes --demo.
+            os.environ["IDM_DEMO_MODE"] = "1"
+            os.environ["IDM_DB_PATH"] = str(demo_db)
+
+            from scripts.seed_demo_showcase import seed_isolated_demo_database
+            from src.hyh import db
+            from src.hyh.security import protect_private_directory
+
+            protect_private_directory(demo_temp_dir)
+            db.DB_PATH = demo_db
+            seed_isolated_demo_database(demo_db, force_reset=True)
+            active_data_dir = demo_temp_dir
+        else:
+            os.environ["IDM_DEMO_MODE"] = "0"
+            from src.hyh import db
+
+            active_data_dir = db.DB_PATH.parent
+
+        _enable_windows_high_dpi()
+        _ensure_frontend_dist()
+        preferred_port = (8010 if args.demo else 8000) if args.port is None else args.port
+        listen_sock, port = _bind_loopback_socket(preferred_port)
+        server, thread = _start_embedded_server(port, listen_socket=listen_sock)
         if not args.no_open:
             open_desktop_console(port)
         if os.name == "nt":
-            _run_windows_tray_loop(port, server)
-        else:
-            while thread.is_alive():
-                time.sleep(0.5)
-        return 0
+            return _run_windows_tray_loop(port, server, thread)
+        return _run_posix_service_loop(
+            port,
+            server,
+            thread,
+            demo_mode=bool(args.demo),
+            data_dir=active_data_dir,
+        )
     except KeyboardInterrupt:
         return 0
+    except Exception as exc:
+        if windowless:
+            _show_windows_error_box(
+                "Information Diet Manager · 启动失败",
+                f"本地桌面服务启动失败，请检查端口占用或本地数据目录权限：\n\n{exc}",
+            )
+        else:
+            print(f"[IDM] Desktop startup failed: {exc}", file=sys.stderr)
+        return 1
     finally:
-        server.should_exit = True
-        thread.join(timeout=8.0)
+        if server is not None:
+            server.should_exit = True
+        if thread is not None:
+            thread.join(timeout=8.0)
+        if demo_temp_dir is not None:
+            shutil.rmtree(demo_temp_dir, ignore_errors=True)
 
 
 if __name__ == "__main__":

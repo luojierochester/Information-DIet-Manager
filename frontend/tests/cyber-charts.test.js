@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { buildCyberChartOptions, statisticalStructure } from '../src/cyber-charts.js'
+import { buildCyberChartOptions, statisticalStructure, escapeRichText } from '../src/cyber-charts.js'
 import { CATEGORY_KEYS, emptyAnalysis } from '../src/dashboard-data.js'
 
 const settings = { isLightMode: false, themeColor: '#00f3ff', fontFamily: 'Test Font', lang: 'zh' }
@@ -263,4 +263,97 @@ test('constellation pads edges with left-placed rightmost labels and forced-colo
   assert.equal(alertLabel.color, forcedColors.canvasText)
   assert.equal(alertLabel.backgroundColor, forcedColors.canvas)
   assert.equal(alertLabel.borderColor, forcedColors.canvasText)
+})
+
+test('C3 & C5: richText brace escaping, wrapped constellation tooltips, donut center overflow, responsive horizon standby, and malformed nodes', () => {
+  assert.equal(escapeRichText('Normal Title'), 'Normal Title')
+  assert.equal(escapeRichText('CSS {red|danger} & {bold|title}'), 'CSS {\u200Bred|danger} & {\u200Bbold|title}')
+
+  const analysis = ready()
+  analysis.counts = { entertainment: 3, learning: 2 }
+  const longTitle = 'A very long article title with {danger|richText} tags that should wrap cleanly across two lines without overflowing off the chart viewport'
+  const constellation = {
+    nodes: [
+      null,
+      { id: 1, title: longTitle, category: 'entertainment', x: -0.5, y: 0.2, dwell_ms: 120000 },
+      { id: 2, title: '{foo|bar} Essay', category: 'learning', x: 0.4, y: -0.3, dwell_ms: NaN },
+      { id: 3, title: 'Valid Third', category: 'entertainment', x: 0.1, y: 0.6, dwell_ms: 45000 },
+      { id: 4, title: 'Bad Coord', category: 'learning', x: NaN, y: 0.2, dwell_ms: 5000 },
+    ],
+    edges: [
+      null,
+      { source: 1, target: 2, similarity: 0.8, bridge: true },
+      { source: 1, target: 4, similarity: 0.9, bridge: false },
+    ],
+  }
+
+  const charts = buildCyberChartOptions({
+    analysis,
+    category: 'entertainment',
+    settings,
+    labels: { ...labels, categoryName: key => key === 'entertainment' ? 'Entertainment' : key, returnGlobal: 'All topics' },
+    constellation,
+  })
+
+  // Malformed nodes/edges filtered out cleanly without throwing
+  const graphSeries = charts.graph.series[0]
+  assert.equal(graphSeries.data.length, 3)
+  assert.equal(graphSeries.links.length, 1)
+
+  // Tooltip escapes {style|...} richText syntax and wraps/truncates long titles cleanly
+  const formattedTooltip = graphSeries.tooltip.formatter({ dataType: 'node', data: graphSeries.data[0] })
+  assert.equal(/\{[a-zA-Z0-9_]+\|/.test(formattedTooltip), false, 'Tooltip must escape ECharts richText tags')
+  assert.ok(formattedTooltip.includes('…'), 'Long title must truncate cleanly with ellipsis')
+  assert.ok(charts.pie.tooltip.confine === true && charts.graph.tooltip.confine === true)
+
+  // Filtered donut center label wraps onto 2 compact centered lines with width/overflow bounds
+  const centerLabel = charts.pie.graphic[0].children[1].style
+  assert.ok(centerLabel.text.includes('\n'), 'Filtered donut center splits category and return hint onto two lines')
+  assert.equal(centerLabel.overflow, 'truncate')
+  assert.ok(centerLabel.width <= 100)
+
+  // Responsive horizon standby lines scale from chartWidths and stay centered
+  const standbyNarrow = buildCyberChartOptions({
+    analysis: emptyAnalysis(),
+    settings,
+    labels,
+    chartWidths: { repetition: 260, sentiment: 500 },
+  })
+  assert.equal(standbyNarrow.repetition.graphic[1].left, 'center')
+  assert.equal(standbyNarrow.repetition.graphic[1].shape.x2, Math.round(260 * 0.8))
+  assert.equal(standbyNarrow.sentiment.graphic[1].shape.x2, Math.round(500 * 0.8))
+})
+
+test('R20.1 P2 #11: Entertainment center label fits without premature truncation, statisticalStructure escapes richText, and ready-state missingMetric standby scales to chartWidths', () => {
+  const analysis = ready()
+  analysis.counts = { entertainment: 4, other: 2 }
+  const enCharts = buildCyberChartOptions({
+    analysis,
+    category: 'entertainment',
+    settings,
+    labels: { ...labels, categoryName: key => (key === 'entertainment' ? 'Entertainment' : key), returnGlobal: 'All topics' },
+    chartWidths: { repetition: 320, sentiment: 410 },
+  })
+  // 'Entertainment' (13 units) <= 14 visual units must not truncate prematurely
+  const centerText = enCharts.pie.graphic[0].children[1].style.text
+  assert.equal(centerText, 'Entertainment\nAll topics')
+  // Ready-state filtered category without time-series renders missingMetric standby horizon scaled to chartWidths
+  assert.equal(enCharts.repetition.series.length, 0)
+  assert.equal(enCharts.repetition.graphic[0].style.text, labels.missingMetric)
+  assert.equal(enCharts.repetition.graphic[1].shape.x2, Math.round(320 * 0.8))
+  assert.equal(enCharts.sentiment.series.length, 0)
+  assert.equal(enCharts.sentiment.graphic[1].shape.x2, Math.round(410 * 0.8))
+
+  // statisticalStructure escapes ECharts richText tokens in category names & root label (global + filtered)
+  const injectedLabels = {
+    ...labels,
+    graphRoot: '{danger|Root}',
+    categoryName: key => `{red|${key}}`,
+  }
+  const globalStruct = statisticalStructure({ analysis, category: 'global', settings, labels: injectedLabels })
+  assert.equal(/\{[a-zA-Z0-9_]+\|/.test(globalStruct.nodes[0].name), false)
+  assert.ok(globalStruct.nodes.slice(1).every(n => !/\{[a-zA-Z0-9_]+\|/.test(n.name)))
+
+  const filteredStruct = statisticalStructure({ analysis: ready(), category: 'learning', settings, labels: injectedLabels })
+  assert.equal(/\{[a-zA-Z0-9_]+\|/.test(filteredStruct.nodes[0].name), false)
 })

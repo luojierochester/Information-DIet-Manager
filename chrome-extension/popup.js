@@ -11,6 +11,7 @@ const reasons = {
   unauthorized: '此页面无权执行该操作', network_error: '连接失败或超时，记录保留并等待重试',
   migrated_settings_reset: '旧配置部分无效，已暂停并恢复默认值；请检查配置再开启',
   pairing_rejected: '本机已拒绝本次配对请求', pairing_expired: '配对请求已过期，请重新点击一键配对',
+  pairing_superseded: '已发起新的配对或连接配置变更，旧配对请求已失效',
 };
 const MODE_HINTS = {
   sync: '跟随本地工作台联动',
@@ -47,8 +48,50 @@ let pairingEpoch = 0;
 let refreshInFlight = null;
 let refreshPending = false;
 let currentSettings = structuredClone(IDMCollector.DEFAULT_SETTINGS);
-let activeTabInfo = { url: '', host: '', isHttp: false, isLoopback: false };
+let activeTabInfo = { url: '', host: '', isHttp: false, isLoopback: false, isPrivate: false };
 const operations = new Set();
+const CONFIRM_RESET_MS = 5000;
+const confirmStates = new Map();
+
+function resetConfirm(btnId, { clearResult = false } = {}) {
+  const state = confirmStates.get(btnId);
+  if (!state) return;
+  if (state.timer !== null && typeof clearTimeout === 'function') clearTimeout(state.timer);
+  confirmStates.delete(btnId);
+  const btn = $(btnId);
+  if (btn) {
+    btn.textContent = state.defaultLabel;
+    btn.classList.toggle('is-confirming', false);
+    if (btn.dataset) delete btn.dataset.confirming;
+  }
+  if (clearResult && state.promptText && $('result')?.textContent === state.promptText) {
+    $('result').textContent = '';
+  }
+}
+
+function resetAllConfirms(exceptId = null, options = {}) {
+  for (const btnId of [...confirmStates.keys()]) {
+    if (btnId !== exceptId) resetConfirm(btnId, options);
+  }
+}
+
+function armOrConfirm(btn, { defaultLabel, confirmLabel, promptText }) {
+  if (!btn) return false;
+  if (btn.dataset?.confirming === 'true') {
+    resetConfirm(btn.id);
+    return true;
+  }
+  resetAllConfirms(btn.id);
+  if (btn.dataset) btn.dataset.confirming = 'true';
+  btn.classList.toggle('is-confirming', true);
+  btn.textContent = confirmLabel;
+  $('result').textContent = promptText;
+  const timer = typeof setTimeout === 'function'
+    ? setTimeout(() => resetConfirm(btn.id, { clearResult: true }), CONFIRM_RESET_MS)
+    : null;
+  confirmStates.set(btn.id, { timer, defaultLabel, promptText });
+  return false;
+}
 
 function updateButtons() {
   const busySettings = operations.has('settings');
@@ -78,13 +121,6 @@ function setTextWithTitle(el, text) {
   else el.removeAttribute('title');
 }
 
-function isLoopbackHost(host) {
-  return ['localhost', '0.0.0.0', '::1', '::'].includes(host)
-    || host.endsWith('.localhost')
-    || /^127\./.test(host)
-    || /^::ffff:7f[0-9a-f]{2}:/.test(host);
-}
-
 function findMatchingBlockedRule(host, blockedDomains) {
   if (!host || !Array.isArray(blockedDomains)) return null;
   return blockedDomains.find(domain => host === domain || host.endsWith('.' + domain)) || null;
@@ -106,20 +142,23 @@ async function detectActiveTab() {
       if (httpTab) candidate = httpTab;
     }
     if (!candidate?.url) {
-      activeTabInfo = { url: '', host: '', isHttp: false, isLoopback: false };
+      activeTabInfo = { url: '', host: '', isHttp: false, isLoopback: false, isPrivate: false };
       return;
     }
     const parsed = new URL(candidate.url);
     const isHttp = ['http:', 'https:'].includes(parsed.protocol);
     const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+    const loopback = isHttp && typeof IDMCollector.isLoopbackHost === 'function' && IDMCollector.isLoopbackHost(host);
+    const blockedPrivate = isHttp && !loopback && typeof IDMCollector.isBlockedHost === 'function' && IDMCollector.isBlockedHost(host);
     activeTabInfo = {
       url: candidate.url,
       host: host || parsed.protocol.replace(':', ''),
       isHttp,
-      isLoopback: isHttp && isLoopbackHost(host),
+      isLoopback: loopback,
+      isPrivate: blockedPrivate,
     };
   } catch {
-    activeTabInfo = { url: '', host: '', isHttp: false, isLoopback: false };
+    activeTabInfo = { url: '', host: '', isHttp: false, isLoopback: false, isPrivate: false };
   }
 }
 
@@ -130,11 +169,18 @@ function renderActiveSiteCard() {
   const actionBtn = $('toggleSiteBlockBtn');
   if (!hostEl || !badgeEl || !descEl || !actionBtn) return;
 
-  if (!activeTabInfo.url || !activeTabInfo.isHttp || activeTabInfo.isLoopback) {
-    setTextWithTitle(hostEl, activeTabInfo.isLoopback ? `${activeTabInfo.host}（本机回环）` : '浏览器系统页 / 新标签页');
+  if (!activeTabInfo.url || !activeTabInfo.isHttp || activeTabInfo.isLoopback || activeTabInfo.isPrivate) {
+    setTextWithTitle(
+      hostEl,
+      activeTabInfo.isLoopback
+        ? `${activeTabInfo.host}（本机回环）`
+        : activeTabInfo.isPrivate
+          ? `${activeTabInfo.host}（内网隔离）`
+          : '浏览器系统页 / 新标签页',
+    );
     badgeEl.className = 'site-badge is-muted';
     badgeEl.textContent = '天然隔离';
-    setTextWithTitle(descEl, '本机服务与浏览器内部页面绝不采集');
+    setTextWithTitle(descEl, activeTabInfo.isPrivate ? '局域网与内网地址默认隔离，绝不采集' : '本机服务与浏览器内部页面绝不采集');
     actionBtn.hidden = true;
     return;
   }
@@ -211,7 +257,10 @@ function renderTokenState() {
       ? '已配对（留空保持不变）'
       : '点击上方一键配对，或粘贴采集密钥';
   }
-  if ($('disconnectBtn')) $('disconnectBtn').hidden = !hasApiToken;
+  if ($('disconnectBtn')) {
+    $('disconnectBtn').hidden = !hasApiToken;
+    if (!hasApiToken) resetConfirm('disconnectBtn', { clearResult: true });
+  }
 }
 
 async function doRefresh() {
@@ -248,6 +297,7 @@ async function doRefresh() {
     ? (status.queueSize > 0 ? `已暂停采集；队列中保留 ${status.queueSize} 条待同步。` : '')
     : !status.paired ? '待配对（本地暂存）：已采集记录暂存在扩展本地队列中。'
     : status.syncing ? '正在与本机工作台同步入库…'
+    : status.telemetryAuthBlocked ? '采集凭证已被工作台拒绝，请重新配对或点击「重试异常」'
     : status.queueSize === 0 ? (telemetryPending > 0 ? `另有 ${telemetryPending} 条节律遥测等待下次同步。` : '')
     : status.blockedCount === status.queueSize ? '存在异常记录，请检查本机服务后点击「重试异常」。'
     : status.nextRetryAt > Date.now() ? `下次自动重试：${formatTime(status.nextRetryAt)}`
@@ -293,6 +343,7 @@ function populate(settings) {
 
 async function action(task, group = 'settings') {
   if (operations.has(group)) return;
+  resetAllConfirms(null, { clearResult: true });
   operations.add(group);
   updateButtons();
   try { await task(); } catch (error) { $('result').textContent = error.message; }
@@ -323,6 +374,7 @@ function resolveStudioOrigin(...candidates) {
 }
 
 $('openStudioBtn').addEventListener('click', async () => {
+  resetAllConfirms(null, { clearResult: true });
   const studioOrigin = resolveStudioOrigin($('endpoint').value, currentSettings.endpoint);
   if (chrome.tabs?.create) await chrome.tabs.create({ url: studioOrigin });
   else window.open(studioOrigin, '_blank', 'noopener');
@@ -337,7 +389,7 @@ $('toggleBtn').addEventListener('click', () => action(async () => {
 $('toggleSiteBlockBtn').addEventListener('click', () => {
   if (!settingsLoaded) return;
   return action(async () => {
-    if (!activeTabInfo.isHttp || activeTabInfo.isLoopback || !activeTabInfo.host) return;
+    if (!activeTabInfo.isHttp || activeTabInfo.isLoopback || activeTabInfo.isPrivate || !activeTabInfo.host) return;
     const host = activeTabInfo.host;
     const matched = findMatchingBlockedRule(host, currentSettings.blockedDomains);
     let nextBlocked;
@@ -411,13 +463,28 @@ $('saveBtn').addEventListener('click', () => action(async () => {
   $('result').textContent = '配置已保存。';
 }));
 
-$('disconnectBtn').addEventListener('click', () => action(async () => {
-  if (!window.confirm('确认断开本机配对并清除本地保存的采集密钥？待同步队列将保留。')) return;
-  pairingEpoch++;
-  await update({ apiToken: '' });
-  $('pairHint').textContent = '';
-  $('result').textContent = '已断开本机配对，采集密钥已清除；待同步队列保留。';
-}));
+$('disconnectBtn').addEventListener('click', () => {
+  if (operations.has('settings') || !settingsLoaded) return;
+  const confirmed = armOrConfirm($('disconnectBtn'), {
+    defaultLabel: '断开配对',
+    confirmLabel: '再次点击确认断开',
+    promptText: '再次点击「断开配对」将清除本地采集密钥（待同步队列保留）；5 秒后自动取消。',
+  });
+  if (!confirmed) return;
+  return action(async () => {
+    pairingEpoch++;
+    await update({ apiToken: '' });
+    $('pairHint').textContent = '';
+    $('result').textContent = '已断开本机配对，采集密钥已清除；待同步队列保留。';
+  });
+});
+$('disconnectBtn').addEventListener('keydown', event => {
+  if (event?.key === 'Escape' && $('disconnectBtn').dataset?.confirming === 'true') {
+    event.preventDefault?.();
+    resetConfirm('disconnectBtn');
+    $('result').textContent = '已取消断开配对。';
+  }
+});
 
 $('pairBtn').addEventListener('click', () => action(async () => {
   pairingEpoch++;
@@ -458,7 +525,7 @@ for (const [id, type] of [['flushBtn', 'FLUSH_NOW'], ['retryBtn', 'RETRY_BLOCKED
   $(id).addEventListener('click', () => action(async () => {
     $('result').textContent = '正在等待服务确认…';
     const response = await request(type);
-    if (response.reason) { $('result').textContent = explain(response.reason); return; }
+    if (!response.ok && response.reason) { $('result').textContent = explain(response.reason); return; }
     if (!Number.isInteger(response.attempted)) throw new Error(explain(response.reason));
     $('result').textContent = response.cancelled
       ? '同步已中断，请查看当前待同步队列。'
@@ -466,12 +533,27 @@ for (const [id, type] of [['flushBtn', 'FLUSH_NOW'], ['retryBtn', 'RETRY_BLOCKED
   }, 'sync'));
 }
 
-$('clearBtn').addEventListener('click', () => action(async () => {
-  if (!window.confirm('永久删除待同步队列？这不会删除工作台已经入库的历史记录。')) return;
-  const response = await request('CLEAR_QUEUE');
-  if (!response.ok) throw new Error(explain(response.reason));
-  $('result').textContent = '已清空 ' + response.removed + ' 条待同步记录。';
-}, 'clear'));
+$('clearBtn').addEventListener('click', () => {
+  if (operations.has('clear')) return;
+  const confirmed = armOrConfirm($('clearBtn'), {
+    defaultLabel: '清空队列',
+    confirmLabel: '再次点击确认清空',
+    promptText: '再次点击「清空队列」将永久删除待同步队列（不会删除工作台已入库记录）；5 秒后自动取消。',
+  });
+  if (!confirmed) return;
+  return action(async () => {
+    const response = await request('CLEAR_QUEUE');
+    if (!response.ok) throw new Error(explain(response.reason));
+    $('result').textContent = '已清空 ' + response.removed + ' 条待同步记录。';
+  }, 'clear');
+});
+$('clearBtn').addEventListener('keydown', event => {
+  if (event?.key === 'Escape' && $('clearBtn').dataset?.confirming === 'true') {
+    event.preventDefault?.();
+    resetConfirm('clearBtn');
+    $('result').textContent = '已取消清空队列。';
+  }
+});
 
 (async () => {
   checkPendingPairing().catch(() => {});
@@ -490,4 +572,7 @@ const pollTimerId = setInterval(() => {
   checkPendingPairing().catch(() => {});
   if (!refreshInFlight) refresh().catch(error => { $('result').textContent = error.message; });
 }, 2000);
-window.addEventListener('pagehide', () => clearInterval(pollTimerId));
+window.addEventListener('pagehide', () => {
+  clearInterval(pollTimerId);
+  resetAllConfirms();
+});

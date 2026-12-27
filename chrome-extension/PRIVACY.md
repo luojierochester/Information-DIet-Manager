@@ -1,6 +1,6 @@
 # Privacy Policy — Information Diet Manager · 随身信息饮食表
 
-**Last updated / 更新日期:** 2026-12-26  
+**Last updated / 更新日期:** 2026-12-27  
 **Extension version / 扩展版本:** 0.5.0
 
 > **Publisher action required / 发布前须知：** Before submitting to the Chrome Web Store, the repository owner must host this policy at a publicly reachable **HTTPS URL** and enter that URL in the Chrome Web Store Developer Dashboard. Inside the extension popup, `#privacyLink` opens the bundled local formatted page [`privacy.html`](privacy.html). The owner must also confirm and add a top-level repository `LICENSE` file for first-party code.
@@ -21,22 +21,21 @@ Information Diet Manager is an open-source, local-first browser companion for ma
 Only after you turn collection **ON** in the popup, and only for regular `http://` or `https://` tabs not excluded by your rules or loopback guards, the extension interacts with exactly these 6 loopback endpoints:
 
 1. **`POST /collect`** — Sanitized page items: normalized URL (hash, username/password, and known secret/auth/email query parameters stripped), page title (max 300 chars), extracted article excerpt or media title/creator/host/synopsis (max 1,000 chars), language, inferred channel (`edu`/`ent`/`soc`/`news`/`web`), author (if present), up to **4** distilled topic tags extracted by the content script (**up to 10** accepted during queue normalization, max 40 chars each), timestamp, and extension version (`meta.pluginVersion`).
-2. **`POST /collect/visit`** — Reading digestion telemetry: normalized page URL (verified against the active tab URL or in-memory `tabUrlHistory` LRU — max 200 tabs, last 5 normalized URLs per tab — to support post-navigation `pagehide` flushes while blocking spoofing), visit timestamp, cumulative visible foreground dwell time (`active_dwell_ms`), and maximum scroll depth percentage (`max_scroll_pct`).
-3. **`POST /collect/feed`** — Portal feed rhythm telemetry: **origin-only** URL (e.g., `https://www.zhihu.com/` — no path or query string; source URL also verified against current/in-memory `tabUrlHistory` LRU), channel, session start timestamp, foreground dwell time, and vertical scroll burst count. **No feed DOM text or posts are scraped.**
+2. **`POST /collect/visit`** — Reading digestion telemetry: normalized page URL (verified against the active tab URL or session-backed `tabUrlHistory` LRU — `idm_tab_url_history_v1`, max 100 tabs, last 5 normalized URLs per tab — to support post-navigation `pagehide` and tab-close flushes while blocking spoofing), visit timestamp, cumulative visible foreground dwell time (`active_dwell_ms`), and maximum scroll depth percentage (`max_scroll_pct`).
+3. **`POST /collect/feed`** — Portal feed rhythm telemetry: **origin-only** URL (e.g., `https://www.zhihu.com/` — no path or query string; source URL also verified against current/session-backed `tabUrlHistory` LRU), channel, session start timestamp, foreground dwell time, and vertical scroll burst count. **No feed DOM text or posts are scraped.**
 4. **`GET /diet/pulse`** — Read-only fetch (Bearer auth) of the user's current local diet mode and restricted channel list from the companion workbench to power optional closed Shadow-DOM ambient rhythm nudges.
 5. **`POST /pair/request`** — Initiates a local PKCE S256 handshake sending `client_name` (`IDM Chrome Extension`) and SHA-256 `code_challenge`, receiving a short-lived `request_id` and human-readable `verification_code`.
 6. **`POST /pair/claim`** — Polls/claims approval using `request_id` and `code_verifier` to receive the write-only `collector_token` stored in `TRUSTED_CONTEXTS`-restricted `chrome.storage.local`.
 
-Local storage is split across two `TRUSTED_CONTEXTS`-restricted areas (page scripts cannot read either) plus a volatile in-memory LRU:
+Local storage is split across two `TRUSTED_CONTEXTS`-restricted areas (page scripts cannot read either):
 - **`chrome.storage.local` (persistent, `TRUSTED_CONTEXTS`):** Stores `idm_state_v1` — explicit opt-in (`enabled`), sync/filter configuration, pending article `queue`, counters/stats, and the write-only `collector_token` (`apiToken`, sent strictly in the `Authorization: Bearer` header to your loopback service). Legacy keys (`idm_queue`, `idm_settings`, `idm_stats`) are migrated and removed.
-- **`chrome.storage.session` (ephemeral, `TRUSTED_CONTEXTS`):** Stores `idm_session_state_v1` (nudge snooze deadline `snoozedUntil`, up to 30 `recentVisits` timestamp/dwell entries with no URLs in a 10-minute window, `cachedPulse`, and bounded retry queues `visitQueue`/`feedQueue` up to 100 entries each) and `idm_pending_pairing_v1` (temporary PKCE S256 handshake state: `requestId`, `codeVerifier`, `verificationCode`, `baseUrl`, `collectHref`, `expiresAt`). Cleared on browser restart; `recentVisits` expires after 10 minutes; `idm_pending_pairing_v1` clears on completion, rejection, expiry, or endpoint/token change.
-- **In-memory `tabUrlHistory` LRU (service worker RAM only):** Tracks at most **200** tabs and the last **5** normalized URLs per tab solely to validate post-navigation `pagehide` telemetry flushes. Cleared immediately on pause, per tab on close, and on service worker restart.
+- **`chrome.storage.session` (ephemeral, `TRUSTED_CONTEXTS`):** Stores `idm_session_state_v1` (nudge snooze deadline `snoozedUntil`, up to 30 `recentVisits` timestamp/dwell entries with no URLs in a 10-minute window, `cachedPulse`, and bounded retry queues `visitQueue`/`feedQueue` up to 100 entries each), `idm_pending_pairing_v1` (temporary PKCE S256 handshake state: `requestId`, `codeVerifier`, `verificationCode`, `baseUrl`, `collectHref`, `expiresAt`), and `idm_tab_url_history_v1` (session-persisted `tabUrlHistory` LRU tracking at most **100** tabs and the last **5** normalized URLs per tab solely to validate post-navigation `pagehide` telemetry across MV3 service worker sleep cycles). All session keys clear automatically on browser restart; `recentVisits` expires after 10 minutes; `idm_pending_pairing_v1` clears on completion, rejection, expiry, or endpoint/token change; `idm_tab_url_history_v1` clears immediately on pause and per tab on close.
 
-### 3. Loopback Exclusion & Data Never Collected
-- **Layered loopback blocking (`exclude_matches` + JS CIDR guard):** MV3 static `content_scripts.exclude_matches` prevents script injection on `localhost`, `*.localhost`, `127.0.0.1`, `[::1]`, and `0.0.0.0`. In addition, JavaScript URL guards (`allowedUrl`, `isFeedTrackingAllowed`, `isLoopbackHost`) block `[::]` (`::`), the entire IPv4 loopback CIDR (`^127\.`), and IPv4-mapped IPv6 loopback addresses (`^::ffff:7f[0-9a-f]{2}:`).
+### 3. Loopback & Private-Network Exclusion & Data Never Collected
+- **Layered loopback & intranet blocking (`exclude_matches` + JS CIDR/mDNS guard):** MV3 static `content_scripts.exclude_matches` prevents script injection on `localhost`, `*.localhost`, `127.0.0.1`, `[::1]`, and `0.0.0.0`. In addition, JavaScript URL guards (`allowedUrl`, `isFeedTrackingAllowed`, `isBlockedHost`) block `[::]` (`::`), IPv4 loopback (`^127\.`), IPv4-mapped IPv6 loopback/unspecified (`^::ffff:7f[0-9a-f]{2}:`, `^::ffff:0:`), RFC1918 private LAN IPs (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), link-local (`169.254.0.0/16`, `fe80::/10`), ULA (`fc00::/7`), CGNAT (`100.64.0.0/10`), and local mDNS/intranet hostnames (`*.local`, `*.internal`, `*.lan`).
 - Incognito / private windows (`"incognito": "not_allowed"`).
 - Browser internal pages (`chrome://`, `edge://`, `about:`, extension pages).
-- Pages containing password inputs or sensitive autocomplete fields (`current-password`, `new-password`, `one-time-code`), checked via an iterative stack walk including open Shadow DOM trees (safety cap: 25,000 elements / depth 12, **failing closed** — skipping collection — if capped).
+- Pages containing password inputs or sensitive autocomplete fields (`current-password`, `new-password`, `one-time-code`, `cc-number`, `cc-csc`, `cc-exp`), checked via an iterative stack walk including open and closed Shadow DOM trees (`chrome.dom.openOrClosedShadowRoot`; safety cap: 25,000 elements / depth 12, **failing closed** — skipping collection — if capped).
 - Form fields, `<textarea>`, `<input>`, `<select>`, `contenteditable`, `[role="textbox"]`, `<script>`, `<style>`, and `<noscript>` contents (removed prior to extraction).
 - User-blocked domains (`blockedDomains`). When Smart Filter (`smartFilter`) is **ON** (default), search result pages and login/checkout/payment utility paths are skipped, and bare portal homepages enter origin-only `/collect/feed` rhythm mode. When `smartFilter` is **OFF**, `/collect/feed` rhythm tracking is disabled and portal homepages (plus search/utility pages) fall back to standard `/collect` page extraction — still subject to loopback exclusions, `blockedDomains`, incognito blocking, password/sensitive-input checks, and `minTextLength`.
 - Cookies, browsing history via the `history` API, bookmarks, downloads, clipboard, or cross-site tracking identifiers.
@@ -47,9 +46,9 @@ The use of information received from Google APIs or browser APIs by this extensi
 - Data is **never sold**, **never transferred to third parties**, **never used for advertising or creditworthiness**, and **never used to train generalized external AI/ML models**.
 
 ### 5. User Controls & Data Deletion
-- **Pause immediately:** Toggle collection off in the popup at any time. In-flight sync requests are aborted and in-memory `tabUrlHistory` is cleared immediately.
+- **Pause immediately:** Toggle collection off in the popup at any time. In-flight sync requests are aborted and `tabUrlHistory` (`idm_tab_url_history_v1`) is cleared immediately.
 - **Exclude any site:** Click "不记录此站" on the active site card or edit `blockedDomains` in settings.
-- **Clear queued data (`CLEAR_QUEUE`):** Click "清空队列" to permanently delete the pending article `queue` in `chrome.storage.local` (`idm_state_v1`, resetting `lastError`) and pending `visitQueue`/`feedQueue` in `chrome.storage.session` (`idm_session_state_v1`). It does **not** clear URL-free `recentVisits` (expires after 10 minutes or browser restart), `snoozedUntil`, `cachedPulse`, or in-memory `tabUrlHistory` (clears on pause, tab close, or worker restart).
+- **Clear queued data (`CLEAR_QUEUE`):** Click "清空队列" to permanently delete the pending article `queue` in `chrome.storage.local` (`idm_state_v1`, resetting `lastError`) and pending `visitQueue`/`feedQueue` in `chrome.storage.session` (`idm_session_state_v1`). It does **not** clear URL-free `recentVisits` (expires after 10 minutes or browser restart), `snoozedUntil`, `cachedPulse`, or `tabUrlHistory` (`idm_tab_url_history_v1`, which clears on pause, tab close, or browser restart).
 - **Disconnect pairing:** Open Settings and click "断开配对" to remove the stored `collector_token` and clear any pending `idm_pending_pairing_v1` handshake while preserving queued items if desired.
 - **Local database deletion:** Stored records inside the companion local app reside on your own computer and can be deleted inside the local workbench or by removing your local database file.
 
@@ -67,26 +66,25 @@ Information Diet Manager（随身信息饮食表）是一款开源、本地优�
 
 ### 2. 开启后调用的全部 6 个本机接口
 1. **`POST /collect`（净菜摘要记录）**：脱敏 URL、标题（≤300 字）、正文摘录或视听节目真实元信息（≤1,000 字）、语言、频道分类、作者、最多提纯 **4** 个主题标签（队列规范化最多接受 **10** 个，单个 ≤40 字）、时间戳及扩展版本号。
-2. **`POST /collect/visit`（阅读消化遥测）**：脱敏 URL（经当前标签页或内存 `tabUrlHistory` LRU — 最多 200 个标签页、每标签页最近 5 条规范化 URL — 校验）、访问时间戳、前台可见停留时长与最大滚动深度百分比。
+2. **`POST /collect/visit`（阅读消化遥测）**：脱敏 URL（经当前标签页或会话级 `tabUrlHistory` LRU — `idm_tab_url_history_v1`，最多 100 个标签页、每标签页最近 5 条规范化 URL — 校验）、访问时间戳、前台可见停留时长与最大滚动深度百分比。
 3. **`POST /collect/feed`（瀑布流节律遥测）**：**仅包含站点 Origin**（如 `https://www.zhihu.com/`，不含路径与参数；来源 URL 同样经 `tabUrlHistory` 校验）、频道、开始时间、前台停留时长及滚动脉冲次数，**绝不抓取信息流正文**。
 4. **`GET /diet/pulse`（食谱节律读取）**：只读读取本机工作台当前食谱模式与受限频道，仅用于可选的网页端轻提醒胶囊。
 5. **`POST /pair/request`（配对握手发起）**：发送客户端名称与 PKCE SHA-256 `code_challenge`，返回临时 `request_id` 与校验码。
 6. **`POST /pair/claim`（配对密钥领取）**：携带 `request_id` 与 `code_verifier` 轮询获取只写 `collector_token`，保存至 `TRUSTED_CONTEXTS` 受限的 `chrome.storage.local`。
 
-本地存储分为两个均锁定为 `TRUSTED_CONTEXTS` 的浏览器存储区（网页脚本均无法读取）以及一个易失内存 LRU：
+本地存储分为两个均锁定为 `TRUSTED_CONTEXTS` 的浏览器存储区（网页脚本均无法读取）：
 - **`chrome.storage.local`（持久化，`TRUSTED_CONTEXTS`）：** 保存 `idm_state_v1`（显式开启开关 `enabled`、同步与过滤配置、待同步文章队列 `queue`、统计计数及只写 `collector_token` / `apiToken`）。旧键 `idm_queue`、`idm_settings`、`idm_stats` 仅在迁移后删除。
-- **`chrome.storage.session`（会话级临时，`TRUSTED_CONTEXTS`）：** 保存 `idm_session_state_v1`（轻提醒静默截止时间 `snoozedUntil`、近 10 分钟最多 30 条不含 URL 的访问记录 `recentVisits`、食谱脉搏缓存 `cachedPulse` 以及上限各 100 条的 `visitQueue` 与 `feedQueue`）和 `idm_pending_pairing_v1`（临时 PKCE S256 配对握手状态：`requestId`、`codeVerifier`、`verificationCode`、`baseUrl`、`collectHref`、`expiresAt`）。浏览器重启后自动清空；`recentVisits` 超过 10 分钟过期；`idm_pending_pairing_v1` 在完成、被拒、过期或修改地址/密钥时清除。
-- **内存 `tabUrlHistory` LRU（仅限 Service Worker 内存）：** 最多追踪 **200** 个标签页、每个标签页保留最近 **5** 条规范化 URL，仅用于校验导航切换后 `pagehide` 上报的 `/collect/visit` 与 `/collect/feed`。暂停采集时立即清空，关闭标签页时移除对应条目，工作线程重启后自动消失。
+- **`chrome.storage.session`（会话级临时，`TRUSTED_CONTEXTS`）：** 保存 `idm_session_state_v1`（轻提醒静默截止时间 `snoozedUntil`、近 10 分钟最多 30 条不含 URL 的访问记录 `recentVisits`、食谱脉搏缓存 `cachedPulse` 以及上限各 100 条的 `visitQueue` 与 `feedQueue`）、`idm_pending_pairing_v1`（临时 PKCE S256 配对握手状态：`requestId`、`codeVerifier`、`verificationCode`、`baseUrl`、`collectHref`、`expiresAt`）及 `idm_tab_url_history_v1`（会话级 `tabUrlHistory` LRU，最多追踪 **100** 个标签页、每标签页保留最近 **5** 条规范化 URL，用于跨 MV3 工作线程休眠校验导航切换后的 `pagehide` 遥测）。浏览器重启后自动清空；`recentVisits` 超过 10 分钟过期；`idm_pending_pairing_v1` 在完成、被拒、过期或修改地址/密钥时清除；`idm_tab_url_history_v1` 在暂停采集时立即清空、关闭标签页时移除对应条目。
 
-### 3. 回环排除与绝不采集的数据
-- **静态 + JS 双重回环拦截：** `exclude_matches` 静态排除 `localhost`、`*.localhost`、`127.0.0.1`、`[::1]` 与 `0.0.0.0`；JS 校验额外屏蔽 `[::]`（`::`）、整个 IPv4 回环网段（`^127\.`）及 IPv4 映射 IPv6 回环（`^::ffff:7f[0-9a-f]{2}:`）。
+### 3. 回环/内网排除与绝不采集的数据
+- **静态 + JS 双重回环与局域网拦截：** `exclude_matches` 静态排除 `localhost`、`*.localhost`、`127.0.0.1`、`[::1]` 与 `0.0.0.0`；JS 校验（`isBlockedHost`）额外屏蔽 `[::]`（`::`）、IPv4 回环（`^127\.`）、IPv4 映射 IPv6 回环/未指定地址（`^::ffff:7f[0-9a-f]{2}:`、`^::ffff:0:`）、RFC1918 私有局域网 IP（`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`）、链路本地（`169.254.0.0/16`、`fe80::/10`）、ULA（`fc00::/7`）、CGNAT（`100.64.0.0/10`）及局域网/mDNS 域名（`*.local`、`*.internal`、`*.lan`）。
 - 无痕/隐私窗口及浏览器内部页。
-- 含密码输入框或 `current-password` / `new-password` / `one-time-code` 字段的页面（迭代遍历开放 Shadow DOM，上限 25,000 元素 / 深度 12，超限**安全失败关闭**并跳过采集）。
+- 含密码输入框或 `current-password` / `new-password` / `one-time-code` / `cc-number` / `cc-csc` / `cc-exp` 敏感字段的页面（迭代遍历开放与封闭 Shadow DOM，上限 25,000 元素 / 深度 12，超限**安全失败关闭**并跳过采集）。
 - 表单、输入域、富文本编辑器与脚本/样式标签内容。
 - 用户黑名单域名。开启净菜过滤（`smartFilter`，默认开启）时自动跳过搜索结果页与登录/结算/支付路径，纯门户首页进入仅计 Origin 的 `/collect/feed` 节律模式；**关闭 `smartFilter` 时**，停用 `/collect/feed` 节律模式，门户首页、搜索页与工具页会回退为常规 `/collect` 页面提取，但仍受回环排除、`blockedDomains`、无痕禁止、密码/敏感字段拦截与 `minTextLength` 约束。
 
 ### 4. 删除与控制权
-- **暂停与隔离：** 随时在弹窗暂停采集会中止在途请求并立即清空内存中的 `tabUrlHistory`；点击「不记录此站」将域名加入黑名单。
-- **清空队列（`CLEAR_QUEUE`）精确范围：** 永久删除 `chrome.storage.local`（`idm_state_v1`）中的待同步文章队列并重置 `lastError`，同时清空 `chrome.storage.session`（`idm_session_state_v1`）中的 `visitQueue` 与 `feedQueue`；**不清除**不含 URL 的 `recentVisits`（10 分钟或重启浏览器后过期）、`snoozedUntil`、`cachedPulse` 或内存 `tabUrlHistory`（暂停、关闭标签页或工作线程重启时清空）。
+- **暂停与隔离：** 随时在弹窗暂停采集会中止在途请求并立即清空 `tabUrlHistory`（`idm_tab_url_history_v1`）；点击「不记录此站」将域名加入黑名单。
+- **清空队列（`CLEAR_QUEUE`）精确范围：** 永久删除 `chrome.storage.local`（`idm_state_v1`）中的待同步文章队列并重置 `lastError`，同时清空 `chrome.storage.session`（`idm_session_state_v1`）中的 `visitQueue` 与 `feedQueue`；**不清除**不含 URL 的 `recentVisits`（10 分钟或重启浏览器后过期）、`snoozedUntil`、`cachedPulse` 或 `tabUrlHistory`（`idm_tab_url_history_v1`，暂停、关闭标签页或重启浏览器时清空）。
 - **断开配对：** 点击「断开配对」清除本地 `collector_token` 及未完成的 `idm_pending_pairing_v1` 握手，可保留待同步队列。
 - 本机工作台内的历史数据库完全保存在您的电脑上，可在工作台内随时删除。

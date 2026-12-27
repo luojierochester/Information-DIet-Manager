@@ -24,6 +24,14 @@ ALGORITHMS = Path(__file__).resolve().parents[1] / "src" / "algorithms"
 UTILS = ALGORITHMS / "utils"
 
 
+@pytest.fixture(autouse=True)
+def _isolate_user_log_env(monkeypatch, tmp_path_factory):
+    env_root = tmp_path_factory.mktemp("r18-utils-env")
+    monkeypatch.setenv("LOCALAPPDATA", str(env_root / "local"))
+    monkeypatch.setenv("HOME", str(env_root / "home"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(env_root / "state"))
+
+
 def _load_mod(monkeypatch, name: str, path: Path):
     spec = importlib.util.spec_from_file_location(name, path)
     module = importlib.util.module_from_spec(spec)
@@ -655,6 +663,8 @@ def test_convert_sentiment_training_data_bom_strip_and_mkdir(tmp_path):
 # ---------------------------------------------------------------------------
 def test_logger_concurrent_setup_initializes_handlers_once(monkeypatch, tmp_path):
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "appdata"))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
     mod = _load_mod(monkeypatch, "_r18_logger", UTILS / "logger.py")
     name = "idm.r18.concurrent." + uuid.uuid4().hex
     barrier = threading.Barrier(8)

@@ -258,6 +258,7 @@ import { resolveStarCategory } from '../cyber-charts.js'
 const props = defineProps({
   connected: { type: Boolean, default: false },
   recordsTotal: { type: Number, default: null },
+  hasActiveFilters: { type: Boolean, default: false },
   demoMode: { type: Boolean, default: false },
   analysis: { type: Object, required: true },
   metabolism: { type: Object, default: null },
@@ -335,6 +336,22 @@ const processedCount = computed(() => (
   Number(props.analysis?.window?.processed_count || props.analysis?.coverage?.record_count || 0)
 ))
 
+const effectiveWindowDays = computed(() => {
+  if (props.analysis?.status === 'ready') {
+    const explicit = Number(props.analysis?.window?.days)
+    if (Number.isFinite(explicit) && explicit > 0) return Math.round(explicit)
+    const fromTs = props.analysis?.window?.from_ts
+    const toTs = props.analysis?.window?.to_ts
+    if (Number.isFinite(fromTs) && Number.isFinite(toTs) && toTs > fromTs) {
+      return Math.max(1, Math.round((toTs - fromTs) / 86400000))
+    }
+  }
+  const metaDays = Number(props.metabolism?.windowDays)
+  if (Number.isFinite(metaDays) && metaDays > 0) return Math.round(metaDays)
+  const fallback = Number(props.windowDays)
+  return Number.isFinite(fallback) && fallback > 0 ? Math.round(fallback) : 7
+})
+
 const safeUrlColorMap = {
   '#10b981': 'var(--ink-emerald)',
   '#38bdf8': 'var(--ink-sky)',
@@ -366,8 +383,9 @@ const scopedCount = computed(() => (
 const scopedStars = computed(() => {
   const nodes = props.metabolism?.constellation?.nodes
   if (!Array.isArray(nodes)) return []
-  if (props.activeCategory === 'global') return nodes
-  return nodes.filter(s => resolveStarCategory(s) === props.activeCategory)
+  const validNodes = nodes.filter(s => s && typeof s === 'object' && !Array.isArray(s))
+  if (props.activeCategory === 'global') return validNodes
+  return validNodes.filter(s => resolveStarCategory(s) === props.activeCategory)
 })
 
 // Aligns 1:1 with RecordsDrawer digestionTier when global so opened drawer tab count matches;
@@ -381,7 +399,9 @@ const digestionStats = computed(() => {
     let topContinueDwell = -1
 
     for (const item of props.recordsItems) {
-      const ms = Math.max(0, Number(item?.attention?.total_dwell_ms || 0))
+      if (!item || typeof item !== 'object') continue
+      const rawMs = Number(item?.attention?.total_dwell_ms)
+      const ms = Number.isFinite(rawMs) && rawMs > 0 ? rawMs : 0
       const rawScroll = item?.attention?.max_scroll_pct
       const sc = typeof rawScroll === 'number' && Number.isFinite(rawScroll) ? rawScroll : null
       totalMs += ms
@@ -401,10 +421,24 @@ const digestionStats = computed(() => {
         }
       }
     }
-    const isPartialDrawerPage = Number(props.recordsTotal) > props.recordsItems.length
-    const scopeText = isPartialDrawerPage
-      ? (props.lang === 'zh' ? `当前页 ${props.recordsItems.length} 篇` : `page (${props.recordsItems.length})`)
-      : ''
+    const loadedCount = props.recordsItems.length
+    const totalRecs = Number(props.recordsTotal)
+    const isPartialDrawerPage = Number.isFinite(totalRecs) && totalRecs > loadedCount
+    const analyzedCount = processedCount.value
+    let scopeText = ''
+    if (props.hasActiveFilters) {
+      scopeText = isPartialDrawerPage
+        ? (props.lang === 'zh' ? `筛选已加载 ${loadedCount}/${totalRecs} 篇` : `filtered ${loadedCount}/${totalRecs}`)
+        : (props.lang === 'zh' ? `当前筛选 ${loadedCount} 篇` : `filtered (${loadedCount})`)
+    } else if (isPartialDrawerPage) {
+      scopeText = props.lang === 'zh'
+        ? `已加载 ${loadedCount}/${totalRecs} 篇`
+        : `loaded ${loadedCount}/${totalRecs}`
+    } else if (analyzedCount > 0 && loadedCount !== analyzedCount) {
+      scopeText = props.lang === 'zh'
+        ? `归档列表 ${loadedCount} 篇`
+        : `archive (${loadedCount})`
+    }
     const topRawPct = topContinue?.attention?.max_scroll_pct
     const topPct = topRawPct != null ? Number(topRawPct) : NaN
     return {
@@ -426,7 +460,8 @@ const digestionStats = computed(() => {
   let topContinue = null
   let topContinueDwell = -1
   for (const s of scopedStars.value) {
-    const ms = Math.max(0, Number(s?.dwell_ms || 0))
+    const rawMs = Number(s?.dwell_ms)
+    const ms = Number.isFinite(rawMs) && rawMs > 0 ? rawMs : 0
     const rawScroll = s?.scroll_pct
     const sc = typeof rawScroll === 'number' && Number.isFinite(rawScroll) ? rawScroll : null
     totalMs += ms
@@ -450,7 +485,7 @@ const digestionStats = computed(() => {
     totalMs,
     totalDwellText: totalMs > 0 ? formatDwellDuration(totalMs) : '',
     scopeText: props.activeCategory === 'global'
-      ? (props.lang === 'zh' ? `近 ${props.windowDays} 天窗口` : `${props.windowDays}d window`)
+      ? (props.lang === 'zh' ? `近 ${effectiveWindowDays.value} 天窗口` : `${effectiveWindowDays.value}d window`)
       : '',
     topContinue,
     topContinueTitle: topContinue?.title || '',
@@ -608,12 +643,12 @@ const archetype = computed(() => {
       ? {
         tone: 'amber',
         badge: `${periodZh}快刷偏多 · 零食感偏重`,
-        headline: `近 ${props.windowDays} 天短促秒关连刷占比较高，可切至「原切深读」或「低钠清淡」食谱，少吃算法投喂的空热量碎片。`,
+        headline: `近 ${effectiveWindowDays.value} 天短促秒关连刷占比较高，可切至「原切深读」或「低钠清淡」食谱，少吃算法投喂的空热量碎片。`,
       }
       : {
         tone: 'amber',
         badge: `${periodEn || 'Active'} Heavy Snacking`,
-        headline: `Frequent <15s rapid skims over the past ${props.windowDays} days; switch to Whole-Food or Low-Sodium diet mode to slow down.`,
+        headline: `Frequent <15s rapid skims over the past ${effectiveWindowDays.value} days; switch to Whole-Food or Low-Sodium diet mode to slow down.`,
       }
   }
 
@@ -626,36 +661,38 @@ const archetype = computed(() => {
       ? {
         tone: 'emerald',
         badge: `${periodZh}细嚼慢咽`,
-        headline: `近 ${props.windowDays} 天长篇细读占 ${Math.round(deepScore)}%，${topStr}${echoStr}`,
+        headline: `近 ${effectiveWindowDays.value} 天长篇细读占 ${Math.round(deepScore)}%，${topStr}${echoStr}`,
       }
       : {
         tone: 'emerald',
         badge: `${periodEn || 'Sustained'} deep reading`,
-        headline: `${Math.round(deepScore)}% deep reads over ${props.windowDays} days${topTopicTie.value ? (topTopicTie.value.isAllBalanced ? ', balanced across topics' : `, ${topTopicTie.value.count} tied`) : (topTopic.value ? `, leaning ${topTopic.value.label}` : '')}.`,
+        headline: `${Math.round(deepScore)}% deep reads over ${effectiveWindowDays.value} days${topTopicTie.value ? (topTopicTie.value.isAllBalanced ? ', balanced across topics' : `, ${topTopicTie.value.count} tied`) : (topTopic.value ? `, leaning ${topTopic.value.label}` : '')}.`,
       }
   }
 
   return props.lang === 'zh'
     ? {
       tone: 'cyan',
-      badge: `近 ${props.windowDays} 天信息食谱`,
+      badge: `近 ${effectiveWindowDays.value} 天信息食谱`,
       headline: `共纳入 ${processedCount.value} 篇归档页面${topTopicTie.value ? (topTopicTie.value.isAllBalanced ? `，各主题均衡（各 ${topTopicTie.value.pct}%）` : `，${topTopicTie.value.count} 个主题并列居首（各 ${topTopicTie.value.pct}%）`) : (topTopic.value ? `，「${topTopic.value.label}」占比最高（${topTopic.value.countPct}%）` : '')}，可点击下方磁贴直达待续读清单或跨界星图。`,
     }
     : {
       tone: 'cyan',
-      badge: `${props.windowDays}-Day Reading Brief`,
+      badge: `${effectiveWindowDays.value}-Day Reading Brief`,
       headline: `${processedCount.value} archived pages analyzed${topTopicTie.value ? (topTopicTie.value.isAllBalanced ? `, balanced across all topics (${topTopicTie.value.pct}% each)` : `, ${topTopicTie.value.count} topics tied at ${topTopicTie.value.pct}%`) : (topTopic.value ? `, led by ${topTopic.value.label} (${topTopic.value.countPct}%)` : '')}.`,
     }
 })
 
 function buildMarkdownSummary() {
   const lines = []
+  const scopeNote = digestionStats.value.scopeText ? `（${digestionStats.value.scopeText}）` : ''
+  const scopeNoteEn = digestionStats.value.scopeText ? ` (${digestionStats.value.scopeText})` : ''
   if (props.lang === 'zh') {
     lines.push(`### ${archetype.value.badge}`)
     lines.push(`> ${archetype.value.headline}`)
-    lines.push(`- 有效归档：${scopedCount.value} 篇${digestionStats.value.totalDwellText ? `（累计可见阅读 ${digestionStats.value.totalDwellText}）` : ''}`)
+    lines.push(`- 有效归档：${scopedCount.value} 篇${digestionStats.value.totalDwellText && !digestionStats.value.scopeText ? `（累计可见阅读 ${digestionStats.value.totalDwellText}）` : ''}`)
     if (digestionStats.value.hasDwell) {
-      lines.push(`- 阅读消化：深读沉淀 ${digestionStats.value.deepCount} 篇 · 待续读 ${digestionStats.value.continueCount} 篇`)
+      lines.push(`- 阅读消化${scopeNote}：深读沉淀 ${digestionStats.value.deepCount} 篇 · 待续读 ${digestionStats.value.continueCount} 篇${digestionStats.value.totalDwellText && digestionStats.value.scopeText ? ` · 累计 ${digestionStats.value.totalDwellText}` : ''}`)
     }
     if (props.crossBridgeCount > 0) {
       lines.push(`- 跨界连接：${props.crossBridgeCount} 座跨主题共鸣桥（${topBridgePairText.value.replace('（点击透视）', '')}）`)
@@ -670,7 +707,10 @@ function buildMarkdownSummary() {
   } else {
     lines.push(`### ${archetype.value.badge}`)
     lines.push(`> ${archetype.value.headline}`)
-    lines.push(`- Pages: ${scopedCount.value}${digestionStats.value.totalDwellText ? ` (${digestionStats.value.totalDwellText})` : ''}`)
+    lines.push(`- Pages: ${scopedCount.value}${digestionStats.value.totalDwellText && !digestionStats.value.scopeText ? ` (${digestionStats.value.totalDwellText})` : ''}`)
+    if (digestionStats.value.hasDwell) {
+      lines.push(`- Digestion${scopeNoteEn}: ${digestionStats.value.deepCount} deep · ${digestionStats.value.continueCount} unfinished${digestionStats.value.totalDwellText && digestionStats.value.scopeText ? ` (${digestionStats.value.totalDwellText})` : ''}`)
+    }
     lines.push(`- Cross-topic bridges: ${props.crossBridgeCount}`)
     const feedMs = Number(props.metabolism?.feed_snacking?.total_dwell_ms || 0)
     if (feedMs > 0) {
@@ -680,26 +720,62 @@ function buildMarkdownSummary() {
   return lines.join('\n')
 }
 
+function legacyCopyText(text) {
+  const area = document.createElement('textarea')
+  area.value = text
+  area.setAttribute('readonly', '')
+  area.style.position = 'fixed'
+  area.style.top = '-9999px'
+  area.style.opacity = '0'
+  document.body.appendChild(area)
+  try {
+    area.select()
+    return Boolean(document.execCommand && document.execCommand('copy'))
+  } catch {
+    return false
+  } finally {
+    area.remove()
+  }
+}
+
 async function copyMarkdownBrief() {
   const md = buildMarkdownSummary()
-  try {
-    if (navigator?.clipboard?.writeText) {
+  let copied = false
+  if (navigator?.clipboard?.writeText) {
+    try {
       await navigator.clipboard.writeText(md)
-    } else {
-      const area = document.createElement('textarea')
-      area.value = md
-      area.setAttribute('readonly', '')
-      area.style.position = 'fixed'
-      area.style.opacity = '0'
-      document.body.appendChild(area)
-      area.select()
-      document.execCommand('copy')
-      document.body.removeChild(area)
+      copied = true
+    } catch {
+      copied = legacyCopyText(md)
     }
-    justCopied.value = true
-    clearTimeout(copyTimer)
-    copyTimer = setTimeout(() => { justCopied.value = false }, 1800)
-  } catch { /* Safe no-op */ }
+  } else {
+    copied = legacyCopyText(md)
+  }
+  if (!copied) return
+  justCopied.value = true
+  clearTimeout(copyTimer)
+  copyTimer = setTimeout(() => { justCopied.value = false }, 1800)
+}
+
+function localIsoDate(date = new Date()) {
+  const y = date.getFullYear()
+  const m = String(date.getMonth() + 1).padStart(2, '0')
+  const d = String(date.getDate()).padStart(2, '0')
+  return `${y}-${m}-${d}`
+}
+
+function drawRoundedRect(ctx, x, y, w, h, r) {
+  if (typeof ctx.roundRect === 'function') {
+    ctx.roundRect(x, y, w, h, r)
+    return
+  }
+  const radius = Math.min(r, w / 2, h / 2)
+  ctx.moveTo(x + radius, y)
+  ctx.arcTo(x + w, y, x + w, y + h, radius)
+  ctx.arcTo(x + w, y + h, x, y + h, radius)
+  ctx.arcTo(x, y + h, x, y, radius)
+  ctx.arcTo(x, y, x + w, y, radius)
+  ctx.closePath()
 }
 
 const LIGHT_SHARE_COLORS = {
@@ -749,7 +825,7 @@ function exportShareCardPng() {
     }
     ctx.fillStyle = bgGrad
     ctx.beginPath()
-    ctx.roundRect(0, 0, w, h, 22)
+    drawRoundedRect(ctx, 0, 0, w, h, 22)
     ctx.fill()
 
     // Subtle aurora accent orb
@@ -763,10 +839,10 @@ function exportShareCardPng() {
     ctx.strokeStyle = light ? 'rgba(15,23,42,0.10)' : 'rgba(148,163,184,0.18)'
     ctx.lineWidth = 1.5
     ctx.beginPath()
-    ctx.roundRect(1, 1, w - 2, h - 2, 21)
+    drawRoundedRect(ctx, 1, 1, w - 2, h - 2, 21)
     ctx.stroke()
 
-    const fontStack = "-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', sans-serif"
+    const fontStack = "-apple-system, BlinkMacSystemFont, 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Source Han Sans SC', 'WenQuanYi Micro Hei', 'Microsoft YaHei', 'Segoe UI', sans-serif"
     ctx.fillStyle = light ? '#1e5f8c' : props.themeColor
     ctx.font = `600 12px ${fontStack}`
     ctx.fillText(fitCanvasText(ctx, 'INFORMATION DIET MANAGER · LOCAL-FIRST BRIEF', w - 68), 34, 42)
@@ -821,23 +897,28 @@ function exportShareCardPng() {
     ctx.restore()
 
     // 4 Stat Columns (Aggregate-only, privacy-safe)
+    const deepSubBase = !digestionStats.value.hasDwell
+      ? (props.lang === 'zh' ? '待采集停留时长' : 'Awaiting dwell data')
+      : digestionStats.value.continueCount > 0
+        ? (props.lang === 'zh' ? `${digestionStats.value.continueCount} 篇待续读` : `${digestionStats.value.continueCount} to resume`)
+        : digestionStats.value.deepCount > 0
+          ? (props.lang === 'zh' ? '高完读吸收' : 'High completion')
+          : (props.lang === 'zh' ? '无待续读记录' : 'No items to resume')
+    const deepSubWithScope = digestionStats.value.scopeText
+      ? `${digestionStats.value.scopeText}${digestionStats.value.hasDwell ? ` · ${deepSubBase}` : ''}`
+      : deepSubBase
     const cols = [
       {
         k: props.lang === 'zh' ? '纳入归档' : 'Archived',
         v: `${scopedCount.value}`,
-        s: digestionStats.value.totalDwellText || (props.lang === 'zh' ? `近 ${props.windowDays} 天` : `${props.windowDays}d`),
+        s: (!digestionStats.value.scopeText && digestionStats.value.totalDwellText)
+          || (props.lang === 'zh' ? `近 ${effectiveWindowDays.value} 天` : `${effectiveWindowDays.value}d`),
         c: light ? '#0e7a56' : '#10b981',
       },
       {
         k: props.lang === 'zh' ? '深读沉淀' : 'Deep Reads',
         v: digestionStats.value.hasDwell ? `${digestionStats.value.deepCount}` : '—',
-        s: !digestionStats.value.hasDwell
-          ? (props.lang === 'zh' ? '待采集停留时长' : 'Awaiting dwell data')
-          : digestionStats.value.continueCount > 0
-            ? (props.lang === 'zh' ? `${digestionStats.value.continueCount} 篇待续读` : `${digestionStats.value.continueCount} to resume`)
-            : digestionStats.value.deepCount > 0
-              ? (props.lang === 'zh' ? '高完读吸收' : 'High completion')
-              : (props.lang === 'zh' ? '无待续读记录' : 'No items to resume'),
+        s: deepSubWithScope,
         c: light ? '#1d5fa7' : '#38bdf8',
       },
       {
@@ -892,9 +973,15 @@ function exportShareCardPng() {
     )
 
     const link = document.createElement('a')
-    link.download = `information-diet-brief-${new Date().toISOString().slice(0, 10)}.png`
+    link.download = `information-diet-brief-${localIsoDate()}.png`
     link.href = canvas.toDataURL('image/png')
-    link.click()
+    link.style.display = 'none'
+    document.body.appendChild(link)
+    try {
+      link.click()
+    } finally {
+      link.remove()
+    }
 
     justExportedPng.value = true
     clearTimeout(pngTimer)

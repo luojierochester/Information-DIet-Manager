@@ -139,8 +139,10 @@ class LightweightTokenizer:
     """Offline tokenizer supporting HuggingFace ``tokenizer.json`` and BERT ``vocab.txt``."""
 
     def __init__(self, model_dir: Path, max_length: int = 256):
+        if isinstance(max_length, bool) or not isinstance(max_length, int) or max_length < 1:
+            raise ValueError("max_length must be an integer >= 1")
         self.model_dir = model_dir
-        self.max_length = max(8, int(max_length))
+        self.max_length = max(8, max_length)
         self._fast: Any = None
         self._fast_lock = threading.Lock()
         self.vocab: Dict[str, int] = {}
@@ -332,7 +334,12 @@ class LightweightTokenizer:
         return sub_ids
 
     def encode_batch(self, texts: Sequence[str], max_length: Optional[int] = None) -> Dict[str, Any]:
-        cap = min(self.max_length, int(max_length)) if max_length else self.max_length
+        if max_length is not None:
+            if isinstance(max_length, bool) or not isinstance(max_length, int) or max_length < 1:
+                raise ValueError("max_length must be an integer >= 1")
+            cap = min(self.max_length, max_length)
+        else:
+            cap = self.max_length
         if self._fast is not None:
             with self._fast_lock:
                 self._fast.enable_truncation(max_length=cap)
@@ -459,7 +466,7 @@ class OnnxTextEmbedder:
         if self.pooling not in _SUPPORTED_POOLING_MODES:
             raise ValueError(f"Unsupported ONNX pooling mode: {self.pooling!r}")
         configured_dim = meta.get("embedding_dim")
-        self._slice_dim = int(configured_dim) if isinstance(configured_dim, int) and configured_dim > 0 else None
+        self._slice_dim = int(configured_dim) if type(configured_dim) is int and configured_dim > 0 else None
 
         # Probe output shape once on a single empty sequence to lock exact dimension & model id
         probe = self.encode_batch(["warmup"])
@@ -782,12 +789,40 @@ _CACHED_ONNX_EMBEDDER_KEY: Optional[str] = None
 _CACHED_ONNX_EMBEDDER: Optional[OnnxTextEmbedder] = None
 
 
+def _is_memory_db(db_path: Optional[Path | str]) -> bool:
+    if db_path is None:
+        return False
+    raw = str(db_path).strip()
+    return not raw or raw == ":memory:" or raw.startswith("file::memory:")
+
+
+def _resolve_default_app_data_dir() -> Path:
+    try:
+        from .db import default_app_data_dir
+        return default_app_data_dir()
+    except ImportError:
+        try:
+            from src.hyh.db import default_app_data_dir
+            return default_app_data_dir()
+        except ImportError:
+            import sys as _sys
+
+            if os.name == "nt":
+                configured = (os.environ.get("LOCALAPPDATA") or "").strip()
+                base = Path(configured) if configured else Path.home() / ".local" / "share"
+                return base / "InformationDietManager"
+            if _sys.platform == "darwin":
+                return Path.home() / "Library" / "Application Support" / "InformationDietManager"
+            raw_xdg = (os.environ.get("XDG_DATA_HOME") or "").strip()
+            if raw_xdg and Path(raw_xdg).is_absolute():
+                return Path(raw_xdg) / "InformationDietManager"
+            return Path.home() / ".local" / "share" / "InformationDietManager"
+
+
 def _default_models_root(db_path: Optional[Path] = None) -> Path:
-    if db_path is not None:
-        return db_path.parent / "models"
-    configured = os.environ.get("LOCALAPPDATA")
-    base = Path(configured) if configured and configured.strip() else Path.home() / ".local" / "share"
-    return base / "InformationDietManager" / "models"
+    if db_path is not None and not _is_memory_db(db_path):
+        return Path(db_path).parent / "models"
+    return _resolve_default_app_data_dir() / "models"
 
 
 def configured_embedding_onnx_path(db_path: Optional[Path] = None) -> Optional[Path]:

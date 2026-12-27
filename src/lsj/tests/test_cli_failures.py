@@ -72,6 +72,7 @@ def invoke(tmp_path, entry, fault):
                f"{PRIVATE},https://example.invalid,Tools,Neutral,0.0,0.25\n")
     source.write_text(content, encoding="utf-8")
     environment = {**os.environ, "PYTHONUTF8": "1", "LOCALAPPDATA": str(tmp_path / "local"),
+                   "HOME": str(tmp_path / "home"), "XDG_STATE_HOME": str(tmp_path / "state"),
                    "HF_HOME": str(tmp_path / "model-cache"), "HF_HUB_OFFLINE": "1",
                    "TRANSFORMERS_OFFLINE": "1"}
     process = subprocess.run(
@@ -135,6 +136,7 @@ def test_actual_cli_invalid_json_option_does_not_echo_input(tmp_path, entry):
         [sys.executable, "-B", "-X", "utf8", *commands[entry], "--input_file", str(source)],
         cwd=tmp_path if entry in {"wrapper-external", "legacy-script"} else ROOT,
         env={**os.environ, "PYTHONUTF8": "1", "LOCALAPPDATA": str(tmp_path / "local"),
+             "HOME": str(tmp_path / "home"), "XDG_STATE_HOME": str(tmp_path / "state"),
              "HF_HOME": str(tmp_path / "model-cache"), "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"},
         text=True, capture_output=True, encoding="utf-8", timeout=20,
     )

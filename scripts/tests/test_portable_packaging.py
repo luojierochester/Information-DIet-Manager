@@ -45,7 +45,9 @@ def test_portable_layout_bundles_clean_app_and_strips_dev_tests_and_secrets(tmp_
 
     # Required user-facing runtime assets exist
     assert (staging / "Start-IDM-Desktop.bat").is_file()
+    assert (staging / "Start-IDM-Demo.bat").is_file()
     assert (staging / "快速上手指南.txt").is_file()
+    assert b"\r\n" not in (staging / "快速上手指南.txt").read_bytes()
     assert (staging / "assets" / "idm-app.ico").is_file()
     assert (staging / "assets" / "idm-app.ico").read_bytes()[:4] == b"\x00\x00\x01\x00"
     assert (staging / "frontend" / "dist" / "index.html").is_file()
@@ -131,18 +133,45 @@ def test_audit_catches_rotated_credentials_lock_diet_mode_and_exempts_site_packa
     bad_cache.unlink()
     bad_cache.parent.rmdir()
 
-    # Rotated credentials, idm.lock, and diet_mode sidecars are caught
+    # Rotated credentials, *.lock, and diet_mode sidecars (including temp files) are caught
     for bad_rel in (
         "idm.credentials.json.deadbeef1234.new",
         "credentials.json.a1b2c3.new",
         "idm.lock",
+        "custom.lock",
         "idm.sqlite3.diet_mode.json",
+        "idm.sqlite3.diet_mode.json.deadbeef1234.tmp",
+        ".env",
+        ".env.local",
+        "staging.env",
+        "rogue_weights.pth",
     ):
         target = staging / bad_rel
         target.write_text("secret", encoding="utf-8")
         violations = audit_portable_staging_tree(staging)
         assert any(bad_rel in v for v in violations), f"{bad_rel} not flagged: {violations}"
         target.unlink()
+
+    # Source files named env.py / env.js / env.json and site-packages .pth files MUST NOT be falsely blocked
+    allowed_files = [
+        staging / "src" / "hyh" / "env.py",
+        staging / "frontend" / "dist" / "assets" / "env.js",
+        staging / "frontend" / "dist" / "env.json",
+        staging / "runtime" / "python" / "Lib" / "site-packages" / "editable_pkg.pth",
+    ]
+    for ok_file in allowed_files:
+        ok_file.parent.mkdir(parents=True, exist_ok=True)
+        ok_file.write_text("# allowed\n", encoding="utf-8")
+    assert audit_portable_staging_tree(staging) == []
+    for ok_file in allowed_files:
+        ok_file.unlink()
+
+    # Removing Start-IDM-Demo.bat is caught as a missing required asset
+    demo_bat = staging / "Start-IDM-Demo.bat"
+    demo_bytes = demo_bat.read_bytes()
+    demo_bat.unlink()
+    assert any("Start-IDM-Demo.bat" in v for v in audit_portable_staging_tree(staging))
+    demo_bat.write_bytes(demo_bytes)
 
     # .env.example is allowed by both copy and audit
     env_example = staging / ".env.example"

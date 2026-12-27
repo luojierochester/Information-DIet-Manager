@@ -80,7 +80,7 @@
 
 body {
   margin: 0;
-  font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI Variable Text', 'PingFang SC', 'Microsoft YaHei UI', system-ui, sans-serif;
+  font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI Variable Text', 'PingFang SC', 'Microsoft YaHei UI', 'Noto Sans CJK SC', 'Source Han Sans SC', system-ui, sans-serif;
   background: var(--surface);
   color: var(--ink);
   font-variant-numeric: tabular-nums;
@@ -533,6 +533,14 @@ h1 {
   background: var(--danger-soft);
 }
 
+.text-btn.is-confirming,
+.inline-danger-btn.is-confirming {
+  color: var(--danger-ink);
+  background: var(--danger-soft);
+  padding-inline: 6px;
+  font-weight: 600;
+}
+
 /* Zone 3: Settings Accordion */
 .settings-details {
   border-top: 1px solid var(--hairline);
@@ -864,6 +872,8 @@ textarea {
   .save-btn,
   .mode-pill.is-active,
   .pill-toggle:not(.is-active),
+  .text-btn.is-confirming,
+  .inline-danger-btn.is-confirming,
   .check-row input[type="checkbox"]:checked {
     background: Highlight;
     color: HighlightText;

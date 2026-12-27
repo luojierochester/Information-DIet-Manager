@@ -878,8 +878,9 @@ test('privacy.html and PRIVACY.md stay aligned on storage areas, keys, LRU, smar
   const requiredShared = [
     '/collect', '/collect/visit', '/collect/feed', '/diet/pulse', '/pair/request', '/pair/claim',
     'chrome.storage.local', 'chrome.storage.session', 'TRUSTED_CONTEXTS',
-    'idm_state_v1', 'idm_session_state_v1', 'idm_pending_pairing_v1',
-    'tabUrlHistory', '200', '5', 'smartFilter', 'CLEAR_QUEUE', 'recentVisits', '4', '10', '[::]',
+    'idm_state_v1', 'idm_session_state_v1', 'idm_pending_pairing_v1', 'idm_tab_url_history_v1',
+    'tabUrlHistory', '100', '5', 'smartFilter', 'CLEAR_QUEUE', 'recentVisits', '4', '10', '[::]',
+    'cc-number', '*.local',
   ];
   for (const token of requiredShared) {
     assert.ok(html.includes(token), `privacy.html missing ${token}`);
@@ -1419,4 +1420,841 @@ test('P2: Dynamic Island capsule uses Object.hasOwn, live-region isolation, aria
   assert.equal(host2.removed, false);
   winListeners.pagehide();
   assert.equal(host2.removed, true, 'pagehide must remove capsule cleanly');
+});
+
+test('A1: popup.js uses inline two-step confirmation without window.confirm, auto-resets after 5s, cancels on Escape, and handles pairing_superseded + LAN isolation', async () => {
+  assert.equal(source('popup.js').includes('window.confirm'), false, 'popup.js must never call window.confirm');
+  let now = 1000, nextId = 0, confirmCalled = false;
+  const timers = new Map(), sentMessages = [], elements = new Map();
+  const makeEl = id => {
+    const classes = new Set();
+    const el = {
+      id, value: '', textContent: id === 'clearBtn' ? '清空队列' : id === 'disconnectBtn' ? '断开配对' : '',
+      hidden: false, disabled: false, checked: false, className: '', placeholder: '', open: false,
+      attrs: {}, listeners: {}, dataset: {}, tabIndex: 0,
+      classList: {
+        toggle(cls, force) {
+          if (force === undefined) { if (classes.has(cls)) classes.delete(cls); else classes.add(cls); }
+          else if (force) classes.add(cls);
+          else classes.delete(cls);
+        },
+        contains(cls) { return classes.has(cls); },
+      },
+      setAttribute(k, v) { this.attrs[k] = v; },
+      removeAttribute(k) { delete this.attrs[k]; },
+      addEventListener(ev, fn) { this.listeners[ev] = fn; },
+    };
+    elements.set(id, el);
+    return el;
+  };
+  for (const id of [
+    'openStudioBtn', 'toggleBtn', 'toggleSiteBlockBtn', 'smartFilter', 'ambientNudge', 'saveBtn',
+    'disconnectBtn', 'pairBtn', 'flushBtn', 'retryBtn', 'clearBtn', 'dietModeBar', 'endpoint',
+    'apiToken', 'flushIntervalMinutes', 'minTextLength', 'blockedDomains', 'result', 'pairHint',
+    'activeSiteHost', 'activeSiteBadge', 'activeSiteDesc', 'optInBanner', 'statusOrb', 'pairBadge',
+    'ackCount', 'queueSize', 'blockedCount', 'lastError', 'queueState', 'dietModeHint', 'settingsDetails',
+  ]) makeEl(id);
+
+  let paired = true;
+  const chrome = {
+    runtime: {
+      lastError: null,
+      sendMessage(msg, cb) {
+        sentMessages.push(msg);
+        if (msg.type === 'GET_SETTINGS') {
+          cb({ ok: true, settings: { ...core.DEFAULT_SETTINGS, hasApiToken: paired } });
+        } else if (msg.type === 'GET_STATUS') {
+          cb({
+            ok: true, enabled: true, paired, queueSize: 2, visitQueueSize: 0, feedQueueSize: 0,
+            blockedCount: 0, syncing: false, stats: { acknowledged: 1, lastError: 'pairing_superseded' },
+            localDietMode: 'sync', serverDietMode: null,
+          });
+        } else if (msg.type === 'PAIRING_STATUS') {
+          cb({ ok: true, pending: false, verificationCode: null });
+        } else if (msg.type === 'CLEAR_QUEUE') {
+          cb({ ok: true, removed: 2 });
+        } else if (msg.type === 'UPDATE_SETTINGS') {
+          if (msg.payload?.apiToken === '') paired = false;
+          cb({ ok: true, settings: { ...core.DEFAULT_SETTINGS, hasApiToken: paired } });
+        } else cb({ ok: true });
+      },
+    },
+    tabs: {
+      query: async () => [{ id: 1, url: 'http://192.168.1.10/dashboard' }],
+      getCurrent: async () => null,
+    },
+  };
+  vm.runInNewContext(source('popup.js'), {
+    chrome,
+    window: { confirm: () => { confirmCalled = true; return true; }, addEventListener() {} },
+    document: { getElementById: id => elements.get(id) || null, querySelectorAll: () => [], activeElement: null },
+    IDMCollector: core, URL, structuredClone, Date,
+    setTimeout: (fn, delay) => { const id = ++nextId; timers.set(id, { fn, due: now + delay }); return id; },
+    clearTimeout: id => timers.delete(id),
+    setInterval: () => 1, clearInterval() {},
+  });
+  await tick(); await tick();
+
+  // Private LAN host isolated in active site card & pairing_superseded explained in Chinese
+  assert.equal(elements.get('activeSiteBadge').textContent, '天然隔离');
+  assert.equal(elements.get('toggleSiteBlockBtn').hidden, true);
+  assert.ok(elements.get('lastError').textContent.includes('旧配对请求已失效'));
+
+  // 1) clearBtn: first click arms without executing; 5s timeout resets
+  const clearBtn = elements.get('clearBtn');
+  clearBtn.listeners.click();
+  assert.equal(confirmCalled, false);
+  assert.equal(clearBtn.textContent, '再次点击确认清空');
+  assert.equal(clearBtn.classList.contains('is-confirming'), true);
+  assert.ok(elements.get('result').textContent.includes('5 秒后自动取消'));
+  assert.equal(sentMessages.some(m => m.type === 'CLEAR_QUEUE'), false);
+
+  now += 5001;
+  for (const [id, t] of [...timers]) if (t.due <= now) { timers.delete(id); t.fn(); }
+  assert.equal(clearBtn.textContent, '清空队列');
+  assert.equal(clearBtn.classList.contains('is-confirming'), false);
+
+  // 2) clearBtn: arm + second click executes immediately
+  clearBtn.listeners.click();
+  assert.equal(clearBtn.textContent, '再次点击确认清空');
+  await clearBtn.listeners.click();
+  assert.equal(sentMessages.filter(m => m.type === 'CLEAR_QUEUE').length, 1);
+  assert.equal(clearBtn.textContent, '清空队列');
+
+  // 3) disconnectBtn: first click arms; Escape cancels; arm + second click disconnects
+  const disconnectBtn = elements.get('disconnectBtn');
+  disconnectBtn.listeners.click();
+  assert.equal(disconnectBtn.textContent, '再次点击确认断开');
+  assert.equal(sentMessages.some(m => m.type === 'UPDATE_SETTINGS'), false);
+  disconnectBtn.listeners.keydown({ key: 'Escape', preventDefault() {} });
+  assert.equal(disconnectBtn.textContent, '断开配对');
+  disconnectBtn.listeners.click();
+  await disconnectBtn.listeners.click();
+  assert.equal(sentMessages.some(m => m.type === 'UPDATE_SETTINGS' && m.payload?.apiToken === ''), true);
+  assert.equal(confirmCalled, false);
+});
+
+test('A2 & B9: focus/activity/media-playing dwell guard stops phantom background time, supports monotonic performance.now, and discards >60s sleep gaps', async () => {
+  let monoNow = 10; // deliberately near 0 to verify performance.now() zero-epoch safety
+  let wallNow = 1790208000000, nextId = 0;
+  let focused = true, mediaPlaying = false;
+  let intervalFn = null;
+  const timers = new Map(), requests = [], winListeners = {}, docListeners = {};
+  const location = { href: 'https://example.test/deep-article' };
+  const cloned = { querySelectorAll: () => [], querySelector: () => ({ textContent: 'Long form essay body content. '.repeat(8) }) };
+  const document = {
+    visibilityState: 'visible', title: 'Deep Essay',
+    documentElement: { lang: 'en', scrollHeight: 1600 },
+    hasFocus: () => focused,
+    querySelector: () => null,
+    querySelectorAll: sel => sel === 'video, audio'
+      ? (mediaPlaying ? [{ paused: false, ended: false, readyState: 4 }] : [{ paused: true, ended: false, readyState: 4 }])
+      : [],
+    cloneNode: () => cloned,
+    addEventListener: (ev, fn) => { docListeners[ev] = fn; },
+  };
+  const win = {
+    innerHeight: 800, scrollY: 0,
+    addEventListener: (ev, fn) => { winListeners[ev] = fn; },
+  };
+  const chrome = {
+    runtime: {
+      id: 'id',
+      onMessage: { addListener() {} },
+      sendMessage: (msg, cb) => {
+        requests.push(msg);
+        cb(msg.type === 'CAN_COLLECT'
+          ? { ok: true, enabled: true, allowed: true, minTextLength: 40 }
+          : { ok: true, reason: 'queued' });
+      },
+    },
+  };
+  class Clock extends Date { static now() { return wallNow; } }
+  vm.runInNewContext(source('content.js'), {
+    chrome, location, document, navigator: { language: 'en' }, Date: Clock, URL,
+    performance: { now: () => monoNow },
+    window: win,
+    MutationObserver: class { observe() {} },
+    setTimeout: (fn, delay) => { const id = ++nextId; timers.set(id, { fn, due: monoNow + delay }); return id; },
+    clearTimeout: id => timers.delete(id),
+    setInterval: fn => { intervalFn = fn; return 1; },
+  });
+
+  // Initial capture succeeds promptly even when performance.now() starts near 0
+  monoNow += 301; wallNow += 301;
+  for (const [id, t] of [...timers]) if (t.due <= monoNow) { timers.delete(id); t.fn(); }
+  await tick();
+  assert.equal(requests.filter(r => r.type === 'INGEST_ITEM').length, 1);
+
+  // 1) Read actively for 15s, then Cmd+Tab away (window blur, visibilityState stays visible!)
+  monoNow += 15000; wallNow += 15000;
+  focused = false;
+  winListeners.blur();
+  await tick();
+  const afterBlur = requests.filter(r => r.type === 'RECORD_VISIT');
+  assert.equal(afterBlur.length, 1);
+  assert.equal(afterBlur[0].payload.activeDwellMs, 15000);
+
+  // 2) Stay unfocused for 2 minutes with polls running -> ZERO phantom dwell added!
+  for (let i = 0; i < 6; i++) {
+    monoNow += 20000; wallNow += 20000;
+    intervalFn();
+  }
+  assert.equal(requests.filter(r => r.type === 'RECORD_VISIT').length, 1, 'unfocused tab must not accumulate phantom dwell');
+
+  // 3) Start playing video while unfocused -> genuine media dwell counts!
+  mediaPlaying = true;
+  intervalFn(); // resumes visibleSince because media is playing
+  monoNow += 35000; wallNow += 35000;
+  intervalFn(); // banks +35s and triggers 30s heartbeat
+  await tick();
+  const afterMedia = requests.filter(r => r.type === 'RECORD_VISIT');
+  assert.equal(afterMedia.length, 2);
+  assert.equal(afterMedia[1].payload.activeDwellMs, 50000);
+  mediaPlaying = false;
+  intervalFn(); // pauses immediately when media pauses
+
+  // 4) Refocus window, then simulate OS sleep/hibernate jump (> 60000ms) -> gap DISCARDED (not +60000ms!)
+  focused = true;
+  winListeners.focus();
+  monoNow += 180000; wallNow += 180000; // 3-minute laptop sleep gap
+  intervalFn();
+  await tick();
+  assert.equal(requests.filter(r => r.type === 'RECORD_VISIT').length, 2, 'sleep gap > 60s must be discarded instead of adding +60s');
+
+  // 5) Clicking into an embedded iframe fires window.blur while document.hasFocus() remains true -> must NOT pause or flush!
+  winListeners.pointerdown(); // marks fresh activity
+  monoNow += 10000; wallNow += 10000;
+  focused = true;
+  winListeners.blur();
+  await tick();
+  assert.equal(requests.filter(r => r.type === 'RECORD_VISIT').length, 2, 'iframe blur with document.hasFocus() === true must not flush early');
+
+  // 6) Focused idle timeout: 190s more (200s total since pointerdown) with no user input stops accumulating at 180s (3 min) cap
+  for (let i = 0; i < 19; i++) {
+    monoNow += 10000; wallNow += 10000;
+    intervalFn();
+  }
+  await tick();
+  const afterIdle = requests.filter(r => r.type === 'RECORD_VISIT');
+  const latestDwell = afterIdle[afterIdle.length - 1].payload.activeDwellMs;
+  assert.equal(latestDwell, 50000 + 180000, 'idle focused tab must stop accumulating at 180s (3 min) idle timeout');
+});
+
+test('B1, B2, B3, B7, B8: SW session tabUrlHistory survives restart, closed-tab tabs.get error falls back safely, cold onUpdated awaits init, notifyContent times out, SNOOZE awaits persistence', async () => {
+  const stored = {}, sessionStored = {};
+  let snoozePersisted = false;
+
+  function bootWorker({ tabGetImpl, sendMessageImpl, delayLocalGet = false, withTimers = false }) {
+    let listener, onUpdated, onRemoved, releaseLocalGet;
+    let initDelayedOnce = false;
+    const initGate = new Promise(r => { releaseLocalGet = r; });
+    const chrome = {
+      runtime: {
+        id: 'id',
+        getURL: name => `chrome-extension://id/${name}`,
+        getManifest: () => ({ version: 'test' }),
+        onMessage: { addListener: fn => { listener = fn; } },
+        onInstalled: { addListener() {} },
+        onStartup: { addListener() {} },
+      },
+      alarms: { get: async () => null, create: async () => {}, clear: async () => true, onAlarm: { addListener() {} } },
+      storage: {
+        local: {
+          get: async keys => {
+            if (delayLocalGet && !initDelayedOnce) {
+              initDelayedOnce = true;
+              await initGate;
+            }
+            return structuredClone(Object.fromEntries(keys.map(k => [k, stored[k]])));
+          },
+          set: async val => Object.assign(stored, structuredClone(val)),
+          remove: async keys => keys.forEach(k => delete stored[k]),
+          setAccessLevel: async () => {},
+        },
+        session: {
+          get: async keys => structuredClone(Object.fromEntries(keys.map(k => [k, sessionStored[k]]))),
+          set: async val => {
+            Object.assign(sessionStored, structuredClone(val));
+            if (val.idm_session_state_v1?.snoozedUntil > 0) snoozePersisted = true;
+          },
+          remove: async keys => keys.forEach(k => delete sessionStored[k]),
+          setAccessLevel: async () => {},
+        },
+      },
+      tabs: {
+        get: tabGetImpl,
+        query: async () => [{ id: 99 }],
+        sendMessage: sendMessageImpl || (async () => {}),
+        onUpdated: { addListener: fn => { onUpdated = fn; } },
+        onRemoved: { addListener: fn => { onRemoved = fn; } },
+      },
+    };
+    const mockFetch = async () => ({ ok: true, status: 200, text: async () => JSON.stringify({ recorded: 1 }) });
+    const ctx = { chrome, IDMCollector: core, importScripts() {}, fetch: mockFetch, URL };
+    if (withTimers) {
+      ctx.setTimeout = (fn, ms) => setTimeout(fn, Math.min(ms, 20));
+      ctx.clearTimeout = clearTimeout;
+    }
+    vm.runInNewContext(source('background.js'), ctx);
+    const send = (message, sender) => new Promise(resolve => listener(message, sender, resolve));
+    const popup = { id: 'id', url: chrome.runtime.getURL('popup.html') };
+    return { send, popup, getOnUpdated: () => onUpdated, getOnRemoved: () => onRemoved, releaseInit: () => releaseLocalGet() };
+  }
+
+  // Boot 1: enable & record URL in tab 10; verify notifyContent timeout does NOT hang UPDATE_SETTINGS (B7)
+  const w1 = bootWorker({
+    tabGetImpl: async () => ({ url: 'https://example.test/persisted-article', incognito: false }),
+    sendMessageImpl: () => new Promise(() => {}), // hangs forever (simulates DevTools breakpoint / alert)
+    withTimers: true,
+  });
+  const updRes = await w1.send({ type: 'UPDATE_SETTINGS', payload: { enabled: true, apiToken: 't'.repeat(43) } }, w1.popup);
+  assert.equal(updRes.ok, true, 'UPDATE_SETTINGS must not hang when a tab sendMessage stalls');
+
+  const sender10 = { id: 'id', tab: { id: 10, incognito: false, url: 'https://example.test/persisted-article' }, frameId: 0, url: 'https://example.test/persisted-article' };
+  assert.equal((await w1.send({ type: 'CAN_COLLECT' }, sender10)).ok, true);
+  await tick();
+  assert.ok(Array.isArray(sessionStored.idm_tab_url_history_v1), 'tabUrlHistory must persist in chrome.storage.session');
+
+  // Verify SNOOZE_AMBIENT_NUDGE awaits async persistence (B8)
+  snoozePersisted = false;
+  const snoozeRes = await w1.send({ type: 'SNOOZE_AMBIENT_NUDGE', payload: { minutes: 25 } }, sender10);
+  assert.equal(snoozeRes.ok, true);
+  assert.equal(snoozePersisted, true, 'SNOOZE_AMBIENT_NUDGE must await persistSessionState before responding');
+
+  // Boot 2 (simulated 30s MV3 SW restart): tab navigated to about:blank; hydrated tabUrlHistory still allows RECORD_VISIT (B1)
+  const w2 = bootWorker({
+    tabGetImpl: async () => ({ url: 'about:blank', incognito: false }),
+  });
+  const postRestartVisit = await w2.send({
+    type: 'RECORD_VISIT',
+    payload: { url: 'https://example.test/persisted-article', visitedAt: 1000, activeDwellMs: 8000 },
+  }, sender10);
+  assert.equal(postRestartVisit.ok, true, 'hydrated session tabUrlHistory must allow post-restart RECORD_VISIT');
+
+  // B2: Real tab close throws "No tab with id" in chrome.tabs.get -> RECORD_VISIT succeeds for closed tab URL & rejects spoofed URL
+  const wClosed = bootWorker({
+    tabGetImpl: async () => { throw new Error('No tab with id: 77'); },
+  });
+  const closedSender = { id: 'id', tab: { id: 77, incognito: false, url: 'https://example.test/closed-tab' }, frameId: 0, url: 'https://example.test/closed-tab' };
+  const closedVisit = await wClosed.send({
+    type: 'RECORD_VISIT',
+    payload: { url: 'https://example.test/closed-tab', visitedAt: 2000, activeDwellMs: 9000 },
+  }, closedSender);
+  assert.equal(closedVisit.ok, true, 'closed tab RECORD_VISIT must succeed via sender.tab.url fallback');
+  const closedSpoof = await wClosed.send({
+    type: 'RECORD_VISIT',
+    payload: { url: 'https://evil.example/spoof', visitedAt: 3000, activeDwellMs: 9000 },
+  }, closedSender);
+  assert.equal(closedSpoof.reason, 'invalid_url', 'closed tab fallback must still reject spoofed URLs');
+  const closedIngest = await wClosed.send({
+    type: 'INGEST_ITEM',
+    payload: { url: 'https://example.test/closed-tab', title: 'T', text: 'x'.repeat(100), ts: 1000 },
+  }, closedSender);
+  assert.equal(closedIngest.reason, 'filtered', 'closed tab must reject non-telemetry INGEST_ITEM');
+
+  // B3: Cold SW wake-up on chrome.tabs.onUpdated awaits initialize() and remembers URL!
+  const wCold = bootWorker({
+    tabGetImpl: async () => ({ url: 'about:blank', incognito: false }),
+    delayLocalGet: true,
+  });
+  wCold.getOnUpdated()(55, { url: 'https://example.test/cold-nav' }, { incognito: false });
+  wCold.releaseInit();
+  await tick(); await tick(); await tick();
+  const coldVisit = await wCold.send({
+    type: 'RECORD_VISIT',
+    payload: { url: 'https://example.test/cold-nav', visitedAt: 4000, activeDwellMs: 7000 },
+  }, { id: 'id', tab: { id: 55, incognito: false }, frameId: 0, url: 'https://example.test/cold-nav' });
+  assert.equal(coldVisit.ok, true, 'cold SW onUpdated must await initialize() and preserve navigated URL');
+
+  // B1: Disabling collection wipes persisted idm_tab_url_history_v1 immediately
+  await wCold.send({ type: 'UPDATE_SETTINGS', payload: { enabled: false } }, wCold.popup);
+  assert.equal(sessionStored.idm_tab_url_history_v1, undefined, 'disabling collection must clear persisted tabUrlHistory');
+});
+
+test('B5, B10, B12, A5: constructable CSSStyleSheet, non-HTML guard, #hash stability, stale nudge race, freeze flush, mediaPage no-clone, payment/closed-shadow sensitivity, and Linux CJK fonts', async () => {
+  // A5: Verify Linux CJK font fallbacks in popup.css, privacy.html, and content.js
+  for (const file of ['popup.css', 'privacy.html', 'content.js']) {
+    const code = source(file);
+    assert.ok(code.includes('Noto Sans CJK SC'), `${file} must include Noto Sans CJK SC font fallback`);
+    assert.ok(code.includes('Source Han Sans SC'), `${file} must include Source Han Sans SC font fallback`);
+  }
+
+  // B5: Constructable CSSStyleSheet used when supported (zero <style> tags) & SVG/XML document safely skipped
+  {
+    let now = 100000, nextId = 0, styleTagCreated = false, adoptedSheets = null;
+    const timers = new Map();
+    const docEl = { lang: 'zh-CN', children: [], appendChild(c) { this.children.push(c); } };
+    class FakeCSSStyleSheet {
+      constructor() { this.text = ''; }
+      replaceSync(css) { this.text = css; }
+    }
+    const document = {
+      contentType: 'text/html',
+      visibilityState: 'visible', title: 'CSP Strict Page', documentElement: docEl,
+      querySelector: () => null,
+      cloneNode: () => ({ querySelectorAll: () => [], querySelector: () => ({ textContent: 'Article text '.repeat(12) }) }),
+      createElement(tag) {
+        if (tag === 'style') styleTagCreated = true;
+        return {
+          tagName: tag.toUpperCase(), id: '', className: '', textContent: '', attrs: {}, children: [], listeners: {},
+          setAttribute(k, v) { this.attrs[k] = v; }, appendChild(c) { this.children.push(c); return c; },
+          addEventListener(ev, fn) { this.listeners[ev] = fn; }, remove() {},
+          attachShadow() {
+            const sr = { adoptedStyleSheets: [], children: [], appendChild(c) { this.children.push(c); return c; } };
+            return new Proxy(sr, {
+              set(target, prop, value) {
+                target[prop] = value;
+                if (prop === 'adoptedStyleSheets') adoptedSheets = value;
+                return true;
+              },
+            });
+          },
+        };
+      },
+      addEventListener() {},
+    };
+    const chrome = {
+      runtime: {
+        id: 'id', onMessage: { addListener() {} },
+        sendMessage: (msg, cb) => {
+          if (msg.type === 'CAN_COLLECT') cb({ ok: true, enabled: true, allowed: true, minTextLength: 40 });
+          else if (msg.type === 'INGEST_ITEM') cb({ ok: true, reason: 'queued' });
+          else if (msg.type === 'CHECK_AMBIENT_NUDGE') cb({ ok: true, show: true, kind: 'diet_drift', mode: 'deep_work' });
+          else cb({ ok: true });
+        },
+      },
+    };
+    class Clock extends Date { static now() { return now; } }
+    vm.runInNewContext(source('content.js'), {
+      chrome, location: { href: 'https://example.test/strict-csp' }, document, navigator: { language: 'zh-CN' },
+      Date: Clock, URL, HTMLElement: function FakeHTMLElement() {}, CSSStyleSheet: FakeCSSStyleSheet,
+      window: { addEventListener() {} }, MutationObserver: class { observe() {} },
+      setTimeout: (fn, delay) => { const id = ++nextId; timers.set(id, { fn, due: now + delay }); return id; },
+      clearTimeout: id => timers.delete(id), setInterval() {},
+    });
+    now += 301;
+    for (const [id, t] of [...timers]) if (t.due <= now) { timers.delete(id); t.fn(); }
+    await tick(); await tick();
+    assert.equal(styleTagCreated, false, 'constructable CSSStyleSheet must avoid injecting <style>');
+    assert.equal(adoptedSheets?.length, 1);
+    assert.ok(adoptedSheets[0].text.includes('Noto Sans CJK SC'));
+
+    // Non-HTML SVG document must not throw or attach shadow host
+    const svgDocEl = { lang: 'en', children: [], appendChild(c) { this.children.push(c); } };
+    const svgDoc = {
+      contentType: 'image/svg+xml', visibilityState: 'visible', title: 'SVG Graphic', documentElement: svgDocEl,
+      querySelector: () => null,
+      cloneNode: () => ({ querySelectorAll: () => [], querySelector: () => ({ textContent: 'SVG description text '.repeat(10) }) }),
+      createElement: () => ({ /* no attachShadow on XML/SVG element */ }),
+      addEventListener() {},
+    };
+    const svgTimers = new Map();
+    vm.runInNewContext(source('content.js'), {
+      chrome, location: { href: 'https://example.test/diagram.svg' }, document: svgDoc, navigator: { language: 'en' },
+      Date: Clock, URL, HTMLElement: function FakeHTMLElement() {},
+      window: { addEventListener() {} }, MutationObserver: class { observe() {} },
+      setTimeout: (fn, delay) => { const id = ++nextId; svgTimers.set(id, { fn, due: now + delay }); return id; },
+      clearTimeout: id => svgTimers.delete(id), setInterval() {},
+    });
+    now += 301;
+    for (const [id, t] of [...svgTimers]) if (t.due <= now) { svgTimers.delete(id); t.fn(); }
+    await tick(); await tick();
+    assert.equal(svgDocEl.children.length, 0, 'non-HTML SVG document must not attach shadow capsule');
+  }
+
+  // B10: #hash jump during capture does not abort/double-ingest; stale nudge after SPA nav does not render; freeze flushes dwell
+  {
+    let now = 200000, nextId = 0, nudgeCallback = null, intervalFn = null;
+    const timers = new Map(), requests = [], docListeners = {};
+    const location = { href: 'https://example.test/doc#top' };
+    const docEl = { lang: 'en', children: [], appendChild(c) { this.children.push(c); } };
+    const document = {
+      visibilityState: 'visible', title: 'Doc with Anchors', documentElement: docEl,
+      querySelector: () => null,
+      cloneNode: () => ({ querySelectorAll: () => [], querySelector: () => ({ textContent: 'Detailed architecture documentation text. '.repeat(6) }) }),
+      createElement: tag => ({
+        tagName: tag.toUpperCase(), id: '', className: '', textContent: '', attrs: {}, children: [], listeners: {},
+        setAttribute(k, v) { this.attrs[k] = v; }, appendChild(c) { this.children.push(c); return c; },
+        addEventListener(ev, fn) { this.listeners[ev] = fn; }, remove() {},
+        attachShadow: () => ({ children: [], appendChild(c) { this.children.push(c); return c; } }),
+      }),
+      addEventListener: (ev, fn) => { docListeners[ev] = fn; },
+    };
+    const chrome = {
+      runtime: {
+        id: 'id', onMessage: { addListener() {} },
+        sendMessage: (msg, cb) => {
+          requests.push(msg);
+          if (msg.type === 'CAN_COLLECT') {
+            // Simulate in-page #hash anchor jump while CAN_COLLECT is in flight!
+            location.href = 'https://example.test/doc#section-2';
+            cb({ ok: true, enabled: true, allowed: true, minTextLength: 40 });
+          } else if (msg.type === 'INGEST_ITEM') {
+            cb({ ok: true, reason: 'queued' });
+          } else if (msg.type === 'CHECK_AMBIENT_NUDGE') {
+            nudgeCallback = cb;
+          } else cb({ ok: true });
+        },
+      },
+    };
+    class Clock extends Date { static now() { return now; } }
+    vm.runInNewContext(source('content.js'), {
+      chrome, location, document, navigator: { language: 'en' }, Date: Clock, URL,
+      HTMLElement: function FakeHTMLElement() {},
+      window: { addEventListener() {} }, MutationObserver: class { observe() {} },
+      setTimeout: (fn, delay) => { const id = ++nextId; timers.set(id, { fn, due: now + delay }); return id; },
+      clearTimeout: id => timers.delete(id), setInterval: fn => { intervalFn = fn; return 1; },
+    });
+    now += 301;
+    for (const [id, t] of [...timers]) if (t.due <= now) { timers.delete(id); t.fn(); }
+    await tick();
+    assert.equal(requests.filter(r => r.type === 'INGEST_ITEM').length, 1, 'in-page #hash jump must not abort ingestion');
+    // Another #hash jump during poll must not abort dwell or trigger double ingest
+    location.href = 'https://example.test/doc#section-3';
+    now += 12000;
+    intervalFn();
+    docListeners.freeze();
+    await tick();
+    assert.equal(requests.filter(r => r.type === 'INGEST_ITEM').length, 1, '#hash jump must not trigger double ingestion');
+    const frozenVisits = requests.filter(r => r.type === 'RECORD_VISIT');
+    assert.equal(frozenVisits.length, 1, 'Page Lifecycle freeze event must flush dwell');
+    assert.equal(frozenVisits[0].payload.activeDwellMs, 12000);
+    // Navigate to a different path before stale CHECK_AMBIENT_NUDGE resolves -> must NOT render capsule
+    location.href = 'https://example.test/other-page';
+    nudgeCallback({ ok: true, show: true, kind: 'diet_drift', mode: 'deep_work' });
+    await tick();
+    assert.equal(docEl.children.length, 0, 'stale CHECK_AMBIENT_NUDGE after navigation must not render capsule');
+  }
+
+  // B12: mediaPage skips document.cloneNode(true), strips editable text, detects cc-number & closed shadow roots safely around SVG elements
+  {
+    let now = 300000, nextId = 0, cloneCalls = 0;
+    const timers = new Map(), requests = [];
+    const descNode = {
+      tagName: 'DIV', id: 'v_desc', className: 'basic-desc-info',
+      textContent: '真实物理实验科普视频简介，包含红外波段望远镜原理解析。',
+      closest: () => null,
+      querySelector: () => null,
+    };
+    const upNode = { tagName: 'A', id: '', className: 'up-name', textContent: '深空科普', closest: () => null, querySelector: () => null };
+    class FakeHTMLElement {}
+    const htmlEl = new FakeHTMLElement();
+    const svgEl = { tagName: 'svg' }; // NOT an instance of FakeHTMLElement
+    const document = {
+      visibilityState: 'visible',
+      title: '【天文】深空望远镜红外原理_哔哩哔哩_bilibili',
+      documentElement: { lang: 'zh-CN' },
+      querySelector: () => null,
+      querySelectorAll: sel => {
+        if (sel === '*') return [htmlEl, svgEl];
+        if (sel.includes('#v_desc')) return [descNode, upNode];
+        return [];
+      },
+      cloneNode: () => { cloneCalls++; throw new Error('mediaPage must not clone full document'); },
+      addEventListener() {},
+    };
+    const chrome = {
+      runtime: {
+        id: 'id', onMessage: { addListener() {} },
+        sendMessage: (msg, cb) => {
+          requests.push(msg);
+          cb(msg.type === 'CAN_COLLECT'
+            ? { ok: true, enabled: true, allowed: true, minTextLength: 40 }
+            : { ok: true, reason: 'queued' });
+        },
+      },
+      dom: {
+        openOrClosedShadowRoot(el) {
+          if (!(el instanceof FakeHTMLElement)) throw new TypeError('not HTMLElement');
+          return null;
+        },
+      },
+    };
+    class Clock extends Date { static now() { return now; } }
+    vm.runInNewContext(source('content.js'), {
+      chrome, location: { href: 'https://www.bilibili.com/video/BV1xx411c7mD/' }, document,
+      navigator: { language: 'zh-CN' }, Date: Clock, URL, HTMLElement: FakeHTMLElement,
+      window: { addEventListener() {} }, MutationObserver: class { observe() {} },
+      setTimeout: (fn, delay) => { const id = ++nextId; timers.set(id, { fn, due: now + delay }); return id; },
+      clearTimeout: id => timers.delete(id), setInterval() {},
+    });
+    now += 301;
+    for (const [id, t] of [...timers]) if (t.due <= now) { timers.delete(id); t.fn(); }
+    await tick();
+    assert.equal(cloneCalls, 0, 'mediaPage must skip document.cloneNode(true)');
+    assert.equal(requests.filter(r => r.type === 'INGEST_ITEM').length, 1, 'SVG element must not trigger openOrClosedShadowRoot TypeError');
+
+    // Closed shadow root containing cc-number payment input must block collection
+    const payRequests = [];
+    const payTimers = new Map();
+    const closedShadowEl = new FakeHTMLElement();
+    const payDoc = {
+      visibilityState: 'visible', title: 'Checkout', documentElement: { lang: 'en' },
+      querySelector: () => null,
+      querySelectorAll: sel => sel === '*' ? [closedShadowEl] : [],
+      cloneNode: () => ({ querySelectorAll: () => [], querySelector: () => ({ textContent: 'x'.repeat(120) }) }),
+      addEventListener() {},
+    };
+    const payChrome = {
+      runtime: {
+        id: 'id', onMessage: { addListener() {} },
+        sendMessage: (msg, cb) => {
+          payRequests.push(msg);
+          cb(msg.type === 'CAN_COLLECT'
+            ? { ok: true, enabled: true, allowed: true, minTextLength: 40 }
+            : { ok: true, reason: 'queued' });
+        },
+      },
+      dom: {
+        openOrClosedShadowRoot: el => el === closedShadowEl
+          ? { querySelector: sel => sel.includes('cc-number') ? {} : null, querySelectorAll: () => [] }
+          : null,
+      },
+    };
+    vm.runInNewContext(source('content.js'), {
+      chrome: payChrome, location: { href: 'https://example.test/pay-form' }, document: payDoc,
+      navigator: { language: 'en' }, Date: Clock, URL, HTMLElement: FakeHTMLElement,
+      window: { addEventListener() {} }, MutationObserver: class { observe() {} },
+      setTimeout: (fn, delay) => { const id = ++nextId; payTimers.set(id, { fn, due: now + delay }); return id; },
+      clearTimeout: id => payTimers.delete(id), setInterval() {},
+    });
+    now += 301;
+    for (const [id, t] of [...payTimers]) if (t.due <= now) { payTimers.delete(id); t.fn(); }
+    await tick();
+    assert.equal(payRequests.some(r => r.type === 'INGEST_ITEM'), false, 'closed shadow root with cc-number must skip collection');
+  }
+});
+
+test('R20.1 P1 #1 & #2: wakeup onUpdated awaits tabHistoryHydrated, hydrateTabHistory persists pruned/closed tabs, and isBlockedTabUrl blocks private/LAN hosts', async () => {
+  const stored = {
+    [core.STATE_KEY]: {
+      version: 1,
+      settings: { ...core.DEFAULT_SETTINGS, enabled: true, apiToken: 't'.repeat(43), blockedDomains: [] },
+      queue: [],
+      stats: { accepted: 0, acknowledged: 0, existingPages: 0, rejectedFull: 0, rejectedInvalid: 0, lastSuccessAt: null, lastError: null },
+    },
+  };
+  const sessionStored = {
+    idm_tab_url_history_v1: [
+      [10, ['https://example.test/persisted-1']],
+      [11, ['https://example.test/closed-before-hydrate']],
+      [12, ['http://192.168.1.1/router', 'http://printer.local/status', 'https://127.com/public-article']],
+    ],
+  };
+
+  let listener, onUpdated, onRemoved, releaseSessionGet;
+  let delayedOnce = false;
+  const sessionWrites = [];
+  const sessionGate = new Promise(r => { releaseSessionGet = r; });
+
+  const chrome = {
+    runtime: {
+      id: 'id',
+      getURL: name => `chrome-extension://id/${name}`,
+      getManifest: () => ({ version: 'test' }),
+      onMessage: { addListener: fn => { listener = fn; } },
+      onInstalled: { addListener() {} },
+      onStartup: { addListener() {} },
+    },
+    alarms: { get: async () => null, create: async () => {}, clear: async () => true, onAlarm: { addListener() {} } },
+    storage: {
+      local: {
+        get: async keys => structuredClone(Object.fromEntries(keys.map(k => [k, stored[k]]))),
+        set: async val => Object.assign(stored, structuredClone(val)),
+        remove: async keys => keys.forEach(k => delete stored[k]),
+        setAccessLevel: async () => {},
+      },
+      session: {
+        get: async keys => {
+          if (keys.includes('idm_tab_url_history_v1') && !delayedOnce) {
+            delayedOnce = true;
+            await sessionGate;
+          }
+          return structuredClone(Object.fromEntries(keys.map(k => [k, sessionStored[k]])));
+        },
+        set: async val => {
+          if (Object.hasOwn(val, 'idm_tab_url_history_v1')) sessionWrites.push(structuredClone(val.idm_tab_url_history_v1));
+          Object.assign(sessionStored, structuredClone(val));
+        },
+        remove: async keys => {
+          if (keys.includes('idm_tab_url_history_v1')) sessionWrites.push(null);
+          keys.forEach(k => delete sessionStored[k]);
+        },
+        setAccessLevel: async () => {},
+      },
+    },
+    tabs: {
+      get: async () => ({ url: 'about:blank', incognito: false }),
+      query: async () => [],
+      sendMessage: async () => {},
+      onUpdated: { addListener: fn => { onUpdated = fn; } },
+      onRemoved: { addListener: fn => { onRemoved = fn; } },
+    },
+  };
+  const mockFetch = async () => ({ ok: true, status: 200, text: async () => JSON.stringify({ recorded: 1 }) });
+  vm.runInNewContext(source('background.js'), { chrome, IDMCollector: core, importScripts() {}, fetch: mockFetch, URL });
+  const send = (message, sender) => new Promise(resolve => listener(message, sender, resolve));
+
+  // Let initialize() progress past ensureAlarm() (collectionEnabled === true) and pause on hydrateTabHistory() session.get!
+  await tick(); await tick(); await tick(); await tick();
+  // Fire early navigation + tab close BEFORE hydration completes!
+  onUpdated(20, { url: 'https://example.test/early-nav' }, { incognito: false });
+  onUpdated(21, { url: 'http://10.0.0.5/intranet' }, { incognito: false });
+  onUpdated(22, { url: 'http://100.64.0.1/cgnat' }, { incognito: false });
+  onUpdated(23, { url: 'http://wiki.internal/doc' }, { incognito: false });
+  onUpdated(24, { url: 'http://[fe80::1]/link' }, { incognito: false });
+  onRemoved(11);
+  await tick();
+  assert.equal(sessionWrites.length, 0, 'pre-hydration onUpdated/onRemoved must never overwrite chrome.storage.session');
+
+  // Release session.get -> hydrateTabHistory merges & immediately persists pruned/closed tabs, then onUpdated appends tab 20
+  releaseSessionGet();
+  await tick(); await tick(); await tick(); await tick();
+
+  const finalHistory = new Map(sessionStored.idm_tab_url_history_v1 || []);
+  assert.deepEqual(finalHistory.get(10), ['https://example.test/persisted-1'], 'existing tab 10 must survive wakeup race');
+  assert.equal(finalHistory.has(11), false, 'tab 11 closed before hydration must be purged from session storage');
+  assert.deepEqual(finalHistory.get(12), ['https://127.com/public-article'], 'private/mDNS URLs pruned while public 127.com preserved');
+  assert.deepEqual(finalHistory.get(20), ['https://example.test/early-nav'], 'early navigation must be merged after hydration');
+  for (const blockedTabId of [21, 22, 23, 24]) {
+    assert.equal(finalHistory.has(blockedTabId), false, `private/LAN tab ${blockedTabId} must never persist in session storage`);
+  }
+
+  // Verify persisted tab 10 and early tab 20 are accepted for post-nav RECORD_VISIT while closed tab 11 is rejected
+  const ok10 = await send({
+    type: 'RECORD_VISIT',
+    payload: { url: 'https://example.test/persisted-1', visitedAt: 1000, activeDwellMs: 5000 },
+  }, { id: 'id', tab: { id: 10, incognito: false }, frameId: 0, url: 'https://example.test/persisted-1' });
+  assert.equal(ok10.ok, true);
+  const ok20 = await send({
+    type: 'RECORD_VISIT',
+    payload: { url: 'https://example.test/early-nav', visitedAt: 1001, activeDwellMs: 5000 },
+  }, { id: 'id', tab: { id: 20, incognito: false }, frameId: 0, url: 'https://example.test/early-nav' });
+  assert.equal(ok20.ok, true);
+  const bad11 = await send({
+    type: 'RECORD_VISIT',
+    payload: { url: 'https://example.test/closed-before-hydrate', visitedAt: 1002, activeDwellMs: 5000 },
+  }, { id: 'id', tab: { id: 11, incognito: false }, frameId: 0, url: 'https://example.test/closed-before-hydrate' });
+  assert.equal(bad11.reason, 'invalid_url');
+});
+
+test('R20.1 P1 #3, #6 & P2 #8: popup allows 127.com, guards isPrivate on toggleSiteBlockBtn, surfaces telemetryAuthBlocked & flush error reason, clears #result on 5s confirm timeout, and resets confirms on unrelated actions', async () => {
+  let now = 5000, nextId = 0;
+  const timers = new Map(), sentMessages = [], elements = new Map();
+  const makeEl = id => {
+    const classes = new Set();
+    const el = {
+      id, value: '', textContent: id === 'clearBtn' ? '清空队列' : id === 'disconnectBtn' ? '断开配对' : '',
+      hidden: false, disabled: false, checked: false, className: '', placeholder: '', open: false,
+      attrs: {}, listeners: {}, dataset: {}, tabIndex: 0,
+      classList: {
+        toggle(cls, force) {
+          if (force === undefined) { if (classes.has(cls)) classes.delete(cls); else classes.add(cls); }
+          else if (force) classes.add(cls);
+          else classes.delete(cls);
+        },
+        contains(cls) { return classes.has(cls); },
+      },
+      setAttribute(k, v) { this.attrs[k] = v; },
+      removeAttribute(k) { delete this.attrs[k]; },
+      addEventListener(ev, fn) { this.listeners[ev] = fn; },
+    };
+    elements.set(id, el);
+    return el;
+  };
+  for (const id of [
+    'openStudioBtn', 'toggleBtn', 'toggleSiteBlockBtn', 'smartFilter', 'ambientNudge', 'saveBtn',
+    'disconnectBtn', 'pairBtn', 'flushBtn', 'retryBtn', 'clearBtn', 'dietModeBar', 'endpoint',
+    'apiToken', 'flushIntervalMinutes', 'minTextLength', 'blockedDomains', 'result', 'pairHint',
+    'activeSiteHost', 'activeSiteBadge', 'activeSiteDesc', 'optInBanner', 'statusOrb', 'pairBadge',
+    'ackCount', 'queueSize', 'blockedCount', 'lastError', 'queueState', 'dietModeHint', 'settingsDetails',
+  ]) makeEl(id);
+
+  let activeTabUrl = 'https://127.com/blog/post';
+  let telemetryAuthBlocked = true;
+  let flushResponse = { ok: false, reason: 'http_401', inserted: 0, duplicates: 0, failed: 0, attempted: 0, queueSize: 0 };
+  const chrome = {
+    runtime: {
+      lastError: null,
+      sendMessage(msg, cb) {
+        sentMessages.push(msg);
+        if (msg.type === 'GET_SETTINGS') {
+          cb({ ok: true, settings: { ...core.DEFAULT_SETTINGS, enabled: true, hasApiToken: true } });
+        } else if (msg.type === 'GET_STATUS') {
+          cb({
+            ok: true, enabled: true, paired: true, queueSize: 0, visitQueueSize: 2, feedQueueSize: 0,
+            telemetryAuthBlocked, blockedCount: 0, syncing: false,
+            stats: { acknowledged: 1, lastError: telemetryAuthBlocked ? 'http_401' : null },
+            localDietMode: 'sync', serverDietMode: null,
+          });
+        } else if (msg.type === 'PAIRING_STATUS') {
+          cb({ ok: true, pending: false, verificationCode: null });
+        } else if (msg.type === 'FLUSH_NOW') {
+          cb(flushResponse);
+        } else if (msg.type === 'UPDATE_SETTINGS') {
+          cb({ ok: true, settings: { ...core.DEFAULT_SETTINGS, ...msg.payload, hasApiToken: true } });
+        } else if (msg.type === 'CLEAR_QUEUE') {
+          cb({ ok: true, removed: 0 });
+        } else cb({ ok: true });
+      },
+    },
+    tabs: {
+      query: async () => [{ id: 1, url: activeTabUrl }],
+      getCurrent: async () => null,
+    },
+  };
+  vm.runInNewContext(source('popup.js'), {
+    chrome,
+    window: { addEventListener() {} },
+    document: { getElementById: id => elements.get(id) || null, querySelectorAll: () => [], activeElement: null },
+    IDMCollector: core, URL, structuredClone, Date,
+    setTimeout: (fn, delay) => { const id = ++nextId; timers.set(id, { fn, due: now + delay }); return id; },
+    clearTimeout: id => timers.delete(id),
+    setInterval: () => 1, clearInterval() {},
+  });
+  await tick(); await tick();
+
+  // 1) Public domain 127.com is NOT misclassified as loopback
+  assert.equal(elements.get('activeSiteHost').textContent, '127.com');
+  assert.equal(elements.get('activeSiteBadge').textContent, '● 正常收录食材');
+  assert.equal(elements.get('toggleSiteBlockBtn').hidden, false);
+
+  // 2) telemetryAuthBlocked surfaces actionable guidance in #queueState
+  assert.equal(elements.get('queueState').textContent, '采集凭证已被工作台拒绝，请重新配对或点击「重试异常」');
+
+  // 3) FLUSH_NOW with !res.ok && res.reason shows reasons[res.reason], not "本次入库 0 篇... 待同步 0 条"
+  await elements.get('flushBtn').listeners.click();
+  assert.equal(elements.get('result').textContent, '采集密钥无效，请重新配对；记录仍保留');
+
+  // 4) 5s inline-confirm auto-reset clears #result when still showing the confirm prompt
+  const clearBtn = elements.get('clearBtn');
+  clearBtn.listeners.click();
+  assert.ok(elements.get('result').textContent.includes('再次点击「清空队列」'));
+  now += 5001;
+  for (const [id, t] of [...timers]) if (t.due <= now) { timers.delete(id); t.fn(); }
+  assert.equal(clearBtn.textContent, '清空队列');
+  assert.equal(elements.get('result').textContent, '', '5s confirm auto-reset must clear stale confirm prompt in #result');
+
+  // 5) Clicking an unrelated action resets armed confirm state cleanly
+  clearBtn.listeners.click();
+  assert.equal(clearBtn.dataset.confirming, 'true');
+  await elements.get('toggleBtn').listeners.click();
+  assert.equal(clearBtn.dataset.confirming, undefined, 'unrelated action must disarm pending confirm');
+  assert.equal(clearBtn.textContent, '清空队列');
+
+  // 6) Second click on armed destructive button still executes CLEAR_QUEUE
+  clearBtn.listeners.click();
+  await clearBtn.listeners.click();
+  assert.equal(sentMessages.filter(m => m.type === 'CLEAR_QUEUE').length, 1);
+
+  // 7) Private LAN active tab cannot be added via toggleSiteBlockBtn even if invoked directly
+  activeTabUrl = 'http://192.168.1.50/admin';
+  telemetryAuthBlocked = false;
+  await elements.get('toggleBtn').listeners.click(); // triggers refresh -> detectActiveTab picks up LAN host
+  assert.equal(elements.get('activeSiteBadge').textContent, '天然隔离');
+  assert.equal(elements.get('toggleSiteBlockBtn').hidden, true);
+  const updatesBefore = sentMessages.filter(m => m.type === 'UPDATE_SETTINGS').length;
+  await elements.get('toggleSiteBlockBtn').listeners.click();
+  assert.equal(sentMessages.filter(m => m.type === 'UPDATE_SETTINGS').length, updatesBefore, 'toggleSiteBlockBtn must guard activeTabInfo.isPrivate');
 });

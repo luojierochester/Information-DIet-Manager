@@ -20,12 +20,13 @@ from typing import Any
 from urllib.parse import urlparse
 
 from .local_analysis_pipeline import classify_items_categories
-from .security import protect_private_files
+from .security import fsync_directory, protect_private_files
 from .taste_curation import (
     _CATEGORY_INPUT_MAP,
     _read_current_database_id,
     _read_db_id_from_conn,
     enrich_items_with_curation,
+    get_starred_item_ids,
     summarize_feed_snacking,
 )
 
@@ -119,10 +120,11 @@ def get_active_diet_mode(
 ) -> dict[str, Any]:
     key = _mode_cache_key(db_path)
     sidecar = _mode_sidecar_path(db_path)
-    expected_db_id = _normalize_database_id(database_id)
-    if expected_db_id is None and sidecar is not None:
-        expected_db_id = _read_current_database_id(db_path)
+    explicit_db_id = _normalize_database_id(database_id)
     with _MODE_LOCK:
+        expected_db_id = explicit_db_id
+        if expected_db_id is None and sidecar is not None:
+            expected_db_id = _read_current_database_id(db_path)
         if sidecar is not None:
             if sidecar.is_file():
                 try:
@@ -203,13 +205,14 @@ def set_active_diet_mode(
     now_ms = int(time.time() * 1000)
     key = _mode_cache_key(db_path)
     sidecar = _mode_sidecar_path(db_path)
-    resolved_db_id = _normalize_database_id(database_id)
-    if resolved_db_id is None and sidecar is not None:
-        resolved_db_id = _read_current_database_id(db_path)
-    payload: dict[str, Any] = {"mode": clean, "updated_at": now_ms}
-    if resolved_db_id is not None:
-        payload["database_id"] = resolved_db_id
+    explicit_db_id = _normalize_database_id(database_id)
     with _MODE_LOCK:
+        resolved_db_id = explicit_db_id
+        if resolved_db_id is None and sidecar is not None:
+            resolved_db_id = _read_current_database_id(db_path)
+        payload: dict[str, Any] = {"mode": clean, "updated_at": now_ms}
+        if resolved_db_id is not None:
+            payload["database_id"] = resolved_db_id
         if sidecar is not None:
             if not sidecar.parent.is_dir():
                 raise FileNotFoundError(
@@ -235,6 +238,7 @@ def set_active_diet_mode(
                 protect_private_files([tmp])
                 os.replace(tmp, sidecar)
                 replaced = True
+                fsync_directory(sidecar.parent)
             finally:
                 if created and not replaced:
                     try:
@@ -767,7 +771,7 @@ def compute_cognitive_metabolism(
         recent_focus = embedded_items[: min(5, len(embedded_items))]
         recent_ids = {it["id"] for it in recent_focus}
         if recent_focus:
-            archive_sql = """
+            archive_select = """
                 SELECT
                     i.id, i.url, i.title, i.ts, i.channel,
                     e.dim, e.vector, e.model,
@@ -783,17 +787,51 @@ def compute_cognitive_metabolism(
                 ) v ON v.item_id = i.id
                 WHERE e.dim = ? AND e.vector IS NOT NULL
             """
-            archive_params: list[Any] = [target_dim]
+            model_clause = (
+                " AND e.model = ?"
+                if target_model
+                else " AND (e.model IS NULL OR TRIM(e.model) = '')"
+            )
+            base_params: list[Any] = [target_dim]
             if target_model:
-                archive_sql += " AND e.model = ?"
-                archive_params.append(target_model)
-            else:
-                archive_sql += " AND (e.model IS NULL OR TRIM(e.model) = '')"
-            archive_sql += """
-                ORDER BY COALESCE(i.ts, 0) ASC, i.id ASC
-                LIMIT 400
-            """
-            archive_rows = conn.execute(archive_sql, tuple(archive_params)).fetchall()
+                base_params.append(target_model)
+
+            # 1) Prioritize archived items outside the active window (most recently archived first)
+            #    so users with >400 items still resurface gems beyond the oldest 400 ever saved.
+            archive_by_id: dict[int, sqlite3.Row] = {}
+            outside_rows = conn.execute(
+                archive_select + model_clause + " AND i.ts IS NOT NULL AND i.ts < ? ORDER BY i.ts DESC, i.id DESC LIMIT 400",
+                tuple(base_params + [cutoff_ms]),
+            ).fetchall()
+            for r in outside_rows:
+                archive_by_id[int(r["id"])] = r
+
+            # 2) Always include starred gems from any archive depth (even beyond top 400).
+            starred_ids = [
+                sid for sid in get_starred_item_ids(db_path, limit=200)
+                if sid not in archive_by_id and sid not in recent_ids
+            ]
+            if starred_ids:
+                placeholders = ",".join("?" for _ in starred_ids)
+                starred_rows = conn.execute(
+                    archive_select + model_clause + f" AND i.id IN ({placeholders})",
+                    tuple(base_params + starred_ids),
+                ).fetchall()
+                for r in starred_rows:
+                    archive_by_id[int(r["id"])] = r
+
+            # 3) If no/few outside-window archived items exist (e.g. fresh DB), include older/in-window fallback pool.
+            if len(outside_rows) < 20:
+                fallback_rows = conn.execute(
+                    archive_select + model_clause + " ORDER BY COALESCE(i.ts, 0) ASC, i.id ASC LIMIT 200",
+                    tuple(base_params),
+                ).fetchall()
+                for r in fallback_rows:
+                    rid = int(r["id"])
+                    if rid not in archive_by_id:
+                        archive_by_id[rid] = r
+
+            archive_rows = list(archive_by_id.values())
 
             curation_by_id = enrich_items_with_curation(
                 db_path, [int(r["id"]) for r in archive_rows]

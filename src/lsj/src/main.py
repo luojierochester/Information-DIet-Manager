@@ -12,8 +12,12 @@ main.py
 from __future__ import annotations
 
 import argparse
+import datetime
+import errno
 import json
 import math
+import os
+import secrets
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, TYPE_CHECKING, Union
@@ -25,6 +29,7 @@ if TYPE_CHECKING:
 CURRENT_DIR = Path(__file__).resolve().parent
 ALGORITHMS_DIR = CURRENT_DIR / "algorithms"
 
+
 def _ensure_algorithm_import_path() -> None:
     # Algorithm modules use sibling imports. Resolve them only when execution
     # needs optional dependencies, consistently with the API analysis pipeline.
@@ -33,11 +38,24 @@ def _ensure_algorithm_import_path() -> None:
 
 
 def load_json_payload(input_file: Optional[str]) -> Dict[str, Any]:
-    """支持从文件或标准输入读取 JSON。"""
+    """支持从文件或标准输入读取 JSON（含 UTF-8/UTF-8-BOM 容错）。"""
     if input_file:
         return json.loads(Path(input_file).read_text(encoding="utf-8-sig"))
 
-    raw = sys.stdin.read().lstrip("\ufeff").strip()
+    stdin_buffer = getattr(sys.stdin, "buffer", None)
+    if stdin_buffer is not None and callable(getattr(stdin_buffer, "read", None)):
+        raw_bytes = stdin_buffer.read()
+        if isinstance(raw_bytes, (bytes, bytearray)):
+            try:
+                raw_text = bytes(raw_bytes).decode("utf-8-sig")
+            except UnicodeDecodeError:
+                raw_text = bytes(raw_bytes).decode(sys.stdin.encoding or "utf-8", errors="strict")
+        else:
+            raw_text = str(raw_bytes)
+    else:
+        raw_text = sys.stdin.read()
+
+    raw = raw_text.lstrip("\ufeff").strip()
     if not raw:
         raise ValueError("未读取到输入数据。请通过 --input_file 传入 JSON 文件，或通过 stdin 传入 JSON。")
     return json.loads(raw)
@@ -333,10 +351,75 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _fsync_directory(dir_path: Path) -> None:
+    """Best-effort fsync of a directory entry on POSIX after atomic rename."""
+    if os.name == "nt":
+        return
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    try:
+        fd = os.open(str(dir_path), flags)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError as exc:
+        if exc.errno not in (errno.EINVAL, errno.EBADF, errno.EPERM, errno.EACCES, errno.EROFS):
+            raise
+    finally:
+        os.close(fd)
+
+
+def _atomic_write_private_text(path: Path, text: str, encoding: str = "utf-8") -> None:
+    """Atomically write a private file (0o600 on POSIX) with fsync + dir fsync."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.parent / f".{path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(str(tmp_path), flags, 0o600)
+    try:
+        if os.name != "nt":
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
+        handle = os.fdopen(fd, "w", encoding=encoding, newline="")
+        fd = -1
+        with handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+        _fsync_directory(path.parent)
+    except BaseException:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
 def _json_safe(value: Any) -> Any:
-    """Convert common numeric scalars to strict-JSON-compatible values."""
+    """Convert common numeric/datetime/pandas scalars to strict-JSON-compatible values."""
+    if value is None or isinstance(value, (bool, int, str)):
+        return value
     if isinstance(value, float):
         return value if math.isfinite(value) else None
+    # Detect pandas.NaT / NAType without importing pandas at CLI top level.
+    type_name = type(value).__name__
+    if type_name in {"NaTType", "NAType"}:
+        return None
+    if isinstance(value, (datetime.datetime, datetime.date)):
+        try:
+            iso = value.isoformat()
+        except (ValueError, OverflowError):
+            return None
+        return None if iso == "NaT" else iso
     if isinstance(value, dict):
         return {key: _json_safe(item) for key, item in value.items()}
     if isinstance(value, (list, tuple)):
@@ -357,8 +440,7 @@ def _json_safe(value: Any) -> Any:
 def dump_output(result: Dict[str, Any], output_file: Optional[str]) -> None:
     content = json.dumps(_json_safe(result), ensure_ascii=False, indent=2, allow_nan=False)
     if output_file:
-        Path(output_file).parent.mkdir(parents=True, exist_ok=True)
-        Path(output_file).write_text(content, encoding="utf-8")
+        _atomic_write_private_text(Path(output_file), content, encoding="utf-8")
     else:
         print(content)
 

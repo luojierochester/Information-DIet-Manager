@@ -550,7 +550,15 @@ def test_baseline_selection_probs_only_skip_and_temp_propagation(tmp_path: Path)
     pred_dir.mkdir()
     qrels_path = tmp_path / "qrels.json"
     pat.write_jsonl(gold_path, gold_rows)
-    splits_path.write_text(json.dumps({"splits": {"cal": cal_uids, "test": test_uids}}), encoding="utf-8")
+    splits_path.write_text(
+        json.dumps(
+            {
+                "splits": {"cal": cal_uids, "test": test_uids},
+                "leakage_audit": {"all_checks_passed": True},
+            }
+        ),
+        encoding="utf-8",
+    )
     pat.write_jsonl(pred_dir / "alpha_neural.jsonl", alpha_neural_rows)
     pat.write_jsonl(pred_dir / "zeta_rule.jsonl", zeta_rule_rows)
     pat.write_jsonl(pred_dir / "beta_probs.jsonl", beta_probs_rows)
@@ -884,6 +892,22 @@ def test_route_b_metrics_degenerate_slices_and_combmnz_compat(tmp_path: Path):
     )
     with pytest.raises(ValueError, match="gold_sha256 mismatch"):
         rpe.main(["--gold", str(gold_path), "--splits", str(splits_path), "--out-dir", str(tmp_path / "bad_sha")])
+
+    # Missing both leakage_audit and leakage_certificate must fail closed.
+    splits_path.write_text(
+        json.dumps({"splits": {"cal": ["d1"], "test": ["d2"]}}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="leakage certificate"):
+        rpe.main(["--gold", str(gold_path), "--splits", str(splits_path), "--out-dir", str(tmp_path / "missing_cert")])
+
+    # Non-dict leakage_audit must fail closed too.
+    splits_path.write_text(
+        json.dumps({"splits": {"cal": ["d1"], "test": ["d2"]}, "leakage_audit": "passed"}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="leakage_audit"):
+        rpe.main(["--gold", str(gold_path), "--splits", str(splits_path), "--out-dir", str(tmp_path / "bad_type_audit")])
 
 
 # --- R18-2 Regression Tests ---

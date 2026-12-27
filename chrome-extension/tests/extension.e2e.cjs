@@ -27,7 +27,36 @@ async function until(check, label, timeout = 15000) {
   throw new Error('Timed out: ' + label);
 }
 async function listen(server) { await new Promise(resolve => server.listen(0, '127.0.0.1', resolve)); return server.address().port; }
-async function close(server) { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); }
+async function close(server) {
+  if (!server || !server.listening) return;
+  server.closeAllConnections?.();
+  await new Promise(resolve => server.close(() => resolve()));
+}
+function resolvePython() {
+  return process.env.IDM_TEST_PYTHON || (process.platform === 'win32' ? 'python' : 'python3');
+}
+async function stopProcess(proc, timeoutMs = 5000) {
+  if (!proc || proc.exitCode !== null || proc.signalCode !== null) return;
+  await new Promise(resolve => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(killTimer);
+      clearTimeout(giveUpTimer);
+      resolve();
+    };
+    proc.once('exit', finish);
+    proc.once('close', finish);
+    try { proc.kill('SIGTERM'); } catch { finish(); return; }
+    const killTimer = setTimeout(() => {
+      try {
+        if (proc.exitCode === null && proc.signalCode === null) proc.kill('SIGKILL');
+      } catch { /* ignore */ }
+    }, timeoutMs);
+    const giveUpTimer = setTimeout(finish, timeoutMs + 2000);
+  });
+}
 let context, backend, backendLog = '', stubMode = 'invalid', stubRequests = 0;
 const pageServer = http.createServer((_request, response) => {
   response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
@@ -51,7 +80,7 @@ async function run() {
   const pagePort = await listen(pageServer), stubPort = await listen(stub);
   const portProbe = http.createServer(); const apiPort = await listen(portProbe); await close(portProbe);
   const api = `http://127.0.0.1:${apiPort}`;
-  backend = spawn(process.env.IDM_TEST_PYTHON || 'python', ['-m', 'uvicorn', 'src.backend_api.app:app', '--host', '127.0.0.1', '--port', String(apiPort)], {
+  backend = spawn(resolvePython(), ['-m', 'uvicorn', 'src.backend_api.app:app', '--host', '127.0.0.1', '--port', String(apiPort)], {
     cwd: root, windowsHide: true, env: { ...process.env, IDM_DB_PATH: path.join(temp, 'synthetic.sqlite3'), IDM_ADMIN_TOKEN: adminKey, IDM_COLLECTOR_TOKEN: collectorKey, HF_HUB_OFFLINE: '1', TRANSFORMERS_OFFLINE: '1', PYTHONUTF8: '1' },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -207,11 +236,16 @@ async function run() {
   await popup.locator('#toggleBtn').click(); await until(async () => !(await status()).enabled, 'pause during sync');
   await until(async () => !(await status()).syncing, 'in-flight sync cancelled');
   assert.equal((await status()).queueSize, 1);
-  popup.once('dialog', dialog => dialog.accept()); await popup.locator('#clearBtn').click();
+  await popup.locator('#clearBtn').click();
+  await until(async () => (await popup.locator('#clearBtn').textContent()) === '再次点击确认清空', 'clearBtn armed for inline confirmation');
+  assert.equal((await status()).queueSize, 1, 'first click on clearBtn must not clear queue immediately');
+  await popup.locator('#clearBtn').click();
   await until(async () => (await status()).queueSize === 0, 'clear queue');
-  pass('popup pause stays usable during request and clear removes only pending queue');
+  pass('popup pause stays usable during request and inline two-step clear removes only pending queue');
   await openSettings();
-  popup.once('dialog', dialog => dialog.accept());
+  await popup.locator('#disconnectBtn').click();
+  await until(async () => (await popup.locator('#disconnectBtn').textContent()) === '再次点击确认断开', 'disconnectBtn armed for inline confirmation');
+  assert.equal((await status()).paired, true, 'first click on disconnectBtn must not disconnect immediately');
   await popup.locator('#disconnectBtn').click();
   await until(async () => !(await status()).paired, 'disconnected before 1-click handshake');
   await popup.locator('#endpoint').fill(api + '/collect');
@@ -328,8 +362,13 @@ async function run() {
   console.log(JSON.stringify({ passed: checks.length, artifacts, temp }, null, 2));
 }
 run().catch(error => { console.error(error); console.error(backendLog.slice(-3000)); process.exitCode = 1; }).finally(async () => {
-  if (context) await context.close();
-  if (backend && backend.exitCode === null) backend.kill();
-  await close(pageServer); await close(stub);
-  // Keep the isolated synthetic fixture on disk for failure diagnosis; never delete a user profile.
+  if (context) {
+    try { await context.close(); } catch (err) { console.error('Teardown context.close failed:', err); }
+  }
+  if (backend) {
+    try { await stopProcess(backend); } catch (err) { console.error('Teardown backend stop failed:', err); }
+  }
+  try { await close(pageServer); } catch (err) { console.error('Teardown pageServer.close failed:', err); }
+  try { await close(stub); } catch (err) { console.error('Teardown stub.close failed:', err); }
+  try { fs.rmSync(temp, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch (err) { console.error('Teardown temp cleanup failed:', err); }
 });

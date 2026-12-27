@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { createLocalApi, localApiBase } from '../src/local-api.js'
+import { createLocalApi, localApiBase, defaultTimeoutForRequest, DEFAULT_REQUEST_TIMEOUT_MS } from '../src/local-api.js'
 
 const key = 'a'.repeat(43)
 const ok = data => Response.json(data)
@@ -119,4 +119,57 @@ test('P1-2: strips caller authorization and JSON content-type case-insensitively
   const h3 = new Headers(seen[4].options.headers)
   assert.equal(h3.get('authorization'), 'Bearer ' + adminToken)
   assert.equal(h3.get('x-tuple'), '1')
+})
+
+test('B2 & B7: configurable timeoutMs validation, long-route defaults, and 429/413/422 error metadata', async () => {
+  assert.equal(DEFAULT_REQUEST_TIMEOUT_MS, 30000)
+  assert.equal(defaultTimeoutForRequest('POST', '/nutrition/analyze_batch'), 180000)
+  assert.equal(defaultTimeoutForRequest('POST', '/nutrition/analyze/42'), 90000)
+  assert.equal(defaultTimeoutForRequest('POST', '/embeddings/reindex'), 120000)
+  assert.equal(defaultTimeoutForRequest('GET', '/dashboard/visualization'), 90000)
+  assert.equal(defaultTimeoutForRequest('POST', '/analyze/run_full'), 120000)
+  assert.equal(defaultTimeoutForRequest('POST', '/data/restore'), 120000)
+  assert.equal(defaultTimeoutForRequest('GET', '/items'), 30000)
+
+  const api = createLocalApi('http://localhost:8000', async (url, options) => {
+    if (url.endsWith('/session')) return ok({ role: 'admin' })
+    if (url.endsWith('/slow')) {
+      return new Promise((_, reject) => {
+        options.signal.addEventListener('abort', () => reject(options.signal.reason || new DOMException('Aborted', 'AbortError')))
+      })
+    }
+    if (url.endsWith('/rate-limited')) {
+      return new Response('slow down secret', { status: 429, headers: { 'Retry-After': '17' } })
+    }
+    if (url.endsWith('/too-large')) {
+      return new Response('body too big', { status: 413 })
+    }
+    if (url.endsWith('/unprocessable')) {
+      return new Response('bad schema', { status: 422 })
+    }
+    return ok({ ok: true })
+  })
+  await api.pair(key)
+
+  for (const badTimeout of [0, -100, NaN, Infinity, '5000', null]) {
+    await assert.rejects(api.get('/items', { timeoutMs: badTimeout }), /INVALID_TIMEOUT/)
+  }
+
+  await assert.rejects(
+    api.get('/slow', { timeoutMs: 25 }),
+    error => error?.name === 'TimeoutError'
+  )
+
+  await assert.rejects(
+    api.get('/rate-limited'),
+    error => error.message === 'HTTP_429' && error.status === 429 && error.retryAfterSeconds === 17 && !JSON.stringify(error).includes('secret')
+  )
+  await assert.rejects(
+    api.get('/too-large'),
+    error => error.message === 'HTTP_413' && error.status === 413
+  )
+  await assert.rejects(
+    api.get('/unprocessable'),
+    error => error.message === 'HTTP_422' && error.status === 422
+  )
 })

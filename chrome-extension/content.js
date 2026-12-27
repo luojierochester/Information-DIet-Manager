@@ -1,25 +1,41 @@
 (() => {
   'use strict';
+  const monotonicNow = () => (typeof performance !== 'undefined' && typeof performance.now === 'function'
+    ? performance.now() : Date.now());
   let lastAcknowledged = '', acknowledgedUrl = '', acknowledgedTs = 0;
-  let visibleSince = 0, accumulatedDwellMs = 0, maxScrollPct = null;
-  let lastFlushedDwellMs = 0, lastFlushedScrollPct = null, lastFlushedAt = 0;
-  let feedUrl = '', feedStartedAt = 0, feedVisibleSince = 0, feedDwellMs = 0;
-  let feedScrollBursts = 0, feedLastBurstY = 0, feedLastFlushedDwellMs = 0, feedLastFlushedAt = 0, feedNudged = false;
-  let busy = false, pending = false, timer = null, firstScheduled = 0;
-  let lastAttempt = 0, retryDelay = 5000, retryUntil = 0, observedUrl = location.href;
+  let visibleSince = null, accumulatedDwellMs = 0, maxScrollPct = null;
+  let lastFlushedDwellMs = 0, lastFlushedScrollPct = null, lastFlushedAt = -Infinity;
+  let feedUrl = '', feedStartedAt = 0, feedVisibleSince = null, feedDwellMs = 0;
+  let feedScrollBursts = 0, feedLastBurstY = 0, feedLastFlushedDwellMs = 0, feedLastFlushedAt = -Infinity, feedNudged = false;
+  let busy = false, pending = false, timer = null, firstScheduled = null;
+  let lastAttempt = -Infinity, retryDelay = 5000, retryUntil = -Infinity;
   const MAX_DWELL_TICK_MS = 60000;
+  const IDLE_TIMEOUT_MS = 180000;
+  const MOUSEMOVE_THROTTLE_MS = 1000;
   const MAX_EXTRACTED_TAGS = 128;
   const CAPSULE_AUTO_DISMISS_MS = 14000;
+  let windowFocused = typeof document.hasFocus === 'function' ? Boolean(document.hasFocus()) : true;
+  let lastActivityAt = monotonicNow(), lastMouseMoveAt = -Infinity;
   let capsuleHost = null, capsuleTimer = null, dismissedForUrl = '';
   let capsuleHovered = false, capsuleFocused = false;
   let tornDown = false, mutationObserver = null, pollIntervalId = null;
   const supportsShadowDom = typeof HTMLElement !== 'undefined' && typeof document.createElement === 'function';
-  const SENSITIVE_INPUT_SELECTOR = 'input[type="password"],input[autocomplete~="current-password"],input[autocomplete~="new-password"],input[autocomplete~="one-time-code"]';
+  const EDITABLE_STRIP_SELECTOR = 'form,input,textarea,select,[contenteditable],[role="textbox"],script,style,noscript';
+  const SENSITIVE_INPUT_SELECTOR = 'input[type="password"],input[autocomplete~="current-password"],input[autocomplete~="new-password"],input[autocomplete~="one-time-code"],input[autocomplete~="cc-number"],input[autocomplete~="cc-csc"],input[autocomplete~="cc-exp"],input[autocomplete~="cc-exp-month"],input[autocomplete~="cc-exp-year"]';
   const MAX_SENSITIVE_NODES = 25000;
   const MAX_SENSITIVE_DEPTH = 12;
   const isContextAlive = () => {
     try { return typeof chrome !== 'undefined' && Boolean(chrome.runtime?.id); } catch { return false; }
   };
+  function getShadowRoot(el) {
+    if (!el) return null;
+    if (typeof chrome !== 'undefined' && typeof chrome.dom?.openOrClosedShadowRoot === 'function') {
+      if (typeof HTMLElement === 'undefined' || el instanceof HTMLElement) {
+        return chrome.dom.openOrClosedShadowRoot(el) || el.shadowRoot || null;
+      }
+    }
+    return el.shadowRoot || null;
+  }
   function hasSensitiveInput(root) {
     if (!root) return false;
     const stack = [{ node: root, depth: 0 }];
@@ -40,7 +56,7 @@
           for (let i = 0; i < len; i++) {
             inspected++;
             if (inspected > MAX_SENSITIVE_NODES) return true;
-            const sr = nodes[i]?.shadowRoot;
+            const sr = getShadowRoot(nodes[i]);
             if (sr) {
               if (depth + 1 > MAX_SENSITIVE_DEPTH) return true;
               stack.push({ node: sr, depth: depth + 1 });
@@ -56,6 +72,7 @@
   const clean = value => String(value || '').replace(/\s+/g, ' ').trim();
   const sliceChars = (value, max) => Array.from(String(value || '')).slice(0, max).join('');
   const cleanUrl = value => String(value || '').split('#')[0];
+  let observedUrl = cleanUrl(location.href);
   const CHANNEL_RULES = [
     ['edu', ['github.com', 'gitlab.com', 'stackoverflow.com', 'leetcode.com', 'leetcode.cn', 'arxiv.org', 'scholar.google.com', 'wikipedia.org', 'developer.mozilla.org', 'docs.python.org', 'coursera.org', 'edx.org', 'juejin.cn', 'csdn.net']],
     ['ent', ['bilibili.com', 'youtube.com', 'youtu.be', 'netflix.com', 'twitch.tv', 'iqiyi.com', 'youku.com', 'douyin.com', 'music.163.com', 'spotify.com', 'steampowered.com']],
@@ -135,14 +152,27 @@
     ['数码评测', /评测|开箱|相机|镜头|机械键盘|耳机/i],
     ['运动健身', /跑步|马拉松|力量训练|骑行|网球/i],
   ];
-  function collectRawDomSignals(cloned) {
+  function safeNodeText(node, skipEditable) {
+    if (!node) return '';
+    if (!skipEditable) return clean(node.textContent);
+    try {
+      if (typeof node.closest === 'function' && node.closest(EDITABLE_STRIP_SELECTOR)) return '';
+      if (typeof node.querySelector === 'function' && typeof node.cloneNode === 'function' && node.querySelector(EDITABLE_STRIP_SELECTOR)) {
+        const sub = node.cloneNode(true);
+        sub.querySelectorAll?.(EDITABLE_STRIP_SELECTOR)?.forEach(el => el.remove());
+        return clean(sub.textContent);
+      }
+    } catch { /* fallback to clean text */ }
+    return clean(node.textContent);
+  }
+  function collectRawDomSignals(root, { skipEditable = false } = {}) {
     const explicit = [], keywords = [];
     let author = '', metaDesc = '', mediaDesc = '';
     try {
-      if (typeof cloned?.querySelectorAll !== 'function') {
+      if (typeof root?.querySelectorAll !== 'function') {
         return { explicit, keywords, author, metaDesc, mediaDesc };
       }
-      const nodes = cloned.querySelectorAll(
+      const nodes = root.querySelectorAll(
         'meta[property="article:tag"],meta[property="book:tag"],meta[property="video:tag"],'
         + 'meta[name="news_keywords"],meta[name="keywords"],meta[name="author"],'
         + 'meta[property="og:description"],meta[name="description"],meta[name="twitter:description"],'
@@ -174,7 +204,7 @@
           const idAttr = String(node.id || '').toLowerCase();
           const clsAttr = String(node.className || '');
           const itemProp = String(node.getAttribute?.('itemprop') || '').toLowerCase();
-          const textVal = clean(node.textContent);
+          const textVal = safeNodeText(node, skipEditable);
           if (!textVal) continue;
           if (idAttr === 'v_desc' || idAttr === 'description-inline-expander'
             || clsAttr.includes('basic-desc-info') || clsAttr.includes('episode-shownotes')) {
@@ -249,7 +279,97 @@
     if (sh <= 0 || vh <= 0) return null;
     return Math.min(100, Math.max(0, Math.round(((sy + vh) / sh) * 100)));
   }
+  function hasPlayingMedia() {
+    try {
+      if (typeof document.querySelectorAll !== 'function') return false;
+      const media = document.querySelectorAll('video, audio');
+      const len = media?.length || 0;
+      for (let i = 0; i < len; i++) {
+        const el = media[i];
+        if (el && !el.paused && !el.ended && Number(el.readyState) > 2) return true;
+      }
+    } catch { /* ignore minimal DOM mocks */ }
+    return false;
+  }
+  function isFocusActive() {
+    if (!windowFocused) return false;
+    if (typeof document.hasFocus === 'function') {
+      try { return Boolean(document.hasFocus()); } catch { /* ignore */ }
+    }
+    return true;
+  }
+  function isDwellActive(nowMono = monotonicNow()) {
+    if (document.visibilityState !== 'visible') return false;
+    if (hasPlayingMedia()) return true;
+    if (!isFocusActive()) return false;
+    return (nowMono - lastActivityAt) < IDLE_TIMEOUT_MS;
+  }
+  function creditElapsed(since, nowMono) {
+    if (since === null) return 0;
+    const rawDelta = nowMono - since;
+    if (!Number.isFinite(rawDelta) || rawDelta <= 0 || rawDelta > MAX_DWELL_TICK_MS) {
+      return 0; // Discard clock anomalies and OS sleep/hibernate gaps (> 60s)
+    }
+    if (hasPlayingMedia()) return rawDelta;
+    const idleCutoff = lastActivityAt + IDLE_TIMEOUT_MS;
+    if (idleCutoff <= since) return 0;
+    return Math.min(rawDelta, idleCutoff - since);
+  }
+  function syncDwellClock(nowMono = monotonicNow()) {
+    if (typeof document.hasFocus === 'function') {
+      try {
+        const focusedNow = Boolean(document.hasFocus());
+        if (focusedNow && !windowFocused) {
+          windowFocused = true;
+          lastActivityAt = nowMono;
+        } else if (!focusedNow && windowFocused) {
+          windowFocused = false;
+        }
+      } catch { /* ignore */ }
+    }
+    const cleanHref = cleanUrl(location.href);
+    const active = isDwellActive(nowMono);
+    if (acknowledgedUrl && cleanHref === acknowledgedUrl) {
+      if (visibleSince !== null) {
+        accumulatedDwellMs += creditElapsed(visibleSince, nowMono);
+        visibleSince = active ? nowMono : null;
+      } else if (active) {
+        visibleSince = nowMono;
+      }
+    }
+    if (feedUrl && cleanHref === feedUrl) {
+      if (feedVisibleSince !== null) {
+        feedDwellMs += creditElapsed(feedVisibleSince, nowMono);
+        feedVisibleSince = active ? nowMono : null;
+      } else if (active) {
+        feedVisibleSince = nowMono;
+      }
+    }
+  }
+  function markUserActivity() {
+    if (tornDown) return;
+    const nowMono = monotonicNow();
+    if (typeof document.hasFocus === 'function') {
+      try {
+        if (document.hasFocus()) windowFocused = true;
+      } catch { /* ignore */ }
+    }
+    syncDwellClock(nowMono);
+    lastActivityAt = nowMono;
+    syncDwellClock(nowMono);
+  }
+  function onUserActivity() {
+    markUserActivity();
+  }
+  function onMouseMove() {
+    if (tornDown) return;
+    const nowMono = monotonicNow();
+    if (nowMono - lastMouseMoveAt < MOUSEMOVE_THROTTLE_MS) return;
+    lastMouseMoveAt = nowMono;
+    markUserActivity();
+  }
   function updateScrollDepth() {
+    markUserActivity();
     const cleanHref = cleanUrl(location.href);
     if (feedUrl && cleanHref === feedUrl) {
       const sy = Number(window.scrollY || 0);
@@ -282,11 +402,19 @@
   }
   function renderAmbientCapsule(nudge) {
     if (tornDown || !supportsShadowDom || !document.documentElement || dismissedForUrl === cleanUrl(location.href)) return;
+    if (typeof document.contentType === 'string' && !/html/i.test(document.contentType)) return;
     removeAmbientCapsule();
     const host = document.createElement('div');
+    if (!host || typeof host.attachShadow !== 'function') return;
     host.id = 'idm-ambient-focus-host';
     host.setAttribute('data-idm-capsule', nudge.kind || 'nudge');
-    const shadow = host.attachShadow({ mode: 'closed' });
+    let shadow;
+    try {
+      shadow = host.attachShadow({ mode: 'closed' });
+    } catch {
+      return;
+    }
+    if (!shadow) return;
     const modeNames = {
       deep_work: '原切深读食谱',
       detox: '低钠清淡食谱',
@@ -301,9 +429,8 @@
         ? `饮食节律提醒 · 当前为「${modeLabel}」，留意短促碎片零食摄入`
         : `细嚼慢咽提醒 · 近 10 分钟连续快刷 ${nudge.count || 4} 页，不妨放慢节奏`;
     const orbColor = nudge.kind === 'diet_drift' ? '#38bdf8' : (nudge.kind === 'feed_snacking' ? '#a78bfa' : '#fbbf24');
-    const styleEl = document.createElement('style');
-    styleEl.textContent = [
-      ':host { all: initial; position: fixed; top: 16px; right: 16px; z-index: 2147483646; pointer-events: none; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei UI", system-ui, sans-serif; }',
+    const cssText = [
+      ':host { all: initial; position: fixed; top: 16px; right: 16px; z-index: 2147483646; pointer-events: none; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei UI", "Noto Sans CJK SC", "Source Han Sans SC", system-ui, sans-serif; }',
       '.island { pointer-events: auto; display: inline-flex; align-items: center; gap: 10px; max-width: min(440px, calc(100vw - 32px)); padding: 9px 14px; border-radius: 999px; background: rgba(10, 15, 28, 0.86); backdrop-filter: blur(24px) saturate(180%); -webkit-backdrop-filter: blur(24px) saturate(180%); border: 1px solid rgba(255, 255, 255, 0.18); box-shadow: inset 0 1px 0.5px rgba(255, 255, 255, 0.22), 0 14px 36px -8px rgba(0, 0, 0, 0.55); color: #f8fafc; font-size: 12.5px; line-height: 1.35; animation: island-in 0.42s cubic-bezier(0.22, 1, 0.36, 1) both; }',
       `.orb { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; background: ${orbColor}; box-shadow: 0 0 10px ${orbColor}; animation: breathe 3.8s ease-in-out infinite; }`,
       '.msg { font-weight: 540; letter-spacing: -0.01em; }',
@@ -316,6 +443,17 @@
       '@media (prefers-reduced-motion: reduce) { .island, .orb { animation: none !important; } .btn { transition: none !important; } }',
       '@media (forced-colors: active) { .island { background: Canvas; color: CanvasText; border: 1px solid CanvasText; box-shadow: none; } .orb { background: Highlight; box-shadow: none; forced-color-adjust: none; } .btn { background: ButtonFace; color: ButtonText; border: 1px solid ButtonText; } .btn:focus-visible { outline: 2px solid Highlight; } }',
     ].join('\n');
+    let styleApplied = false;
+    if (typeof CSSStyleSheet === 'function' && 'adoptedStyleSheets' in shadow) {
+      try {
+        const sheet = new CSSStyleSheet();
+        if (typeof sheet.replaceSync === 'function') {
+          sheet.replaceSync(cssText);
+          shadow.adoptedStyleSheets = [sheet];
+          styleApplied = true;
+        }
+      } catch { /* fall back to inline <style> when constructable stylesheets are unsupported */ }
+    }
     const island = document.createElement('div');
     island.className = 'island';
     island.addEventListener('keydown', ev => {
@@ -374,7 +512,11 @@
     island.appendChild(msg);
     island.appendChild(snoozeBtn);
     island.appendChild(dismissBtn);
-    shadow.appendChild(styleEl);
+    if (!styleApplied) {
+      const styleEl = document.createElement('style');
+      styleEl.textContent = cssText;
+      shadow.appendChild(styleEl);
+    }
     shadow.appendChild(island);
     document.documentElement.appendChild(host);
     capsuleHost = host;
@@ -390,16 +532,25 @@
       mutationObserver = null;
     }
     try { document.removeEventListener?.('visibilitychange', onVisibilityChange); } catch { /* ignore */ }
+    try { document.removeEventListener?.('freeze', onFreeze); } catch { /* ignore */ }
     try { window.removeEventListener?.('scroll', updateScrollDepth); } catch { /* ignore */ }
     try { window.removeEventListener?.('pagehide', onPageHide); } catch { /* ignore */ }
     try { window.removeEventListener?.('pageshow', onPageShow); } catch { /* ignore */ }
     try { window.removeEventListener?.('popstate', onPopState); } catch { /* ignore */ }
+    try { window.removeEventListener?.('focus', onWindowFocus); } catch { /* ignore */ }
+    try { window.removeEventListener?.('blur', onWindowBlur); } catch { /* ignore */ }
+    try { window.removeEventListener?.('pointerdown', onUserActivity); } catch { /* ignore */ }
+    try { window.removeEventListener?.('mousemove', onMouseMove); } catch { /* ignore */ }
+    try { window.removeEventListener?.('keydown', onUserActivity); } catch { /* ignore */ }
+    try { window.removeEventListener?.('wheel', onUserActivity); } catch { /* ignore */ }
+    try { window.removeEventListener?.('touchstart', onUserActivity); } catch { /* ignore */ }
     try { chrome.runtime?.onMessage?.removeListener?.(onRuntimeMessage); } catch { /* ignore */ }
     removeAmbientCapsule();
   }
-  async function checkAmbientCapsule(channel) {
+  async function checkAmbientCapsule(channel, capturedCleanUrl = cleanUrl(location.href)) {
     if (tornDown || !supportsShadowDom) return;
     const res = await message({ type: 'CHECK_AMBIENT_NUDGE', payload: { channel } });
+    if (tornDown || cleanUrl(location.href) !== capturedCleanUrl || document.visibilityState !== 'visible') return;
     if (res?.ok && res.show) renderAmbientCapsule(res);
   }
   function message(value) {
@@ -418,18 +569,18 @@
       }
     });
   }
-  function flushVisitTelemetry(resetSession = false) {
+  function flushVisitTelemetry(resetSession = false, forcePause = false) {
     if (!acknowledgedUrl || !acknowledgedTs) return;
-    const now = Date.now();
-    if (visibleSince > 0) {
-      accumulatedDwellMs += Math.min(MAX_DWELL_TICK_MS, Math.max(0, now - visibleSince));
-      visibleSince = (!resetSession && document.visibilityState === 'visible') ? now : 0;
+    const nowMono = monotonicNow();
+    if (visibleSince !== null) {
+      accumulatedDwellMs += creditElapsed(visibleSince, nowMono);
+      visibleSince = (!resetSession && !forcePause && isDwellActive(nowMono)) ? nowMono : null;
     }
     const dwell = Math.min(86400000, Math.trunc(accumulatedDwellMs));
     if (dwell >= 1000 && (dwell > lastFlushedDwellMs || maxScrollPct !== lastFlushedScrollPct)) {
       lastFlushedDwellMs = dwell;
       lastFlushedScrollPct = maxScrollPct;
-      lastFlushedAt = now;
+      lastFlushedAt = nowMono;
       message({
         type: 'RECORD_VISIT',
         payload: { url: acknowledgedUrl, visitedAt: acknowledgedTs, activeDwellMs: dwell, maxScrollPct },
@@ -437,16 +588,16 @@
     }
     if (resetSession) {
       acknowledgedUrl = ''; lastAcknowledged = '';
-      acknowledgedTs = 0; visibleSince = 0; accumulatedDwellMs = 0; maxScrollPct = null;
-      lastFlushedDwellMs = 0; lastFlushedScrollPct = null; lastFlushedAt = 0;
+      acknowledgedTs = 0; visibleSince = null; accumulatedDwellMs = 0; maxScrollPct = null;
+      lastFlushedDwellMs = 0; lastFlushedScrollPct = null; lastFlushedAt = -Infinity;
     }
   }
-  async function flushFeedTelemetry(resetSession = false) {
+  async function flushFeedTelemetry(resetSession = false, forcePause = false) {
     if (!feedUrl || !feedStartedAt) return;
-    const now = Date.now();
-    if (feedVisibleSince > 0) {
-      feedDwellMs += Math.min(MAX_DWELL_TICK_MS, Math.max(0, now - feedVisibleSince));
-      feedVisibleSince = (!resetSession && document.visibilityState === 'visible') ? now : 0;
+    const nowMono = monotonicNow();
+    if (feedVisibleSince !== null) {
+      feedDwellMs += creditElapsed(feedVisibleSince, nowMono);
+      feedVisibleSince = (!resetSession && !forcePause && isDwellActive(nowMono)) ? nowMono : null;
     }
     const dwell = Math.min(86400000, Math.trunc(feedDwellMs));
     const currentFeedUrl = feedUrl;
@@ -454,7 +605,7 @@
     const currentBursts = feedScrollBursts;
     if (dwell >= 1000 && dwell > feedLastFlushedDwellMs) {
       feedLastFlushedDwellMs = dwell;
-      feedLastFlushedAt = now;
+      feedLastFlushedAt = nowMono;
       message({
         type: 'RECORD_FEED',
         payload: {
@@ -466,7 +617,7 @@
         },
       });
     }
-    if (!resetSession && !feedNudged && supportsShadowDom && dwell >= 180000 && currentBursts >= 8) {
+    if (!resetSession && !forcePause && !feedNudged && supportsShadowDom && dwell >= 180000 && currentBursts >= 8) {
       const res = await message({
         type: 'CHECK_AMBIENT_NUDGE',
         payload: {
@@ -476,39 +627,46 @@
           scrollBursts: currentBursts,
         },
       });
-      if (res?.ok && res.show) {
+      if (!tornDown && cleanUrl(location.href) === currentFeedUrl && document.visibilityState === 'visible' && res?.ok && res.show) {
         feedNudged = true;
         renderAmbientCapsule(res);
       }
     }
     if (resetSession) {
-      feedUrl = ''; feedStartedAt = 0; feedVisibleSince = 0; feedDwellMs = 0;
-      feedScrollBursts = 0; feedLastBurstY = 0; feedLastFlushedDwellMs = 0; feedLastFlushedAt = 0; feedNudged = false;
+      feedUrl = ''; feedStartedAt = 0; feedVisibleSince = null; feedDwellMs = 0;
+      feedScrollBursts = 0; feedLastBurstY = 0; feedLastFlushedDwellMs = 0; feedLastFlushedAt = -Infinity; feedNudged = false;
     }
   }
   function schedule(delay = 1200, force = false) {
     if (tornDown || !isContextAlive()) { teardown(); return; }
     const cleanHref = cleanUrl(location.href);
     if (document.visibilityState !== 'visible' || cleanHref === acknowledgedUrl || cleanHref === feedUrl) return;
-    const now = Date.now();
-    if (!force && retryUntil > now) return;
-    if (force) retryUntil = 0;
-    if (!firstScheduled) firstScheduled = now;
+    const nowMono = monotonicNow();
+    if (!force && retryUntil > nowMono) return;
+    if (force) retryUntil = -Infinity;
+    if (firstScheduled === null) firstScheduled = nowMono;
     clearTimeout(timer);
     // Debounce a changing DOM, but do not starve indefinitely on busy pages.
-    const due = Math.max(force ? now : lastAttempt + 5000, Math.min(now + delay, firstScheduled + 5000));
-    timer = setTimeout(capture, Math.max(0, due - now));
+    const due = Math.max(force ? nowMono : lastAttempt + 5000, Math.min(nowMono + delay, firstScheduled + 5000));
+    timer = setTimeout(capture, Math.max(0, due - nowMono));
   }
   function extract(minTextLength = 80) {
-    // Skip password / sensitive auth pages (including open Shadow DOM) and strip form/editable/script content.
+    // Skip password / payment / sensitive auth pages (including open & closed Shadow DOM) and strip form/editable/script content.
     if (hasSensitiveInput(document)) return null;
-    const cloned = document.cloneNode(true);
-    cloned.querySelectorAll('form,input,textarea,select,[contenteditable],[role="textbox"],script,style,noscript').forEach(node => node.remove());
-    const signals = collectRawDomSignals(cloned);
     const mediaPage = isMediaWatchUrl(location.href);
+    let cloned = null;
+    let signals;
+    if (mediaPage && typeof document.querySelectorAll === 'function') {
+      // Avoid expensive full-DOM cloneNode(true) on heavy YouTube/Bilibili watch pages.
+      signals = collectRawDomSignals(document, { skipEditable: true });
+    } else {
+      cloned = document.cloneNode(true);
+      cloned.querySelectorAll(EDITABLE_STRIP_SELECTOR).forEach(node => node.remove());
+      signals = collectRawDomSignals(cloned);
+    }
     let fallback = null;
     let article;
-    if (!mediaPage) {
+    if (!mediaPage && cloned) {
       fallback = cloned.querySelector('article,main,[role="main"]') || cloned.body;
       try { if (typeof Readability !== 'undefined') article = new Readability(cloned).parse(); } catch { /* bounded fallback below */ }
     }
@@ -554,38 +712,40 @@
     };
   }
   async function capture() {
-    timer = null; firstScheduled = 0; retryUntil = 0;
+    timer = null; firstScheduled = null; retryUntil = -Infinity;
     if (tornDown || !isContextAlive()) { teardown(); return; }
     if (busy) { pending = true; return; }
     const cleanHref = cleanUrl(location.href);
     if (document.visibilityState !== 'visible' || cleanHref === acknowledgedUrl || cleanHref === feedUrl) return;
-    busy = true; lastAttempt = Date.now();
+    busy = true; lastAttempt = monotonicNow();
     let retry = false;
-    const url = location.href;
+    const capturedClean = cleanHref;
     try {
       const policy = await message({ type: 'CAN_COLLECT' });
       if (!policy?.ok) { retry = true; return; }
       const currentClean = cleanUrl(location.href);
       if (acknowledgedUrl && acknowledgedUrl !== currentClean) flushVisitTelemetry(true);
       if (feedUrl && feedUrl !== currentClean) void flushFeedTelemetry(true);
-      if (policy.enabled && !policy.allowed && policy.feedMode && url === location.href && document.visibilityState === 'visible') {
+      if (policy.enabled && !policy.allowed && policy.feedMode && currentClean === capturedClean && document.visibilityState === 'visible') {
         if (acknowledgedUrl) flushVisitTelemetry(true);
         if (feedUrl) void flushFeedTelemetry(true);
         // Dual-Ledger Feed Mode: track foreground dwell & scroll rhythm only; NEVER scrape feed DOM text.
-        feedUrl = cleanUrl(url);
+        const nowMono = monotonicNow();
+        lastActivityAt = nowMono;
+        feedUrl = capturedClean;
         feedStartedAt = Date.now();
-        feedVisibleSince = document.visibilityState === 'visible' ? Date.now() : 0;
+        feedVisibleSince = isDwellActive(nowMono) ? nowMono : null;
         feedDwellMs = 0;
         feedScrollBursts = 0;
         feedLastBurstY = Number(window.scrollY || 0);
         feedLastFlushedDwellMs = 0;
-        feedLastFlushedAt = Date.now();
+        feedLastFlushedAt = nowMono;
         feedNudged = false;
         retryDelay = 5000;
         return;
       }
       // Ask the worker before reading page content, even on an initial static document.
-      if (!policy.enabled || !policy.allowed || url !== location.href || document.visibilityState !== 'visible') return;
+      if (!policy.enabled || !policy.allowed || currentClean !== capturedClean || document.visibilityState !== 'visible') return;
       const minTextLength = typeof policy.minTextLength === 'number' && Number.isFinite(policy.minTextLength)
         ? Math.max(0, policy.minTextLength) : 80;
       const payload = extract(minTextLength);
@@ -594,29 +754,31 @@
       if (fp === lastAcknowledged) return;
       const response = await message({ type: 'INGEST_ITEM', payload });
       if (response?.ok && ['queued', 'duplicate'].includes(response.reason)) {
-        if (url === location.href) {
-          if (acknowledgedUrl && acknowledgedUrl !== cleanUrl(url)) flushVisitTelemetry(true);
+        if (cleanUrl(location.href) === capturedClean) {
+          if (acknowledgedUrl && acknowledgedUrl !== capturedClean) flushVisitTelemetry(true);
           if (feedUrl) void flushFeedTelemetry(true);
+          const nowMono = monotonicNow();
+          lastActivityAt = nowMono;
           lastAcknowledged = fp;
-          acknowledgedUrl = cleanUrl(url);
+          acknowledgedUrl = capturedClean;
           acknowledgedTs = payload.ts;
-          visibleSince = document.visibilityState === 'visible' ? Date.now() : 0;
+          visibleSince = isDwellActive(nowMono) ? nowMono : null;
           accumulatedDwellMs = 0;
           maxScrollPct = currentScrollPct();
           lastFlushedDwellMs = 0;
           lastFlushedScrollPct = null;
-          lastFlushedAt = Date.now();
-          checkAmbientCapsule(payload.channel);
+          lastFlushedAt = nowMono;
+          checkAmbientCapsule(payload.channel, capturedClean);
         }
         retryDelay = 5000;
       } else retry = !['disabled', 'filtered', 'invalid_record', 'invalid_url'].includes(response?.reason);
     } finally {
       busy = false;
-      if (pending || url !== location.href) {
+      if (pending || cleanUrl(location.href) !== capturedClean) {
         pending = false; schedule(300, true);
       } else if (retry) {
-        clearTimeout(timer); firstScheduled = 0;
-        retryUntil = Date.now() + retryDelay;
+        clearTimeout(timer); firstScheduled = null;
+        retryUntil = monotonicNow() + retryDelay;
         timer = setTimeout(capture, retryDelay);
         retryDelay = Math.min(60000, retryDelay * 2);
       }
@@ -626,7 +788,7 @@
     if (tornDown || !isContextAlive()) { teardown(); return; }
     if (msg?.type === 'COLLECTION_SETTINGS_CHANGED') {
       removeAmbientCapsule();
-      retryUntil = 0;
+      retryUntil = -Infinity;
       if (acknowledgedUrl || feedUrl) {
         message({ type: 'CAN_COLLECT' }).then(policy => {
           if (!policy?.ok) return;
@@ -642,37 +804,84 @@
   function onVisibilityChange() {
     if (tornDown || !isContextAlive()) { teardown(); return; }
     const cleanHref = cleanUrl(location.href);
+    const nowMono = monotonicNow();
     if (document.visibilityState === 'visible') {
-      if (acknowledgedUrl && cleanHref === acknowledgedUrl) visibleSince = Date.now();
-      else if (feedUrl && cleanHref === feedUrl) feedVisibleSince = Date.now();
+      lastActivityAt = nowMono;
+      if (typeof document.hasFocus === 'function') {
+        try { windowFocused = Boolean(document.hasFocus()); } catch { /* ignore */ }
+      }
+      if (acknowledgedUrl && cleanHref === acknowledgedUrl) visibleSince = isDwellActive(nowMono) ? nowMono : null;
+      else if (feedUrl && cleanHref === feedUrl) feedVisibleSince = isDwellActive(nowMono) ? nowMono : null;
       else schedule(300);
     } else {
-      flushVisitTelemetry(false);
-      flushFeedTelemetry(false);
+      flushVisitTelemetry(false, true);
+      void flushFeedTelemetry(false, true);
     }
+  }
+  function onWindowFocus() {
+    if (tornDown || !isContextAlive()) { teardown(); return; }
+    const nowMono = monotonicNow();
+    windowFocused = true;
+    lastActivityAt = nowMono;
+    syncDwellClock(nowMono);
+  }
+  function onWindowBlur() {
+    if (tornDown || !isContextAlive()) { teardown(); return; }
+    if (typeof document.hasFocus === 'function') {
+      try { if (document.hasFocus()) return; } catch { /* ignore */ }
+    }
+    const nowMono = monotonicNow();
+    if (acknowledgedUrl && cleanUrl(location.href) === acknowledgedUrl && visibleSince !== null) {
+      accumulatedDwellMs += creditElapsed(visibleSince, nowMono);
+      visibleSince = nowMono;
+    }
+    if (feedUrl && cleanUrl(location.href) === feedUrl && feedVisibleSince !== null) {
+      feedDwellMs += creditElapsed(feedVisibleSince, nowMono);
+      feedVisibleSince = nowMono;
+    }
+    windowFocused = false;
+    if (!hasPlayingMedia()) {
+      flushVisitTelemetry(false, true);
+      void flushFeedTelemetry(false, true);
+    }
+  }
+  function onFreeze() {
+    removeAmbientCapsule();
+    flushVisitTelemetry(false, true);
+    void flushFeedTelemetry(false, true);
   }
   function onPageHide() {
     removeAmbientCapsule();
-    flushVisitTelemetry(true);
-    flushFeedTelemetry(true);
+    flushVisitTelemetry(true, true);
+    void flushFeedTelemetry(true, true);
   }
   function onPageShow() {
     if (tornDown || !isContextAlive()) { teardown(); return; }
+    lastActivityAt = monotonicNow();
     schedule(300);
   }
   function onPopState() {
     if (tornDown || !isContextAlive()) { teardown(); return; }
     const cleanHref = cleanUrl(location.href);
-    if (acknowledgedUrl && cleanHref !== acknowledgedUrl) flushVisitTelemetry(true);
-    if (feedUrl && cleanHref !== feedUrl) flushFeedTelemetry(true);
+    if (acknowledgedUrl && cleanHref !== acknowledgedUrl) flushVisitTelemetry(true, true);
+    if (feedUrl && cleanHref !== feedUrl) void flushFeedTelemetry(true, true);
+    observedUrl = cleanHref;
     schedule(300, true);
   }
   chrome.runtime.onMessage.addListener(onRuntimeMessage);
   document.addEventListener('visibilitychange', onVisibilityChange);
+  document.addEventListener('freeze', onFreeze);
   window.addEventListener('scroll', updateScrollDepth, { passive: true });
   window.addEventListener('pagehide', onPageHide);
   window.addEventListener('pageshow', onPageShow);
   window.addEventListener('popstate', onPopState);
+  window.addEventListener('focus', onWindowFocus);
+  window.addEventListener('blur', onWindowBlur);
+  window.addEventListener('pointerdown', onUserActivity, { passive: true });
+  window.addEventListener('mousemove', onMouseMove, { passive: true });
+  window.addEventListener('keydown', onUserActivity, { passive: true });
+  window.addEventListener('wheel', onUserActivity, { passive: true });
+  window.addEventListener('touchstart', onUserActivity, { passive: true });
   mutationObserver = new MutationObserver(() => {
     if (tornDown || !isContextAlive()) { teardown(); return; }
     schedule();
@@ -682,17 +891,19 @@
   pollIntervalId = setInterval(() => {
     if (tornDown || !isContextAlive()) { teardown(); return; }
     const cleanHref = cleanUrl(location.href);
-    if (observedUrl !== location.href) {
-      if (acknowledgedUrl && cleanHref !== acknowledgedUrl) flushVisitTelemetry(true);
-      if (feedUrl && cleanHref !== feedUrl) flushFeedTelemetry(true);
-      observedUrl = location.href;
+    const nowMono = monotonicNow();
+    if (observedUrl !== cleanHref) {
+      if (acknowledgedUrl && cleanHref !== acknowledgedUrl) flushVisitTelemetry(true, true);
+      if (feedUrl && cleanHref !== feedUrl) void flushFeedTelemetry(true, true);
+      observedUrl = cleanHref;
       if (document.visibilityState === 'visible') schedule(300, true);
     } else if (document.visibilityState === 'visible') {
-      if (acknowledgedUrl && cleanHref === acknowledgedUrl && Date.now() - lastFlushedAt >= 30000) {
+      syncDwellClock(nowMono);
+      if (acknowledgedUrl && cleanHref === acknowledgedUrl && nowMono - lastFlushedAt >= 30000) {
         flushVisitTelemetry(false);
       }
-      if (feedUrl && cleanHref === feedUrl && Date.now() - feedLastFlushedAt >= 15000) {
-        flushFeedTelemetry(false);
+      if (feedUrl && cleanHref === feedUrl && nowMono - feedLastFlushedAt >= 15000) {
+        void flushFeedTelemetry(false);
       }
     }
   }, 1000);

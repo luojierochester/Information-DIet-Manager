@@ -81,7 +81,7 @@
             <span v-if="tierPercents.skim > 0" class="spec-seg skim" :style="{ width: `${tierPercents.skim}%` }"></span>
           </div>
 
-          <div class="lens-track" role="tablist" aria-label="Digestion lens" @keydown="onLensTablistKeydown">
+          <div class="lens-track" role="tablist" :aria-label="t.digestionLensLabel" @keydown="onLensTablistKeydown">
             <button
               v-for="lens in lensOptions"
               :id="`drawer-lens-tab-${lens.id}`"
@@ -337,7 +337,7 @@
                         class="curation-tags-input"
                         :placeholder="t.curateTagsPlaceholder"
                         data-testid="curate-tags-input"
-                        @keydown.enter.prevent="submitCustomTags(item)"
+                        @keydown.enter="onCurationTagsEnter($event, item)"
                       />
                       <button
                         type="button"
@@ -364,9 +364,9 @@
                         v-if="nutritionEnabled"
                         type="button"
                         class="nutri-refresh-btn"
-                        :disabled="nutritionLoadingId === item.id"
+                        :disabled="isNutritionLoading(item.id)"
                         @click.stop="$emit('analyze-nutrition', item.id, true)"
-                      >{{ nutritionLoadingId === item.id ? t.nutriTriggerLoading : t.nutriReanalyzeBtn }}</button>
+                      >{{ isNutritionLoading(item.id) ? t.nutriTriggerLoading : t.nutriReanalyzeBtn }}</button>
                     </div>
 
                     <div class="nutri-macro-grid">
@@ -428,7 +428,7 @@
                       >
                         <span class="res-arrow">→</span>
                         <span class="res-title">{{ sim.title || t.untitled }}</span>
-                        <span class="res-score">{{ sim.similarity_score != null ? `${Math.round(sim.similarity_score * 100)}%` : '—' }}</span>
+                        <span class="res-score">{{ formatSimilarityScore(sim.similarity_score) }}</span>
                       </button>
                     </div>
                   </div>
@@ -488,6 +488,7 @@ const props = defineProps({
   resonanceLoadingId: { type: [Number, String], default: null },
   nutritionEnabled: { type: Boolean, default: false },
   nutritionLoadingId: { type: [Number, String], default: null },
+  nutritionLoadingIds: { type: Object, default: () => ({}) },
   lang: { type: String, default: 'zh' },
   t: { type: Object, required: true },
 })
@@ -513,6 +514,14 @@ defineExpose({
   },
 })
 
+function resetDrawerTransientState() {
+  expandedResonanceId.value = null
+  expandedNutritionId.value = null
+  expandedCurationId.value = null
+  curationTagsDraft.value = ''
+  for (const key of Object.keys(expandedSkims)) delete expandedSkims[key]
+}
+
 watch(
   () => props.open,
   async isOpen => {
@@ -520,12 +529,12 @@ watch(
       activeLens.value = props.initialLens || 'all'
       selectedTags.value = []
       showAllTags.value = false
-      expandedResonanceId.value = null
-      expandedCurationId.value = null
-      curationTagsDraft.value = ''
+      resetDrawerTransientState()
       isGalleryWide.value = false
       await nextTick()
       scrollToHighlighted()
+    } else {
+      resetDrawerTransientState()
     }
   }
 )
@@ -562,6 +571,12 @@ function scrollToHighlighted() {
 
 const safeUrl = url => safeHttpUrl(url)
 const formatDwell = ms => formatDwellDuration(ms)
+const formatSimilarityScore = score => (
+  typeof score === 'number' && Number.isFinite(score) ? `${Math.round(score * 100)}%` : '—'
+)
+const isNutritionLoading = id => (
+  Boolean(props.nutritionLoadingIds?.[id]) || (props.nutritionLoadingId !== null && String(props.nutritionLoadingId) === String(id))
+)
 
 function openExternalUrl(url) {
   const safe = safeUrl(url)
@@ -609,6 +624,12 @@ function toggleCurationPanel(item) {
   curationTagsDraft.value = existing.join(', ')
 }
 
+function onCurationTagsEnter(event, item) {
+  if (event.isComposing || event.keyCode === 229) return
+  event.preventDefault()
+  submitCustomTags(item)
+}
+
 function submitCustomTags(item) {
   const parsed = curationTagsDraft.value
     .split(/[,，\s#]+/)
@@ -626,7 +647,7 @@ function nutritionQualityClass(nutrition) {
 }
 
 function nutritionButtonLabel(item) {
-  if (props.nutritionLoadingId === item.id) return props.t.nutriTriggerLoading
+  if (isNutritionLoading(item.id)) return props.t.nutriTriggerLoading
   const q = item?.nutrition?.diet_quality
   if (q === 'whole_food') return props.t.nutriWholeFood
   if (q === 'high_sodium') return props.t.nutriHighSodium
@@ -695,7 +716,8 @@ function onNutritionButtonClick(item) {
 }
 
 function dwellMsOf(item) {
-  return Number(item?.attention?.total_dwell_ms || 0)
+  const v = Number(item?.attention?.total_dwell_ms)
+  return Number.isFinite(v) && v > 0 ? v : 0
 }
 
 function scrollPctOf(item) {
@@ -795,25 +817,27 @@ const hasMeasuredDwell = computed(() => tagFilteredItems.value.some(it => dwellM
 
 const tierCounts = computed(() => {
   const items = tagFilteredItems.value
-  let deep = 0, cont = 0, skim = 0, revisit = 0, steady = 0, starred = 0
+  let deep = 0, cont = 0, skim = 0, revisit = 0, steady = 0, starred = 0, unmeasured = 0
   for (const it of items) {
     const tier = digestionTier(it)
     if (tier === 'deep') deep++
     else if (tier === 'skim') skim++
     else if (tier === 'continue') { cont++; steady++ }
-    else steady++
+    else if (tier === 'steady') steady++
+    else unmeasured++
     if (visitsOf(it) >= 2) revisit++
     if (it?.curation?.starred) starred++
   }
-  return { all: items.length, starred, deep, continue: cont, skim, revisit, steady }
+  return { all: items.length, starred, deep, continue: cont, skim, revisit, steady, unmeasured }
 })
 
 const tierPercents = computed(() => {
-  const total = Math.max(1, tierCounts.value.all)
+  const measuredTotal = tierCounts.value.deep + tierCounts.value.steady + tierCounts.value.skim
+  if (measuredTotal <= 0) return { deep: 0, steady: 0, skim: 0 }
   return {
-    deep: Math.round((tierCounts.value.deep / total) * 100),
-    steady: Math.round((tierCounts.value.steady / total) * 100),
-    skim: Math.round((tierCounts.value.skim / total) * 100),
+    deep: Math.round((tierCounts.value.deep / measuredTotal) * 100),
+    steady: Math.round((tierCounts.value.steady / measuredTotal) * 100),
+    skim: Math.round((tierCounts.value.skim / measuredTotal) * 100),
   }
 })
 
@@ -923,6 +947,7 @@ function excerptOf(item) {
 function dayKeyOf(ts) {
   if (typeof ts !== 'number' || !Number.isFinite(ts)) return 'unknown'
   const d = new Date(ts)
+  if (!Number.isFinite(d.getTime())) return 'unknown'
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
 }
 
@@ -935,6 +960,7 @@ function shouldShowDateHeader(item, idx) {
 function dateChapterLabel(ts) {
   if (typeof ts !== 'number' || !Number.isFinite(ts)) return props.t.unknown
   const d = new Date(ts)
+  if (!Number.isFinite(d.getTime())) return props.t.unknown
   const now = new Date()
   const isToday = dayKeyOf(ts) === dayKeyOf(now.getTime())
   const monthDay = props.lang === 'zh'
@@ -954,13 +980,18 @@ function formatShortTime(value) {
 
 function onKeydown(event) {
   if (event.key === 'Escape') {
+    if (event.isComposing || event.keyCode === 229) return
     event.preventDefault()
     emit('close')
     return
   }
   if (event.key !== 'Tab' || !dialogRef.value) return
   const selector = 'button:not(:disabled):not([tabindex="-1"]), a[href]:not([tabindex="-1"]), input:not(:disabled):not([tabindex="-1"]), select:not(:disabled):not([tabindex="-1"]), textarea:not(:disabled):not([tabindex="-1"]), [tabindex="0"]'
-  const focusable = [...dialogRef.value.querySelectorAll(selector)].filter(el => el.getClientRects().length > 0)
+  const focusable = [...dialogRef.value.querySelectorAll(selector)].filter(el => {
+    if (el.getClientRects().length === 0) return false
+    const style = typeof getComputedStyle === 'function' ? getComputedStyle(el) : null
+    return !style || (style.visibility !== 'hidden' && style.display !== 'none')
+  })
   const first = focusable[0]
   const last = focusable.at(-1)
   if (!first) {
@@ -1412,22 +1443,20 @@ function onKeydown(event) {
 .row-action-secondary {
   opacity: 0;
   pointer-events: none;
-  visibility: hidden;
   transition: opacity 0.16s ease, color 0.16s ease, background-color 0.16s ease;
 }
 .timeline-card:hover .row-action-secondary,
 .timeline-card:focus-within .row-action-secondary,
+.row-action-secondary:focus-visible,
 .row-action-secondary.active,
 .row-action-secondary.is-starred {
   opacity: 1;
   pointer-events: auto;
-  visibility: visible;
 }
 @media (hover: none) {
   .row-action-secondary {
     opacity: 0.72;
     pointer-events: auto;
-    visibility: visible;
   }
 }
 
@@ -1461,13 +1490,20 @@ function onKeydown(event) {
     pointer-events: none;
     transition: opacity 0.16s ease, background-color 0.16s ease, border-color 0.16s ease;
   }
-  .spatial-timeline.gallery-grid .timeline-card:not(:hover):not(:focus-within) .meta-right .row-action-secondary:not(.is-starred) {
-    display: none;
-  }
   .spatial-timeline.gallery-grid .meta-right:has(.is-starred) {
     opacity: 1;
-    pointer-events: auto;
+    pointer-events: none;
     padding: 2px;
+  }
+  .spatial-timeline.gallery-grid .timeline-card:not(:hover):not(:focus-within) .meta-right .row-action-secondary:not(.is-starred) {
+    opacity: 0;
+    pointer-events: none;
+  }
+  .spatial-timeline.gallery-grid .timeline-card:hover .meta-right .row-action-secondary,
+  .spatial-timeline.gallery-grid .timeline-card:focus-within .meta-right .row-action-secondary,
+  .spatial-timeline.gallery-grid .meta-right .row-action-secondary:focus-visible {
+    opacity: 1;
+    pointer-events: auto;
   }
   .spatial-timeline.gallery-grid .timeline-card:hover .meta-right,
   .spatial-timeline.gallery-grid .timeline-card:focus-within .meta-right {

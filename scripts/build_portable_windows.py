@@ -83,11 +83,11 @@ SITE_PACKAGES_EXEMPT_DIR_NAMES = frozenset({"tests", "output", "models", "build"
 
 FORBIDDEN_FILE_PATTERNS = (
     re.compile(r"\.(?:db|sqlite|sqlite3|fts5)(?:-(?:wal|shm|journal)|\.lock)?$", re.IGNORECASE),
-    re.compile(r"^idm\.lock$", re.IGNORECASE),
+    re.compile(r"\.lock$", re.IGNORECASE),
     re.compile(r"(?:^|\.)credentials\.json(?:\.(?:[0-9a-f]+\.)?new)?$", re.IGNORECASE),
-    re.compile(r"(?:^|\.)diet_mode\.json$", re.IGNORECASE),
+    re.compile(r"(?:^|\.)diet_mode\.json(?:\.(?:[0-9a-f]+\.)?tmp)?$", re.IGNORECASE),
     re.compile(r"(?:^|\.)llm_config\.json(?:\.(?:[0-9a-f]+\.)?tmp)?$", re.IGNORECASE),
-    re.compile(r"(?:^|\.)env(?:\..+)?$", re.IGNORECASE),
+    re.compile(r"(?:^|.*)\.env(?:\..+)?$", re.IGNORECASE),
     re.compile(r"\.(?:pyc|pyo|safetensors|onnx|pt|pth|bin)$", re.IGNORECASE),
 )
 
@@ -117,6 +117,10 @@ Information Diet Manager · Windows 免安装便携版快速上手指南
 你的全部浏览记录默认保存在当前 Windows 用户的 %LOCALAPPDATA%\\InformationDietManager\\
 私有目录下，100% 本地运行，不向任何云端上传个人历史。
 """
+
+
+def _host_is_windows() -> bool:
+    return os.name == "nt"
 
 
 def sha256_file(path: Path) -> str:
@@ -163,7 +167,7 @@ def configure_embedded_pth(embed_dir: Path) -> Path:
             "",
         ]
     )
-    pth_path.write_text(content, encoding="utf-8")
+    pth_path.write_text(content, encoding="utf-8", newline="\n")
     return pth_path
 
 
@@ -187,10 +191,15 @@ def audit_portable_staging_tree(staging_dir: Path) -> List[str]:
         if blocked_dir:
             continue
         if path.is_file() and any(pat.search(path.name) for pat in FORBIDDEN_FILE_PATTERNS):
-            if path.name != ".env.example":
-                violations.append(f"forbidden runtime/secret file in bundle: {rel}")
+            if path.name == ".env.example":
+                continue
+            # Python packages in site-packages legitimately use .pth path-configuration files.
+            if in_site_packages and path.suffix.lower() == ".pth":
+                continue
+            violations.append(f"forbidden runtime/secret file in bundle: {rel}")
     required = (
         "Start-IDM-Desktop.bat",
+        "Start-IDM-Demo.bat",
         "assets/idm-app.ico",
         "frontend/dist/index.html",
         "chrome-extension/manifest.json",
@@ -247,22 +256,7 @@ def assemble_portable_layout(
         shutil.rmtree(staging_dir)
     staging_dir.mkdir(parents=True, exist_ok=True)
 
-    # 1. Root launcher & docs
-    for root_file in ("Start-IDM-Desktop.bat", "Start-IDM-Demo.bat", "README.md", "AGENTS.md", "requirements-runtime.txt"):
-        src_file = source_root / root_file
-        if src_file.is_file():
-            shutil.copy2(src_file, staging_dir / root_file)
-    (staging_dir / "快速上手指南.txt").write_text(QUICKSTART_TXT, encoding="utf-8")
-
-    # 2. Hash locks (for reproducible local inspection/repair)
-    locks_dst = staging_dir / "requirements" / "locks"
-    locks_dst.mkdir(parents=True, exist_ok=True)
-    for lock_name in ("installer.txt", "runtime-windows-py312.txt"):
-        lock_src = source_root / "requirements" / "locks" / lock_name
-        if lock_src.is_file():
-            shutil.copy2(lock_src, locks_dst / lock_name)
-
-    # 3. Runtime scripts
+    # 1. Runtime scripts (validated up front)
     scripts_dst = staging_dir / "scripts"
     scripts_dst.mkdir(parents=True, exist_ok=True)
     for script_name in RUNTIME_SCRIPTS:
@@ -270,6 +264,28 @@ def assemble_portable_layout(
         if not script_src.is_file():
             raise FileNotFoundError(f"Missing required runtime script: {script_src}")
         shutil.copy2(script_src, scripts_dst / script_name)
+
+    # 2. Root launchers & docs
+    required_root_files = ("Start-IDM-Desktop.bat", "Start-IDM-Demo.bat")
+    optional_root_files = ("README.md", "AGENTS.md", "requirements-runtime.txt")
+    for root_file in required_root_files:
+        src_file = source_root / root_file
+        if not src_file.is_file():
+            raise FileNotFoundError(f"Missing required root file: {src_file}")
+        shutil.copy2(src_file, staging_dir / root_file)
+    for root_file in optional_root_files:
+        src_file = source_root / root_file
+        if src_file.is_file():
+            shutil.copy2(src_file, staging_dir / root_file)
+    (staging_dir / "快速上手指南.txt").write_text(QUICKSTART_TXT, encoding="utf-8", newline="\n")
+
+    # 3. Hash locks (for reproducible local inspection/repair)
+    locks_dst = staging_dir / "requirements" / "locks"
+    locks_dst.mkdir(parents=True, exist_ok=True)
+    for lock_name in ("installer.txt", "runtime-windows-py312.txt"):
+        lock_src = source_root / "requirements" / "locks" / lock_name
+        if lock_src.is_file():
+            shutil.copy2(lock_src, locks_dst / lock_name)
 
     # 4. Backend & algorithm packages (tests & local artifacts stripped)
     for pkg in ("backend_api", "analysis_engine", "hyh", "lsj"):
@@ -413,7 +429,7 @@ def provision_embedded_python(
     )
 
     embedded_py = embed_dir / "python.exe"
-    if embedded_py.is_file() and os.name == "nt":
+    if embedded_py.is_file() and _host_is_windows():
         clean_env = {k: v for k, v in os.environ.items() if not k.upper().startswith("IDM_")}
         subprocess.check_call(
             [str(embedded_py), "-B", "-I", str(staging_dir / "scripts" / "run_desktop.py"), "--headless-check"],
@@ -514,26 +530,32 @@ def main(argv: Optional[Iterable[str]] = None) -> int:
     zip_path = out_dir / zip_name
 
     assemble_portable_layout(PROJECT_ROOT, staging_dir, auto_build_frontend=True)
+    self_check_skipped_reason: Optional[str] = None
     if not args.layout_only:
-        provision_embedded_python(
+        embedded_py = provision_embedded_python(
             PROJECT_ROOT,
             staging_dir,
             embed_zip=args.embed_zip,
             embed_url=args.embed_url,
             expected_sha256=args.expected_embed_sha256,
         )
+        if not _host_is_windows():
+            self_check_skipped_reason = (
+                f"Cross-building Windows portable bundle on non-Windows host ({sys.platform}); "
+                "embedded python.exe --headless-check was skipped."
+            )
+        elif not embedded_py.is_file():
+            self_check_skipped_reason = "Embedded python.exe was not found; --headless-check was skipped."
     digest = create_portable_zip(staging_dir, zip_path)
-    print(
-        json.dumps(
-            {
-                "status": "ok",
-                "mode": "layout_only" if args.layout_only else "standalone_portable",
-                "archive": str(zip_path),
-                "sha256": digest,
-            },
-            ensure_ascii=False,
-        )
-    )
+    report: dict[str, object] = {
+        "status": "ok",
+        "mode": "layout_only" if args.layout_only else "standalone_portable",
+        "archive": str(zip_path),
+        "sha256": digest,
+    }
+    if self_check_skipped_reason is not None:
+        report["self_check_skipped_reason"] = self_check_skipped_reason
+    print(json.dumps(report, ensure_ascii=False))
     return 0
 
 

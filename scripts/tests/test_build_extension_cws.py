@@ -82,6 +82,32 @@ def test_normalize_readability_lf_is_deterministic_and_verified(tmp_path: Path) 
     assert hashlib.sha256(readability_bytes).hexdigest() == prov["files"]["lf"]["sha256"]
 
 
+def test_normalize_text_lf_produces_identical_digest_across_crlf_and_lf_checkouts(tmp_path: Path) -> None:
+    ext_lf = _copy_extension(tmp_path / "ext_lf")
+    ext_crlf = _copy_extension(tmp_path / "ext_crlf")
+    for rel in CWS_ALLOWLIST:
+        if rel.endswith(".png"):
+            continue
+        p_lf = ext_lf / rel
+        p_crlf = ext_crlf / rel
+        raw_lf = p_lf.read_bytes().replace(b"\r\n", b"\n")
+        p_lf.write_bytes(raw_lf)
+        p_crlf.write_bytes(raw_lf.replace(b"\n", b"\r\n"))
+
+    res_lf = build_cws_package(source_dir=ext_lf, output_dir=tmp_path / "out_lf", normalize_text_lf=True)
+    res_crlf = build_cws_package(source_dir=ext_crlf, output_dir=tmp_path / "out_crlf", normalize_text_lf=True)
+    assert res_lf.normalized_text_lf is True
+    assert res_crlf.normalized_text_lf is True
+    assert res_lf.sha256 == res_crlf.sha256
+    assert res_lf.zip_path.read_bytes() == res_crlf.zip_path.read_bytes()
+    with zipfile.ZipFile(res_crlf.zip_path, "r") as zf:
+        for rel in CWS_ALLOWLIST:
+            if rel.endswith(".png"):
+                assert zf.read(rel)[:8] == b"\x89PNG\r\n\x1a\n"
+            else:
+                assert b"\r\n" not in zf.read(rel)
+
+
 def test_rejects_output_dir_inside_source(tmp_path: Path) -> None:
     ext = _copy_extension(tmp_path / "ext")
     with pytest.raises(BuildGateError, match="must NOT be inside"):

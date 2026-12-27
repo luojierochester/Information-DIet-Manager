@@ -1,4 +1,4 @@
-export const DEFAULT_FONT = "'Inter', 'SF Pro Text', -apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei UI', 'Microsoft YaHei', 'Segoe UI', sans-serif"
+export const DEFAULT_FONT = "'Inter', 'SF Pro Text', -apple-system, BlinkMacSystemFont, 'Segoe UI Variable Text', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Source Han Sans SC', 'WenQuanYi Micro Hei', 'Microsoft YaHei UI', 'Microsoft YaHei', 'Segoe UI', sans-serif"
 
 export const ALLOWED_FONTS = new Set([
   DEFAULT_FONT,
@@ -76,8 +76,8 @@ export const MESSAGES = {
     ambientShortOn: '呼吸',
     ambientShortOff: '静态',
     fontOptions: {
-      spatial: 'Inter / 微软雅黑 (清晰现代无衬线)',
-      segoe: 'Segoe UI / 微软雅黑 (系统原生)',
+      spatial: 'Inter / 系统无衬线 (清晰现代)',
+      segoe: '系统原生无衬线 (平台默认)',
       helvetica: 'Helvetica / Arial (简约无衬线)',
       serif: 'Georgia / 宋体 (长文衬线)',
       mono: 'JetBrains Mono (等宽代码)',
@@ -168,6 +168,10 @@ export const MESSAGES = {
     failedOperation: '操作结果未确认，请检查服务、备份文件并刷新核对数据；不要连续重复提交。',
     errorHttp400: '请求参数或配置无效（400），请检查输入内容后重试。',
     errorHttp409: '数据冲突或快照已过期（409），请刷新核对后重试。',
+    errorHttp413: '上传内容超过大小限制（413），请精简后重试。',
+    errorHttp422: '请求数据格式校验未通过（422），请检查输入内容后重试。',
+    errorHttp429: '请求过于频繁（429），请稍后再试。',
+    errorHttp429Retry: '请求过于频繁（429），请在 {s} 秒后重试。',
     errorHttp502: '上游服务或模型网关响应异常（502），请稍后重试。',
     errorHttp503: '服务或模型当前忙不可用（503），请稍后重试。',
     errorOffline: '无法连接本机服务或请求超时，请确认服务仍在运行。',
@@ -297,6 +301,7 @@ export const MESSAGES = {
     drawerGalleryExpand: '双列画廊',
     drawerGalleryCollapse: '紧凑侧栏',
     drawerDwellSum: '累计阅读 {dur}',
+    digestionLensLabel: '阅读消化透镜',
     lensAll: '全部轨迹',
     lensDeep: '深读沉淀',
     lensContinue: '待续读',
@@ -434,9 +439,9 @@ export const MESSAGES = {
     ambientShortOff: 'Static',
     fontOptions: {
       spatial: 'Inter / System Sans (Crisp Modern)',
-      segoe: 'Segoe UI (Windows Native)',
+      segoe: 'System Native Sans (OS Default)',
       helvetica: 'Helvetica / Arial (Clean Sans)',
-      serif: 'Georgia (Editorial Serif)',
+      serif: 'Georgia / Serif (Editorial)',
       mono: 'JetBrains Mono (Developer)',
     },
 
@@ -525,6 +530,10 @@ export const MESSAGES = {
     failedOperation: 'Operation not confirmed. Check the service and backup, then refresh before retrying.',
     errorHttp400: 'Invalid request or configuration (400). Review inputs and retry.',
     errorHttp409: 'Data conflict or expired snapshot (409). Refresh and retry.',
+    errorHttp413: 'Payload exceeds the size limit (413). Reduce file size and retry.',
+    errorHttp422: 'Request validation failed (422). Check the input format and retry.',
+    errorHttp429: 'Too many requests (429). Please try again shortly.',
+    errorHttp429Retry: 'Too many requests (429). Please retry in {s}s.',
     errorHttp502: 'Upstream gateway error (502). Please retry shortly.',
     errorHttp503: 'Service or model is busy (503). Please retry shortly.',
     errorOffline: 'Local service unreachable or timed out. Check that it is running.',
@@ -654,6 +663,7 @@ export const MESSAGES = {
     drawerGalleryExpand: 'Gallery view',
     drawerGalleryCollapse: 'Compact view',
     drawerDwellSum: '{dur} read',
+    digestionLensLabel: 'Digestion lens',
     lensAll: 'All',
     lensDeep: 'Deep reads',
     lensContinue: 'Continue',

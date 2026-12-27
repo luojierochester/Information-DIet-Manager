@@ -8,7 +8,9 @@
     该文件更偏向离线训练与实验使用，因此保留了较详细的数据质量日志，
     便于在训练前尽早发现标注、分布和样本质量问题。
 """
+import errno
 import hashlib
+import inspect
 import json
 import math
 import os
@@ -76,6 +78,27 @@ _WINDOWS_RESERVED_NAMES = frozenset({
     *(f"COM{i}" for i in range(1, 10)),
     *(f"LPT{i}" for i in range(1, 10)),
 })
+
+
+def _fsync_directory(path: Path) -> None:
+    """Flush directory entry metadata on POSIX (no-op on Windows)."""
+    if os.name == "nt":
+        return
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        if exc.errno in {errno.EINVAL, errno.EBADF, errno.EROFS}:
+            return
+        raise
+    try:
+        try:
+            os.fsync(fd)
+        except OSError as exc:
+            if exc.errno not in {errno.EINVAL, errno.EBADF, errno.EROFS}:
+                raise
+    finally:
+        os.close(fd)
 
 
 def _create_private_temp_file(target_path: Path) -> Tuple[Path, int]:
@@ -153,13 +176,22 @@ def ensure_model_cached(model_name_or_path: str) -> str:
     logger.info("Persistent Hugging Face cache miss, downloading model: %s", model_name_or_path)
 
     if snapshot_download is not None:
-        snapshot_download(
-            repo_id=model_name_or_path,
-            cache_dir=str(HF_HUB_CACHE_DIR),
-            local_dir=str(persistent_dir),
-            local_dir_use_symlinks=False,
-            resume_download=True,
-        )
+        dl_kwargs: Dict[str, object] = {
+            "repo_id": model_name_or_path,
+            "cache_dir": str(HF_HUB_CACHE_DIR),
+            "local_dir": str(persistent_dir),
+        }
+        try:
+            sig = inspect.signature(snapshot_download)
+            params = sig.parameters
+            accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            if accepts_var_kw or "local_dir_use_symlinks" in params:
+                dl_kwargs["local_dir_use_symlinks"] = False
+            if accepts_var_kw or "resume_download" in params:
+                dl_kwargs["resume_download"] = True
+        except (TypeError, ValueError):
+            pass
+        snapshot_download(**dl_kwargs)
         logger.info("Model snapshot downloaded to persistent cache: %s", persistent_dir)
         return str(persistent_dir)
 
@@ -601,6 +633,7 @@ class TransformerTrainer:
             for idx, (tmp_path, target_path) in enumerate(staged):
                 os.replace(tmp_path, target_path)
                 staged[idx] = (None, target_path)
+            _fsync_directory(output_path)
         finally:
             if open_fd is not None:
                 try:

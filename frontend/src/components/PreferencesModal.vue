@@ -16,7 +16,7 @@
         :aria-label="t.prefTitle"
         tabindex="-1"
         @keydown="onModalKeydown"
-        @keydown.esc.stop.prevent="$emit('close')"
+        @keydown.esc="onEscapeKey"
       >
         <aside class="pref-sidebar">
           <div class="pref-brand">
@@ -636,6 +636,7 @@
                     <div class="field-block">
                       <label for="import-file">{{ t.importLabel }}</label>
                       <input
+                        ref="importInputRef"
                         id="import-file"
                         class="glass-input file-input"
                         type="file"
@@ -888,11 +889,19 @@ const emit = defineEmits([
 
 const modalRef = ref(null)
 const scrollAreaRef = ref(null)
+const importInputRef = ref(null)
 const restoreInputRef = ref(null)
 const scrollFadeTop = ref(false)
 const scrollFadeBottom = ref(false)
 const isCompactViewport = ref(false)
 let compactMediaQuery = null
+let scrollResizeObserver = null
+function teardownScrollObserver() {
+  if (scrollResizeObserver) {
+    scrollResizeObserver.disconnect()
+    scrollResizeObserver = null
+  }
+}
 function onCompactMediaChange(event) {
   isCompactViewport.value = Boolean(event.matches)
 }
@@ -905,6 +914,7 @@ onMounted(() => {
 })
 onUnmounted(() => {
   compactMediaQuery?.removeEventListener?.('change', onCompactMediaChange)
+  teardownScrollObserver()
 })
 const PREF_TABS = ['connection', 'appearance', 'engine', 'vault']
 const LLM_MODES = ['disabled', 'ollama', 'openai_compatible']
@@ -922,12 +932,15 @@ const maintenanceIsError = computed(() => {
     t.failedOperation,
     t.errorHttp400,
     t.errorHttp409,
+    t.errorHttp413,
+    t.errorHttp422,
+    t.errorHttp429,
     t.errorHttp502,
     t.errorHttp503,
     t.errorOffline,
   ].filter(Boolean)
   if (exactErrors.includes(msg)) return true
-  return /HTTP\s+[45]\d{2}|failed|not confirmed|exceeds|unreachable|timed out|操作结果未确认|请求失败|无法连接/i.test(msg)
+  return /HTTP\s+[45]\d{2}|[（(](?:400|409|413|422|429|502|503)[）)]|failed|not confirmed|exceeds|unreachable|timed out|操作结果未确认|请求失败|无法连接|请求过于频繁|超过大小限制|格式校验未通过/i.test(msg)
 })
 
 const inferenceConfigWarnings = computed(() => {
@@ -951,12 +964,21 @@ function updateScrollFades() {
   scrollFadeBottom.value = el.scrollHeight - el.scrollTop - el.clientHeight > 4
 }
 
+function onEscapeKey(event) {
+  if (event.isComposing || event.keyCode === 229) return
+  event.stopPropagation()
+  event.preventDefault()
+  emit('close')
+}
+
 function onModalKeydown(event) {
   if (event.key !== 'Tab' || !modalRef.value) return
   const selector = 'button:not(:disabled):not([tabindex="-1"]), a[href]:not([tabindex="-1"]), input:not(:disabled):not([tabindex="-1"]), select:not(:disabled):not([tabindex="-1"]), textarea:not(:disabled):not([tabindex="-1"]), [tabindex="0"]'
-  const focusable = [...modalRef.value.querySelectorAll(selector)].filter(el => (
-    el.getClientRects().length > 0
-  ))
+  const focusable = [...modalRef.value.querySelectorAll(selector)].filter(el => {
+    if (el.getClientRects().length === 0) return false
+    const style = typeof getComputedStyle === 'function' ? getComputedStyle(el) : null
+    return !style || (style.visibility !== 'hidden' && style.display !== 'none')
+  })
   const first = focusable[0]
   const last = focusable.at(-1)
   if (!first) {
@@ -1081,6 +1103,13 @@ const apiKeyPlaceholder = computed(() => {
 })
 
 watch(
+  () => props.hasImportFile,
+  hasFile => {
+    if (!hasFile && importInputRef.value) importInputRef.value.value = ''
+  }
+)
+
+watch(
   () => props.hasRestoreFile,
   hasFile => {
     if (!hasFile && restoreInputRef.value) restoreInputRef.value.value = ''
@@ -1104,7 +1133,15 @@ watch(
     () => props.connected,
     () => props.inferenceData,
     () => props.nutritionConfig,
+    () => props.nutritionDraft?.provider,
+    () => props.nutritionMessage,
     () => props.summaryData,
+    () => props.attentionData,
+    () => props.historyData,
+    () => props.pendingPairings,
+    () => props.maintenanceMessage,
+    () => props.summaryError,
+    () => props.connectionMessage,
   ],
   async ([nextTab], [prevTab]) => {
     if (nextTab !== prevTab && scrollAreaRef.value) scrollAreaRef.value.scrollTop = 0
@@ -1116,10 +1153,20 @@ watch(
 watch(
   () => props.open,
   async isOpen => {
+    teardownScrollObserver()
     if (isOpen) {
       await nextTick()
+      if (!props.open) return
       if (scrollAreaRef.value) scrollAreaRef.value.scrollTop = 0
       updateScrollFades()
+      teardownScrollObserver()
+      if (typeof ResizeObserver === 'function' && scrollAreaRef.value) {
+        scrollResizeObserver = new ResizeObserver(updateScrollFades)
+        scrollResizeObserver.observe(scrollAreaRef.value)
+        for (const pane of scrollAreaRef.value.querySelectorAll('.pref-pane')) {
+          scrollResizeObserver.observe(pane)
+        }
+      }
       modalRef.value?.focus()
     } else {
       scrollFadeTop.value = false

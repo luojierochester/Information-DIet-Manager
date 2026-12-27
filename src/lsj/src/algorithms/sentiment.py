@@ -20,6 +20,7 @@ from typing import List, Dict, Optional, Tuple, Any
 from dataclasses import dataclass, field
 import csv  # 用于识别和读取 CSV 词典
 import importlib.util  # 动态检查依赖是否安装
+import sys
 # ======== 第三方库导入 ========
 import jieba  # 中文分词
 import pandas as pd  # 数据处理
@@ -31,6 +32,61 @@ from utils.logger import setup_logger
 logger = setup_logger(__name__, "../../logs/sentiment.log")
 MODEL_API_VERSION = "1.0"
 _YAML_DICT_PROCESS_CACHE: Dict[str, Dict[str, Any]] = {}
+
+
+def _normalize_sentiment_label(raw_label: Any) -> Optional[str]:
+    if not isinstance(raw_label, str):
+        return None
+    cleaned = raw_label.strip()
+    if not cleaned:
+        return None
+    mapping = {
+        "positive": "Positive",
+        "negative": "Negative",
+        "neutral": "Neutral",
+    }
+    return mapping.get(cleaned.lower(), cleaned)
+
+
+def _parse_bert_id2label(raw_map: Any) -> Dict[int, str]:
+    if not isinstance(raw_map, dict):
+        return {}
+    parsed: Dict[int, str] = {}
+    for k, v in raw_map.items():
+        if isinstance(k, bool):
+            continue
+        if isinstance(k, int) and k >= 0:
+            idx = k
+        elif isinstance(k, str) and k.strip().isdigit():
+            idx = int(k.strip())
+        else:
+            continue
+        if isinstance(v, str) and v.strip():
+            parsed[idx] = v.strip()
+    return parsed
+
+
+def _load_local_inference_module():
+    """Load local_inference once and reuse via sys.modules when spec loader is unpatched."""
+    li_path = Path(__file__).resolve().parents[3] / 'hyh' / 'local_inference.py'
+    spec_fn = importlib.util.spec_from_file_location
+    is_stdlib_loader = getattr(spec_fn, "__module__", "") in {
+        "importlib.util",
+        "importlib._bootstrap_external",
+        "_frozen_importlib_external",
+    }
+    if is_stdlib_loader:
+        existing = sys.modules.get("src.hyh.local_inference") or sys.modules.get("_idm_local_inference")
+        if existing is not None:
+            return existing
+    spec = spec_fn('_idm_local_inference_sent', li_path)
+    if spec is None or spec.loader is None:
+        return None
+    li_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(li_mod)
+    if is_stdlib_loader:
+        sys.modules.setdefault("_idm_local_inference", li_mod)
+    return li_mod
 
 
 def _parse_non_negative_int(value: Any) -> Optional[int]:
@@ -345,10 +401,14 @@ class ModelBackend:
                 return None
             prediction = torch.argmax(logits, dim=1).cpu().numpy()[0]
 
+        pred_idx = int(prediction)
+        bert_id2label = getattr(self.analyzer, "bert_id2label", None)
         if self.analyzer.label_encoder is not None:
-            prediction_label = self.analyzer.label_encoder.inverse_transform([prediction])[0]
+            prediction_label = self.analyzer.label_encoder.inverse_transform([pred_idx])[0]
+        elif isinstance(bert_id2label, dict) and pred_idx in bert_id2label:
+            prediction_label = bert_id2label[pred_idx]
         else:
-            prediction_label = str(prediction)
+            prediction_label = str(pred_idx)
 
         logger.debug(f"BERT 预测结果: {prediction_label}")
         return prediction_label
@@ -403,12 +463,15 @@ class ModelBackend:
         model_path = Path(model_dir)
         metadata_json_path = model_path / 'metadata.json'
         metadata_path = model_path / 'metadata.pkl'
+        metadata_json: Dict[str, Any] = {}
         try:
             if metadata_json_path.exists():
                 # 通过 api_version 在反序列化权重前校验产物格式，避免不兼容模型被加载。
                 import json
                 with open(metadata_json_path, 'r', encoding='utf-8') as f:
-                    metadata_json = json.load(f)
+                    loaded_meta = json.load(f)
+                if isinstance(loaded_meta, dict):
+                    metadata_json = loaded_meta
                 api_version = str(metadata_json.get('api_version', ''))
                 if api_version and api_version != MODEL_API_VERSION:
                     raise ValueError(
@@ -444,17 +507,30 @@ class ModelBackend:
 
             new_label_encoder = None
             new_bert_model_name = self.analyzer.bert_model_name
+            new_bert_id2label: Dict[int, str] = {}
+
+            if isinstance(metadata_json.get("id2label"), dict):
+                new_bert_id2label = _parse_bert_id2label(metadata_json.get("id2label"))
+            if not new_bert_id2label:
+                cfg_id2label = getattr(getattr(new_model, "config", None), "id2label", None)
+                if isinstance(cfg_id2label, dict):
+                    new_bert_id2label = _parse_bert_id2label(cfg_id2label)
+            meta_cfg = metadata_json.get("config")
+            if isinstance(meta_cfg, dict) and isinstance(meta_cfg.get("model_name"), str) and meta_cfg["model_name"].strip():
+                new_bert_model_name = meta_cfg["model_name"].strip()
+
             if has_metadata_pkl:
                 _require_unsafe_pickle(allow_unsafe_pickle, "BERT metadata.pkl")
                 with open(metadata_path, 'rb') as f:
                     metadata = pickle.load(f)
                 new_label_encoder = metadata.get('label_encoder')
-                new_bert_model_name = metadata.get('bert_model_name', 'bert-base-chinese')
+                new_bert_model_name = metadata.get('bert_model_name', new_bert_model_name)
 
             self.analyzer._reset_model_state()
             self.analyzer.bert_model = new_model
             self.analyzer.bert_tokenizer = new_tokenizer
             self.analyzer.label_encoder = new_label_encoder
+            self.analyzer.bert_id2label = new_bert_id2label
             self.analyzer.bert_model_name = new_bert_model_name
             self.analyzer.use_bert = True
             return True
@@ -607,6 +683,7 @@ class SentimentAnalyzer:
         self.bert_model = None
         self.bert_tokenizer = None
         self.label_encoder = None
+        self.bert_id2label: Dict[int, str] = {}
         self.device = torch.device('cuda' if torch.cuda.is_available() else 'cpu') if BERT_AVAILABLE else None
         self.cntext_backend = CntextSentimentBackend(self)
         self.model_backend = ModelBackend(self)
@@ -653,7 +730,7 @@ class SentimentAnalyzer:
             elif ext in ['.csv', '.tsv']:
                 return 'csv'
 
-            with open(file_path, 'r', encoding='utf-8') as f:
+            with open(file_path, 'r', encoding='utf-8-sig') as f:
                 sample = f.read(2048)
 
             try:
@@ -738,7 +815,7 @@ class SentimentAnalyzer:
 
         elif FILE_TYPE == 'csv':
             try:
-                df = pd.read_csv(path, encoding='utf-8', sep=None, engine='python')
+                df = pd.read_csv(path, encoding='utf-8-sig', sep=None, engine='python')
                 if 'word' not in df.columns or 'sentiment' not in df.columns:
                     logger.error(f"CSV 缺少必要的列 (word, sentiment)")
                     return {}
@@ -943,11 +1020,20 @@ class SentimentAnalyzer:
             if use_custom_model and onnx_sent is not None:
                 try:
                     lbl, conf, dist = onnx_sent.predict_batch([str(text)])[0]
-                    norm_lbl = str(lbl).strip().capitalize()
+                    norm_lbl = _normalize_sentiment_label(lbl)
                     if norm_lbl not in {'Positive', 'Neutral', 'Negative'} or not isinstance(dist, dict):
                         return self._empty_result()
-                    p_pos = float(dist.get('Positive', dist.get('positive', 0.0)))
-                    p_neg = float(dist.get('Negative', dist.get('negative', 0.0)))
+                    lowered_dist: Dict[str, Any] = {}
+                    for dk, dv in dist.items():
+                        if isinstance(dk, str):
+                            lowered_dist[dk.strip().lower()] = dv
+                    raw_pos = lowered_dist.get('positive', 0.0)
+                    raw_neg = lowered_dist.get('negative', 0.0)
+                    if isinstance(raw_pos, bool) or isinstance(raw_neg, bool) or isinstance(conf, bool):
+                        logger.warning("ONNX 情感输出包含布尔值，返回缺失结果")
+                        return self._empty_result()
+                    p_pos = float(raw_pos)
+                    p_neg = float(raw_neg)
                     conf_val = float(conf)
                     raw_polarity = p_pos - p_neg
                     if (
@@ -1010,14 +1096,22 @@ class SentimentAnalyzer:
             or (getattr(self, "_onnx_sentiment", None) is not None)
         )
         if use_custom_model and has_custom_model:
-            # 词典结果与模型结果同时可用时，用模型结果辅助修正并调整置信度。
-            model_sentiment = self.predict_by_model(text)
+            # 词典结果与模型结果同时可用时，用模型结果辅助修正并同步极性方向。
+            raw_model_sentiment = self.predict_by_model(text)
+            model_sentiment = _normalize_sentiment_label(raw_model_sentiment)
             if model_sentiment:
                 if model_sentiment != sentiment:
                     logger.info(f"模型预测 ({model_sentiment}) 与词典预测 ({sentiment}) 不一致")
                     prediction.confidence *= 0.7
                     prediction.model_sentiment = model_sentiment
                     prediction.sentiment = model_sentiment
+                    mag = max(abs(float(prediction.polarity)), 0.35)
+                    if model_sentiment == self.SENTIMENT_POSITIVE:
+                        prediction.polarity = round(min(1.0, mag), 6)
+                    elif model_sentiment == self.SENTIMENT_NEGATIVE:
+                        prediction.polarity = round(-min(1.0, mag), 6)
+                    elif model_sentiment == self.SENTIMENT_NEUTRAL:
+                        prediction.polarity = 0.0
                 else:
                     prediction.confidence = min(confidence * 1.2, 1.0)
 
@@ -1047,6 +1141,9 @@ class SentimentAnalyzer:
         返回:
             pd.DataFrame: 添加了情感分析列的 DataFrame
         """
+        if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1:
+            raise ValueError("batch_size must be a positive integer")
+
         if text_column not in df.columns:
             logger.error(f"列 '{text_column}' 不存在于 DataFrame 中")
             raise ValueError(f"Column '{text_column}' not found in DataFrame")
@@ -1310,6 +1407,7 @@ class SentimentAnalyzer:
         self.bert_model = None
         self.bert_tokenizer = None
         self.label_encoder = None
+        self.bert_id2label = {}
         self.use_bert = False
 
     def load_model(self, path: str, *, allow_unsafe_pickle: bool = False) -> bool:
@@ -1336,15 +1434,10 @@ class SentimentAnalyzer:
                 )
             )
             if has_onnx:
-                import importlib.util as _ilu
-
-                li_path = Path(__file__).resolve().parents[3] / 'hyh' / 'local_inference.py'
-                spec = _ilu.spec_from_file_location('_idm_local_inference_sent', li_path)
-                if spec is None or spec.loader is None:
+                li_mod = _load_local_inference_module()
+                if li_mod is None:
                     self._reset_model_state()
                     return False
-                li_mod = _ilu.module_from_spec(spec)
-                spec.loader.exec_module(li_mod)
                 new_onnx = li_mod.OnnxSequenceClassifier(
                     path_obj,
                     default_id2label={0: 'Negative', 1: 'Neutral', 2: 'Positive'},

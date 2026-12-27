@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from typing import Annotated, Dict, List, Literal, Optional
+from urllib.parse import urlsplit
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, HttpUrl, StringConstraints, field_validator
 
@@ -27,6 +28,24 @@ def _reject_optional_bad_chars(value: Optional[str]) -> Optional[str]:
     return value
 
 
+def _validate_http_url(value: HttpUrl) -> HttpUrl:
+    raw = str(value)
+    _reject_bad_chars(raw)
+    if value.port is not None and not (1 <= value.port <= 65535):
+        raise ValueError("URL port must be between 1 and 65535")
+    parsed = urlsplit(raw)
+    if "\\" in parsed.netloc:
+        raise ValueError("Invalid URL netloc")
+    try:
+        parsed_port = parsed.port
+    except ValueError as exc:
+        raise ValueError("Invalid URL port") from exc
+    if parsed_port is not None and not (1 <= parsed_port <= 65535):
+        raise ValueError("URL port must be between 1 and 65535")
+    return value
+
+
+ValidHttpUrl = Annotated[HttpUrl, AfterValidator(_validate_http_url)]
 Title = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=300), AfterValidator(_reject_bad_chars)]
 Tag = Annotated[str, StringConstraints(max_length=MAX_TAG_LENGTH), AfterValidator(_reject_bad_chars)]
 
@@ -58,7 +77,7 @@ def _check_json_value(value: object, depth: int = 1, budget: Optional[List[int]]
 
 
 class IngestItem(BaseModel):
-    url: HttpUrl = Field(..., max_length=2048)
+    url: ValidHttpUrl = Field(..., max_length=2048)
     title: Title
     text: Optional[str] = Field(default=None, max_length=2000)
     ts: int = Field(
@@ -109,7 +128,7 @@ class IngestAck(BaseModel):
 
 class VisitTelemetryRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    url: HttpUrl = Field(..., max_length=2048)
+    url: ValidHttpUrl = Field(..., max_length=2048)
     visited_at: int = Field(
         ..., strict=True, ge=0, le=MAX_INGEST_TS,
         description="Unix epoch milliseconds identifying the visit session.",
@@ -177,7 +196,7 @@ class NutritionBatchPayload(BaseModel):
 
 class FeedTelemetryRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    url: HttpUrl = Field(..., max_length=2048)
+    url: ValidHttpUrl = Field(..., max_length=2048)
     channel: Optional[str] = Field(default="soc", max_length=32)
     started_at: int = Field(..., strict=True, ge=0, le=MAX_INGEST_TS)
     active_dwell_ms: int = Field(..., strict=True, ge=0, le=86_400_000)
@@ -186,7 +205,11 @@ class FeedTelemetryRequest(BaseModel):
     @field_validator("channel")
     @classmethod
     def validate_channel(cls, value: Optional[str]) -> Optional[str]:
-        return _reject_optional_bad_chars(value)
+        if value is None:
+            return None
+        _reject_bad_chars(value)
+        stripped = value.strip()
+        return stripped if stripped else None
 
 
 class FeedTelemetryAck(BaseModel):

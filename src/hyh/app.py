@@ -175,6 +175,10 @@ def _now_ms() -> int:
     return int(time.time() * 1000)
 
 
+def _elapsed_ms(started_mono: float) -> int:
+    return max(0, int((time.monotonic() - started_mono) * 1000))
+
+
 def _schema_path() -> Path:
     return Path(__file__).resolve().parent / "schema.sql"
 
@@ -895,11 +899,13 @@ def _valid_visualization_cache(
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     with process_ownership(db.DB_PATH):
+        GLOBAL_PAIRING.clear()
         _app.state.security = LocalSecurity.load(db.DB_PATH)
         _app.state.operation_lock = asyncio.Lock()
         _app.state.analysis_lock = asyncio.Lock()
         _app.state.nutrition_lock = asyncio.Lock()
         _app.state.request_slots = asyncio.Semaphore(4)
+        _app.state.pairing_slots = asyncio.Semaphore(2)
         _app.state.export_slots = asyncio.Semaphore(2)
         work_owner = WorkOwner()
         _app.state.work_owner = work_owner
@@ -913,6 +919,7 @@ async def lifespan(_app: FastAPI):
             try:
                 await work_owner.drain()
             finally:
+                GLOBAL_PAIRING.clear()
                 close_search_sidecar(db.DB_PATH)
                 close_nutrition_sidecar(db.DB_PATH)
                 close_curation_sidecar(db.DB_PATH)
@@ -1115,21 +1122,21 @@ def _build_items_filter(
     return " AND ".join(clauses), tuple(params), filter_hash
 
 
-@app.get("/items")
-def list_items(
-    page: int = Query(1, ge=1, le=100_000),
-    page_size: int = Query(20, ge=1, le=200),
-    limit: Optional[int] = Query(None, ge=1, le=200),
-    pagination: str = Query("offset", pattern="^(offset|cursor)$"),
-    cursor: Optional[str] = Query(None, min_length=1, max_length=2048),
-    q: Optional[str] = Query(None, min_length=1, max_length=200),
-    source: Optional[str] = Query(None, pattern="^(plugin|import)$"),
-    channel: Optional[str] = Query(None, min_length=1, max_length=32),
-    from_ts: Optional[int] = Query(None, ge=0, le=MAX_INGEST_TS),
-    to_ts: Optional[int] = Query(None, ge=0, le=MAX_INGEST_TS),
-    include_attention: bool = Query(False),
-    include_nutrition: bool = Query(False),
-    include_curation: bool = Query(False),
+def _list_items_sync(
+    *,
+    page: int,
+    page_size: int,
+    limit: Optional[int],
+    pagination: str,
+    cursor: Optional[str],
+    q: Optional[str],
+    source: Optional[str],
+    channel: Optional[str],
+    from_ts: Optional[int],
+    to_ts: Optional[int],
+    include_attention: bool,
+    include_nutrition: bool,
+    include_curation: bool,
 ) -> Dict[str, Any]:
     if cursor is not None and pagination != "cursor":
         raise HTTPException(400, detail="A cursor requires pagination=cursor.")
@@ -1188,17 +1195,51 @@ def list_items(
     return {**metadata, "items": items}
 
 
-@app.get("/items/search")
-def ranked_search_items(
-    q: str = Query(..., min_length=1, max_length=200),
-    mode: str = Query("hybrid", pattern="^(fts|semantic|hybrid)$"),
-    limit: int = Query(20, ge=1, le=100),
+@app.get("/items")
+async def list_items(
+    page: int = Query(1, ge=1, le=100_000),
+    page_size: int = Query(20, ge=1, le=200),
+    limit: Optional[int] = Query(None, ge=1, le=200),
+    pagination: str = Query("offset", pattern="^(offset|cursor)$"),
+    cursor: Optional[str] = Query(None, min_length=1, max_length=2048),
+    q: Optional[str] = Query(None, min_length=1, max_length=200),
     source: Optional[str] = Query(None, pattern="^(plugin|import)$"),
     channel: Optional[str] = Query(None, min_length=1, max_length=32),
     from_ts: Optional[int] = Query(None, ge=0, le=MAX_INGEST_TS),
     to_ts: Optional[int] = Query(None, ge=0, le=MAX_INGEST_TS),
-    include_attention: bool = Query(True),
+    include_attention: bool = Query(False),
+    include_nutrition: bool = Query(False),
     include_curation: bool = Query(False),
+) -> Dict[str, Any]:
+    return await run_owned_sync(
+        _list_items_sync,
+        page=page,
+        page_size=page_size,
+        limit=limit,
+        pagination=pagination,
+        cursor=cursor,
+        q=q,
+        source=source,
+        channel=channel,
+        from_ts=from_ts,
+        to_ts=to_ts,
+        include_attention=include_attention,
+        include_nutrition=include_nutrition,
+        include_curation=include_curation,
+    )
+
+
+def _ranked_search_items_sync(
+    *,
+    q: str,
+    mode: str,
+    limit: int,
+    source: Optional[str],
+    channel: Optional[str],
+    from_ts: Optional[int],
+    to_ts: Optional[int],
+    include_attention: bool,
+    include_curation: bool,
 ) -> Dict[str, Any]:
     if from_ts is not None and to_ts is not None and from_ts > to_ts:
         raise HTTPException(400, detail="from_ts cannot be greater than to_ts")
@@ -1233,11 +1274,33 @@ def ranked_search_items(
     return payload
 
 
-@app.get("/items/{item_id}/similar")
-def similar_items(
-    item_id: int,
-    limit: int = Query(5, ge=1, le=20),
+@app.get("/items/search")
+async def ranked_search_items(
+    q: str = Query(..., min_length=1, max_length=200),
+    mode: str = Query("hybrid", pattern="^(fts|semantic|hybrid)$"),
+    limit: int = Query(20, ge=1, le=100),
+    source: Optional[str] = Query(None, pattern="^(plugin|import)$"),
+    channel: Optional[str] = Query(None, min_length=1, max_length=32),
+    from_ts: Optional[int] = Query(None, ge=0, le=MAX_INGEST_TS),
+    to_ts: Optional[int] = Query(None, ge=0, le=MAX_INGEST_TS),
+    include_attention: bool = Query(True),
+    include_curation: bool = Query(False),
 ) -> Dict[str, Any]:
+    return await run_owned_sync(
+        _ranked_search_items_sync,
+        q=q,
+        mode=mode,
+        limit=limit,
+        source=source,
+        channel=channel,
+        from_ts=from_ts,
+        to_ts=to_ts,
+        include_attention=include_attention,
+        include_curation=include_curation,
+    )
+
+
+def _similar_items_sync(*, item_id: int, limit: int) -> Dict[str, Any]:
     if not 1 <= item_id <= 2**63 - 1:
         raise HTTPException(404, detail="Record not found")
     with get_conn() as conn:
@@ -1255,12 +1318,20 @@ def similar_items(
     return {"item_id": item_id, "items": related}
 
 
-@app.get("/dashboard/attention")
-def dashboard_attention(
-    days: int = Query(DEFAULT_VIS_DAYS, ge=1, le=365),
-    from_ts: Optional[int] = Query(None, ge=0, le=MAX_INGEST_TS),
-    to_ts: Optional[int] = Query(None, ge=0, le=MAX_INGEST_TS),
-    tz_offset_minutes: Optional[int] = Query(None, ge=-840, le=840),
+@app.get("/items/{item_id}/similar")
+async def similar_items(
+    item_id: int,
+    limit: int = Query(5, ge=1, le=20),
+) -> Dict[str, Any]:
+    return await run_owned_sync(_similar_items_sync, item_id=item_id, limit=limit)
+
+
+def _dashboard_attention_sync(
+    *,
+    days: int,
+    from_ts: Optional[int],
+    to_ts: Optional[int],
+    tz_offset_minutes: Optional[int],
 ) -> Dict[str, Any]:
     if from_ts is not None and to_ts is not None and from_ts > to_ts:
         raise HTTPException(400, detail="from_ts cannot be greater than to_ts")
@@ -1279,6 +1350,22 @@ def dashboard_attention(
             days=days,
             tz_offset_minutes=resolved_tz,
         )
+
+
+@app.get("/dashboard/attention")
+async def dashboard_attention(
+    days: int = Query(DEFAULT_VIS_DAYS, ge=1, le=365),
+    from_ts: Optional[int] = Query(None, ge=0, le=MAX_INGEST_TS),
+    to_ts: Optional[int] = Query(None, ge=0, le=MAX_INGEST_TS),
+    tz_offset_minutes: Optional[int] = Query(None, ge=-840, le=840),
+) -> Dict[str, Any]:
+    return await run_owned_sync(
+        _dashboard_attention_sync,
+        days=days,
+        from_ts=from_ts,
+        to_ts=to_ts,
+        tz_offset_minutes=tz_offset_minutes,
+    )
 
 
 def _global_statistics(*, force: bool, backfill_limit: int, record_run: bool) -> Dict[str, Any]:
@@ -1388,9 +1475,9 @@ async def run_analysis(
     return await run_owned_sync(_global_statistics, force=force, backfill_limit=backfill_limit, record_run=True)
 
 
-@app.get("/analyze/history")
-def analyze_history(limit: int = Query(20, ge=1, le=200)) -> Dict[str, Any]:
+def _analyze_history_sync(*, limit: int) -> Dict[str, Any]:
     with get_conn() as conn:
+        conn.execute("BEGIN")
         total = conn.execute("SELECT COUNT(*) AS cnt FROM analysis_runs").fetchone()["cnt"]
         rows = conn.execute(
             """
@@ -1412,6 +1499,11 @@ def analyze_history(limit: int = Query(20, ge=1, le=200)) -> Dict[str, Any]:
     return {"total": int(total), "returned": len(runs), "runs": runs}
 
 
+@app.get("/analyze/history")
+async def analyze_history(limit: int = Query(20, ge=1, le=200)) -> Dict[str, Any]:
+    return await run_owned_sync(_analyze_history_sync, limit=limit)
+
+
 @app.post("/analyze/run_full")
 async def run_full_analysis(
     force: bool = Query(False),
@@ -1425,8 +1517,8 @@ async def run_full_analysis(
     )
 
 
-def _failed_analysis_response(conn, job_id, started_at, input_count, status, message):
-    duration = _now_ms() - started_at
+def _failed_analysis_response(conn, job_id, started_mono, input_count, status, message):
+    duration = _elapsed_ms(started_mono)
     _update_analysis_job(
         conn, job_id, status=JOB_FAILED, error=message,
         metrics_json={"cache_hit": False, "input_count": input_count, "duration_ms": duration},
@@ -1539,6 +1631,7 @@ def _run_full_analysis_snapshot(*, force, from_ts, to_ts, limit_rows):
             cache_hit=False,
         )
         started_at = _now_ms()
+        started_mono = time.monotonic()
         _update_analysis_job(
             conn,
             job_id,
@@ -1606,7 +1699,7 @@ def _run_full_analysis_snapshot(*, force, from_ts, to_ts, limit_rows):
             expected_onnx_sig=onnx_sig,
         )
         if failure is not None:
-            return _failed_analysis_response(conn, job_id, started_at, input_count, *failure)
+            return _failed_analysis_response(conn, job_id, started_mono, input_count, *failure)
         conn.execute("SAVEPOINT legacy_analysis_result")
         try:
             # Newly published reports must satisfy the same finite, UTF-8 and
@@ -1634,7 +1727,7 @@ def _run_full_analysis_snapshot(*, force, from_ts, to_ts, limit_rows):
                     now_ms,
                 ),
             )
-            duration_ms = _now_ms() - started_at
+            duration_ms = _elapsed_ms(started_mono)
             _update_analysis_job(
                 conn,
                 job_id,
@@ -1671,13 +1764,12 @@ def _run_full_analysis_snapshot(*, force, from_ts, to_ts, limit_rows):
                     expected_onnx_sig=onnx_sig,
                 )
             return _failed_analysis_response(
-                conn, job_id, started_at, input_count, 500,
+                conn, job_id, started_mono, input_count, 500,
                 "Legacy analysis failed; no valid result was produced.",
             )
 
 
-@app.get("/analyze/jobs/{job_id}")
-def get_analyze_job(job_id: int) -> Dict[str, Any]:
+def _get_analyze_job_sync(*, job_id: int) -> Dict[str, Any]:
     with get_conn() as conn:
         row = _get_job_row(conn, job_id)
     if row is None:
@@ -1685,8 +1777,12 @@ def get_analyze_job(job_id: int) -> Dict[str, Any]:
     return row
 
 
-@app.get("/analyze/result/{job_id}")
-def get_analyze_result(job_id: int) -> Dict[str, Any]:
+@app.get("/analyze/jobs/{job_id}")
+async def get_analyze_job(job_id: int) -> Dict[str, Any]:
+    return await run_owned_sync(_get_analyze_job_sync, job_id=job_id)
+
+
+def _get_analyze_result_sync(*, job_id: int) -> Dict[str, Any]:
     with get_conn() as conn:
         row = _get_job_row(conn, job_id)
     if row is None:
@@ -1702,6 +1798,11 @@ def get_analyze_result(job_id: int) -> Dict[str, Any]:
         "metrics": row.get("metrics_json"),
         "cache_hit": row.get("cache_hit"),
     }
+
+
+@app.get("/analyze/result/{job_id}")
+async def get_analyze_result(job_id: int) -> Dict[str, Any]:
+    return await run_owned_sync(_get_analyze_result_sync, job_id=job_id)
 
 
 @app.get("/dashboard/summary")
@@ -1868,6 +1969,7 @@ def _dashboard_visualization_snapshot(*, days, from_ts, to_ts, limit_rows, force
     # Optional inference must not hold SQLite's writer lock and block collection
     # or deletion. Destructive changes invalidate the result before publication.
     started_at = _now_ms()
+    started_mono = time.monotonic()
     payload = _build_visualization_result(
         rows,
         from_ts=resolved_from_ts,
@@ -1906,7 +2008,7 @@ def _dashboard_visualization_snapshot(*, days, from_ts, to_ts, limit_rows, force
                     "mode": "dashboard_visualization",
                     "pipeline_warning": payload.get("pipeline_warning"),
                 },
-                duration_ms=_now_ms() - started_at,
+                duration_ms=_elapsed_ms(started_mono),
                 started_at=started_at,
                 finished_at=_now_ms(),
             )
@@ -1928,15 +2030,19 @@ def _dashboard_visualization_snapshot(*, days, from_ts, to_ts, limit_rows, force
                     expected_onnx_sig=onnx_sig,
                 )
             return _failed_analysis_response(
-                conn, job_id, started_at, input_count, 500,
+                conn, job_id, started_mono, input_count, 500,
                 "Visualization analysis failed; no valid result was produced.",
             )
 
 
-@app.get("/inference/status")
-def inference_status() -> Dict[str, Any]:
+def _inference_status_sync() -> Dict[str, Any]:
     with get_conn() as conn:
         return get_inference_status(conn, db.DB_PATH)
+
+
+@app.get("/inference/status")
+async def inference_status() -> Dict[str, Any]:
+    return await run_owned_sync(_inference_status_sync)
 
 
 def _reindex_embeddings_sync(*, force: bool, limit: int) -> Dict[str, Any]:
@@ -2121,11 +2227,11 @@ def exchange_desktop_bootstrap(payload: DesktopExchangePayload, request: Request
     return {"admin_token": request.app.state.security.admin_token}
 
 
-@app.get("/dashboard/metabolism")
-def dashboard_cognitive_metabolism(
-    days: int = Query(7, ge=1, le=365),
-    tz_offset_minutes: int = Query(0, ge=-840, le=840),
-    diet_mode: Optional[str] = Query(None, pattern=r"^(balanced|deep_work|exploration|detox)$"),
+def _dashboard_cognitive_metabolism_sync(
+    *,
+    days: int,
+    tz_offset_minutes: int,
+    diet_mode: Optional[str],
 ) -> Dict[str, Any]:
     with get_conn() as conn:
         conn.execute("BEGIN")
@@ -2142,14 +2248,28 @@ def dashboard_cognitive_metabolism(
                 conn.rollback()
 
 
+@app.get("/dashboard/metabolism")
+async def dashboard_cognitive_metabolism(
+    days: int = Query(7, ge=1, le=365),
+    tz_offset_minutes: int = Query(0, ge=-840, le=840),
+    diet_mode: Optional[str] = Query(None, pattern=r"^(balanced|deep_work|exploration|detox)$"),
+) -> Dict[str, Any]:
+    return await run_owned_sync(
+        _dashboard_cognitive_metabolism_sync,
+        days=days,
+        tz_offset_minutes=tz_offset_minutes,
+        diet_mode=diet_mode,
+    )
+
+
 @app.post("/diet/mode")
-def update_diet_mode(payload: DietModePayload) -> Dict[str, Any]:
-    return set_active_diet_mode(db.DB_PATH, payload.mode)
+async def update_diet_mode(payload: DietModePayload) -> Dict[str, Any]:
+    return await run_owned_sync(set_active_diet_mode, db_path=db.DB_PATH, mode=payload.mode)
 
 
 @app.get("/diet/pulse")
-def read_diet_pulse() -> Dict[str, Any]:
-    return get_active_diet_mode(db.DB_PATH)
+async def read_diet_pulse() -> Dict[str, Any]:
+    return await run_owned_sync(get_active_diet_mode, db_path=db.DB_PATH)
 
 
 @app.get("/nutrition/config")
@@ -2429,4 +2549,4 @@ async def export_lsj_training(
 if __name__ == "__main__":
     import uvicorn
 
-    uvicorn.run(app, host="127.0.0.1", port=8000)
+    uvicorn.run(app, host="127.0.0.1", port=8000, proxy_headers=False)
