@@ -20,9 +20,14 @@ import argparse
 from collections.abc import Callable, Mapping, Sequence
 import copy
 import ctypes
+from datetime import datetime, timezone
+import errno
 import hashlib
+import json
 import os
 from pathlib import Path
+import re
+import secrets
 import shutil
 import signal
 import socket
@@ -31,6 +36,7 @@ import sys
 import tempfile
 import threading
 import time
+from typing import Any
 import urllib.error
 import urllib.request
 import webbrowser
@@ -39,8 +45,34 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Block HTTP 3xx redirects on loopback probes so off-loopback redirects fail closed."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 _DEVNULL_STREAMS: list[object] = []
-_LOOPBACK_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+_LOOPBACK_OPENER = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}),
+    _NoRedirectHandler(),
+)
+
+ERROR_ALREADY_EXISTS = 183
+WM_APP = 0x8000
+WM_IDM_OPEN_WORKBENCH = WM_APP + 1
+INSTANCE_METADATA_FILENAME = "desktop.instance.json"
+ALLOWED_INSTANCE_METADATA_KEYS = frozenset({"pid", "port", "url", "started_at", "app_version"})
+_FORBIDDEN_INSTANCE_SUBSTRINGS = (
+    "admin_token",
+    "collector_token",
+    "idm-bootstrap",
+    "authorization",
+    "bearer ",
+)
+AUTOSTART_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
+AUTOSTART_VALUE_NAME = "InformationDietManager"
+DEFAULT_APP_VERSION = "0.6.0"
 
 _MACOS_PAIRING_APPLESCRIPT = "\n".join(
     [
@@ -297,6 +329,33 @@ def _find_app_mode_browser(
     return None
 
 
+def _open_url_in_browser(launch_url: str) -> bool:
+    """Open a local workbench URL in app-mode Chromium or the system browser."""
+    browser_exe = _find_app_mode_browser()
+    if browser_exe:
+        popen_kwargs: dict[str, object] = {
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+        }
+        if os.name == "nt":
+            popen_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+        else:
+            popen_kwargs["start_new_session"] = True
+        try:
+            subprocess.Popen(
+                [browser_exe, f"--app={launch_url}", "--window-size=1360,900"],
+                **popen_kwargs,
+            )
+            return True
+        except OSError as exc:
+            print(
+                f"[IDM] Failed to launch app-mode browser ({exc}); falling back to default browser.",
+                file=sys.stderr,
+            )
+    webbrowser.open(launch_url)
+    return True
+
+
 def open_desktop_console(port: int) -> bool:
     """Open the unified UI with single-use bootstrap nonce, or print a safe headless banner."""
     origin = f"http://127.0.0.1:{port}"
@@ -315,26 +374,726 @@ def open_desktop_console(port: int) -> bool:
 
     nonce = GLOBAL_PAIRING.issue_desktop_bootstrap(origin, ttl_seconds=45.0)
     launch_url = f"{origin}/#idm-bootstrap={nonce}"
-    browser_exe = _find_app_mode_browser()
-    if browser_exe:
-        popen_kwargs: dict[str, object] = {
-            "stdout": subprocess.DEVNULL,
-            "stderr": subprocess.DEVNULL,
-        }
-        if os.name == "nt":
-            popen_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+    return _open_url_in_browser(launch_url)
+
+
+def open_running_instance_url(url: str) -> bool:
+    """Open an already-running desktop instance's loopback workbench URL (no tokens)."""
+    parsed = _validate_loopback_instance_url(url)
+    if parsed is None:
+        raise ValueError(f"Refusing non-loopback or unsafe handoff URL: {url!r}")
+    if not _has_gui_display():
+        print(f"[IDM] Another instance is already running at {parsed}")
+        return False
+    return _open_url_in_browser(parsed)
+
+
+def protect_private_file(path: Path) -> None:
+    """Apply owner-only OS permissions (Win32 NTFS DACL / POSIX 0600) to a single private file."""
+    from src.hyh.security import protect_private_files
+
+    protect_private_files([path])
+
+
+def _get_app_version() -> str:
+    loaded_app = sys.modules.get("src.hyh.app")
+    if loaded_app is not None:
+        app_obj = getattr(loaded_app, "app", None)
+        ver = getattr(app_obj, "version", None)
+        if isinstance(ver, str) and ver.strip():
+            return ver.strip()
+    manifest_path = PROJECT_ROOT / "chrome-extension" / "manifest.json"
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        ver = data.get("version")
+        if isinstance(ver, str) and ver.strip():
+            return ver.strip()
+    except Exception:
+        pass
+    return DEFAULT_APP_VERSION
+
+
+def _validate_loopback_instance_url(url: object, expected_port: int | None = None) -> str | None:
+    if not isinstance(url, str):
+        return None
+    if not url.startswith("http://127.0.0.1:"):
+        return None
+    port_text = url[len("http://127.0.0.1:") :]
+    if not port_text.isascii() or not port_text.isdecimal():
+        return None
+    port_num = int(port_text)
+    if not (1 <= port_num <= 65535):
+        return None
+    if expected_port is not None and port_num != expected_port:
+        return None
+    canonical = f"http://127.0.0.1:{port_num}"
+    return canonical if url == canonical else None
+
+
+def _normalize_db_path_for_mutex(db_path: Path) -> str:
+    resolved = str(Path(db_path).resolve())
+    if os.name == "nt" or sys.platform == "darwin":
+        return resolved.lower()
+    return resolved
+
+
+def _db_instance_hash(db_path: Path, length: int = 24) -> str:
+    normalized = _normalize_db_path_for_mutex(db_path)
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:length]
+
+
+def compute_instance_mutex_name(db_path: Path) -> str:
+    """Return the per-database Windows Local named mutex identifier."""
+    return f"Local\\InformationDietManager_{_db_instance_hash(db_path, 24)}"
+
+
+def compute_tray_window_name(db_path: Path) -> str:
+    """Return the deterministic per-database Win32 tray window class/title for IPC wakeup."""
+    return f"IDM_Tray_{_db_instance_hash(db_path, 16)}"
+
+
+def instance_metadata_path(db_path: Path) -> Path:
+    """Return per-database instance metadata path under ``<db_dir>``.
+
+    The default ``idm.sqlite3`` uses ``desktop.instance.json``; any other
+    database filename uses ``<stem>.<hash8>.desktop.instance.json`` so
+    co-located databases never clobber each other.
+    """
+    resolved = Path(db_path).resolve()
+    is_default_name = (
+        resolved.name.lower() == "idm.sqlite3"
+        if (os.name == "nt" or sys.platform == "darwin")
+        else resolved.name == "idm.sqlite3"
+    )
+    if is_default_name:
+        return resolved.parent / INSTANCE_METADATA_FILENAME
+    safe_stem = re.sub(r"[^A-Za-z0-9_-]+", "_", resolved.stem).strip("._")[:32] or "db"
+    short_hash = _db_instance_hash(resolved, 8)
+    return resolved.parent / f"{safe_stem}.{short_hash}.{INSTANCE_METADATA_FILENAME}"
+
+
+def instance_lock_path(db_path: Path) -> Path:
+    """Return the per-database POSIX flock lock path alongside the metadata file."""
+    meta_path = instance_metadata_path(db_path)
+    return meta_path.with_name(f".{meta_path.name}.lock")
+
+
+def signal_running_instance_open(
+    db_path: Path,
+    *,
+    os_name: str | None = None,
+    user32: Any = None,
+) -> bool:
+    """Signal a running Windows tray instance via ``WM_IDM_OPEN_WORKBENCH`` to open with a fresh nonce."""
+    effective_os = os.name if os_name is None else os_name
+    if effective_os != "nt":
+        return False
+    window_name = compute_tray_window_name(db_path)
+    try:
+        if user32 is None:
+            from ctypes import wintypes
+
+            u32 = ctypes.windll.user32
+            u32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+            u32.FindWindowW.restype = wintypes.HWND
+            u32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+            u32.PostMessageW.restype = wintypes.BOOL
         else:
-            popen_kwargs["start_new_session"] = True
+            u32 = user32
+        hwnd = u32.FindWindowW(window_name, window_name)
+        if not hwnd:
+            return False
+        return bool(u32.PostMessageW(hwnd, WM_IDM_OPEN_WORKBENCH, 0, 0))
+    except Exception:
+        return False
+
+
+def _validate_instance_metadata_payload(payload: object) -> dict[str, Any] | None:
+    if not isinstance(payload, dict):
+        return None
+    if set(payload.keys()) != ALLOWED_INSTANCE_METADATA_KEYS:
+        return None
+    pid = payload.get("pid")
+    port = payload.get("port")
+    url = payload.get("url")
+    started_at = payload.get("started_at")
+    app_version = payload.get("app_version")
+    if type(pid) is not int or pid <= 0:
+        return None
+    if type(port) is not int or not (1 <= port <= 65535):
+        return None
+    canonical_url = _validate_loopback_instance_url(url, expected_port=port)
+    if canonical_url is None:
+        return None
+    if not isinstance(started_at, str) or not started_at.strip() or len(started_at) > 64:
+        return None
+    if not isinstance(app_version, str) or not app_version.strip() or len(app_version) > 64:
+        return None
+    serialized = json.dumps(payload, sort_keys=True).lower()
+    if any(forbidden in serialized for forbidden in _FORBIDDEN_INSTANCE_SUBSTRINGS):
+        return None
+    return {
+        "pid": pid,
+        "port": port,
+        "url": canonical_url,
+        "started_at": started_at.strip(),
+        "app_version": app_version.strip(),
+    }
+
+
+def write_instance_metadata(
+    db_path: Path,
+    *,
+    port: int,
+    pid: int | None = None,
+    started_at: str | None = None,
+    app_version: str | None = None,
+) -> Path:
+    """Atomically write ``<db_dir>/desktop.instance.json`` with 0o600 + ``protect_private_file()``.
+
+    Strictly stores ONLY ``pid``, ``port``, ``url`` (without token), ``started_at``,
+    and ``app_version``. Never writes capability tokens or bootstrap nonces.
+    """
+    from src.hyh.security import fsync_directory, protect_private_directory
+
+    resolved_pid = os.getpid() if pid is None else pid
+    resolved_started = (
+        datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        if started_at is None
+        else started_at
+    )
+    resolved_version = _get_app_version() if app_version is None else app_version
+    payload = _validate_instance_metadata_payload(
+        {
+            "pid": resolved_pid,
+            "port": port,
+            "url": f"http://127.0.0.1:{port}",
+            "started_at": resolved_started,
+            "app_version": resolved_version,
+        }
+    )
+    if payload is None:
+        raise ValueError("Invalid desktop instance metadata payload.")
+
+    meta_path = instance_metadata_path(db_path)
+    parent = meta_path.parent
+    parent_created = not parent.exists()
+    parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if parent_created:
+        protect_private_directory(parent)
+
+    if os.path.lexists(meta_path):
+        st_existing = os.lstat(meta_path)
+        import stat as _stat
+
+        if (
+            _stat.S_ISLNK(st_existing.st_mode)
+            or bool(getattr(st_existing, "st_file_attributes", 0) & 0x00000400)
+            or not _stat.S_ISREG(st_existing.st_mode)
+        ):
+            raise RuntimeError("Refusing to overwrite symlink or non-regular desktop.instance.json.")
+
+    tmp_path = meta_path.with_name(f".{meta_path.name}.{secrets.token_hex(6)}.tmp")
+    created = False
+    try:
+        fd = os.open(
+            tmp_path,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
+        created = True
         try:
-            subprocess.Popen(
-                [browser_exe, f"--app={launch_url}", "--window-size=1360,900"],
-                **popen_kwargs,
-            )
+            stream = os.fdopen(fd, "w", encoding="utf-8", newline="\n")
+        except BaseException:
+            os.close(fd)
+            raise
+        with stream:
+            protect_private_file(tmp_path)
+            json.dump(payload, stream, indent=2, sort_keys=True)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp_path, meta_path)
+        created = False
+        fsync_directory(parent)
+        return meta_path
+    finally:
+        if created:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def read_instance_metadata(db_path: Path) -> dict[str, Any] | None:
+    """Safely read and validate ``<db_dir>/desktop.instance.json`` without following symlinks."""
+    from src.hyh.security import open_private_file_nofollow
+
+    meta_path = instance_metadata_path(db_path)
+    if not os.path.lexists(meta_path):
+        return None
+    try:
+        fd = open_private_file_nofollow(meta_path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+        try:
+            stream = os.fdopen(fd, "rb")
+        except BaseException:
+            os.close(fd)
+            raise
+        with stream:
+            if os.fstat(stream.fileno()).st_size > 4096:
+                return None
+            raw = stream.read(4097)
+        if len(raw) > 4096:
+            return None
+        parsed = json.loads(raw.decode("utf-8"))
+        return _validate_instance_metadata_payload(parsed)
+    except Exception:
+        return None
+
+
+def cleanup_instance_metadata(db_path: Path, *, expected_pid: int | None = None) -> bool:
+    """Remove ``<db_dir>/desktop.instance.json`` if it belongs to ``expected_pid``."""
+    import stat as _stat
+
+    meta_path = instance_metadata_path(db_path)
+    if not os.path.lexists(meta_path):
+        return False
+    try:
+        st = os.lstat(meta_path)
+        if _stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & 0x00000400):
+            return False
+        if not _stat.S_ISREG(st.st_mode):
+            return False
+        if expected_pid is not None:
+            current = read_instance_metadata(db_path)
+            if current is None or current["pid"] != expected_pid:
+                return False
+        meta_path.unlink(missing_ok=True)
+        return True
+    except OSError:
+        return False
+
+
+def probe_running_instance(
+    db_path: Path,
+    *,
+    timeout: float = 0.5,
+    opener: Any = None,
+) -> dict[str, Any] | None:
+    """Verify ``desktop.instance.json`` and probe loopback ``GET /health`` within ``timeout``."""
+    meta = read_instance_metadata(db_path)
+    if meta is None:
+        return None
+    health_url = f"{meta['url']}/health"
+    http_opener = _LOOPBACK_OPENER if opener is None else opener
+    try:
+        with http_opener.open(health_url, timeout=timeout) as resp:
+            if getattr(resp, "status", None) != 200:
+                return None
+            body = resp.read(2048).decode("utf-8", errors="replace")
+            health_payload = json.loads(body)
+            if not isinstance(health_payload, dict) or health_payload.get("status") != "ok":
+                return None
+            return meta
+    except Exception:
+        return None
+
+
+def wait_for_running_instance(
+    db_path: Path,
+    *,
+    timeout: float = 1.5,
+    probe_timeout: float = 0.5,
+    poll_interval: float = 0.15,
+    opener: Any = None,
+) -> dict[str, Any] | None:
+    """Poll briefly for an already-starting primary instance to publish healthy metadata."""
+    deadline = time.monotonic() + max(0.0, timeout)
+    while True:
+        meta = probe_running_instance(db_path, timeout=probe_timeout, opener=opener)
+        if meta is not None:
+            return meta
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(min(poll_interval, max(0.01, deadline - time.monotonic())))
+
+
+class SingleInstanceGuard:
+    """Per-database single-instance mutex handle wrapper."""
+
+    def __init__(
+        self,
+        *,
+        mutex_name: str,
+        already_running: bool,
+        handle: int | None = None,
+        close_fn: Callable[[int], Any] | None = None,
+    ) -> None:
+        self.mutex_name = mutex_name
+        self.already_running = already_running
+        self._handle = handle
+        self._close_fn = close_fn
+
+    def release(self) -> None:
+        handle = self._handle
+        if handle is None:
+            return
+        self._handle = None
+        if self._close_fn is not None:
+            try:
+                self._close_fn(handle)
+            except Exception:
+                pass
+
+    def __enter__(self) -> SingleInstanceGuard:
+        return self
+
+    def __exit__(self, _exc_type, _exc, _tb) -> None:
+        self.release()
+
+
+def _acquire_windows_named_mutex(
+    mutex_name: str,
+    *,
+    kernel32: Any = None,
+    get_last_error: Callable[[], int] | None = None,
+) -> SingleInstanceGuard:
+    if kernel32 is None:
+        from ctypes import wintypes
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+        k32.CreateMutexW.restype = wintypes.HANDLE
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+        ctypes.set_last_error(0)
+        handle = k32.CreateMutexW(None, False, mutex_name)
+        last_error = ctypes.get_last_error() if get_last_error is None else int(get_last_error())
+        close_fn = k32.CloseHandle
+    else:
+        handle = kernel32.CreateMutexW(None, False, mutex_name)
+        if get_last_error is not None:
+            last_error = int(get_last_error())
+        elif hasattr(kernel32, "GetLastError"):
+            last_error = int(kernel32.GetLastError())
+        else:
+            last_error = 0
+        close_fn = getattr(kernel32, "CloseHandle", None)
+
+    if not handle:
+        raise OSError(last_error, f"CreateMutexW failed for {mutex_name} (Win32 error {last_error})")
+    if last_error == ERROR_ALREADY_EXISTS:
+        if close_fn is not None:
+            try:
+                close_fn(handle)
+            except Exception:
+                pass
+        return SingleInstanceGuard(mutex_name=mutex_name, already_running=True, handle=None)
+    return SingleInstanceGuard(
+        mutex_name=mutex_name,
+        already_running=False,
+        handle=handle,
+        close_fn=close_fn,
+    )
+
+
+def _is_pid_alive(
+    pid: int,
+    *,
+    kill_fn: Callable[[int, int], Any] | None = None,
+) -> bool:
+    """Return True if process ``pid`` exists (POSIX ``os.kill(pid, 0)`` semantics)."""
+    if type(pid) is not int or pid <= 0:
+        return False
+    killer = os.kill if kill_fn is None else kill_fn
+    try:
+        killer(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError as exc:
+        err = getattr(exc, "errno", None)
+        if err == errno.ESRCH:
+            return False
+        if err == errno.EPERM:
             return True
-        except OSError as exc:
-            print(f"[IDM] Failed to launch app-mode browser ({exc}); falling back to default browser.", file=sys.stderr)
-    webbrowser.open(launch_url)
-    return True
+        return False
+
+
+def _acquire_posix_instance_guard(
+    db_path: Path,
+    mutex_name: str,
+    *,
+    fcntl_module: Any = None,
+    kill_fn: Callable[[int, int], Any] | None = None,
+) -> SingleInstanceGuard:
+    from src.hyh.security import protect_private_directory
+
+    if fcntl_module is None:
+        try:
+            import fcntl as resolved_fcntl  # type: ignore[import-not-found]
+        except ImportError:
+            resolved_fcntl = None
+    elif fcntl_module is False:
+        resolved_fcntl = None
+    else:
+        resolved_fcntl = fcntl_module
+
+    if resolved_fcntl is not None:
+        lock_path = instance_lock_path(db_path)
+        parent = lock_path.parent
+        parent_created = not parent.exists()
+        parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if parent_created:
+            protect_private_directory(parent)
+
+        if os.path.lexists(lock_path):
+            import stat as _stat
+
+            st_existing = os.lstat(lock_path)
+            if (
+                _stat.S_ISLNK(st_existing.st_mode)
+                or bool(getattr(st_existing, "st_file_attributes", 0) & 0x00000400)
+                or not _stat.S_ISREG(st_existing.st_mode)
+            ):
+                raise RuntimeError(f"Refusing symlink or non-regular instance lock file: {lock_path}")
+
+        fd = os.open(
+            lock_path,
+            os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
+        try:
+            protect_private_file(lock_path)
+            resolved_fcntl.flock(fd, resolved_fcntl.LOCK_EX | resolved_fcntl.LOCK_NB)
+        except (BlockingIOError, OSError) as exc:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            if isinstance(exc, BlockingIOError) or getattr(exc, "errno", None) in (
+                errno.EACCES,
+                errno.EAGAIN,
+                getattr(errno, "EWOULDBLOCK", errno.EAGAIN),
+            ):
+                return SingleInstanceGuard(mutex_name=mutex_name, already_running=True, handle=None)
+            raise
+
+        def _release_flock(lock_fd: int) -> None:
+            try:
+                resolved_fcntl.flock(lock_fd, resolved_fcntl.LOCK_UN)
+            except Exception:
+                pass
+            try:
+                os.close(lock_fd)
+            except OSError:
+                pass
+
+        existing_meta = read_instance_metadata(db_path)
+        if existing_meta is not None:
+            existing_pid = existing_meta["pid"]
+            if existing_pid != os.getpid() and _is_pid_alive(existing_pid, kill_fn=kill_fn):
+                if probe_running_instance(db_path, timeout=0.5) is not None:
+                    _release_flock(fd)
+                    return SingleInstanceGuard(mutex_name=mutex_name, already_running=True, handle=None)
+            elif not _is_pid_alive(existing_pid, kill_fn=kill_fn):
+                cleanup_instance_metadata(db_path, expected_pid=existing_pid)
+
+        return SingleInstanceGuard(
+            mutex_name=mutex_name,
+            already_running=False,
+            handle=fd,
+            close_fn=_release_flock,
+        )
+
+    meta = read_instance_metadata(db_path)
+    if meta is not None and _is_pid_alive(meta["pid"], kill_fn=kill_fn):
+        running = probe_running_instance(db_path, timeout=0.5)
+        return SingleInstanceGuard(mutex_name=mutex_name, already_running=running is not None, handle=None)
+    return SingleInstanceGuard(mutex_name=mutex_name, already_running=False, handle=None)
+
+
+def acquire_single_instance_guard(
+    db_path: Path,
+    *,
+    os_name: str | None = None,
+    kernel32: Any = None,
+    get_last_error: Callable[[], int] | None = None,
+    fcntl_module: Any = None,
+    kill_fn: Callable[[int, int], Any] | None = None,
+) -> SingleInstanceGuard:
+    """Acquire the per-database single-instance guard (Win32 named mutex or POSIX flock + PID check)."""
+    effective_os = os.name if os_name is None else os_name
+    mutex_name = compute_instance_mutex_name(db_path)
+    if effective_os == "nt":
+        return _acquire_windows_named_mutex(
+            mutex_name,
+            kernel32=kernel32,
+            get_last_error=get_last_error,
+        )
+    return _acquire_posix_instance_guard(
+        db_path,
+        mutex_name,
+        fcntl_module=fcntl_module,
+        kill_fn=kill_fn,
+    )
+
+
+def _import_winreg() -> Any:
+    if os.name != "nt":
+        raise RuntimeError("Windows auto-start via HKCU Run registry is only supported on Windows.")
+    import winreg
+
+    return winreg
+
+
+def _default_autostart_executable() -> Path:
+    # Use abspath (not resolve) so virtualenv python/pythonw shims/symlinks stay inside the venv.
+    exe = Path(os.path.abspath(sys.executable))
+    if os.name == "nt" and exe.name.lower() == "python.exe":
+        pythonw = exe.with_name("pythonw.exe")
+        if pythonw.is_file():
+            return pythonw
+    return exe
+
+
+def build_autostart_command(
+    *,
+    executable: Path | str | None = None,
+    script_path: Path | str | None = None,
+) -> str:
+    """Build the strictly quoted HKCU Run command (executable + run_desktop.py + --no-open)."""
+    raw_exe = str(_default_autostart_executable()) if executable is None else os.fspath(executable)
+    raw_script = str(Path(__file__).resolve()) if script_path is None else os.fspath(script_path)
+    raw_items = (("executable", raw_exe), ("script_path", raw_script))
+
+    for label, raw_value in raw_items:
+        if not isinstance(raw_value, str) or not raw_value.strip():
+            raise ValueError(f"{label} must not be empty.")
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch == '"' for ch in raw_value):
+            raise ValueError(f"{label} contains unsafe characters for Windows Run registry command.")
+        if raw_value != raw_value.strip():
+            raise ValueError(f"{label} must not have leading or trailing whitespace.")
+
+    normalized_items: list[str] = []
+    for label, raw_value in raw_items:
+        if raw_value.endswith("\\"):
+            raise ValueError(f"{label} must not end with a trailing backslash.")
+        path_obj = Path(raw_value)
+        is_win_abs = (
+            len(raw_value) >= 3
+            and raw_value[0].isalpha()
+            and raw_value[1] == ":"
+            and raw_value[2] in ("\\", "/")
+        )
+        is_unc = raw_value.startswith("\\\\")
+        if not (path_obj.is_absolute() or is_win_abs or is_unc):
+            raise ValueError(f"{label} must be an absolute path: {raw_value!r}")
+        normalized = str(path_obj)
+        if normalized.endswith("\\"):
+            raise ValueError(f"{label} must not end with a trailing backslash.")
+        normalized_items.append(normalized)
+
+    return f'"{normalized_items[0]}" "{normalized_items[1]}" --no-open'
+
+
+def _read_autostart_value(*, winreg_module: Any = None) -> str | None:
+    reg = winreg_module if winreg_module is not None else _import_winreg()
+    try:
+        with reg.OpenKey(reg.HKEY_CURRENT_USER, AUTOSTART_REG_PATH, 0, reg.KEY_READ) as key:
+            value, reg_type = reg.QueryValueEx(key, AUTOSTART_VALUE_NAME)
+            if reg_type in (reg.REG_SZ, getattr(reg, "REG_EXPAND_SZ", reg.REG_SZ)) and isinstance(value, str):
+                cleaned = value.strip()
+                return cleaned if cleaned else None
+            return None
+    except FileNotFoundError:
+        return None
+
+
+def get_autostart_enabled(*, winreg_module: Any = None) -> bool:
+    """Return True if HKCU Run auto-start is registered for Information Diet Manager."""
+    if winreg_module is None and os.name != "nt":
+        return False
+    return _read_autostart_value(winreg_module=winreg_module) is not None
+
+
+def get_autostart_status(*, winreg_module: Any = None) -> dict[str, Any]:
+    """Return structured auto-start status suitable for CLI JSON output."""
+    supported = winreg_module is not None or os.name == "nt"
+    if not supported:
+        return {
+            "supported": False,
+            "enabled": False,
+            "registry_key": f"HKCU\\{AUTOSTART_REG_PATH}",
+            "value_name": AUTOSTART_VALUE_NAME,
+            "command": None,
+        }
+    command = _read_autostart_value(winreg_module=winreg_module)
+    return {
+        "supported": True,
+        "enabled": command is not None,
+        "registry_key": f"HKCU\\{AUTOSTART_REG_PATH}",
+        "value_name": AUTOSTART_VALUE_NAME,
+        "command": command,
+    }
+
+
+def set_autostart_enabled(
+    enabled: bool,
+    *,
+    executable: Path | str | None = None,
+    script_path: Path | str | None = None,
+    winreg_module: Any = None,
+) -> dict[str, Any]:
+    """Enable or disable per-user Windows HKCU Run auto-start (zero admin elevation)."""
+    reg = winreg_module if winreg_module is not None else _import_winreg()
+    if enabled:
+        command = build_autostart_command(executable=executable, script_path=script_path)
+        opener = getattr(reg, "CreateKeyEx", None)
+        if opener is not None:
+            ctx = opener(reg.HKEY_CURRENT_USER, AUTOSTART_REG_PATH, 0, reg.KEY_SET_VALUE)
+        else:
+            ctx = reg.OpenKey(reg.HKEY_CURRENT_USER, AUTOSTART_REG_PATH, 0, reg.KEY_SET_VALUE)
+        with ctx as key:
+            reg.SetValueEx(key, AUTOSTART_VALUE_NAME, 0, reg.REG_SZ, command)
+        return {
+            "supported": True,
+            "enabled": True,
+            "registry_key": f"HKCU\\{AUTOSTART_REG_PATH}",
+            "value_name": AUTOSTART_VALUE_NAME,
+            "command": command,
+        }
+
+    try:
+        with reg.OpenKey(reg.HKEY_CURRENT_USER, AUTOSTART_REG_PATH, 0, reg.KEY_SET_VALUE) as key:
+            try:
+                reg.DeleteValue(key, AUTOSTART_VALUE_NAME)
+            except FileNotFoundError:
+                pass
+    except FileNotFoundError:
+        pass
+    return {
+        "supported": True,
+        "enabled": False,
+        "registry_key": f"HKCU\\{AUTOSTART_REG_PATH}",
+        "value_name": AUTOSTART_VALUE_NAME,
+        "command": None,
+    }
+
+
+def _handle_autostart_cli(action: str, *, winreg_module: Any = None) -> int:
+    if action == "status":
+        payload = get_autostart_status(winreg_module=winreg_module)
+    elif action == "on":
+        payload = set_autostart_enabled(True, winreg_module=winreg_module)
+    elif action == "off":
+        payload = set_autostart_enabled(False, winreg_module=winreg_module)
+    else:
+        raise ValueError(f"Unsupported autostart action: {action!r}")
+    print(json.dumps(payload, ensure_ascii=False))
+    return 0
 
 
 def _open_folder_in_file_manager(folder: Path) -> bool:
@@ -672,134 +1431,156 @@ def _start_embedded_server(port: int, *, listen_socket: socket.socket | None = N
 
 def _run_headless_self_check(port: int) -> int:
     """Deterministic non-GUI verification of unified UI + bootstrap + PKCE pairing."""
-    import json
-    import secrets
-
     _ensure_stdio_streams()
     _enable_windows_high_dpi()
-    with tempfile.TemporaryDirectory(prefix="idm-desktop-check-", ignore_cleanup_errors=True) as temp_dir:
-        default_dist = PROJECT_ROOT / "frontend" / "dist" / "index.html"
-        env_dist = os.environ.get("IDM_FRONTEND_DIST", "").strip()
-        if not env_dist and not default_dist.is_file():
-            synth_dist = Path(temp_dir) / "dist"
-            synth_dist.mkdir(parents=True, exist_ok=True)
-            (synth_dist / "index.html").write_text(
-                "<!DOCTYPE html><html><head><title>IDM</title></head><body>ok</body></html>",
-                encoding="utf-8",
-            )
-            os.environ["IDM_FRONTEND_DIST"] = str(synth_dist)
-        else:
-            _ensure_frontend_dist()
-        os.environ["IDM_DEMO_MODE"] = "0"
-        os.environ["IDM_DB_PATH"] = str(Path(temp_dir) / "desktop-check.sqlite3")
-        from src.hyh import db
+    saved_env = {
+        key: os.environ.get(key)
+        for key in ("IDM_FRONTEND_DIST", "IDM_DEMO_MODE", "IDM_DB_PATH")
+    }
+    prev_db_path = None
+    db_mod = None
+    try:
+        with tempfile.TemporaryDirectory(prefix="idm-desktop-check-", ignore_cleanup_errors=True) as temp_dir:
+            default_dist = PROJECT_ROOT / "frontend" / "dist" / "index.html"
+            env_dist = os.environ.get("IDM_FRONTEND_DIST", "").strip()
+            if not env_dist and not default_dist.is_file():
+                synth_dist = Path(temp_dir) / "dist"
+                synth_dist.mkdir(parents=True, exist_ok=True)
+                (synth_dist / "index.html").write_text(
+                    "<!DOCTYPE html><html><head><title>IDM</title></head><body>ok</body></html>",
+                    encoding="utf-8",
+                )
+                os.environ["IDM_FRONTEND_DIST"] = str(synth_dist)
+            else:
+                _ensure_frontend_dist()
+            isolated_db = Path(temp_dir) / "desktop-check.sqlite3"
+            os.environ["IDM_DEMO_MODE"] = "0"
+            os.environ["IDM_DB_PATH"] = str(isolated_db)
+            from src.hyh import db as db_mod
 
-        db.DB_PATH = Path(os.environ["IDM_DB_PATH"])
-        listen_sock, actual_port = _bind_loopback_socket(port)
-        server, thread = _start_embedded_server(actual_port, listen_socket=listen_sock)
-        origin = f"http://127.0.0.1:{actual_port}"
-        try:
-            from src.hyh.pairing import GLOBAL_PAIRING
-
-            # 1. Verify unified root HTML includes same-origin marker
-            with _LOOPBACK_OPENER.open(f"{origin}/", timeout=5.0) as res:
-                html = res.read().decode("utf-8")
-                assert res.status == 200 and 'name="idm-same-origin-api"' in html
-
-            # 2. Verify single-use desktop bootstrap exchange & replay rejection
-            nonce = GLOBAL_PAIRING.issue_desktop_bootstrap(origin, ttl_seconds=30.0)
-            req = urllib.request.Request(
-                f"{origin}/desktop/exchange",
-                data=json.dumps({"bootstrap_code": nonce}).encode("utf-8"),
-                headers={"Content-Type": "application/json", "Origin": origin},
-                method="POST",
-            )
-            with _LOOPBACK_OPENER.open(req, timeout=5.0) as res:
-                admin_token = json.loads(res.read().decode("utf-8"))["admin_token"]
-                assert len(admin_token) >= 43
-
-            replay_blocked = False
+            prev_db_path = db_mod.DB_PATH
+            db_mod.DB_PATH = isolated_db
+            listen_sock, actual_port = _bind_loopback_socket(port)
+            server, thread = _start_embedded_server(actual_port, listen_socket=listen_sock)
+            origin = f"http://127.0.0.1:{actual_port}"
             try:
-                with _LOOPBACK_OPENER.open(req, timeout=5.0):
-                    pass
-            except urllib.error.HTTPError as err:
-                replay_blocked = err.code == 403
-            assert replay_blocked, "Bootstrap ticket must be single-use"
+                from src.hyh.pairing import GLOBAL_PAIRING
 
-            # 3. Verify 1-click PKCE extension pairing flow
-            ext_origin = "chrome-extension://" + ("a" * 32)
-            verifier = secrets.token_urlsafe(32)
-            challenge = hashlib.sha256(verifier.encode("utf-8")).hexdigest()
-            pair_req = urllib.request.Request(
-                f"{origin}/pair/request",
-                data=json.dumps({"client_name": "SelfCheck Ext", "code_challenge": challenge}).encode("utf-8"),
-                headers={"Content-Type": "application/json", "Origin": ext_origin},
-                method="POST",
-            )
-            with _LOOPBACK_OPENER.open(pair_req, timeout=5.0) as res:
-                ticket = json.loads(res.read().decode("utf-8"))
+                # 0. Verify isolated desktop.instance.json metadata + health probe (no token leak)
+                meta_file = write_instance_metadata(isolated_db, port=actual_port, pid=os.getpid())
+                probed = probe_running_instance(isolated_db, timeout=1.0)
+                assert probed is not None and probed["port"] == actual_port and probed["url"] == origin
+                assert set(probed.keys()) == ALLOWED_INSTANCE_METADATA_KEYS
+                assert meta_file.is_file()
 
-            approve_req = urllib.request.Request(
-                f"{origin}/pair/approve/{ticket['request_id']}",
-                data=b"",
-                headers={
-                    "Authorization": f"Bearer {admin_token}",
-                    "Origin": origin,
-                    "X-IDM-Confirm": "approve-pairing",
-                },
-                method="POST",
-            )
-            with _LOOPBACK_OPENER.open(approve_req, timeout=5.0) as res:
-                assert res.status == 200
+                # 1. Verify unified root HTML includes same-origin marker
+                with _LOOPBACK_OPENER.open(f"{origin}/", timeout=5.0) as res:
+                    html = res.read().decode("utf-8")
+                    assert res.status == 200 and 'name="idm-same-origin-api"' in html
 
-            claim_req = urllib.request.Request(
-                f"{origin}/pair/claim",
-                data=json.dumps({"request_id": ticket["request_id"], "code_verifier": verifier}).encode("utf-8"),
-                headers={"Content-Type": "application/json", "Origin": ext_origin},
-                method="POST",
-            )
-            with _LOOPBACK_OPENER.open(claim_req, timeout=5.0) as res:
-                claimed = json.loads(res.read().decode("utf-8"))
-                assert claimed["status"] == "approved" and len(claimed["collector_token"]) >= 43
-                assert claimed["collector_token"] != admin_token
+                # 2. Verify single-use desktop bootstrap exchange & replay rejection
+                nonce = GLOBAL_PAIRING.issue_desktop_bootstrap(origin, ttl_seconds=30.0)
+                req = urllib.request.Request(
+                    f"{origin}/desktop/exchange",
+                    data=json.dumps({"bootstrap_code": nonce}).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "Origin": origin},
+                    method="POST",
+                )
+                with _LOOPBACK_OPENER.open(req, timeout=5.0) as res:
+                    admin_token = json.loads(res.read().decode("utf-8"))["admin_token"]
+                    assert len(admin_token) >= 43
 
-            # 4. Verify Cognitive Metabolism & Diet Mode pulse synchronization
-            mode_req = urllib.request.Request(
-                f"{origin}/diet/mode",
-                data=json.dumps({"mode": "deep_work"}).encode("utf-8"),
-                headers={
-                    "Authorization": f"Bearer {admin_token}",
-                    "Content-Type": "application/json",
-                    "Origin": origin,
-                },
-                method="POST",
-            )
-            with _LOOPBACK_OPENER.open(mode_req, timeout=5.0) as res:
-                assert json.loads(res.read().decode("utf-8"))["mode"] == "deep_work"
+                replay_blocked = False
+                try:
+                    with _LOOPBACK_OPENER.open(req, timeout=5.0):
+                        pass
+                except urllib.error.HTTPError as err:
+                    replay_blocked = err.code == 403
+                assert replay_blocked, "Bootstrap ticket must be single-use"
 
-            pulse_req = urllib.request.Request(
-                f"{origin}/diet/pulse",
-                headers={"Authorization": f"Bearer {claimed['collector_token']}"},
-                method="GET",
-            )
-            with _LOOPBACK_OPENER.open(pulse_req, timeout=5.0) as res:
-                assert json.loads(res.read().decode("utf-8"))["mode"] == "deep_work"
+                # 3. Verify 1-click PKCE extension pairing flow
+                ext_origin = "chrome-extension://" + ("a" * 32)
+                verifier = secrets.token_urlsafe(32)
+                challenge = hashlib.sha256(verifier.encode("utf-8")).hexdigest()
+                pair_req = urllib.request.Request(
+                    f"{origin}/pair/request",
+                    data=json.dumps({"client_name": "SelfCheck Ext", "code_challenge": challenge}).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "Origin": ext_origin},
+                    method="POST",
+                )
+                with _LOOPBACK_OPENER.open(pair_req, timeout=5.0) as res:
+                    ticket = json.loads(res.read().decode("utf-8"))
 
-            # 5. Verify optional AI Nutritionist sidecar defaults to disabled offline state
-            nutri_req = urllib.request.Request(
-                f"{origin}/nutrition/config",
-                headers={"Authorization": f"Bearer {admin_token}"},
-                method="GET",
-            )
-            with _LOOPBACK_OPENER.open(nutri_req, timeout=5.0) as res:
-                nutri_cfg = json.loads(res.read().decode("utf-8"))
-                assert nutri_cfg["provider"] == "disabled" and nutri_cfg["enabled"] is False
+                approve_req = urllib.request.Request(
+                    f"{origin}/pair/approve/{ticket['request_id']}",
+                    data=b"",
+                    headers={
+                        "Authorization": f"Bearer {admin_token}",
+                        "Origin": origin,
+                        "X-IDM-Confirm": "approve-pairing",
+                    },
+                    method="POST",
+                )
+                with _LOOPBACK_OPENER.open(approve_req, timeout=5.0) as res:
+                    assert res.status == 200
 
-            print(json.dumps({"desktop_self_check": "passed", "port": actual_port}))
-            return 0
-        finally:
-            server.should_exit = True
-            thread.join(timeout=8.0)
+                claim_req = urllib.request.Request(
+                    f"{origin}/pair/claim",
+                    data=json.dumps({"request_id": ticket["request_id"], "code_verifier": verifier}).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "Origin": ext_origin},
+                    method="POST",
+                )
+                with _LOOPBACK_OPENER.open(claim_req, timeout=5.0) as res:
+                    claimed = json.loads(res.read().decode("utf-8"))
+                    assert claimed["status"] == "approved" and len(claimed["collector_token"]) >= 43
+                    assert claimed["collector_token"] != admin_token
+
+                # 4. Verify Cognitive Metabolism & Diet Mode pulse synchronization
+                mode_req = urllib.request.Request(
+                    f"{origin}/diet/mode",
+                    data=json.dumps({"mode": "deep_work"}).encode("utf-8"),
+                    headers={
+                        "Authorization": f"Bearer {admin_token}",
+                        "Content-Type": "application/json",
+                        "Origin": origin,
+                    },
+                    method="POST",
+                )
+                with _LOOPBACK_OPENER.open(mode_req, timeout=5.0) as res:
+                    assert json.loads(res.read().decode("utf-8"))["mode"] == "deep_work"
+
+                pulse_req = urllib.request.Request(
+                    f"{origin}/diet/pulse",
+                    headers={"Authorization": f"Bearer {claimed['collector_token']}"},
+                    method="GET",
+                )
+                with _LOOPBACK_OPENER.open(pulse_req, timeout=5.0) as res:
+                    assert json.loads(res.read().decode("utf-8"))["mode"] == "deep_work"
+
+                # 5. Verify optional AI Nutritionist sidecar defaults to disabled offline state
+                nutri_req = urllib.request.Request(
+                    f"{origin}/nutrition/config",
+                    headers={"Authorization": f"Bearer {admin_token}"},
+                    method="GET",
+                )
+                with _LOOPBACK_OPENER.open(nutri_req, timeout=5.0) as res:
+                    nutri_cfg = json.loads(res.read().decode("utf-8"))
+                    assert nutri_cfg["provider"] == "disabled" and nutri_cfg["enabled"] is False
+
+                print(json.dumps({"desktop_self_check": "passed", "port": actual_port}))
+                return 0
+            finally:
+                cleanup_instance_metadata(isolated_db, expected_pid=os.getpid())
+                server.should_exit = True
+                thread.join(timeout=8.0)
+    finally:
+        for key, prev_val in saved_env.items():
+            if prev_val is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = prev_val
+        if db_mod is not None and prev_db_path is not None:
+            db_mod.DB_PATH = prev_db_path
 
 
 def _run_posix_service_loop(
@@ -897,11 +1678,20 @@ def _run_posix_service_loop(
                 pass
 
 
-def _run_windows_tray_loop(port: int, server, thread: threading.Thread | None = None) -> int:
+def _run_windows_tray_loop(
+    port: int,
+    server,
+    thread: threading.Thread | None = None,
+    *,
+    db_path: Path | None = None,
+) -> int:
     """64-bit Win32 system tray icon + native MessageBoxW extension pairing prompt."""
     from ctypes import wintypes
 
+    from src.hyh import db as db_mod
     from src.hyh.pairing import GLOBAL_PAIRING
+
+    tray_window_name = compute_tray_window_name(db_mod.DB_PATH if db_path is None else Path(db_path))
 
     user32 = ctypes.windll.user32
     shell32 = ctypes.windll.shell32
@@ -936,6 +1726,7 @@ def _run_windows_tray_loop(port: int, server, thread: threading.Thread | None = 
     CMD_QUIT = 1003
     CMD_OPEN_EXT = 1004
     CMD_SHORTCUT = 1005
+    CMD_AUTOSTART = 1006
     DIET_MENU_ITEMS = [
         (1010, "balanced", "食谱模式：均衡膳食 (Balanced)"),
         (1011, "deep_work", "食谱模式：原切深读 (Whole-Food)"),
@@ -985,6 +1776,8 @@ def _run_windows_tray_loop(port: int, server, thread: threading.Thread | None = 
     user32.RegisterWindowMessageW.restype = wintypes.UINT
     user32.RegisterClassExW.argtypes = [ctypes.POINTER(WNDCLASSEXW)]
     user32.RegisterClassExW.restype = wintypes.ATOM
+    user32.UnregisterClassW.argtypes = [wintypes.LPCWSTR, wintypes.HINSTANCE]
+    user32.UnregisterClassW.restype = wintypes.BOOL
     user32.CreateWindowExW.argtypes = [
         wintypes.DWORD,
         wintypes.LPCWSTR,
@@ -1102,6 +1895,11 @@ def _run_windows_tray_loop(port: int, server, thread: threading.Thread | None = 
         except Exception as exc:
             print(f"[IDM tray] Failed to read active diet mode: {exc}", file=sys.stderr)
             active_mode = "balanced"
+        try:
+            autostart_on = get_autostart_enabled()
+        except Exception as exc:
+            print(f"[IDM tray] Failed to read auto-start state: {exc}", file=sys.stderr)
+            autostart_on = False
         menu = user32.CreatePopupMenu()
         if not menu:
             return
@@ -1114,6 +1912,8 @@ def _run_windows_tray_loop(port: int, server, thread: threading.Thread | None = 
         user32.AppendMenuW(menu, MF_STRING, CMD_OPEN_EXT, "打开浏览器扩展目录（用于 Chrome 加载）")
         user32.AppendMenuW(menu, MF_STRING, CMD_OPEN_DATA, "打开本地数据目录")
         user32.AppendMenuW(menu, MF_STRING, CMD_SHORTCUT, "发送快捷方式到桌面")
+        autostart_flags = MF_STRING | (MF_CHECKED if autostart_on else 0)
+        user32.AppendMenuW(menu, autostart_flags, CMD_AUTOSTART, "开机自启")
         user32.AppendMenuW(menu, MF_SEPARATOR, 0, None)
         user32.AppendMenuW(menu, MF_STRING, CMD_QUIT, "退出本地常驻服务")
         pt = wintypes.POINT()
@@ -1141,6 +1941,11 @@ def _run_windows_tray_loop(port: int, server, thread: threading.Thread | None = 
                 open_data_directory()
             elif cmd == CMD_SHORTCUT:
                 threading.Thread(target=_create_shortcut_async, name="idm-shortcut", daemon=True).start()
+            elif cmd == CMD_AUTOSTART:
+                try:
+                    set_autostart_enabled(not autostart_on)
+                except Exception as exc:
+                    print(f"[IDM tray] Auto-start toggle failed: {exc}", file=sys.stderr)
             elif cmd == CMD_QUIT:
                 exiting_cleanly = True
                 user32.DestroyWindow(hwnd)
@@ -1155,6 +1960,12 @@ def _run_windows_tray_loop(port: int, server, thread: threading.Thread | None = 
         if WM_TASKBARCREATED and msg == WM_TASKBARCREATED:
             if nid_ref:
                 shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid_ref[0]))
+            return 0
+        if msg == WM_IDM_OPEN_WORKBENCH:
+            try:
+                open_desktop_console(port)
+            except Exception as exc:
+                print(f"[IDM tray] Failed to open console via IPC wakeup: {exc}", file=sys.stderr)
             return 0
         if msg == WM_TRAYICON:
             if lparam == WM_LBUTTONDBLCLK:
@@ -1191,7 +2002,7 @@ def _run_windows_tray_loop(port: int, server, thread: threading.Thread | None = 
     hinst = kernel32.GetModuleHandleW(None)
     if not hinst:
         raise RuntimeError("Failed to retrieve Win32 module handle for tray host.")
-    class_name = f"IDMTrayHost_{os.getpid()}"
+    class_name = tray_window_name
     wc = WNDCLASSEXW()
     wc.cbSize = ctypes.sizeof(WNDCLASSEXW)
     wc.lpfnWndProc = wnd_proc
@@ -1200,8 +2011,9 @@ def _run_windows_tray_loop(port: int, server, thread: threading.Thread | None = 
     if not user32.RegisterClassExW(ctypes.byref(wc)):
         raise RuntimeError("Failed to register Win32 window class for system tray host.")
 
-    hwnd = user32.CreateWindowExW(0, class_name, "IDM Desktop Host", 0, 0, 0, 0, 0, None, None, hinst, None)
+    hwnd = user32.CreateWindowExW(0, class_name, tray_window_name, 0, 0, 0, 0, 0, None, None, hinst, None)
     if not hwnd:
+        user32.UnregisterClassW(class_name, hinst)
         raise RuntimeError("Failed to create Win32 hidden window for system tray host.")
     IMAGE_ICON = 1
     LR_LOADFROMFILE = 0x0010
@@ -1255,6 +2067,7 @@ def _run_windows_tray_loop(port: int, server, thread: threading.Thread | None = 
         shell32.Shell_NotifyIconW(NIM_DELETE, ctypes.byref(nid))
         if not window_destroyed and hwnd:
             user32.DestroyWindow(hwnd)
+        user32.UnregisterClassW(class_name, hinst)
         if loaded_custom_icon:
             user32.DestroyIcon(loaded_custom_icon)
 
@@ -1274,15 +2087,27 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--no-open", action="store_true", help="Start desktop service without opening initial window")
     parser.add_argument("--demo", action="store_true", help="Launch in an isolated temporary demo sandbox without touching personal data")
     parser.add_argument("--headless-check", action="store_true", help="Run automated unified desktop self-verification and exit")
+    parser.add_argument(
+        "--autostart",
+        choices=("on", "off", "status"),
+        default=None,
+        help="Configure or inspect per-user Windows auto-start registration (prints JSON and exits)",
+    )
     args = parser.parse_args(argv)
 
     if args.port is not None and not (1 <= args.port <= 65535):
         parser.error("--port must be between 1 and 65535.")
 
     demo_temp_dir: Path | None = None
+    active_db_path: Path | None = None
+    instance_guard: SingleInstanceGuard | None = None
+    instance_meta_written = False
     server = None
     thread: threading.Thread | None = None
     try:
+        if args.autostart is not None:
+            return _handle_autostart_cli(args.autostart)
+
         if args.headless_check:
             return _run_headless_self_check(0 if args.port is None else args.port)
 
@@ -1300,18 +2125,39 @@ def main(argv: Sequence[str] | None = None) -> int:
             protect_private_directory(demo_temp_dir)
             db.DB_PATH = demo_db
             seed_isolated_demo_database(demo_db, force_reset=True)
+            active_db_path = demo_db
             active_data_dir = demo_temp_dir
         else:
             os.environ["IDM_DEMO_MODE"] = "0"
             from src.hyh import db
 
-            active_data_dir = db.DB_PATH.parent
+            active_db_path = db.DB_PATH
+            active_data_dir = active_db_path.parent
+
+        instance_guard = acquire_single_instance_guard(active_db_path)
+        if instance_guard.already_running:
+            handoff_meta = wait_for_running_instance(
+                active_db_path,
+                timeout=1.5,
+                probe_timeout=0.5,
+            )
+            if handoff_meta is not None:
+                if not args.no_open:
+                    if not signal_running_instance_open(active_db_path):
+                        open_running_instance_url(handoff_meta["url"])
+                return 0
+            raise RuntimeError(
+                "Another Information Diet Manager instance is already running for this database, "
+                "but its local /health endpoint did not respond."
+            )
 
         _enable_windows_high_dpi()
         _ensure_frontend_dist()
         preferred_port = (8010 if args.demo else 8000) if args.port is None else args.port
         listen_sock, port = _bind_loopback_socket(preferred_port)
         server, thread = _start_embedded_server(port, listen_socket=listen_sock)
+        write_instance_metadata(active_db_path, port=port, pid=os.getpid())
+        instance_meta_written = True
         if not args.no_open:
             open_desktop_console(port)
         if os.name == "nt":
@@ -1335,10 +2181,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"[IDM] Desktop startup failed: {exc}", file=sys.stderr)
         return 1
     finally:
+        if instance_meta_written and active_db_path is not None:
+            cleanup_instance_metadata(active_db_path, expected_pid=os.getpid())
         if server is not None:
             server.should_exit = True
         if thread is not None:
             thread.join(timeout=8.0)
+        if instance_guard is not None:
+            instance_guard.release()
         if demo_temp_dir is not None:
             shutil.rmtree(demo_temp_dir, ignore_errors=True)
 

@@ -1,0 +1,264 @@
+name: Release Windows
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version (X.Y.Z, e.g. 0.6.0)'
+        required: true
+        type: string
+        default: '0.6.0'
+      signing_mode:
+        description: 'Windows signing mode'
+        required: true
+        type: choice
+        default: 'unsigned_preview'
+        options:
+          - unsigned_preview
+          - azure_artifact_signing
+  push:
+    tags:
+      - 'v*.*.*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-windows-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-windows-release:
+    name: Windows Release Artifacts & Manifests
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      PYTHONUTF8: '1'
+      HF_HUB_OFFLINE: '1'
+      TRANSFORMERS_OFFLINE: '1'
+      RELEASE_VERSION_INPUT: ${{ inputs.version }}
+      SIGNING_MODE_INPUT: ${{ inputs.signing_mode }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Resolve and validate release version
+        shell: pwsh
+        env:
+          AZURE_ARTIFACT_SIGNING_ENDPOINT: ${{ vars.AZURE_ARTIFACT_SIGNING_ENDPOINT }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') {
+            $rawVersion = $env:RELEASE_VERSION_INPUT.Trim()
+            $signingMode = $env:SIGNING_MODE_INPUT.Trim()
+          } else {
+            $rawVersion = ($env:GITHUB_REF_NAME -replace '^v', '').Trim()
+            $signingMode = if ($env:AZURE_ARTIFACT_SIGNING_ENDPOINT) { 'azure_artifact_signing' } else { 'unsigned_preview' }
+          }
+          if ($rawVersion -notmatch '^(0|[1-9]\d{0,4})\.(0|[1-9]\d{0,4})\.(0|[1-9]\d{0,4})$') {
+            throw "Invalid release version '$rawVersion'. Expected X.Y.Z (e.g. 0.6.0)."
+          }
+          if ($signingMode -notin @('unsigned_preview', 'azure_artifact_signing')) {
+            throw "Unsupported signing_mode '$signingMode'."
+          }
+          if ($signingMode -eq 'azure_artifact_signing' -and -not $env:AZURE_ARTIFACT_SIGNING_ENDPOINT) {
+            throw 'signing_mode=azure_artifact_signing requires vars.AZURE_ARTIFACT_SIGNING_ENDPOINT to be configured.'
+          }
+          $artifactSigningSuffix = if ($signingMode -eq 'azure_artifact_signing') { 'azure_signing_pending' } else { 'unsigned_preview' }
+          "IDM_RELEASE_VERSION=$rawVersion" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "IDM_SIGNING_MODE=$signingMode" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "IDM_ARTIFACT_SIGNING_SUFFIX=$artifactSigningSuffix" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Output "Resolved release version: $rawVersion (signing_mode=$signingMode, artifact_suffix=$artifactSigningSuffix)"
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: |
+            requirements/locks/*.txt
+
+      - name: Verify repository hygiene
+        run: python scripts/check_repository_hygiene.py
+
+      - name: Verify version parity across backend and extension
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pyCode = @'
+          import ast
+          import json
+          import os
+          from pathlib import Path
+
+          app_tree = ast.parse(Path("src/hyh/app.py").read_text(encoding="utf-8"))
+          app_ver = None
+          for node in ast.walk(app_tree):
+              if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "FastAPI":
+                  for kw in node.keywords:
+                      if kw.arg == "version" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
+                          app_ver = kw.value.value.strip()
+          ext_manifest_ver = str(json.loads(Path("chrome-extension/manifest.json").read_text(encoding="utf-8")).get("version", "")).strip()
+          ext_pkg_ver = str(json.loads(Path("chrome-extension/package.json").read_text(encoding="utf-8")).get("version", "")).strip()
+          release_ver = os.environ["IDM_RELEASE_VERSION"].strip()
+          versions = {
+              "src/hyh/app.py": app_ver,
+              "chrome-extension/manifest.json": ext_manifest_ver,
+              "chrome-extension/package.json": ext_pkg_ver,
+          }
+          if not all(versions.values()) or len(set(versions.values())) != 1:
+              raise SystemExit(f"Version parity mismatch across backend/extension: {versions}")
+          if app_ver != release_ver:
+              raise SystemExit(f"Release version {release_ver!r} does not match repo versions: {versions}")
+          print(f"Verified version parity: {release_ver} across {list(versions.keys())}")
+          '@
+          $pyCode | python -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Set up Node 24
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: |
+            frontend/package-lock.json
+            chrome-extension/package-lock.json
+
+      - name: Install hash-locked Python runtime dependencies
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:PYTHONNOUSERSITE = '1'
+          $env:PIP_CONFIG_FILE = 'NUL'
+          Remove-Item Env:PYTHONPATH -ErrorAction SilentlyContinue
+          $runtimeVenv = Join-Path $env:RUNNER_TEMP 'idm-release-runtime'
+          python -I -m venv $runtimeVenv
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $runtimePython = Join-Path $runtimeVenv 'Scripts/python.exe'
+          & $runtimePython -I -m pip --isolated install --disable-pip-version-check --index-url https://pypi.org/simple --only-binary=:all: --require-hashes -r requirements/locks/installer.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $runtimePython -I -m pip --isolated install --disable-pip-version-check --index-url https://pypi.org/simple --only-binary=:all: --require-hashes -r requirements/locks/runtime-windows-py312.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $runtimePython -I -m pip --isolated check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "IDM_RELEASE_PYTHON=$runtimePython" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Install and build frontend
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+
+      - name: Build and verify deterministic Chrome Web Store extension zip
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cwsDir1 = Join-Path $env:RUNNER_TEMP 'idm-release-cws-1'
+          $cwsDir2 = Join-Path $env:RUNNER_TEMP 'idm-release-cws-2'
+          & $env:IDM_RELEASE_PYTHON scripts/build_extension_cws.py --normalize-readability-lf --normalize-text-lf --output-dir $cwsDir1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $env:IDM_RELEASE_PYTHON scripts/build_extension_cws.py --normalize-readability-lf --normalize-text-lf --output-dir $cwsDir2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $zip1 = @(Get-ChildItem -LiteralPath $cwsDir1 -Filter '*.zip')
+          $zip2 = @(Get-ChildItem -LiteralPath $cwsDir2 -Filter '*.zip')
+          if ($zip1.Count -ne 1 -or $zip2.Count -ne 1) {
+            throw 'Expected exactly one CWS extension archive per build directory.'
+          }
+          $hash1 = (Get-FileHash -LiteralPath $zip1[0].FullName -Algorithm SHA256).Hash
+          $hash2 = (Get-FileHash -LiteralPath $zip2[0].FullName -Algorithm SHA256).Hash
+          if ($hash1 -ne $hash2) {
+            throw "CWS extension archive is not deterministic: $hash1 vs $hash2"
+          }
+          "IDM_CWS_DIR=$cwsDir1" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Output "Verified deterministic CWS zip SHA256: $hash1"
+
+      - name: Run desktop headless self-check and assemble Windows portable app layout
+        shell: pwsh
+        env:
+          PYTHONNOUSERSITE: '1'
+          PYTHONPATH: ''
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & $env:IDM_RELEASE_PYTHON scripts/run_desktop.py --headless-check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $portableOut = Join-Path $env:RUNNER_TEMP 'idm-release-portable'
+          & $env:IDM_RELEASE_PYTHON scripts/build_portable_windows.py --layout-only --output-dir $portableOut
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $layoutZip = Join-Path $portableOut 'InformationDietManager-Windows-x64-AppLayout.zip'
+          if (-not (Test-Path -LiteralPath $layoutZip)) {
+            throw "Expected layout archive missing: $layoutZip"
+          }
+          $layoutHash = (Get-FileHash -LiteralPath $layoutZip -Algorithm SHA256).Hash
+          "IDM_PORTABLE_DIR=$portableOut" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "IDM_LAYOUT_SHA256=$layoutHash" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Output "Windows AppLayout SHA256: $layoutHash"
+
+      - name: Generate and validate Windows MSIX, Inno Setup, and Winget manifests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $manifestOut = Join-Path $env:RUNNER_TEMP 'idm-release-manifests'
+          # Omit --installer-sha256 for preview manifests until a real Setup.exe installer is built
+          # so winget-manifest.yaml never stamps AppLayout.zip's SHA-256 onto a .exe InstallerUrl.
+          & $env:IDM_RELEASE_PYTHON scripts/generate_windows_release_manifests.py `
+            --version $env:IDM_RELEASE_VERSION `
+            --output-dir $manifestOut
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "IDM_MANIFEST_DIR=$manifestOut" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Optional Azure Artifact Signing gate
+        if: >-
+          vars.AZURE_ARTIFACT_SIGNING_ENDPOINT != '' &&
+          (github.event_name != 'workflow_dispatch' || inputs.signing_mode == 'azure_artifact_signing')
+        shell: pwsh
+        env:
+          AZURE_ARTIFACT_SIGNING_ENDPOINT: ${{ vars.AZURE_ARTIFACT_SIGNING_ENDPOINT }}
+          AZURE_ARTIFACT_SIGNING_ACCOUNT: ${{ vars.AZURE_ARTIFACT_SIGNING_ACCOUNT }}
+          AZURE_ARTIFACT_SIGNING_PROFILE: ${{ vars.AZURE_ARTIFACT_SIGNING_PROFILE }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not $env:AZURE_ARTIFACT_SIGNING_ACCOUNT -or -not $env:AZURE_ARTIFACT_SIGNING_PROFILE) {
+            throw 'Azure Artifact Signing requires AZURE_ARTIFACT_SIGNING_ENDPOINT, AZURE_ARTIFACT_SIGNING_ACCOUNT, and AZURE_ARTIFACT_SIGNING_PROFILE repository variables.'
+          }
+          $signingMeta = [ordered]@{
+            signing_mode = 'azure_artifact_signing'
+            endpoint     = $env:AZURE_ARTIFACT_SIGNING_ENDPOINT
+            account      = $env:AZURE_ARTIFACT_SIGNING_ACCOUNT
+            profile      = $env:AZURE_ARTIFACT_SIGNING_PROFILE
+            status       = 'configured_pending_signable_pe_or_msix'
+          } | ConvertTo-Json -Depth 4
+          $metaPath = Join-Path $env:IDM_MANIFEST_DIR 'azure-artifact-signing-config.json'
+          [System.IO.File]::WriteAllText($metaPath, $signingMeta + "`n", [System.Text.UTF8Encoding]::new($false))
+          Write-Output 'Azure Artifact Signing configuration verified (secrets are never logged).'
+
+      - name: Stage release artifacts and generate SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bundleDir = Join-Path $env:RUNNER_TEMP 'idm-release-bundle'
+          New-Item -ItemType Directory -Force -Path $bundleDir | Out-Null
+          Copy-Item -LiteralPath (Join-Path $env:IDM_PORTABLE_DIR 'InformationDietManager-Windows-x64-AppLayout.zip') -Destination $bundleDir
+          Copy-Item -LiteralPath (Join-Path $env:IDM_PORTABLE_DIR 'InformationDietManager-Windows-x64-AppLayout.zip.sha256') -Destination $bundleDir
+          Get-ChildItem -LiteralPath $env:IDM_CWS_DIR -Filter '*.zip*' | Copy-Item -Destination $bundleDir
+          Get-ChildItem -LiteralPath $env:IDM_MANIFEST_DIR -File | Copy-Item -Destination $bundleDir
+
+          $sumLines = New-Object System.Collections.Generic.List[string]
+          $files = Get-ChildItem -LiteralPath $bundleDir -File | Where-Object { $_.Name -ne 'SHA256SUMS.txt' } | Sort-Object Name
+          foreach ($file in $files) {
+            $hash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            $sumLines.Add("$hash  $($file.Name)")
+          }
+          $sumsPath = Join-Path $bundleDir 'SHA256SUMS.txt'
+          [System.IO.File]::WriteAllText($sumsPath, ($sumLines -join "`n") + "`n", [System.Text.UTF8Encoding]::new($false))
+          "IDM_RELEASE_BUNDLE_DIR=$bundleDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Get-Content -LiteralPath $sumsPath
+
+      - name: Upload Windows release artifacts and SHA-256 checksums
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: windows-release-v${{ env.IDM_RELEASE_VERSION }}-${{ env.IDM_ARTIFACT_SIGNING_SUFFIX }}
+          path: ${{ env.IDM_RELEASE_BUNDLE_DIR }}
+          if-no-files-found: error
+          retention-days: 30

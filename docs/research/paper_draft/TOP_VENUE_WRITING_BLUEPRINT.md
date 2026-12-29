@@ -2,7 +2,10 @@
 
 > **Document Status**: Owner-review blueprint for restructuring [`main_lncs.tex`](main_lncs.tex) (`440` lines, `15` pp compiled in `build/main_lncs.pdf`, `665,531` bytes) and [`references.bib`](../references.bib) (`46` verified entries, all `46` cited).
 > **Edit Boundary**: Zero edits have been made to `main_lncs.tex` or `references.bib`. Every metric remains strictly held as `\TBD{...}` pending frozen real-data runs; zero fabricated results or unverified bibliographic fields are introduced.
-> **Target Venues**: Primary **Springer LNCS (`≤ 15` pp incl. references)** — `APWeb-WAIM 2027` Round 2 (`2027-05-14`) / `WISE 2027` (`2027-07-31`); parallel stretch **ACM `sigconf` (`9` pp body + unlimited refs, verify 2027 CFP)** — `CIKM 2027` (aligned with [`CIKM_2027_PORTING_GUIDE.md`](CIKM_2027_PORTING_GUIDE.md)).
+> **Target Venues & Verified CCF Ranks (`ccf.org.cn`)**:
+> - **Primary LNCS (`≤ 15` pp incl. references)**: `APWeb-WAIM 2027` Round 2 (`2027-05-14`, **CCF-C**) / fallback `WISE 2027` (`2027-07-31`, **CCF-C** — note third-party trackers sometimes mislabel `WISE` as B; always verify against `ccf.org.cn`).
+> - **Primary CCF-B Target (ACM `sigconf`, `9` pp body + unlimited refs, verify 2027 CFP)**: `CIKM 2027` (**CCF-B**, aligned with [`CIKM_2027_PORTING_GUIDE.md`](CIKM_2027_PORTING_GUIDE.md)); other reference benchmarks: `DASFAA` (**CCF-B**), `ECIR` (**CCF-C** in `ccf.org.cn` despite strong European IR / CORE-A standing — verify official 7th-edition PDF before treating as B), and **CCF-A** comparators `SIGIR` / `WWW` / `SIGKDD` (`KDD`).
+> - **Core CCF-B Algorithmic Differentiation**: **Extraction-Conditioned Empirical-Bayes Temperature Scaling (`EC-TS`)** — now implemented and unit-tested in `scripts/paper_calibration.py` (`fit_extraction_conditioned_temperature_scaling` / `apply_extraction_conditioned_temperature_scaling`) and ready to merge into Eq. (1) when editing `main_lncs.tex`.
 
 ---
 
@@ -80,7 +83,7 @@ A full regex audit of `main_lncs.tex` found **exactly `10` self-referential rati
 | 10 | **Semantic Entropy** (Farquhar et al.) | *Nature* 2024 | *(verify DOI/vol)* | Semantic-equivalence clustering entropy for LLM confabulation | Contrast baseline: expensive multi-sample generative check vs. single-pass free energy on CPU | **Missing** |
 | 11 | **EATA-C** (Tan et al.) | *IEEE TPAMI* 47(8), 2025 | *(verify DOI/pp)* | Calibrated test-time adaptation under stream/distribution shift | Key shift-calibration neighbor; IDM keeps frozen local weights with post-hoc gating | **Missing** |
 | 12 | **C³** | *(verify venue)* 2024 | `arXiv:2402.15991` | **Cross-lingual confidence-calibrated cascade** | **Direct neighbor!** Compare explicitly on bilingual (`ZH/EN`) confidence calibration; lacks DOM noise & local archive framing | **Missing** |
-| 13 | **CP-Router** | *(verify venue)* 2025 | `arXiv:2505.19970` | **Conformal + entropy training-free EN/ZH router** | **Direct neighbor!** Same EN/ZH + conformal/entropy ingredients; IDM adds 7-calibrator audit, extraction status $e_{\text{stat}}$, & personal re-finding | **Missing** |
+| 13 | **CP-Router** | *(verify venue)* 2025 | `arXiv:2505.19970` | **Conformal + entropy training-free EN/ZH router** | **Direct neighbor!** Same EN/ZH + conformal/entropy ingredients; IDM adds 7 pooled + EC-TS calibrator audit, extraction status $e_{\text{stat}}$, & personal re-finding | **Missing** |
 | 14 | **Conformal Alignment** | *(verify venue)* 2025 | `arXiv:2510.17543` | **Edge–cloud MHT conditional coverage** | **Direct neighbor!** Relate fixed-sequence LTT to MHT conditional coverage across edge→cloud boundaries | **Missing** |
 | 15 | **Edge-Cloud-Expert** | *IEEE Trans. Commun.* 2026 | `arXiv:2512.20012` | **3-tier edge → cloud → human expert** deferral | **Closest architectural twin!** Explicitly distinguish IDM's local-only zero-cloud default, privacy boundary, & human curation override | **Missing** |
 | 16 | **UCCI** | *(verify venue)* 2026 | `arXiv:2605.18796` | **Isotonic-calibrated margin cascade** | **Direct neighbor!** Overlaps IDM's isotonic OvR + margin baseline; contrast with free-energy + extraction-slice evaluation | **Missing** |
@@ -114,7 +117,7 @@ Replacing the current prose-heavy 6-row `tab:positioning` (L78–L94) with a com
 | `Edge-Cloud-Expert` (`2512.20012`) | ◐ *(uses cloud)* | ✗ | ✗ | ◐ | ✗ | ✓ *(human)* | ✗ |
 | `CAUC` (`2609.11446`) | ◐ | ✗ | ✗ | ◐ *(shared scale)* | ✗ | ◐ | ✗ |
 | *As We May Search* / *PersonaTrail* | ✓ / ◐ | ✗ | ✗ | ✗ | ✗ | ✗ | ✓ / ◐ |
-| **IDM (This Work)** | **✓** | **✓** | **✓** | **✓ *(7)*** | **✓ *(CRC+LTT)*** | **✓** | **✓ *(pre-query)*** |
+| **IDM (This Work)** | **✓** | **✓** | **✓** | **✓ *(7 pooled + EC-TS)*** | **✓ *(CRC+LTT)*** | **✓** | **✓ *(pre-query)*** |
 
 *(Double-check every `✓ / ◐ / ✗` cell against the final PDF of each newly cited neighbor during Phase 1 `.bib` verification — never leave an unchecked capability claim against a competing paper!)*
 
@@ -138,7 +141,7 @@ Replacing the current prose-heavy 6-row `tab:positioning` (L78–L94) with a com
 
 ### 3.2 Sample *Nature*-Funnel Abstract (American English, Zero Hype, Zero Fake Numbers)
 
-> **[Move 1 — Context]** Personal web archives shape everyday knowledge and curiosity, yet existing routing and retrieval stacks assume clean prompts, cloud budgets, and centralized logs. **[Move 2 — Specific Gap]** On local edge CPUs, browser captures truncate articles to roughly 1,000 characters and introduce extraction failures (boilerplate, JavaScript stubs, and paywall teasers) that induce overconfident misclassification, while naive archive evaluations leak future clicks and duplicate pages into re-finding. **[Move 3 — "Here we..."]** Here we present *Information Diet Manager* (IDM), a local-first bilingual (ZH/EN) framework unified by calibrated evidence gating: accept, escalate, or abstain under auditable evidence, treating savoring a thoughtful essay on par with technical study rather than policing productivity. For intake routing, IDM pairs seven post-hoc calibrators and shift-safe free-energy scoring with extraction-conditioned Conformal Risk Control, conditional Learn-then-Test bounds, and antitonic cascade-gain deferral. For personal re-finding, it combines lexical BM25, character $n$-grams, and concept vectors through strictly pre-query temporal-decay weighted reciprocal rank fusion benchmarked against linear fusion. **[Move 4 — Scope & Integrity]** This draft specifies the formulation, zero-leakage protocol, and pure-Python harness; all empirical metrics remain pending frozen annotations and public-corpus runs, explicitly marked `[TBD]`.
+> **[Move 1 — Context]** Personal web archives shape everyday knowledge and curiosity, yet existing routing and retrieval stacks assume clean prompts, cloud budgets, and centralized logs. **[Move 2 — Specific Gap]** On local edge CPUs, browser captures truncate articles to roughly 1,000 characters and introduce extraction failures (boilerplate, JavaScript stubs, and paywall teasers) that induce overconfident misclassification, while naive archive evaluations leak future clicks and duplicate pages into re-finding. **[Move 3 — "Here we..."]** Here we present *Information Diet Manager* (IDM), a local-first bilingual (ZH/EN) framework unified by calibrated evidence gating: accept, escalate, or abstain under auditable evidence, treating savoring a thoughtful essay on par with technical study rather than policing productivity. For intake routing, IDM pairs seven pooled post-hoc calibrators plus extraction-conditioned empirical-Bayes temperature scaling (EC-TS) and shift-safe free-energy scoring with extraction-conditioned Conformal Risk Control, conditional Learn-then-Test bounds, and antitonic cascade-gain deferral. For personal re-finding, it combines lexical BM25, character $n$-grams, and concept vectors through strictly pre-query temporal-decay weighted reciprocal rank fusion benchmarked against linear fusion. **[Move 4 — Scope & Integrity]** This draft specifies the formulation, zero-leakage protocol, and pure-Python harness; all empirical metrics remain pending frozen annotations and public-corpus runs, explicitly marked `[TBD]`.
 
 *Note: Remove bracketed `[Move k]` tags before inserting into `main_lncs.tex` (`169` words total, clean of em-dashes, British spellings, and `"70/30"` jargon; cuts ~25% from the current `226`-token abstract while strengthening narrative punch).*
 
@@ -188,9 +191,9 @@ Check the boundary arithmetic directly:
 
 Rename $e_{\text{stat}} \to q \in \mathcal{Q} = \{\text{ok}, \text{boilerplate}, \text{js\_shell}, \text{paywall}, \text{truncated}\}$ (eliminating collision with error $e_i$; see §5) and show *explicitly* whether each parameter is pooled or extraction-conditioned:
 
-1. **Eq. (1) — Temperature-calibrated probabilities (pooled $T$ vs. slice-conditional $T_q$):**
-   $$p_y(\mathbf{z}, q; T_q) = \frac{\exp\!\big((z_y - z_{\max}) / T_q\big)}{\sum_{j=1}^{K} \exp\!\big((z_j - z_{\max}) / T_q\big)}, \qquad y \in \{1,\dots,K\},\; q \in \mathcal{Q}.$$
-   *(Specify clearly: primary baseline fits pooled $T_q \equiv T$; extraction-conditioned ablation fits per-slice $T_q$ with shrinkage to $T$ when $|\mathcal{D}_{\text{cal}, q}| < n_{\text{slice,min}}$, preventing small-slice overfitting!)*
+1. **Eq. (1) — Temperature-calibrated probabilities (pooled $T_{\text{global}}$ vs. Extraction-Conditioned Empirical-Bayes Temperature Scaling `EC-TS` $T_q^{\text{shrunk}}$):**
+   $$p_y(\mathbf{z}, q; T_q^{\text{shrunk}}) = \frac{\exp\!\big((z_y - z_{\max}) / T_q^{\text{shrunk}}\big)}{\sum_{j=1}^{K} \exp\!\big((z_j - z_{\max}) / T_q^{\text{shrunk}}\big)}, \qquad \log T_q^{\text{shrunk}} = \frac{n_q}{n_q + \nu_0} \log T_q + \frac{\nu_0}{n_q + \nu_0} \log T_{\text{global}},$$
+   with clean fallback $T_q^{\text{shrunk}} = T_{\text{global}}$ whenever $n_q < n_{\text{min,slice}}$ (default `min_slice_n = 5`) or $q \notin \mathcal{Q}_{\text{cal}}$ is unseen at inference time (default $\nu_0 = \texttt{shrinkage\_n} = 25.0$). **Core CCF-B differentiation:** implemented & unit-tested in `scripts/paper_calibration.py` (`fit_extraction_conditioned_temperature_scaling` & `apply_extraction_conditioned_temperature_scaling`); because calibration NLL is convex in $\beta = 1/T$ and $T_q^{\text{shrunk}}$ lies strictly between slice MLE $T_q$ and $T_{\text{global}}$, `EC-TS` strictly bridges pooled TS under-fitting on noisy `js_shell`/`boilerplate`/`paywall` slices and unregularized small-slice variance blow-up at $O(1)$ inference cost!
 2. **Eq. (2) — Shift-safe negated free energy:**
    $$s_{\text{energy}}(\mathbf{z}, q; T_q) = z_{\max} + T_q \ln \sum_{j=1}^{K} \exp\!\left(\frac{z_j - z_{\max}}{T_q}\right).$$
 3. **Eq. (3) — Marginal CRC with extraction-slice audit:**
@@ -204,16 +207,20 @@ Rename $e_{\text{stat}} \to q \in \mathcal{Q} = \{\text{ok}, \text{boilerplate},
    $$g(s, q) = \mathbb{E}\!\big[\mathbf{1}(\hat{y}_{T_2} = y) - \mathbf{1}(\hat{y}_{T_1} = y) \mid s, q\big],$$
    estimated via tie-invariant equal-mass bins + antitonic PAV smoothing, deferring iff $\hat{g}(s, q) > \lambda_{\text{cost}} \cdot \kappa_2$ (with pooled fallback $g(s)$ for sparse $q$).
 
-### 4.4 Deep Dive: Table 5 Unmatched $\alpha$ Sweep (`L237` vs. `L310–L314`)
+### 4.4 Deep Dive: Table 5 Unmatched $\alpha$ Sweep & Large-Public vs. Small-Web LTT `n_min` Split Allocation (`L237` vs. `L310–L314`)
 
 Verified exact minimum accepted sample counts for one-sided Clopper–Pearson LTT at $\delta = 0.05$ (`ceil(ln(0.05) / ln(1 - α_risk))`):
 
-| Target $\alpha_{\text{risk}}$ ($\delta = 0.05$) | Exact LTT $n_{\min}$ | Currently in Table 5 (CRC)? | Currently in Table 5 (LTT)? | Required Fix |
-| :---: | :---: | :---: | :---: | :--- |
-| `0.05` | **`59`** | Yes (`L310`) | **NO** | Add LTT row (report `Feas. = No` honestly if test/cal slice $< 59$) |
-| `0.10` | **`29`** | Yes (`L311`) | Yes (`L312`) | Keep |
-| `0.15` | **`19`** | **NO** | Yes (`L313`) | Add CRC row |
-| `0.20` | **`14`** | **NO** | Yes (`L314`) | Add CRC row |
+| Target $\alpha_{\text{risk}}$ ($\delta = 0.05$) | Exact LTT $n_{\min}$ | Currently in Table 5 (CRC)? | Currently in Table 5 (LTT)? | Large Public Splits ($n_{\text{cal}} \ge 1\text{k–}3\text{k}$) | Small Web Corpus ($n_{\text{cal}} \approx 300\text{–}400$ at `0.5/0.2/0.3`; rare `js_shell`/`paywall`/`Shopping` $\approx 6\text{–}30$) | Required Fix |
+| :---: | :---: | :---: | :---: | :--- | :--- | :--- |
+| `0.05` | **`59`** | Yes (`L310`) | **NO** | Feasible globally & per-slice | Global & `ok` feasible; sparse `js_shell`/`paywall`/`Shopping` **structurally `Feas. = No`** | Add LTT row (report `Feas. = No` honestly if slice $< 59$; use **EC-TS** shrinkage for sparse-slice calibration) |
+| `0.10` | **`29`** | Yes (`L311`) | Yes (`L312`) | Feasible globally & per-slice | Global, `ok`, `boilerplate`/`truncated` feasible; rare slices `< 29` stay `Feas. = No` | Keep |
+| `0.15` | **`19`** | **NO** | Yes (`L313`) | Feasible globally & per-slice | Global & medium slices feasible; ultra-rare `< 19` stay `Feas. = No` | Add CRC row |
+| `0.20` | **`14`** | **NO** | Yes (`L314`) | Feasible globally & per-slice | Global & most slices feasible; `< 14` stay `Feas. = No` | Add CRC row |
+
+> **February Two-Stage Execution & 2025–2026 Modern Baselines Alignment** (full tables in [`../PAPER_PROTOCOL.md`](../PAPER_PROTOCOL.md) §6.1–§6.2 & §8):
+> - **Stage 1 (Public-Corpus Gate First, Isolated `.venv-ml`)**: Validate **EC-TS** + routing + retrieval hypotheses on `TNEWS`, `AG News`, and `20 Newsgroups` *before* committing 4-author hours to Stage 2 (`1,500–2,000` blind dual annotations).
+> - **Modern Baselines to Plug Into §5 Results Tables**: Tier-1 (`ModernBERT`, `DeBERTa-v3-small`, quantized `Qwen2.5-0.5B`/`Qwen3-0.6B`), Tier-2 local quantized SLMs (`Qwen2.5-1.5B–3B`, `Qwen3-1.7B`, `Gemma-3-1B/4B`), and Retrieval 3-axis Pareto (`BGE-M3` / `bge-small-zh` / `multilingual-e5-small` INT8 vs. zero-download `hybrid-concept-v2` 256D across `Accuracy × Disk MB × CPU ms`).
 
 ### 4.5 `\texttt{}` Clutter Reduction Guide (`137` → Target `≤ 25–30`)
 
@@ -251,7 +258,8 @@ Drop this compact table near the start of Section 3 (`IEEE` editorial best pract
 | $B_{\text{route}} \in [0, 1]$ | `b` collided with permutation exceedance `b` | Routing escalation budget fraction (sweep of 10 budgets) | $\{0.0, 0.05, \dots, 1.0\}$ |
 | $b_{\text{perm}}, M_{\text{perm}}$ | `b, m` collided with budget `b` & retriever index `m` | Permutation test exceedance count and total draws: $(b_{\text{perm}}+1)/(M_{\text{perm}}+1)$ | $M_{\text{perm}} \ge 1{,}000$ |
 | $j \in \{1,\dots,M_{\text{ret}}\}$ | `m` collided with permutation draws `m` | Retriever list index (`BM25`, `chargram`, `concept`), list weight $\omega_j$ | $M_{\text{ret}} = 3$ |
-| $T_q > 0, \tau \in \mathbb{R}$ | Already clean (now indexed by $q$) | Calibration temperature (pooled or slice-conditional) & acceptance threshold | $T_q > 0$ |
+| $T_q > 0, \tau \in \mathbb{R}$ | Already clean (now indexed by $q$) | Calibration temperature (pooled or slice-conditional) & CRC/LTT acceptance threshold | $T_q > 0$ |
+| $\nu_0 > 0$ | Previously collided with CRC/LTT threshold $\tau$ | EC-TS empirical-Bayes log-space shrinkage pseudocount (`shrinkage_n`) toward $T_{\text{global}}$ | Default $\nu_0 = 25.0$ |
 | $H_{\text{days}} > 0$ | `H` (clean; clarified from entropy $H(\mathbf{p})$!) | Exponential recency half-life in days (frees $H(\mathbf{p})$ for Shannon entropy!) | Default $H_{\text{days}} = 30$ |
 | $t_d, q_s, t_{\text{exp}}, t_q, t_i$ | Clean (`q_s` distinct from status $q$!) | Dwell (ms), scroll (%), expected read time (s), query timestamp, item timestamp | $t_i \le t_q$ enforced |
 

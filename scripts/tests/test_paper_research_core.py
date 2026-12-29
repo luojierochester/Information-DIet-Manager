@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import itertools
+import json
 import math
 import random
 import numpy as np
@@ -15,6 +16,7 @@ from scripts.paper_calibration import (
     accuracy,
     apgr,
     apply_calibrator,
+    apply_extraction_conditioned_temperature_scaling,
     brier_score,
     classwise_ece,
     cpt,
@@ -26,6 +28,7 @@ from scripts.paper_calibration import (
     fit_cascade_router_gain,
     fit_crc_threshold,
     fit_dirichlet_calibration,
+    fit_extraction_conditioned_temperature_scaling,
     fit_isotonic_ovr,
     fit_ltt_conditional_risk_threshold,
     fit_matrix_scaling,
@@ -1432,3 +1435,263 @@ def test_r18_2_retrieval_l2_mnz_ndcg_overflow_and_partial_graded() -> None:
             graded_relevances={"q1": {"d1": 3.0}},
         )
     assert ev["graded_fallback_queries"] == ["q2"]
+
+
+# --- Squad E5: Extraction-Conditioned Empirical-Bayes Temperature Scaling (EC-TS) ---
+
+
+def _sample_slice_logits(
+    rng: random.Random,
+    n: int,
+    k: int,
+    true_temp: float,
+) -> tuple[list[list[float]], list[int]]:
+    logits: list[list[float]] = []
+    labels: list[int] = []
+    for _ in range(n):
+        base = [rng.gauss(0.0, 1.2) for _ in range(k)]
+        probs = softmax_temperature(base, temperature=1.0)
+        u = rng.random()
+        cum = 0.0
+        y = k - 1
+        for idx, p in enumerate(probs):
+            cum += p
+            if u <= cum:
+                y = idx
+                break
+        logits.append([x * true_temp for x in base])
+        labels.append(y)
+    return logits, labels
+
+
+def test_ec_ts_beats_global_ts_under_heterogeneous_extraction_miscalibration() -> None:
+    # Clean 'ok' prose is nearly calibrated (T_true=1.1), while degraded 'boilerplate'
+    # (T_true=2.6) and 'js_shell' (T_true=4.2) are severely overconfident.
+    rng_cal = random.Random(2027)
+    rng_test = random.Random(2028)
+    k = 4
+
+    cal_logits: list[list[float]] = []
+    cal_labels: list[int] = []
+    cal_statuses: list[str] = []
+    test_logits: list[list[float]] = []
+    test_labels: list[int] = []
+    test_statuses: list[str] = []
+
+    slice_specs = [
+        ("ok", 300, 300, 1.1),
+        ("boilerplate", 150, 150, 2.6),
+        ("js_shell", 120, 120, 4.2),
+    ]
+    for status, n_cal, n_test, t_true in slice_specs:
+        l_c, y_c = _sample_slice_logits(rng_cal, n_cal, k, t_true)
+        cal_logits.extend(l_c)
+        cal_labels.extend(y_c)
+        cal_statuses.extend([status] * n_cal)
+
+        l_t, y_t = _sample_slice_logits(rng_test, n_test, k, t_true)
+        test_logits.extend(l_t)
+        test_labels.extend(y_t)
+        test_statuses.extend([status] * n_test)
+
+    global_ts = fit_temperature_scaling(cal_logits, cal_labels)
+    ec_ts = fit_extraction_conditioned_temperature_scaling(
+        cal_logits, cal_labels, cal_statuses, shrinkage_n=25.0, min_slice_n=5
+    )
+
+    assert ec_ts["calibrator_type"] == "extraction_conditioned_temperature_scaling"
+    assert ec_ts["converged"] is True
+    assert math.isclose(ec_ts["global_temperature"], global_ts.temperature, rel_tol=1e-12, abs_tol=1e-12)
+    assert ec_ts["val_nll_after"] < ec_ts["val_nll_global_ts"] < ec_ts["val_nll_before"]
+
+    # JSON round-trip preserves exact structure.
+    roundtrip = json.loads(json.dumps(ec_ts))
+    assert roundtrip["slice_temperatures"] == ec_ts["slice_temperatures"]
+
+    # Ordering matches underlying slice overconfidence: ok < boilerplate < js_shell.
+    t_ok = ec_ts["slice_temperatures"]["ok"]
+    t_bp = ec_ts["slice_temperatures"]["boilerplate"]
+    t_js = ec_ts["slice_temperatures"]["js_shell"]
+    assert t_ok < t_bp < t_js
+
+    # Verify exact empirical-Bayes log-space shrinkage identity on every fitted slice.
+    for status, info in ec_ts["slices"].items():
+        assert info["used_fallback"] is False
+        w = info["n"] / (info["n"] + 25.0)
+        assert math.isclose(info["shrinkage_weight"], w, abs_tol=1e-12)
+        expected_t = math.exp(
+            w * math.log(info["raw_temperature"])
+            + (1.0 - w) * math.log(ec_ts["global_temperature"])
+        )
+        assert math.isclose(info["shrunk_temperature"], expected_t, rel_tol=1e-12, abs_tol=1e-12)
+
+    # Out-of-sample test set: EC-TS strictly improves NLL and ECE over global TS overall
+    # AND on the severely miscalibrated js_shell slice.
+    global_test_probs = apply_calibrator(global_ts, test_logits)
+    ec_test_probs = apply_extraction_conditioned_temperature_scaling(ec_ts, test_logits, test_statuses)
+    ec_via_dispatch = apply_calibrator(ec_ts, np.array(test_logits), extraction_statuses=np.array(test_statuses))
+    assert ec_test_probs == ec_via_dispatch
+
+    assert nll(ec_test_probs, test_labels) < nll(global_test_probs, test_labels) - 0.01
+    assert ece(ec_test_probs, test_labels, n_bins=15) < ece(global_test_probs, test_labels, n_bins=15)
+
+    js_idx = [i for i, s in enumerate(test_statuses) if s == "js_shell"]
+    js_global_nll = nll([global_test_probs[i] for i in js_idx], [test_labels[i] for i in js_idx])
+    js_ec_nll = nll([ec_test_probs[i] for i in js_idx], [test_labels[i] for i in js_idx])
+    assert js_ec_nll < js_global_nll - 0.03
+
+
+def test_ec_ts_shrinks_tiny_slices_and_handles_unseen_slices_safely() -> None:
+    rng = random.Random(314)
+    k = 3
+    ok_logits, ok_labels = _sample_slice_logits(rng, 200, k, 1.2)
+    # Small paywall slice (n=8 >= min_slice_n=5) with extreme overconfidence; shrinkage_n=25 pulls it toward T_global.
+    pw_logits, pw_labels = _sample_slice_logits(rng, 8, k, 6.0)
+    # Tiny truncated slice (n=3 < min_slice_n=5) MUST fall back cleanly to T_global without fitting raw T_s.
+    tr_logits = [[50.0, -50.0, -50.0], [-50.0, 50.0, -50.0], [-50.0, -50.0, 50.0]]
+    tr_labels = [1, 2, 0]  # Deliberately 100% wrong extreme logits that would blow up if unfrozen!
+
+    logits = ok_logits + pw_logits + tr_logits
+    labels = ok_labels + pw_labels + tr_labels
+    statuses = ["ok"] * 200 + ["paywall"] * 8 + ["truncated"] * 3
+
+    ec_ts = fit_extraction_conditioned_temperature_scaling(
+        logits, labels, statuses, shrinkage_n=25.0, min_slice_n=5
+    )
+    t_global = ec_ts["global_temperature"]
+
+    # Tiny slice below min_slice_n falls back exactly to T_global and records raw_temperature=None.
+    tr_info = ec_ts["slices"]["truncated"]
+    assert tr_info["n"] == 3
+    assert tr_info["used_fallback"] is True
+    assert tr_info["raw_temperature"] is None
+    assert tr_info["shrinkage_weight"] == 0.0
+    assert math.isclose(tr_info["shrunk_temperature"], t_global, abs_tol=1e-12)
+
+    # Small paywall slice (n=8) shrinks strongly toward T_global (weight = 8/33 ~= 0.242).
+    pw_info = ec_ts["slices"]["paywall"]
+    assert pw_info["used_fallback"] is False
+    assert pw_info["raw_temperature"] is not None
+    assert math.isclose(pw_info["shrinkage_weight"], 8.0 / 33.0, abs_tol=1e-12)
+    lo = min(pw_info["raw_temperature"], t_global)
+    hi = max(pw_info["raw_temperature"], t_global)
+    assert lo - 1e-12 <= pw_info["shrunk_temperature"] <= hi + 1e-12
+    assert abs(math.log(pw_info["shrunk_temperature"]) - math.log(t_global)) < abs(
+        math.log(pw_info["raw_temperature"]) - math.log(t_global)
+    ) + 1e-12
+
+    # Unseen slice ("captcha_wall") and None/blank at inference time fall back cleanly to T_global.
+    probe_logits = [[2.0, 0.5, -0.5], [0.1, 1.5, -0.2], [-0.3, 0.2, 2.5], [1.0, 0.0, -1.0]]
+    probe_statuses = ["ok", "captcha_wall", None, "   "]
+    probs, used_temps = apply_extraction_conditioned_temperature_scaling(
+        ec_ts, probe_logits, probe_statuses, return_temperatures=True
+    )
+    assert len(probs) == 4
+    assert all(math.isclose(sum(r), 1.0, abs_tol=1e-12) for r in probs)
+    assert math.isclose(used_temps[0], ec_ts["slice_temperatures"]["ok"], abs_tol=1e-12)
+    assert math.isclose(used_temps[1], t_global, abs_tol=1e-12)
+    assert math.isclose(used_temps[2], t_global, abs_tol=1e-12)
+    assert math.isclose(used_temps[3], t_global, abs_tol=1e-12)
+
+
+def test_ec_ts_strict_input_validation() -> None:
+    good_logits = [[1.0, 0.0], [0.0, 1.0], [1.2, -0.3], [-0.4, 0.9]]
+    good_labels = [0, 1, 0, 1]
+    good_statuses = ["ok", "ok", "js_shell", "js_shell"]
+
+    with pytest.raises(ValueError, match="equal length"):
+        fit_extraction_conditioned_temperature_scaling(good_logits, good_labels, ["ok", "ok"])
+    with pytest.raises(ValueError, match="finite"):
+        fit_extraction_conditioned_temperature_scaling([[float("nan"), 0.0], [0.0, 1.0]], [0, 1], ["ok", "ok"])
+    with pytest.raises(ValueError, match="finite"):
+        fit_extraction_conditioned_temperature_scaling([[float("inf"), 0.0], [0.0, 1.0]], [0, 1], ["ok", "ok"])
+    with pytest.raises(ValueError, match="not bool"):
+        fit_extraction_conditioned_temperature_scaling([[True, 0.0], [0.0, 1.0]], [0, 1], ["ok", "ok"])
+    with pytest.raises(ValueError, match="shrinkage_n"):
+        fit_extraction_conditioned_temperature_scaling(good_logits, good_labels, good_statuses, shrinkage_n=0.0)
+    with pytest.raises(ValueError, match="shrinkage_n"):
+        fit_extraction_conditioned_temperature_scaling(good_logits, good_labels, good_statuses, shrinkage_n=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="min_slice_n"):
+        fit_extraction_conditioned_temperature_scaling(good_logits, good_labels, good_statuses, min_slice_n=0)
+    with pytest.raises(ValueError, match="non-empty str"):
+        fit_extraction_conditioned_temperature_scaling(good_logits, good_labels, ["ok", "", "ok", "ok"])
+    with pytest.raises(ValueError, match="non-empty str"):
+        fit_extraction_conditioned_temperature_scaling(good_logits, good_labels, ["ok", None, "ok", "ok"])
+    with pytest.raises(ValueError, match="must be a str"):
+        fit_extraction_conditioned_temperature_scaling(good_logits, good_labels, ["ok", True, "ok", "ok"])  # type: ignore[list-item]
+
+    model = fit_extraction_conditioned_temperature_scaling(good_logits, good_labels, good_statuses, min_slice_n=2)
+    with pytest.raises(ValueError, match="requires extraction_statuses"):
+        apply_calibrator(model, good_logits)
+    with pytest.raises(ValueError, match="length"):
+        apply_extraction_conditioned_temperature_scaling(model, good_logits, ["ok"])
+    with pytest.raises(ValueError, match="must be a str or None"):
+        apply_extraction_conditioned_temperature_scaling(model, [[1.0, 0.0]], [123])  # type: ignore[list-item]
+    with pytest.raises(ValueError, match="dimension mismatch"):
+        apply_extraction_conditioned_temperature_scaling(model, [[1.0, 0.0, -1.0]], ["ok"])
+    bad_model = dict(model)
+    bad_model["slice_temperatures"] = {"ok": float("nan")}
+    with pytest.raises(ValueError, match="finite"):
+        apply_extraction_conditioned_temperature_scaling(bad_model, [[1.0, 0.0]], ["ok"])
+
+
+def test_ec_ts_extreme_logits_exact_weighted_logsumexp_nll() -> None:
+    from scripts.paper_calibration import _nll_grad_hess_beta
+
+    # Extreme wrong logits where softmax p_y underflows far below 1e-15 (~34.54 clamp),
+    # verifying val_nll_after uses exact weighted slice log-sum-exp rather than clamped nll().
+    ok_logits = [[500.0, -500.0], [-500.0, 500.0], [500.0, -500.0], [-500.0, 500.0], [500.0, -500.0]]
+    ok_labels = [1, 0, 1, 0, 1]  # all wrong -> at beta_min=0.05, NLL per item is ~50.0 (> 34.54)
+    js_logits = [[800.0, -800.0], [-800.0, 800.0], [800.0, -800.0]]
+    js_labels = [1, 0, 1]
+
+    logits = ok_logits + js_logits
+    labels = ok_labels + js_labels
+    statuses = ["ok"] * len(ok_logits) + ["js_shell"] * len(js_logits)
+
+    model = fit_extraction_conditioned_temperature_scaling(
+        logits, labels, statuses, shrinkage_n=25.0, min_slice_n=5, beta_min=0.05, beta_max=20.0
+    )
+    weighted = math.fsum(info["n"] * info["val_nll_after"] for info in model["slices"].values()) / len(logits)
+    assert math.isclose(model["val_nll_after"], weighted, rel_tol=1e-14, abs_tol=1e-14)
+    # Exact log-sum-exp NLL at beta=0.05 on +/-500 and +/-800 logits is > 55 (far above -log(1e-15) ~= 34.54)
+    assert model["val_nll_after"] > 50.0
+
+    # When all slices use fallback (min_slice_n > n), val_nll_after matches val_nll_global_ts exactly
+    fallback_model = fit_extraction_conditioned_temperature_scaling(
+        logits, labels, statuses, shrinkage_n=25.0, min_slice_n=100, beta_min=0.05, beta_max=20.0
+    )
+    exact_global = _nll_grad_hess_beta(logits, labels, 1.0 / fallback_model["global_temperature"])[0]
+    assert math.isclose(fallback_model["val_nll_after"], fallback_model["val_nll_global_ts"], rel_tol=1e-14, abs_tol=1e-14)
+    assert math.isclose(fallback_model["val_nll_after"], exact_global, rel_tol=1e-14, abs_tol=1e-14)
+
+
+def test_fit_temperature_scaling_respects_restricted_beta_bounds_excluding_one() -> None:
+    from scripts.paper_calibration import _nll_grad_hess_beta
+
+    # Well-calibrated data whose unconstrained optimum is near beta=1.0, so any beta in [2.5, 5.0]
+    # or [0.1, 0.4] has strictly worse NLL than beta=1.0 (f_cur > nll_before).
+    rng = random.Random(77)
+    logits = []
+    labels = []
+    for _ in range(250):
+        base = [rng.gauss(0.0, 1.5) for _ in range(3)]
+        probs = softmax_temperature(base, 1.0)
+        u = rng.random()
+        cum = 0.0
+        y = 2
+        for idx, p in enumerate(probs):
+            cum += p
+            if u <= cum:
+                y = idx
+                break
+        logits.append(base)
+        labels.append(y)
+
+    for b_min, b_max in ((2.5, 5.0), (0.1, 0.4)):
+        res = fit_temperature_scaling(logits, labels, beta_min=b_min, beta_max=b_max)
+        beta = 1.0 / res.temperature
+        assert b_min - 1e-12 <= beta <= b_max + 1e-12, f"beta={beta} escaped [{b_min}, {b_max}]"
+        expected_nll = _nll_grad_hess_beta(logits, labels, beta)[0]
+        assert math.isclose(res.val_nll_after, expected_nll, rel_tol=1e-12, abs_tol=1e-12)
+        assert res.val_nll_after > res.val_nll_before

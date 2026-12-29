@@ -49,10 +49,11 @@ Cross-reference the full collision-free table in [`TOP_VENUE_WRITING_BLUEPRINT.m
 | `r` (Tier-0 rule key vs. revisit count) | $r_{\text{key}} \in \mathcal{R}$ vs. $v_i \in \mathbb{Z}_{\ge 0}$ | §3.2–§3.3, Eq. (6) |
 | `n` (cal. size vs. `n`-gram) & `b, m` (budget/perm./list) | $n_{\text{cal}}$; $B_{\text{route}}$; $b_{\text{perm}}, M_{\text{perm}}$; $j \in \{1,\dots,M_{\text{ret}}\}$ | §3.2–§3.3, §4 |
 | `H` (Shannon entropy vs. half-life days) | $H(\mathbf{p})$ (entropy) vs. $H_{\text{days}}=30$ (half-life) | Eq. (2), Eq. (7) |
+| `\tau` (EC-TS shrinkage vs. CRC/LTT threshold) | $\nu_0 = 25.0$ (EC-TS shrinkage pseudocount) vs. $\tau$ (CRC/LTT acceptance threshold) | Eq. (1), Eqs. (3)–(4) |
 
 Also apply in the same sweep:
 - [ ] Replace Abstract with the *Nature*-funnel draft (Blueprint §3.2) and remove all `10` `"70/30"`/`70%`/`30%` labels (fixing the `130%` §3 header bug).
-- [ ] Make extraction status $q \in \mathcal{Q}$ explicit in Eqs. (1)–(5) (clearly distinguishing pooled $T$ / $\hat{g}(s)$ baseline vs. shrunk slice-conditional $T_q$ / $\hat{g}(s, q)$ ablation; Blueprint §4.3).
+- [ ] Make extraction status $q \in \mathcal{Q}$ explicit in Eqs. (1)–(5) and integrate the newly implemented **Extraction-Conditioned Empirical-Bayes Temperature Scaling (`EC-TS`)** formula ($\log T_q^{\text{shrunk}} = \frac{n_q}{n_q + \nu_0}\log T_q + \frac{\nu_0}{n_q + \nu_0}\log T_{\text{global}}$, fallback to $T_{\text{global}}$ for $n_q < 5$ or unseen $q$, implemented in `scripts/paper_calibration.py`) as the core CCF-B algorithmic differentiation over pooled $T$ (Blueprint §4.3; **7 pooled + EC-TS** calibrators).
 - [ ] Apply Owner Decision #3 to Eq. (6) (`L174–L181`); reuse $\psi(i)$ inside Eq. (8) (`L193–L196`) rather than expanding twice.
 - [ ] Complete all **8 rows** of Table 5 (`tab:risk_control_skeleton`, `L310–L314`): add LTT `0.05` ($n_{\min}=59$) and CRC `0.15` / `0.20` (LTT $n_{\min}=\{59, 29, 19, 14\}$ at $\delta=0.05$).
 - [ ] Remove all `3` `\resizebox{\textwidth}{!}{...}` wrappers (`L259, L281, L376`); cut `\texttt{}` from `137` → `≤ 30`; fix `savouring` (`L38`) → `savoring`; fix awkward cross-ref on `L432`; trim `8` Unicode em-dashes (`—`).
@@ -135,7 +136,20 @@ Keep the conceptual-architecture disclaimer in the caption (*no empirical curves
 
 ## 3. Pre-Submission Experiment Gate (`2027-02-01` → `2027-05-10`)
 
-Target venues: **`APWeb-WAIM 2027`** (Round 1 stretch `2027-03-09`; primary Round 2 **`2027-05-14`**), fallback **`WISE 2027`** (`2027-07-31`), parallel stretch **`CIKM 2027`** (verify official CFP before porting per [`CIKM_2027_PORTING_GUIDE.md`](CIKM_2027_PORTING_GUIDE.md)). Run all commands from repository root inside the isolated Python environment (`.venv`); **never** commit `data/private/`, `id_map.json`, or downloaded public corpora.
+> **Verified Official CCF Ranks (`ccf.org.cn`)**:
+> - **CCF-A**: `SIGIR`, `WWW`, `SIGKDD` (`KDD`).
+> - **CCF-B**: **`CIKM 2027`** (primary CCF-B target; verify official CFP before porting per [`CIKM_2027_PORTING_GUIDE.md`](CIKM_2027_PORTING_GUIDE.md)) and `DASFAA`.
+> - **CCF-C**: **`APWeb-WAIM 2027`** (Round 1 stretch `2027-03-09`; primary LNCS Round 2 **`2027-05-14`**), **`WISE 2027`** (LNCS fallback `2027-07-31`; *note third-party sites sometimes mislabel WISE as CCF-B*), and `ECIR` *(officially CCF-C in `ccf.org.cn` despite CORE-A / strong European IR standing — verify official 7th-edition PDF before treating as B)*.
+
+> **Two-Stage February Execution Gate (Mandatory Order — Validate Public Before Human Hours)**:
+> 1. **Stage 1 (`2027-02-01` – `2027-02-10`, Isolated `.venv-ml`)**: Run **`TNEWS`**, **`AG News`**, and **`20 Newsgroups`** FIRST to validate **EC-TS** (`fit_extraction_conditioned_temperature_scaling`) + 2025–2026 modern baselines before spending 4-author annotation time:
+>    - **Tier-1 modern encoders / compact classifiers**: `ModernBERT`, `DeBERTa-v3-small`, quantized `Qwen2.5-0.5B` / `Qwen3-0.6B`;
+>    - **Tier-2 local quantized SLMs**: `Qwen2.5-1.5B–3B`, `Qwen3-1.7B`, `Gemma-3-1B` / `Gemma-3-4B`;
+>    - **Retrieval 3-axis Pareto**: `BGE-M3` / `bge-small-zh` / `multilingual-e5-small` (INT8) vs. zero-download `hybrid-concept-v2` (256D) across **Accuracy × Disk MB × CPU Latency (ms)**.
+> 2. **Stage 2 (`2027-02-11` – `2027-03-07`)**: Only after Stage 1 validates the core thesis, execute the 50-item pilot (`κ ≥ 0.75`) and scale to `1,500–2,000` blind dual annotations (`overlap = 350`).
+> 3. **Large-Public vs. Small-Web LTT `n_min` Discipline ($\delta = 0.05$)**: Large public calibration splits ($n_{\text{cal}} \ge 1\text{k–}3\text{k}$) clear all LTT thresholds (`n_min = 59 / 29 / 19 / 14` for $\alpha_{\text{risk}} \in \{0.05, 0.10, 0.15, 0.20\}$) globally and per-slice. On the `1,500–2,000` web corpus (`0.5/0.2/0.3` → $n_{\text{cal}} \approx 300\text{–}400$), rare `js_shell` / `paywall` / `Shopping` slices ($n_q \approx 6\text{–}30$) are structurally infeasible for per-slice LTT at $\alpha_{\text{risk}} = 0.05$ (`n_min = 59`) — **report `Feas. = No` honestly**, use **EC-TS** empirical-Bayes shrinkage ($\nu_0 = 25$, `min_slice_n = 5`) for sparse-slice calibration, and run pooled LTT + per-slice empirical risk diagnostics (see [`../PAPER_PROTOCOL.md`](../PAPER_PROTOCOL.md) §6.2).
+
+Run all commands from repository root inside the isolated Python environment (`.venv` for pure-stdlib evaluation harness; separate `.venv-ml` for February ML training/inference); **never** commit `data/private/`, `id_map.json`, or downloaded public corpora.
 
 ### 3.1 Public Dataset Loaders (Zero Network; Always Use `-m`)
 

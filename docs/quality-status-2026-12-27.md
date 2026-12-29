@@ -1,6 +1,6 @@
 # 2026-12-27 质量状态与迭代记录
 
-> 本文取代历史快照 [2026-11-26 质量状态](quality-status-2026-11-26.md)，记录截至 **`7da7a3f`**（Round 1–19 全部已推送里程碑）及 **Round 20**（本轮全仓跨平台与深度缺陷清零提交）的当前仓库状态。各项检查按**证据边界**严格分开陈述，不将合成回归、静态校验或本地 Windows 构建与真实语料模型效果或远端 Linux/macOS CI 状态混为一谈。
+> 本文取代历史快照 [2026-11-26 质量状态](quality-status-2026-11-26.md)，记录截至 **`ed4e479`**（Round 1–20 全部已推送里程碑）及 **Round 21**（`v0.6.0` 企业级模块化架构、独创交互体验、扩展 `optional_host_permissions`、Windows 原生打包与三路独立对抗 QA 清零）的当前仓库状态。各项检查按**证据边界**严格分开陈述，不将合成回归、静态校验或本地 Windows 构建与真实语料模型效果或远端 Linux/macOS CI 状态混为一谈。
 
 ## 当前依赖审计状态
 
@@ -11,7 +11,7 @@
   - *镜像说明*：本机默认 npm 镜像 `registry.npmmirror.com` 对 `/-/npm/v1/security/advisories/bulk` 返回 `404 [NOT_IMPLEMENTED]`，审计需显式指向官方 `https://registry.npmjs.org`。
 - **Python 依赖锁定**：`requirements/locks/` 继续维持 Windows CPython 3.12 AMD64 全量 SHA-256 哈希锁（`installer.txt`、`runtime-windows-py312.txt`、`test-windows-py312.txt`、`toolchain-windows-py312.txt`），与 `pip-audit` 和 `scripts/verify_python_dependencies.py` 配合执行。
 
-## 已推送的关键里程碑（18 个 Round）
+## 已推送的关键里程碑（21 个 Round）
 
 | 提交 | 变更规模 | 内容摘要 |
 | --- | :---: | --- |
@@ -33,20 +33,21 @@
 | `3dfcdda` | `7` 文件 | **ML 基线→实验运行器文件名接缝闭环 + 论文草稿索引文档同步**：`run_paper_experiments.py` 新增 `<tier>.jsonl` / `<tier>_*.jsonl` 无歧义自动解析、多候选 fail-closed 报错、`--tier1-file` / `--tier2-file` 显式参数、`preferred_model` 温度锁定、`routing_source_files` 溯源与上游 `harness_provenance.json` `SYNTHETIC_SMOKE_ONLY` 传播（`+384` 行回归测试）；同步 `paper_draft/README.md` 与 `CIKM_2027_PORTING_GUIDE.md` 统一命题与 6 项待审阅资产索引（未改动 `main_lncs.tex` / `references.bib`） |
 | `cdc5aaf` | `37` 文件 | **Round 18 剩余盲区全量收尾清零**：钉死 `python-3.12.10-embed-amd64.zip` 官方 SHA-256、临时下载/HTTPS 跳转校验、确定性原子便携包与 CWS 打包、桌面回环 TOCTOU 与 `NOTIFYICONDATAW` V1；`export-blind` 白名单、8 数据集加载器、`static_ui`/NumPy 2.x/`markdown_builder`/`sentiment_data_collector`/`fetch_data` 及 18 份文档同步 |
 | `7da7a3f` | `10` 文件 | **Round 19 资产刷新**：按 Round 18 双语文案刷新全部 5 张 CWS 24-bit RGB 商店截图与 5 张 README 展示图 |
-| *(Round 20)* | *本轮* | **全仓深度审计 + macOS/Linux 跨平台支持 + 红队交叉 Review 清零**：新增 macOS（`~/Library/Application Support` 含旧目录兼容）与 Linux（`$XDG_DATA_HOME`）标准路径及 `O_NOFOLLOW`/`fchmod`/`fsync_directory` 原语，修复首启目录 ACL 漏调、11 同步路由接入 `WorkOwner`、port `0` 500、`/nutrition/analyze/+1` 锁绕过、`proxy_headers=False`、配对槽隔离；修复 `llm_nutrition` `Connection: close` 超时失效、双重 `os.close`、孤立代理字符、IPv6 黑洞饥饿与 macOS TLS CA、`search_engine` 缺 FTS5/trigram 退化与 O(1) 驱逐、`evaluator` 第 0 行保留/`sentiment_valid`/`similarity_valid`/字符串 `hourly_distribution` 键、`sentiment` BERT `metadata.json` 加载、Windows CSV `\r\r\n` 修复；`run_desktop.py` 完整支持 macOS/Linux（惰性 `wintypes`、`SIGTERM`、`SO_REUSEADDR`、`osascript`/`zenity`/`kdialog` 原生配对框、无头 SSH 保护）与 Windows 托盘 `TaskbarCreated`/`WM_ENDSESSION`/无控制台错误弹窗，新增 `start-idm-desktop.sh` / `start-idm-demo.sh`（Bash 3.2 `set -u` + `+x`），并在 `quality.yml` 补齐 `ubuntu-latest` + `macos-latest` CI 矩阵；修复前端 Ollama 探测丢草稿、长任务超时、`409` 按钮死锁、画廊 `.active` 点击穿透与键盘焦点陷阱、CJK IME 组合态、macOS `Cmd+K` 与 Linux CJK 字体；修复扩展 macOS/Linux `window.confirm` 闪退（内联二次确认）、会话持久化 `tabUrlHistory` 与唤醒水合竞态、零新权限焦点/活跃/音视频播放门禁、`adoptedStyleSheets` 严格 CSP 兼容、存储满「立即同步」死锁、单调时钟与私有局域网/mDNS 隔离 |
+| `ed4e479` | `66` 文件 | **Round 20 全仓深度审计 + macOS/Linux 跨平台支持 + 红队交叉 Review 清零**：新增 macOS/Linux 标准路径与 `O_NOFOLLOW`/`fchmod`/`fsync_directory` 原语、11 同步路由接入 `WorkOwner`、配对槽隔离、`llm_nutrition`/`search_engine`/`evaluator`/`sentiment` 深度修复、`run_desktop.py` 跨平台与 `start-idm-*.sh`、`quality.yml` `ubuntu-latest`/`macos-latest` CI 矩阵、前端 IME/焦点/超时修复、扩展内联二次确认与会话 `tabUrlHistory` |
+| *(Round 21)* | *本轮* | **企业级 `v0.6.0` 架构升级 + 独创自然交互体验 + 扩展 `optional_host_permissions` + Windows 原生打包流水线 + 三路独立对抗 QA 全量清零**：`src/hyh/app.py`（2,552→1,066 行）拆分为 7 个 `routers/`，新增本地模型中心 `model_manager.py` 与零隐私泄漏 `diagnostics.py`；扩展升级 `v0.6.0`（仅回环 `host_permissions` + `optional_host_permissions` + 动态 `registerContentScripts` + 真实 Chrome 弹窗销毁容错 `PREPARE_GRANT_INTENT`）；前端 `App.vue`（2,924→1,443 行）拆分为 11 个组合式函数，新增自然人话首屏引导卡、交互式示例预览、四维阅读均衡仪、反囤积 3 篇续读架与防链接注入 Obsidian Markdown 导出；桌面端新增 Win32 单实例 `WM_APP` 无感解锁与 `HKCU` 开机自启，新增 MSIX/Inno/Winget 模板与 `.github/workflows/release-windows.yml` 及中文签名/上架实战手册；论文协议补齐官方 CCF 级别/2025–2026 现代基线与纯标准库 `EC-TS`（未改动 `main_lncs.tex`/`references.bib`） |
 
-## 已验证证据边界（截至 Round 20 本地 Windows 复核）
+## 已验证证据边界（截至 Round 21 本地 Windows 复核）
 
 | 检查维度 | 结果 / 口径 |
 | --- | --- |
-| **Python 单元测试与脚本测试** | `python -m pytest src/hyh/tests src/lsj/tests scripts/tests -q`：**`2,405 passed, 1 skipped, 200 subtests passed, 0 failed`**（**`4m57s`**；`1` 条 `test_r5_2_hardening.py` 故意触发的 NumPy `overflow` 警告；`1` 条 symlink 用例因 Windows 非提权跳过）。仅基于合成数据与临时库，不代表真实语料准确率 |
-| **前端单元 / 构建 / E2E / 多语言** | 本轮单测 **`62/62`**、Vite 生产构建 **`419ms / 0 warnings`**、实机 Chromium E2E **`36/36`**（含 `Meta+K` 校验）、ZH/EN 叶子键对称性 **`357/357`** |
-| **Chrome 扩展单测 / E2E / 打包** | 扩展 `0.5.0` 单测 **`80/80`**、实机 Chromium E2E **`17/17`**（含内联二次确认、Shadow-DOM 胶囊与 PKCE 握手）；跨 OS 确定性 CWS 打包（`--normalize-readability-lf --normalize-text-lf`）双次位一致 **`19 files, 121,454 bytes, 4b4069a954b5917cd5b8f9412058fb4ee1aeba92fa6cd8efa5275d6a9fae3753`** |
-| **便携布局、桌面自检、POSIX 启动器与论文烟雾** | `build_portable_windows.py --layout-only` **`ok`**（`c44c9a78fcbb7b5bc93b30c72066b2aca404d565b5469fc62674c9f8ee1b39de`）；`run_desktop.py --headless-check` **`passed`**；`start-idm-desktop.sh` / `start-idm-demo.sh` 通过 Git Bash `bash -n` 与 `--help` 无 `.venv` 副作用检查及纯 LF 无 BOM 校验；`run_paper_experiments.py --smoke-synthetic --seed 42 --n-resamples 50` **`0.77s`、`27` 产物 + `provenance.json`**（`SMOKE_RC=0`） |
+| **Python 单元测试与脚本测试** | `python -m pytest src/hyh/tests src/lsj/tests scripts/tests -q`：**`2,453 passed, 1 skipped, 201 subtests passed, 0 failed`**（**`7m50s`**；`1` 条 `test_r5_2_hardening.py` 故意触发的 NumPy `overflow` 警告；`1` 条 symlink 用例因 Windows 非提权跳过）。仅基于合成数据与临时库，不代表真实语料准确率 |
+| **前端单元 / 构建 / E2E / 多语言** | 本轮单测 **`79/79`**、Vite 生产构建 **`0 warnings`**、实机 Chromium E2E **`36/36`**（含 `Meta+K` 与安全外链拦截）、ZH/EN 叶子键对称性 **`447/447`** |
+| **Chrome 扩展单测 / E2E / 打包** | 扩展 **`0.6.0`** 单测 **`91/91`**、双阶段实机 Chromium E2E **`21/21`**（Phase A 未改源码 `v0.6.0` 零授权安全 + `420px` 双按钮弹窗 + 仅回环 PKCE；Phase B 真实动态 `registerContentScripts` 全 17 项闭环）；跨 OS 确定性 CWS 打包（`--normalize-readability-lf --normalize-text-lf`）双次位一致 **`19 files, 131,844 bytes, e3cbac05ff04b7a8a74f527f6b306d4a0656d4087dad425c2915bcf9fbe044bb`** |
+| **便携布局、桌面自检、原生清单与论文烟雾** | `build_portable_windows.py --layout-only` **`ok`**；`run_desktop.py --headless-check` **`passed`**、`--autostart status` **`ok`**；`generate_windows_release_manifests.py --version 0.6.0 --validate-only` **`ok`**（3 张 `packaging/windows/Assets/*.png` 实盘尺寸验证通过）；`generate_dependency_inventory.py` 双次复现一致（`15` 固定输入、`GENERATOR_VERSION 1.2.0`）；`run_paper_experiments.py --smoke-synthetic --seed 42 --n-resamples 50` **`1.37s`、`27` 产物 + `provenance.json`**（`SMOKE_RC=0`） |
 | **10k 基准与全量依赖审计** | `b23111c`：冷 FTS5 **`506.06 ms`**、`21,625.4 items/s`、`cursor_page_50` P95 **`0.162 ms`**、`fts5_bm25` **`3.479 ms`**、`semantic_256d` **`5.501 ms`**、`hybrid_rrf` **`7.724 ms`**；官方源 `npm audit` 双锁 **`0` 漏洞**；4 份 Python 哈希锁 `pip-audit --strict --require-hashes` 全部 **`0` 漏洞、`0` 跳过**。详见 [`docs/BENCHMARKS.md`](BENCHMARKS.md) |
-| **CWS 图形资产、README 展示图与多视口溢出** | 重采 `5 × 1280×800` 24-bit RGB 无透明通道商店截图与 `5 × 1280×800` README 展示图（`test_cws_screenshots.py` **`4/4`**）；`1440×900`、`1280×720`、`390×844` 明暗 6 个视口 **`0` 横向溢出**，`forced-colors` 与 `prefers-reduced-transparency` 已人工逐张复核 |
+| **CWS 图形资产、README 展示图与多视口溢出** | 重采 `5 × 1280×800` 24-bit RGB 无透明通道商店截图（含 `v0.6.0` 实机按站授权弹窗）与 `5 × 1280×800` README 展示图（含四维均衡仪与 3 篇续读架，`test_cws_screenshots.py` **`6 passed, 5 subtests`**）；`1440×900`、`1280×720`、`390×844` 明暗 6 个视口 **`0` 横向溢出**，已逐张像素目检 |
 | **LNCS 论文初稿、BibTeX 与独立预览件** | `main_lncs.tex` 与 `references.bib` 保持未改动，TeX Live 2025 基线 `15` 页 Springer LNCS PDF（`0` errors、`0` BibTeX warnings、`0` Overfull hboxes），`46/46` 引用核验，`scripts/verify_paper_draft.py` 返回 `ok: true`；独立 `algorithm1_gated_intake.tex` 与 `tables_booktabs_preview.tex` 均为 `0` errors / `0` Overfull（正文采用显式 `\TBD{}` 占位，零伪造实验数字） |
-| **仓库卫生与静态治理** | `check_repository_hygiene.py` **`367` 索引路径通过**；历史 `docs/audit-2026-09-24/` 保持未追踪且不进入提交；`output/cws/` 受 `.gitignore` 忽略，仅作本地发行包验证 |
+| **仓库卫生与静态治理** | `check_repository_hygiene.py` 通过（含 `desktop.instance.json` 新规则）；历史 `docs/audit-2026-09-24/` 保持未追踪且不进入提交；`output/cws/` 受 `.gitignore` 忽略，仅作本地发行包验证 |
 
 ## 未验证边界与仍未闭环项
 

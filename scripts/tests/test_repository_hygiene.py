@@ -107,6 +107,20 @@ class RepositoryHygieneTests(unittest.TestCase):
             "data/idm.sqlite3.diet_mode.json.deadbeef1234.tmp", "diet_mode.json.a1b2c3.tmp",
         ])
 
+    def test_desktop_instance_metadata_files_are_ignored_and_rejected(self):
+        self.write(".gitignore", (PROJECT / ".gitignore").read_text(encoding="utf-8"))
+        paths = [
+            "desktop.instance.json",
+            "desktop.instance.json.tmp",
+            ".desktop.instance.json.deadbeef1234.tmp",
+            "data/custom.a1b2c3d4.desktop.instance.json",
+            "data/.custom.a1b2c3d4.desktop.instance.json.a1b2c3.tmp",
+        ]
+        for path in paths:
+            self.write(path)
+            self.git("check-ignore", "--quiet", "--", path)
+        self.assert_rejected(paths + ["data/Desktop.Instance.JSON"])
+
     def test_caches_environments_and_generated_outputs_are_rejected(self):
         self.assert_rejected([
             ".venv/pyvenv.cfg", "venv/pyvenv.cfg", "env/pyvenv.cfg",

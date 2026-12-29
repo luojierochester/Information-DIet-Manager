@@ -9,6 +9,7 @@ Outputs:
 - chrome-extension/icons/icon-{16,32,48,128}.png
 - frontend/public/favicon.ico (16x16, 32x32)
 - assets/idm-app.ico (16x16, 32x32, 48x48, 128x128)
+- packaging/windows/Assets/{StoreLogo,Square44x44Logo,Square150x150Logo}.png
 """
 from __future__ import annotations
 
@@ -274,6 +275,13 @@ def encode_ico_from_pngs(entries: Sequence[Tuple[int, bytes]]) -> bytes:
     return header + b"".join(dir_entries) + b"".join(payloads)
 
 
+MSIX_VISUAL_ASSETS: Tuple[Tuple[str, int], ...] = (
+    ("StoreLogo.png", 50),
+    ("Square44x44Logo.png", 44),
+    ("Square150x150Logo.png", 150),
+)
+
+
 def generate_all_brand_assets(root: Path = PROJECT_ROOT) -> List[Path]:
     sizes = (16, 32, 48, 128)
     rendered_pngs = {}
@@ -306,6 +314,14 @@ def generate_all_brand_assets(root: Path = PROJECT_ROOT) -> List[Path]:
         encode_ico_from_pngs([(sz, rendered_pngs[sz]) for sz in sizes])
     )
     written.append(app_ico)
+
+    msix_assets_dir = root / "packaging" / "windows" / "Assets"
+    msix_assets_dir.mkdir(parents=True, exist_ok=True)
+    for filename, sz in MSIX_VISUAL_ASSETS:
+        rgba = render_icon_rgba(sz, supersample=4)
+        target = msix_assets_dir / filename
+        target.write_bytes(encode_png_rgba(sz, sz, rgba))
+        written.append(target)
 
     return written
 

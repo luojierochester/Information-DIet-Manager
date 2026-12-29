@@ -87,6 +87,7 @@ FORBIDDEN_FILE_PATTERNS = (
     re.compile(r"(?:^|\.)credentials\.json(?:\.(?:[0-9a-f]+\.)?new)?$", re.IGNORECASE),
     re.compile(r"(?:^|\.)diet_mode\.json(?:\.(?:[0-9a-f]+\.)?tmp)?$", re.IGNORECASE),
     re.compile(r"(?:^|\.)llm_config\.json(?:\.(?:[0-9a-f]+\.)?tmp)?$", re.IGNORECASE),
+    re.compile(r"(?:^|\.)desktop\.instance\.json(?:\.(?:[0-9a-f]+\.)?tmp)?$", re.IGNORECASE),
     re.compile(r"(?:^|.*)\.env(?:\..+)?$", re.IGNORECASE),
     re.compile(r"\.(?:pyc|pyo|safetensors|onnx|pt|pth|bin)$", re.IGNORECASE),
 )
@@ -110,8 +111,9 @@ Information Diet Manager · Windows 免安装便携版快速上手指南
 2. 打开页面右上角的「开发者模式」开关。
 3. 点击左上角「加载已解压的扩展程序」，选择本目录下的 chrome-extension 文件夹
    （也可以右键右下角托盘图标 -> 点击「打开浏览器扩展目录」直接定位）。
-4. 点击浏览器右上角扩展图标 -> 点击「一键握手配对本机工作台」-> 在弹出的系统确认框点「是」，
-   再点击右上角「开启」即可开始静默记录与净菜提纯！
+4. 点击浏览器右上角扩展图标 -> 在首次开启提示横幅中按需选择「仅授权当前站点」或「授权所有网站」
+   （v0.6.0 采用按需最小权限，未授权的网站不会被读取）-> 点击「一键握手配对本机工作台」
+   -> 在弹出的系统确认框点「是」，再点击右上角「开启」即可开始静默记录与净菜提纯！
 
 【隐私说明】
 你的全部浏览记录默认保存在当前 Windows 用户的 %LOCALAPPDATA%\\InformationDietManager\\

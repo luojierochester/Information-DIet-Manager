@@ -304,7 +304,7 @@ def fit_temperature_scaling(
             beta, f_cur = gs_beta, gs_nll
         converged = gs_converged
 
-    if f_cur > nll_before:
+    if b_min <= 1.0 <= b_max and f_cur > nll_before:
         beta = 1.0
         f_cur = nll_before
 
@@ -315,6 +315,252 @@ def fit_temperature_scaling(
         converged=converged,
         iterations=iters,
     )
+
+
+def _to_extraction_status_list(
+    statuses: Any,
+    name: str = "extraction_statuses",
+    *,
+    allow_none: bool = False,
+) -> List[Optional[str]]:
+    if not _is_seq(statuses):
+        raise ValueError(f"{name} must be a sequence, got {type(statuses).__name__}")
+    if len(statuses) == 0:
+        raise ValueError(f"{name} must be non-empty")
+    out: List[Optional[str]] = []
+    for i in range(len(statuses)):
+        raw = statuses[i]
+        if hasattr(raw, "item") and not isinstance(raw, (bool, str)):
+            raw = raw.item()
+        if raw is None:
+            if allow_none:
+                out.append(None)
+                continue
+            raise ValueError(f"{name}[{i}] must be a non-empty str, got None")
+        if not isinstance(raw, str):
+            raise ValueError(
+                f"{name}[{i}] must be a str{' or None' if allow_none else ''}, got {type(raw).__name__}"
+            )
+        cleaned = str(raw).strip()
+        if not cleaned:
+            if allow_none:
+                out.append(None)
+                continue
+            raise ValueError(f"{name}[{i}] must be a non-empty str, got blank string")
+        out.append(cleaned)
+    return out
+
+
+def fit_extraction_conditioned_temperature_scaling(
+    val_logits: Any,
+    val_labels: Any,
+    val_extraction_statuses: Any,
+    *,
+    shrinkage_n: float = 25.0,
+    min_slice_n: int = 5,
+    beta_min: float = _BETA_MIN,
+    beta_max: float = _BETA_MAX,
+    max_iter: int = 100,
+    tol: float = 1e-10,
+) -> Dict[str, Any]:
+    """Fit Extraction-Conditioned Empirical-Bayes Temperature Scaling (EC-TS).
+
+    Fits a global temperature ``T_global`` via ``fit_temperature_scaling``, then
+    for each extraction status slice ``s`` (e.g. ``ok``, ``boilerplate``,
+    ``js_shell``, ``paywall``, ``truncated``) with ``n_s >= min_slice_n``, fits a
+    bounded slice-specific temperature ``T_s`` and applies log-space
+    empirical-Bayes shrinkage toward ``T_global``::
+
+        log(T_s_shrunk) = (n_s / (n_s + nu_0)) * log(T_s)
+                        + (nu_0 / (n_s + nu_0)) * log(T_global)
+
+    where ``nu_0 = shrinkage_n > 0``. Tiny slices (``n_s < min_slice_n``) cleanly
+    fall back to ``T_global`` (``raw_temperature=None``, ``used_fallback=True``)
+    without overfitting sparse ``paywall``/``js_shell`` counts. Returns a
+    JSON-serializable dict with per-slice diagnostics and before/after NLL.
+    """
+    logits = _to_matrix(val_logits, "val_logits")
+    n_classes = len(logits[0])
+    if n_classes < 2:
+        raise ValueError(
+            "val_logits must have at least 2 classes for extraction-conditioned temperature scaling"
+        )
+    labels = _to_class_indices(val_labels, n_classes, "val_labels")
+    raw_statuses = _to_extraction_status_list(
+        val_extraction_statuses, "val_extraction_statuses", allow_none=False
+    )
+    if len(logits) != len(labels) or len(logits) != len(raw_statuses):
+        raise ValueError(
+            f"val_logits ({len(logits)}), val_labels ({len(labels)}), and "
+            f"val_extraction_statuses ({len(raw_statuses)}) must have equal length"
+        )
+    statuses: List[str] = [s for s in raw_statuses if s is not None]
+
+    tau = _require_pos_float(shrinkage_n, "shrinkage_n")
+    min_n = _require_int(min_slice_n, "min_slice_n", min_value=1)
+    b_min = _require_pos_float(beta_min, "beta_min")
+    b_max = _require_pos_float(beta_max, "beta_max")
+    if b_min >= b_max:
+        raise ValueError(f"beta_min ({b_min}) must be < beta_max ({b_max})")
+    max_it = _require_int(max_iter, "max_iter", min_value=1)
+    grad_tol = _require_pos_float(tol, "tol")
+
+    global_res = fit_temperature_scaling(
+        logits,
+        labels,
+        beta_min=b_min,
+        beta_max=b_max,
+        max_iter=max_it,
+        tol=grad_tol,
+    )
+    t_global = float(global_res.temperature)
+    log_t_global = math.log(t_global)
+    t_lo = 1.0 / b_max
+    t_hi = 1.0 / b_min
+
+    groups: Dict[str, List[int]] = {}
+    for idx, status in enumerate(statuses):
+        groups.setdefault(status, []).append(idx)
+
+    slices: Dict[str, Dict[str, Any]] = {}
+    slice_temperatures: Dict[str, float] = {}
+    total_iters = int(global_res.iterations)
+    all_converged = bool(global_res.converged)
+
+    for status in sorted(groups.keys()):
+        idxs = groups[status]
+        n_s = len(idxs)
+        sub_logits = [logits[i] for i in idxs]
+        sub_labels = [labels[i] for i in idxs]
+        slice_nll_before = _nll_grad_hess_beta(sub_logits, sub_labels, 1.0)[0]
+        slice_nll_global = _nll_grad_hess_beta(sub_logits, sub_labels, 1.0 / t_global)[0]
+
+        if n_s < min_n:
+            t_shrunk = t_global
+            slices[status] = {
+                "n": n_s,
+                "raw_temperature": None,
+                "shrunk_temperature": t_shrunk,
+                "shrinkage_weight": 0.0,
+                "used_fallback": True,
+                "val_nll_before": slice_nll_before,
+                "val_nll_global_ts": slice_nll_global,
+                "val_nll_after": slice_nll_global,
+                "converged": True,
+                "iterations": 0,
+            }
+            slice_temperatures[status] = t_shrunk
+            continue
+
+        slice_res = fit_temperature_scaling(
+            sub_logits,
+            sub_labels,
+            beta_min=b_min,
+            beta_max=b_max,
+            max_iter=max_it,
+            tol=grad_tol,
+        )
+        t_raw = float(slice_res.temperature)
+        w_s = n_s / (n_s + tau)
+        t_shrunk = math.exp(w_s * math.log(t_raw) + (1.0 - w_s) * log_t_global)
+        t_shrunk = min(max(t_shrunk, t_lo), t_hi)
+        slice_nll_after = _nll_grad_hess_beta(sub_logits, sub_labels, 1.0 / t_shrunk)[0]
+
+        slices[status] = {
+            "n": n_s,
+            "raw_temperature": t_raw,
+            "shrunk_temperature": t_shrunk,
+            "shrinkage_weight": w_s,
+            "used_fallback": False,
+            "val_nll_before": slice_nll_before,
+            "val_nll_global_ts": slice_nll_global,
+            "val_nll_after": slice_nll_after,
+            "converged": bool(slice_res.converged),
+            "iterations": int(slice_res.iterations),
+        }
+        slice_temperatures[status] = t_shrunk
+        total_iters += int(slice_res.iterations)
+        all_converged = all_converged and bool(slice_res.converged)
+
+    model: Dict[str, Any] = {
+        "calibrator_type": "extraction_conditioned_temperature_scaling",
+        "global_temperature": t_global,
+        "shrinkage_n": tau,
+        "min_slice_n": min_n,
+        "beta_min": b_min,
+        "beta_max": b_max,
+        "n_classes": n_classes,
+        "n_cal": len(logits),
+        "slice_temperatures": slice_temperatures,
+        "slices": slices,
+        "val_nll_before": float(global_res.val_nll_before),
+        "val_nll_global_ts": float(global_res.val_nll_after),
+        "val_nll_after": 0.0,
+        "converged": all_converged,
+        "iterations": total_iters,
+    }
+    model["val_nll_after"] = float(
+        math.fsum(info["n"] * info["val_nll_after"] for info in slices.values()) / len(logits)
+    )
+    return model
+
+
+def apply_extraction_conditioned_temperature_scaling(
+    calibrator: Mapping[str, Any],
+    logits: Any,
+    extraction_statuses: Any,
+    *,
+    return_temperatures: bool = False,
+) -> List[List[float]] | Tuple[List[List[float]], List[float]]:
+    """Apply fitted EC-TS calibrator with safe ``T_global`` fallback for unseen/missing slices."""
+    if not isinstance(return_temperatures, bool):
+        raise ValueError("return_temperatures must be a bool")
+    if (
+        not isinstance(calibrator, Mapping)
+        or calibrator.get("calibrator_type") != "extraction_conditioned_temperature_scaling"
+    ):
+        raise ValueError(
+            "calibrator must be a dict returned by fit_extraction_conditioned_temperature_scaling"
+        )
+    if "global_temperature" not in calibrator:
+        raise ValueError("calibrator missing required key 'global_temperature'")
+    t_global = _require_pos_float(calibrator["global_temperature"], "global_temperature")
+
+    raw_slice_temps = calibrator.get("slice_temperatures", {})
+    if not isinstance(raw_slice_temps, Mapping):
+        raise ValueError("calibrator['slice_temperatures'] must be a mapping")
+    slice_temps: Dict[str, float] = {}
+    for key, val in raw_slice_temps.items():
+        if not isinstance(key, str) or not key.strip():
+            raise ValueError(f"Invalid slice_temperatures key: {key!r}")
+        slice_temps[key.strip()] = _require_pos_float(val, f"slice_temperatures[{key!r}]")
+
+    matrix = _to_matrix(logits, "logits")
+    expected_k = calibrator.get("n_classes")
+    if expected_k is not None:
+        exp_k = _require_int(expected_k, "n_classes", min_value=2)
+        if len(matrix[0]) != exp_k:
+            raise ValueError(
+                f"extraction_conditioned_temperature_scaling dimension mismatch: expected {exp_k}, got {len(matrix[0])}"
+            )
+    statuses = _to_extraction_status_list(
+        extraction_statuses, "extraction_statuses", allow_none=True
+    )
+    if len(matrix) != len(statuses):
+        raise ValueError(
+            f"logits length ({len(matrix)}) != extraction_statuses length ({len(statuses)})"
+        )
+
+    probs: List[List[float]] = []
+    used_temps: List[float] = []
+    for row, status in zip(matrix, statuses):
+        t = slice_temps.get(status, t_global) if status is not None else t_global
+        probs.append(list(softmax_temperature(row, t)))
+        used_temps.append(t)
+
+    if return_temperatures:
+        return probs, used_temps
+    return probs
 
 
 def _safe_sigmoid(x: float) -> float:
@@ -1309,7 +1555,12 @@ def fit_scaling_binning(
     }
 
 
-def apply_calibrator(calibrator: Any, logits_or_probs: Any) -> List[List[float]]:
+def apply_calibrator(
+    calibrator: Any,
+    logits_or_probs: Any,
+    *,
+    extraction_statuses: Optional[Any] = None,
+) -> List[List[float]]:
     """Apply a fitted calibrator (dict or ``TemperatureScalingResult``) to new inputs."""
     if isinstance(calibrator, TemperatureScalingResult):
         logits = _to_matrix(logits_or_probs, "logits")
@@ -1321,6 +1572,17 @@ def apply_calibrator(calibrator: Any, logits_or_probs: Any) -> List[List[float]]
         )
     ctype = calibrator["calibrator_type"]
     expected_k = calibrator.get("n_classes")
+
+    if ctype == "extraction_conditioned_temperature_scaling":
+        if extraction_statuses is None:
+            raise ValueError(
+                "extraction_conditioned_temperature_scaling requires extraction_statuses"
+            )
+        probs = apply_extraction_conditioned_temperature_scaling(
+            calibrator, logits_or_probs, extraction_statuses
+        )
+        assert isinstance(probs, list)
+        return probs
 
     if ctype == "temperature_scaling":
         logits = _to_matrix(logits_or_probs, "logits")
@@ -3160,6 +3422,7 @@ __all__ = [
     "accuracy",
     "apgr",
     "apply_calibrator",
+    "apply_extraction_conditioned_temperature_scaling",
     "brier_score",
     "classwise_ece",
     "cpt",
@@ -3171,6 +3434,7 @@ __all__ = [
     "fit_cascade_router_gain",
     "fit_crc_threshold",
     "fit_dirichlet_calibration",
+    "fit_extraction_conditioned_temperature_scaling",
     "fit_isotonic_ovr",
     "fit_ltt_conditional_risk_threshold",
     "fit_matrix_scaling",

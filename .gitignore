@@ -106,6 +106,13 @@ llm_config.json.*.tmp
 *.llm_config.json
 *.llm_config.json.tmp
 *.llm_config.json.*.tmp
+desktop.instance.json
+desktop.instance.json.tmp
+desktop.instance.json.*.tmp
+.desktop.instance.json.*.tmp
+*.desktop.instance.json
+*.desktop.instance.json.tmp
+*.desktop.instance.json.*.tmp
 *.lock
 src/hyh/data/*.lock
 

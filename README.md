@@ -135,7 +135,7 @@ flowchart LR
 
 ## 开发者与进阶文档
 
-当前版本处于本地开发预览阶段（Windows + Chrome 首要支持，macOS / Linux 本地运行与 GitHub Actions 跨平台 CI 矩阵已接入，顶层第一方代码 `LICENSE` 待权利人补齐；逐站细粒度授权与真实模型准确率验收仍在持续完善中）。最近一次本地验证快照（详见[最新质量状态](docs/quality-status-2026-12-27.md)）：Python `2,405 passed, 1 skipped, 200 subtests passed, 0 failed`（Round 20）、前端单测 `62/62` / 构建 `419ms` `0` warnings / 真实 Chromium E2E `36/36` / 中英键对称 `357/357`（Round 20）、扩展 `0.5.0` 单测 `80/80` / 真实 Chromium E2E `17/17` / 跨 OS 确定性 CWS 打包 `19 files, 121,454 bytes`（Round 20）。上述结果仅代表本机 Windows 合成与端到端回归，不含真实人工双标语料模型准确率或远端 GitHub Actions（含 `ubuntu-latest` / `macos-latest`）CI 结论。
+当前版本处于本地开发预览阶段（Windows + Chrome 首要支持，macOS / Linux 本地运行与 GitHub Actions 跨平台 CI 矩阵已接入，扩展 `v0.6.0` 已落地运行时按站/全站授权 `optional_host_permissions`，顶层第一方代码 `LICENSE` 待权利人补齐；真实模型准确率验收仍在持续完善中）。最近一次本地验证快照（详见[最新质量状态](docs/quality-status-2026-12-27.md)）：Python `2,453 passed, 1 skipped, 201 subtests passed, 0 failed`（Round 21）、前端单测 `79/79` / 构建 `0` warnings / 真实 Chromium E2E `36/36` / 中英键对称 `447/447`（Round 21）、扩展 `0.6.0` 单测 `91/91` / 双阶段真实 Chromium E2E `21/21` / 跨 OS 确定性 CWS 打包 `19 files, 131,844 bytes`（Round 21）。上述结果仅代表本机 Windows 合成与端到端回归，不含真实人工双标语料模型准确率或远端 GitHub Actions（含 `ubuntu-latest` / `macos-latest`）CI 结论。
 
 <details>
 <summary><strong>🛠️ 我想改代码、单独联调前后端或跑自动化测试（点击展开）</strong></summary>
@@ -189,6 +189,6 @@ npm --prefix frontend run test:e2e
 - [系统架构](docs/ARCHITECTURE.md) — Chrome 扩展、FastAPI、SQLite 与实验分析管线如何协作
 - [数据与展示契约](docs/display-data-contract.md) — 游标分页快照、缺失值留白与有效样本量披露规则
 - [安全边界与恢复说明](docs/local-security-and-recovery.md) — 双密钥隔离、备份恢复事务与旧版数据迁移方法
-- [最新质量状态](docs/quality-status-2026-12-27.md) · [API 契约](src/hyh/CONTRACT.md) · [工程手册](docs/ENGINEERING_PLAYBOOK.md) · [迭代路线图](docs/ROADMAP.md) · [协作规范](AGENTS.md)
+- [最新质量状态](docs/quality-status-2026-12-27.md) · [API 契约](src/hyh/CONTRACT.md) · [工程手册](docs/ENGINEERING_PLAYBOOK.md) · [签名与商店上架指南](docs/ENTERPRISE_SIGNING_AND_DISTRIBUTION_GUIDE.md) · [迭代路线图](docs/ROADMAP.md) · [协作规范](AGENTS.md)
 
 **社区、隐私与商店文档：** [参与贡献 (CONTRIBUTING)](CONTRIBUTING.md) · [安全政策 (SECURITY)](SECURITY.md) · [行为准则 (CODE_OF_CONDUCT)](CODE_OF_CONDUCT.md) · [更新日志 (CHANGELOG)](CHANGELOG.md) · [扩展隐私声明](chrome-extension/PRIVACY.md) · [CWS 上架清单](chrome-extension/STORE_LISTING.md)

@@ -1,0 +1,32 @@
+# Created for Information Diet Manager Windows release packaging
+# Note: This singleton manifest is for local/preview validation (`winget validate`);
+# microsoft/winget-pkgs PRs use `wingetcreate` multi-file manifests.
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.singleton.1.6.0.schema.json
+
+PackageIdentifier: {{PACKAGE_IDENTIFIER}}
+PackageVersion: {{APP_VERSION}}
+PackageLocale: en-US
+Publisher: {{PUBLISHER_DISPLAY_NAME}}
+PublisherUrl: {{PROJECT_URL}}
+PublisherSupportUrl: {{PUBLISHER_SUPPORT_URL}}
+PackageName: {{DISPLAY_NAME}}
+PackageUrl: {{PROJECT_URL}}
+License: {{LICENSE}}
+ShortDescription: {{SHORT_DESCRIPTION}}
+Description: {{LONG_DESCRIPTION}}
+Tags:
+  - information-diet
+  - reading
+  - local-first
+  - privacy
+  - desktop
+ReleaseNotesUrl: {{RELEASE_NOTES_URL}}
+InstallerType: inno
+Scope: user
+UpgradeBehavior: install
+Installers:
+  - Architecture: x64
+    InstallerUrl: {{INSTALLER_URL}}
+    InstallerSha256: {{INSTALLER_SHA256}}
+ManifestType: singleton
+ManifestVersion: 1.6.0

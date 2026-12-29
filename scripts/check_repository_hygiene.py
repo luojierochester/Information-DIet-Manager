@@ -50,6 +50,7 @@ DATABASE_NAME = re.compile(r"\.(?:db|sqlite|sqlite3|fts5)(?:-(?:wal|shm|journal)
 CREDENTIALS_NAME = re.compile(r"(?:^|\.)credentials\.json(?:\.(?:[0-9a-f]+\.)?new)?$")
 DIET_MODE_NAME = re.compile(r"(?:^|\.)diet_mode\.json(?:\.(?:[0-9a-f]+\.)?tmp)?$")
 LLM_CONFIG_NAME = re.compile(r"(?:^|\.)llm_config\.json(?:\.(?:[0-9a-f]+\.)?tmp)?$")
+DESKTOP_INSTANCE_NAME = re.compile(r"(?:^|\.)desktop\.instance\.json(?:\.(?:[0-9a-f]+\.)?tmp)?$")
 ENV_TEMPLATES = {".env.example"}
 LEGACY_ROOT_NPM = {"package.json", "package-lock.json", "npm-shrinkwrap.json"}
 
@@ -92,6 +93,8 @@ def violation_reason(path: str) -> str | None:
         return "local diet mode state"
     if LLM_CONFIG_NAME.search(name):
         return "local LLM configuration"
+    if DESKTOP_INSTANCE_NAME.search(name):
+        return "local desktop instance metadata"
     if name.endswith(".lock"):
         return "local lock file"
     if name not in ENV_TEMPLATES and (name.endswith(".env") or ".env." in name):
