@@ -134,6 +134,15 @@
       </div>
     </div>
 
+    <!-- Compact 4-Axis Reading Balance Compass (shown when metabolism or records exist) -->
+    <ReadingBalanceCompass
+      v-if="hasCompassContext"
+      :metabolism="metabolism"
+      :records-items="recordsItems"
+      :lang="lang"
+      :t="t"
+    />
+
     <!-- Calm Borderless Tonal Mode Strip + Inline Hint -->
     <div class="prescription-bar">
       <div class="mode-pills" role="radiogroup" :aria-label="t.dietModeLabel" data-testid="diet-mode-dock" @keydown="onDietModeKeydown">
@@ -229,21 +238,29 @@
 <script setup>
 import { ref, computed, nextTick } from 'vue'
 import { DIET_MODES } from '../i18n/messages.js'
-import { safeHttpUrl, formatDwellDuration } from '../dashboard-data.js'
+import { formatDwellDuration } from '../dashboard-data.js'
+import { safeExternalHttpUrl } from '../composables/useErrorFormatting.js'
+import ReadingBalanceCompass from './ReadingBalanceCompass.vue'
 
 const props = defineProps({
   metabolism: { type: Object, default: null },
+  recordsItems: { type: Array, default: () => [] },
   activeDietMode: { type: String, default: 'balanced' },
+  isSample: { type: Boolean, default: false },
   lang: { type: String, default: 'zh' },
   t: { type: Object, required: true },
 })
+
+const hasCompassContext = computed(() => (
+  Boolean(props.metabolism) || (Array.isArray(props.recordsItems) && props.recordsItems.length > 0)
+))
 
 const emit = defineEmits(['select-diet-mode', 'inspect-item'])
 
 const hoveredHourIndex = ref(null)
 
 const dietModes = DIET_MODES
-const safeUrl = url => safeHttpUrl(url)
+const safeUrl = url => safeExternalHttpUrl(url, { isSample: props.isSample })
 const formatDwell = ms => formatDwellDuration(ms)
 const hasSimilarity = gem => typeof gem?.similarity_pct === 'number' && Number.isFinite(gem.similarity_pct)
 const hasFiniteScroll = gem => typeof gem?.scroll_pct === 'number' && Number.isFinite(gem.scroll_pct) && gem.scroll_pct >= 0

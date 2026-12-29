@@ -1,0 +1,446 @@
+<template>
+  <section
+    v-if="shelfItems.length > 0 || actionError"
+    class="continue-shelf tonal-card spotlight-card"
+    data-testid="continue-reading-shelf"
+    :aria-label="t.continueShelfTitle"
+    @mousemove="onPointerMove"
+  >
+    <div class="shelf-head">
+      <div class="shelf-title-wrap">
+        <h2 class="shelf-title">{{ t.continueShelfTitle }}</h2>
+        <span class="shelf-sub">{{ t.continueShelfSub }}</span>
+      </div>
+      <span class="shelf-cap-pill" data-testid="continue-shelf-count">
+        {{ t.continueShelfCount.replace('{n}', String(shelfItems.length)) }}
+      </span>
+    </div>
+
+    <div v-if="actionError" class="shelf-alert" role="alert" data-testid="continue-shelf-error">
+      <span>{{ actionError }}</span>
+      <button type="button" class="shelf-alert-dismiss" @click="$emit('dismiss-error')">
+        {{ t.drawerDismissError }}
+      </button>
+    </div>
+
+    <transition-group v-if="shelfItems.length > 0" name="shelf-item" tag="div" class="continue-grid">
+      <article
+        v-for="entry in shelfItems"
+        :key="entry.id"
+        class="continue-card"
+        data-testid="continue-card"
+      >
+        <div class="card-domain-row">
+          <span class="domain-monogram" aria-hidden="true">{{ entry.monogram }}</span>
+          <span class="domain-host" :title="entry.host">{{ entry.host || t.unknown }}</span>
+        </div>
+
+        <h3 class="card-title" :title="entry.title || t.untitled">
+          {{ entry.title || t.untitled }}
+        </h3>
+
+        <div class="card-progress-block">
+          <div class="progress-track" aria-hidden="true">
+            <span
+              class="progress-fill"
+              :style="{ width: `${entry.scrollPct}%` }"
+            ></span>
+          </div>
+          <p class="card-stats">
+            <span>{{ t.continueProgressStat.replace('{pct}', String(entry.scrollPct)) }}</span>
+            <template v-if="entry.dwellLabel">
+              <span class="stat-sep" aria-hidden="true">·</span>
+              <span>{{ t.continueDwellStat.replace('{dur}', entry.dwellLabel) }}</span>
+            </template>
+          </p>
+        </div>
+
+        <div class="card-actions">
+          <button
+            type="button"
+            class="shelf-btn shelf-btn-primary"
+            :title="openButtonTitle(entry)"
+            :aria-label="`${t.continueOpenBtn}: ${entry.title || t.untitled}`"
+            data-testid="continue-open-btn"
+            @click="onContinueClick(entry)"
+          >
+            <span>{{ t.continueOpenBtn }}</span>
+            <span class="btn-arrow" aria-hidden="true">{{ actionMode(entry) === 'external' ? '↗' : '→' }}</span>
+          </button>
+
+          <button
+            type="button"
+            class="shelf-btn shelf-btn-ghost"
+            :disabled="disabled || isPending(entry.id)"
+            :aria-label="`${t.continueMarkDoneBtn}: ${entry.title || t.untitled}`"
+            data-testid="continue-done-btn"
+            @click="$emit('mark-done', { item_id: entry.id, digestion_override: 'deep' })"
+          >
+            {{ isPending(entry.id) ? t.loading : t.continueMarkDoneBtn }}
+          </button>
+        </div>
+      </article>
+    </transition-group>
+  </section>
+</template>
+
+<script setup>
+import { computed } from 'vue'
+import {
+  selectContinueReadingItems,
+  resolveContinueTarget,
+} from '../composables/useReadingSignature.js'
+
+const props = defineProps({
+  recordsItems: { type: Array, default: () => [] },
+  isSample: { type: Boolean, default: false },
+  disabled: { type: Boolean, default: false },
+  pendingIds: { type: [Array, Set], default: () => [] },
+  actionError: { type: String, default: '' },
+  t: { type: Object, required: true },
+})
+
+const emit = defineEmits(['mark-done', 'inspect-item', 'dismiss-error'])
+
+const shelfItems = computed(() => selectContinueReadingItems(props.recordsItems))
+
+function isPending(id) {
+  if (props.pendingIds instanceof Set) {
+    return props.pendingIds.has(id) || props.pendingIds.has(String(id))
+  }
+  if (Array.isArray(props.pendingIds)) {
+    return props.pendingIds.some(pid => String(pid) === String(id))
+  }
+  return false
+}
+
+function actionMode(entry) {
+  return resolveContinueTarget(entry.url, { isSample: props.isSample }).mode
+}
+
+function openButtonTitle(entry) {
+  if (actionMode(entry) === 'external') return entry.host || entry.url
+  return props.isSample ? props.t.continueOpenSampleDrawerTitle : props.t.continueOpenDrawerTitle
+}
+
+function onContinueClick(entry) {
+  const target = resolveContinueTarget(entry.url, { isSample: props.isSample })
+  if (target.mode === 'external' && target.url) {
+    window.open(target.url, '_blank', 'noopener,noreferrer')
+    return
+  }
+  emit('inspect-item', entry.id)
+}
+
+function onPointerMove(event) {
+  const card = event.currentTarget
+  if (!card) return
+  const rect = card.getBoundingClientRect()
+  card.style.setProperty('--spot-x', `${Math.round(event.clientX - rect.left)}px`)
+  card.style.setProperty('--spot-y', `${Math.round(event.clientY - rect.top)}px`)
+}
+</script>
+
+<style scoped>
+.continue-shelf {
+  padding: 22px 26px 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+:global(.spatial-shell[data-density="compact"]) .continue-shelf {
+  padding: 16px 20px 18px;
+  gap: 12px;
+}
+
+.shelf-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.shelf-title-wrap {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.shelf-title {
+  margin: 0;
+  font-size: 0.92rem;
+  font-weight: 580;
+  letter-spacing: -0.012em;
+  color: var(--text-primary);
+}
+
+.shelf-sub {
+  font-size: 0.76rem;
+  color: var(--text-tertiary);
+}
+
+.shelf-cap-pill {
+  font-size: 0.74rem;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums lining-nums;
+  color: var(--text-tertiary);
+  white-space: nowrap;
+}
+
+.shelf-alert {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 12px;
+  border-radius: var(--radius-md, 10px);
+  border: 1px solid rgba(248, 113, 113, 0.36);
+  background: rgba(248, 113, 113, 0.1);
+  color: var(--text-primary);
+  font-size: 0.78rem;
+  line-height: 1.4;
+}
+
+.shelf-alert-dismiss {
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 0.74rem;
+  padding: 3px 10px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.shelf-alert-dismiss:hover {
+  background: var(--glass-bg-hover);
+}
+
+.continue-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.continue-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 15px 16px;
+  border-radius: var(--radius-lg);
+  border: 1px solid var(--hairline);
+  background: var(--surface-subtle);
+  min-width: 0;
+  transition: border-color 0.2s ease, background-color 0.2s ease, opacity 0.22s var(--spring-out), transform 0.22s var(--spring-out);
+}
+.continue-card:hover {
+  border-color: var(--hairline-strong);
+}
+
+.card-domain-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.domain-monogram {
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  border: 1px solid var(--hairline-strong);
+  background: var(--surface-card);
+  color: var(--text-secondary);
+  font-size: 0.72rem;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.domain-host {
+  font-size: 0.74rem;
+  color: var(--text-tertiary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.card-title {
+  margin: 0;
+  font-size: 0.87rem;
+  font-weight: 540;
+  line-height: 1.44;
+  color: var(--text-primary);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  min-height: 2.52em;
+}
+
+.card-progress-block {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  margin-top: auto;
+}
+
+.progress-track {
+  width: 100%;
+  height: 3px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+}
+:global(.spatial-shell.light-mode) .progress-track {
+  background: rgba(17, 19, 24, 0.08);
+}
+
+.progress-fill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--ink-sky);
+  transition: width 0.45s var(--spring-out);
+}
+
+.card-stats {
+  margin: 0;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  font-size: 0.75rem;
+  font-variant-numeric: tabular-nums lining-nums;
+  color: var(--text-secondary);
+}
+
+.stat-sep {
+  color: var(--text-tertiary);
+}
+
+.card-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: 2px;
+}
+
+.shelf-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 30px;
+  padding: 0 12px;
+  border-radius: var(--radius-pill);
+  font: inherit;
+  font-size: 0.77rem;
+  font-weight: 520;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.16s ease, border-color 0.16s ease, color 0.16s ease, opacity 0.16s ease;
+}
+.shelf-btn:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+.shelf-btn-primary {
+  border: 1px solid color-mix(in srgb, var(--primary-color) 36%, var(--hairline-strong));
+  background: color-mix(in srgb, var(--primary-color) 14%, var(--surface-card));
+  color: var(--text-primary);
+}
+.shelf-btn-primary:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--primary-color) 22%, var(--surface-card));
+  border-color: color-mix(in srgb, var(--primary-color) 52%, var(--hairline-strong));
+}
+
+.shelf-btn-ghost {
+  border: 1px solid var(--hairline);
+  background: transparent;
+  color: var(--text-secondary);
+}
+.shelf-btn-ghost:hover:not(:disabled) {
+  background: var(--glass-bg-hover);
+  border-color: var(--hairline-strong);
+  color: var(--text-primary);
+}
+
+.btn-arrow {
+  font-size: 0.74rem;
+  line-height: 1;
+}
+
+/* Smooth glide when an article is marked done */
+.shelf-item-leave-active {
+  transition: opacity 0.22s var(--spring-out), transform 0.22s var(--spring-out);
+}
+.shelf-item-leave-to {
+  opacity: 0;
+  transform: translateY(-4px) scale(0.98);
+}
+
+@media (forced-colors: active) {
+  .continue-shelf,
+  .continue-card,
+  .domain-monogram,
+  .shelf-btn,
+  .shelf-alert,
+  .shelf-alert-dismiss {
+    background: Canvas !important;
+    color: CanvasText !important;
+    border: 1px solid ButtonBorder !important;
+  }
+  .shelf-btn:disabled {
+    color: GrayText !important;
+    border-color: GrayText !important;
+  }
+  .progress-track {
+    border: 1px solid ButtonBorder;
+    background: Canvas;
+  }
+  .progress-fill {
+    forced-color-adjust: none;
+    background: Highlight !important;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .continue-card,
+  .progress-fill,
+  .shelf-btn,
+  .shelf-item-leave-active {
+    transition-duration: 0.01ms !important;
+  }
+  .shelf-item-leave-to {
+    transform: none !important;
+  }
+}
+
+@media (max-width: 840px) {
+  .continue-grid {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 12px;
+  }
+}
+
+@media (max-width: 600px) {
+  .continue-shelf {
+    padding: 18px;
+    gap: 14px;
+  }
+  .card-title {
+    min-height: 0;
+  }
+}
+</style>

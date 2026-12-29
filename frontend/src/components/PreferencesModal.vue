@@ -321,6 +321,24 @@
                     </div>
                   </div>
                 </div>
+
+                <div class="field-block">
+                  <label id="ui-density-label">{{ t.densityLabel }}</label>
+                  <div
+                    class="segmented-switch"
+                    role="switch"
+                    tabindex="0"
+                    aria-labelledby="ui-density-label"
+                    :aria-checked="settings.density === 'compact'"
+                    data-testid="density-toggle"
+                    @click="settings.density = settings.density === 'compact' ? 'comfortable' : 'compact'"
+                    @keydown.space.prevent="settings.density = settings.density === 'compact' ? 'comfortable' : 'compact'"
+                    @keydown.enter.prevent="settings.density = settings.density === 'compact' ? 'comfortable' : 'compact'"
+                  >
+                    <span class="seg-option" :class="{ active: settings.density !== 'compact' }">{{ t.densityComfortable }}</span>
+                    <span class="seg-option" :class="{ active: settings.density === 'compact' }">{{ t.densityCompact }}</span>
+                  </div>
+                </div>
               </div>
             </section>
 
@@ -387,7 +405,7 @@
                   <div v-if="inferenceData" class="telemetry-card" data-testid="inference-status">
                     <div class="telemetry-kv">
                       <span>{{ t.infEmbedLabel }}: <strong>{{ inferenceData.embeddingModel }} ({{ inferenceData.embeddingDim }}d)</strong></span>
-                      <span>ORT: <strong>{{ inferenceData.onnxInstalled ? 'ONNX Runtime' : t.infBuiltin }}</strong></span>
+                      <span>{{ t.infRuntimeLabel }}: <strong>{{ inferenceData.onnxInstalled ? 'ONNX Runtime' : t.infBuiltin }}</strong></span>
                     </div>
                     <div class="telemetry-kv">
                       <span>{{ t.infSyncedLabel }}: <strong>{{ inferenceData.indexedActive }}/{{ inferenceData.totalItems }}</strong></span>
@@ -431,6 +449,99 @@
                     </li>
                   </ul>
                   <p v-if="summaryError" class="callout-banner is-error" role="alert">{{ summaryError }}</p>
+                </div>
+
+                <!-- Local Intelligence Engine / Model Hub Readiness -->
+                <div class="pane-section separated" data-testid="model-hub-panel">
+                  <div class="group-header">
+                    <h4>{{ t.modelHubTitle }}</h4>
+                    <button
+                      type="button"
+                      class="glass-pill-btn mini-btn"
+                      :disabled="maintenance || modelsLoading"
+                      data-testid="refresh-models-status"
+                      @click="$emit('refresh-models-status')"
+                    >
+                      {{ modelsLoading ? t.loading : t.modelHubRefreshBtn }}
+                    </button>
+                  </div>
+                  <p class="hint-copy">{{ t.modelHubHint }}</p>
+
+                  <div v-if="modelsStatus" class="telemetry-card model-hub-card">
+                    <div class="telemetry-kv">
+                      <span>
+                        {{ t.modelHubTierLabel }}:
+                        <strong class="model-tier-tag" :class="`tier-${modelsStatus.engineTier}`" data-testid="model-hub-tier">
+                          {{ modelTierLabel(modelsStatus.engineTier) }}
+                        </strong>
+                      </span>
+                      <span class="micro-pill" :class="{ 'accent-micro-pill': modelsStatus.onnxRuntimeAvailable }">
+                        {{ modelsStatus.onnxRuntimeAvailable ? t.modelHubOrtReady : t.modelHubOrtMissing }}
+                      </span>
+                    </div>
+
+                    <div class="telemetry-kv">
+                      <span>
+                        {{ t.modelHubOllamaSection }}:
+                        <strong>{{ modelsStatus.ollama.reachable ? t.modelHubOllamaReady : t.modelHubOllamaIdle }}</strong>
+                        <template v-if="modelsStatus.ollama.activeModel"> · {{ modelsStatus.ollama.activeModel }}</template>
+                      </span>
+                    </div>
+
+                    <div v-if="modelsStatus.ollama.installedModels.length" class="mini-pills">
+                      <span v-for="tag in modelsStatus.ollama.installedModels.slice(0, 6)" :key="tag" class="micro-pill">
+                        {{ tag }}
+                      </span>
+                    </div>
+
+                    <div class="model-subblock">
+                      <span class="model-subhead">{{ t.modelHubOnnxSection }}</span>
+                      <p v-if="!modelsStatus.installedOnnx.length" class="hint-copy">{{ t.modelHubOnnxEmpty }}</p>
+                      <ul v-else class="compact-list">
+                        <li v-for="bundle in modelsStatus.installedOnnx" :key="`${bundle.task}-${bundle.filename}`" class="compact-row">
+                          <span class="model-row-title">{{ bundle.task }} · {{ bundle.filename }}</span>
+                          <span class="mini-pills">
+                            <span v-if="bundle.sizeMb !== null" class="micro-pill">{{ bundle.sizeMb }} MB</span>
+                            <span class="micro-pill" :class="bundle.valid ? 'ok-pill' : 'warn-pill'">
+                              {{ bundle.valid ? t.modelHubOnnxValid : t.modelHubOnnxInvalid }}
+                            </span>
+                          </span>
+                        </li>
+                      </ul>
+                    </div>
+
+                    <div v-if="modelsStatus.recommendedCatalog.length" class="model-subblock">
+                      <span class="model-subhead">{{ t.modelHubCatalogTitle }}</span>
+                      <ul class="compact-list">
+                        <li v-for="entry in modelsStatus.recommendedCatalog" :key="entry.id" class="catalog-row">
+                          <div class="catalog-row-top">
+                            <span class="model-row-title">
+                              <strong>{{ entry.name }}</strong>
+                              <span class="status-micro"> · {{ entry.runtime }}{{ entry.task ? ` / ${entry.task}` : '' }}</span>
+                            </span>
+                            <span class="mini-pills">
+                              <span v-if="entry.approxSizeMb" class="micro-pill">~{{ entry.approxSizeMb }} MB</span>
+                              <span v-if="entry.minRamGb" class="micro-pill">{{ entry.minRamGb }} GB RAM</span>
+                              <span v-if="entry.installed" class="micro-pill ok-pill">{{ t.modelHubInstalledTag }}</span>
+                            </span>
+                          </div>
+                          <div v-if="entry.command" class="catalog-cmd-row">
+                            <code class="cmd-code">{{ entry.command }}</code>
+                            <button
+                              type="button"
+                              class="glass-pill-btn mini-btn"
+                              :aria-label="`${copiedModelCmdId === entry.id ? t.modelHubCopiedCmdBtn : t.modelHubCopyCmdBtn}: ${entry.name}`"
+                              :data-testid="`copy-model-cmd-${entry.id}`"
+                              @click="copyModelCommand(entry.id, entry.command)"
+                            >
+                              {{ copiedModelCmdId === entry.id ? t.modelHubCopiedCmdBtn : t.modelHubCopyCmdBtn }}
+                            </button>
+                          </div>
+                        </li>
+                      </ul>
+                    </div>
+                  </div>
+                  <p v-if="modelsError" class="callout-banner" role="status" data-testid="model-hub-error">{{ modelsError }}</p>
                 </div>
 
                 <!-- Optional Sidecar AI Nutritionist -->
@@ -769,6 +880,44 @@
                     </button>
                   </div>
                 </div>
+
+                <!-- Sanitized Diagnostics Bundle Export -->
+                <div class="pane-section separated" data-testid="diagnostics-panel">
+                  <h4>{{ t.diagnosticsTitle }}</h4>
+                  <p class="hint-copy">{{ t.diagnosticsHint }}</p>
+                  <p class="status-micro ok-micro">{{ t.diagnosticsPrivacyNote }}</p>
+                  <div class="btn-row">
+                    <button
+                      type="button"
+                      class="glass-pill-btn"
+                      :disabled="maintenance || diagnosticsLoading"
+                      data-testid="copy-diagnostics"
+                      @click="$emit('copy-diagnostics')"
+                    >
+                      {{ diagnosticsLoading ? t.loading : (diagnosticsCopied ? t.diagnosticsCopiedBtn : t.diagnosticsCopyBtn) }}
+                    </button>
+                    <button
+                      type="button"
+                      class="glass-pill-btn primary-btn"
+                      :disabled="maintenance || diagnosticsLoading"
+                      data-testid="download-diagnostics"
+                      @click="$emit('download-diagnostics')"
+                    >
+                      {{ diagnosticsLoading ? t.loading : (diagnosticsDownloaded ? t.diagnosticsDownloadedBtn : t.diagnosticsDownloadBtn) }}
+                    </button>
+                  </div>
+                  <div v-if="diagnosticsBundle" class="telemetry-card" data-testid="diagnostics-preview">
+                    <div class="telemetry-kv">
+                      <span>{{ t.diagnosticsAppLabel }}: <strong>{{ diagnosticsBundle.appVersion }}</strong></span>
+                      <span>{{ diagnosticsBundle.platform.os }} · Python {{ diagnosticsBundle.platform.pythonVersion }}</span>
+                    </div>
+                    <div class="telemetry-kv">
+                      <span>{{ t.diagnosticsDbLabel }}: <strong>{{ diagnosticsBundle.database.itemCount ?? '—' }}</strong> {{ t.diagnosticsItemsUnit }} · <strong>{{ diagnosticsBundle.database.visitCount ?? '—' }}</strong> {{ t.diagnosticsVisitsUnit }}</span>
+                      <span>{{ t.diagnosticsEngineLabel }}: <strong>{{ modelTierLabel(diagnosticsBundle.engine.tier) }}</strong></span>
+                    </div>
+                  </div>
+                  <p v-if="diagnosticsError" class="callout-banner" role="status" data-testid="diagnostics-error">{{ diagnosticsError }}</p>
+                </div>
               </template>
             </section>
 
@@ -794,6 +943,7 @@
 import { ref, computed, watch, nextTick, onMounted, onUnmounted } from 'vue'
 import { formatDwellDuration } from '../dashboard-data.js'
 import { DEFAULT_FONT } from '../i18n/messages.js'
+import { copyTextToClipboard } from '../composables/useErrorFormatting.js'
 
 const REFINED_SWATCHES = [
   { id: 'slate', hex: '#6c8bb8', zh: '雾蓝', en: 'Slate Blue' },
@@ -854,6 +1004,14 @@ const props = defineProps({
   nutritionBatchLoading: { type: Boolean, default: false },
   nutritionMessage: { type: String, default: '' },
   nutritionError: { type: Boolean, default: false },
+  modelsStatus: { type: Object, default: null },
+  modelsLoading: { type: Boolean, default: false },
+  modelsError: { type: String, default: '' },
+  diagnosticsBundle: { type: Object, default: null },
+  diagnosticsLoading: { type: Boolean, default: false },
+  diagnosticsError: { type: String, default: '' },
+  diagnosticsCopied: { type: Boolean, default: false },
+  diagnosticsDownloaded: { type: Boolean, default: false },
 })
 
 const emit = defineEmits([
@@ -872,6 +1030,9 @@ const emit = defineEmits([
   'load-history',
   'check-inference',
   'reindex-embeddings',
+  'refresh-models-status',
+  'copy-diagnostics',
+  'download-diagnostics',
   'save-nutrition-config',
   'clear-nutrition-api-key',
   'probe-ollama',
@@ -894,6 +1055,10 @@ const restoreInputRef = ref(null)
 const scrollFadeTop = ref(false)
 const scrollFadeBottom = ref(false)
 const isCompactViewport = ref(false)
+const copiedModelCmdId = ref('')
+let copiedCmdTimer = null
+let copyCmdSeq = 0
+let unmounted = false
 let compactMediaQuery = null
 let scrollResizeObserver = null
 function teardownScrollObserver() {
@@ -901,6 +1066,11 @@ function teardownScrollObserver() {
     scrollResizeObserver.disconnect()
     scrollResizeObserver = null
   }
+}
+function resetCopiedModelCmd() {
+  copyCmdSeq++
+  clearTimeout(copiedCmdTimer)
+  copiedModelCmdId.value = ''
 }
 function onCompactMediaChange(event) {
   isCompactViewport.value = Boolean(event.matches)
@@ -913,9 +1083,29 @@ onMounted(() => {
   }
 })
 onUnmounted(() => {
+  unmounted = true
+  resetCopiedModelCmd()
   compactMediaQuery?.removeEventListener?.('change', onCompactMediaChange)
   teardownScrollObserver()
 })
+
+function modelTierLabel(tier) {
+  if (tier === 'onnx_local') return props.t.modelHubTierOnnx
+  if (tier === 'ollama_hybrid') return props.t.modelHubTierOllama
+  return props.t.modelHubTierHeuristic
+}
+
+async function copyModelCommand(id, command) {
+  if (!command || unmounted || !props.open) return
+  const seq = ++copyCmdSeq
+  const ok = await copyTextToClipboard(command)
+  if (unmounted || !props.open || !props.connected || seq !== copyCmdSeq || !ok) return
+  copiedModelCmdId.value = id
+  clearTimeout(copiedCmdTimer)
+  copiedCmdTimer = setTimeout(() => {
+    if (!unmounted && seq === copyCmdSeq) copiedModelCmdId.value = ''
+  }, 1800)
+}
 const PREF_TABS = ['connection', 'appearance', 'engine', 'vault']
 const LLM_MODES = ['disabled', 'ollama', 'openai_compatible']
 const accentPresets = REFINED_SWATCHES
@@ -1142,6 +1332,10 @@ watch(
     () => props.maintenanceMessage,
     () => props.summaryError,
     () => props.connectionMessage,
+    () => props.modelsStatus,
+    () => props.modelsError,
+    () => props.diagnosticsBundle,
+    () => props.diagnosticsError,
   ],
   async ([nextTab], [prevTab]) => {
     if (nextTab !== prevTab && scrollAreaRef.value) scrollAreaRef.value.scrollTop = 0
@@ -1169,9 +1363,17 @@ watch(
       }
       modalRef.value?.focus()
     } else {
+      resetCopiedModelCmd()
       scrollFadeTop.value = false
       scrollFadeBottom.value = false
     }
+  }
+)
+
+watch(
+  () => props.connected,
+  isConn => {
+    if (!isConn) resetCopiedModelCmd()
   }
 )
 </script>
@@ -1743,6 +1945,76 @@ watch(
 .warn-micro {
   color: var(--ink-amber);
 }
+.model-hub-card {
+  gap: 10px;
+}
+.model-tier-tag {
+  color: var(--accent-ink);
+}
+.model-tier-tag.tier-onnx_local {
+  color: var(--ink-emerald);
+}
+.model-tier-tag.tier-ollama_hybrid {
+  color: var(--ink-violet);
+}
+.model-subblock {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--hairline);
+}
+.model-subhead {
+  font-size: 0.74rem;
+  font-weight: 560;
+  color: var(--text-secondary);
+}
+.model-row-title {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.ok-pill {
+  color: var(--ink-emerald);
+  border-color: color-mix(in srgb, var(--ink-emerald) 38%, transparent);
+}
+.warn-pill {
+  color: var(--ink-amber);
+  border-color: color-mix(in srgb, var(--ink-amber) 38%, transparent);
+}
+.catalog-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  background: var(--glass-bg-subtle);
+  border: 1px solid var(--hairline);
+  font-size: 0.78rem;
+}
+.catalog-row-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.catalog-cmd-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.cmd-code {
+  font-family: ui-monospace, 'SF Mono', 'JetBrains Mono', 'Cascadia Code', monospace;
+  font-size: 0.72rem;
+  padding: 3px 7px;
+  border-radius: 6px;
+  background: var(--input-bg);
+  border: 1px solid var(--hairline);
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
 
 .pref-fade-enter-active,
 .pref-fade-leave-active {
@@ -1789,6 +2061,8 @@ watch(
   .callout-banner,
   .telemetry-card,
   .compact-row,
+  .catalog-row,
+  .cmd-code,
   .service-pill,
   .micro-pill {
     border: 1px solid ButtonBorder;

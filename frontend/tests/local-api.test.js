@@ -173,3 +173,28 @@ test('B2 & B7: configurable timeoutMs validation, long-route defaults, and 429/4
     error => error.message === 'HTTP_422' && error.status === 422
   )
 })
+
+test('getModelsStatus and getDiagnosticsBundle enforce admin Bearer auth and hit exact contract paths', async () => {
+  const seen = []
+  const api = createLocalApi('http://127.0.0.1:8000', async (url, options) => {
+    seen.push({ url, options })
+    if (url.endsWith('/session')) return ok({ role: 'admin' })
+    if (url.endsWith('/models/status')) return ok({ engine_tier: 'heuristic_only', onnx_runtime_available: false })
+    if (url.endsWith('/diagnostics/bundle')) return ok({ bundle_version: '1.0', app_version: '1.0.0' })
+    return new Response('{}', { status: 404 })
+  })
+  await assert.rejects(api.getModelsStatus(), /NOT_PAIRED/)
+  await assert.rejects(api.getDiagnosticsBundle(), /NOT_PAIRED/)
+  assert.equal(seen.length, 0)
+
+  await api.pair(key)
+  const models = await api.getModelsStatus()
+  assert.equal(models.data.engine_tier, 'heuristic_only')
+  assert.equal(seen[1].url, 'http://127.0.0.1:8000/models/status')
+  assert.equal(seen[1].options.headers.Authorization, 'Bearer ' + key)
+
+  const diag = await api.getDiagnosticsBundle()
+  assert.equal(diag.data.bundle_version, '1.0')
+  assert.equal(seen[2].url, 'http://127.0.0.1:8000/diagnostics/bundle')
+  assert.equal(seen[2].options.headers.Authorization, 'Bearer ' + key)
+})

@@ -424,7 +424,7 @@
                         :key="sim.id"
                         type="button"
                         class="resonance-hit-btn"
-                        @click="openExternalUrl(sim.url)"
+                        @click="openResonanceHit(sim)"
                       >
                         <span class="res-arrow">→</span>
                         <span class="res-title">{{ sim.title || t.untitled }}</span>
@@ -471,11 +471,13 @@
 
 <script setup>
 import { ref, reactive, computed, watch, nextTick } from 'vue'
-import { safeHttpUrl, formatDwellDuration, isMediaConsumptionUrl, classifyDigestionTier } from '../dashboard-data.js'
+import { formatDwellDuration, isMediaConsumptionUrl, classifyDigestionTier } from '../dashboard-data.js'
+import { safeExternalHttpUrl } from '../composables/useErrorFormatting.js'
 
 const props = defineProps({
   open: { type: Boolean, default: false },
   records: { type: Object, required: true },
+  isSample: { type: Boolean, default: false },
   recordsLoading: { type: Boolean, default: false },
   recordsError: { type: Boolean, default: false },
   actionError: { type: String, default: '' },
@@ -556,9 +558,9 @@ watch(
   }
 )
 
-function scrollToHighlighted() {
-  if (!props.highlightedId || !dialogRef.value) return
-  const rawId = String(props.highlightedId)
+function scrollToRecordId(targetId) {
+  if (targetId === null || targetId === undefined || !dialogRef.value) return
+  const rawId = String(targetId)
   const safeId = typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
     ? CSS.escape(rawId)
     : rawId
@@ -569,7 +571,12 @@ function scrollToHighlighted() {
   el?.scrollIntoView?.({ block: 'center', behavior: 'smooth' })
 }
 
-const safeUrl = url => safeHttpUrl(url)
+function scrollToHighlighted() {
+  if (!props.highlightedId) return
+  scrollToRecordId(props.highlightedId)
+}
+
+const safeUrl = url => safeExternalHttpUrl(url, { isSample: props.isSample })
 const formatDwell = ms => formatDwellDuration(ms)
 const formatSimilarityScore = score => (
   typeof score === 'number' && Number.isFinite(score) ? `${Math.round(score * 100)}%` : '—'
@@ -578,9 +585,21 @@ const isNutritionLoading = id => (
   Boolean(props.nutritionLoadingIds?.[id]) || (props.nutritionLoadingId !== null && String(props.nutritionLoadingId) === String(id))
 )
 
-function openExternalUrl(url) {
-  const safe = safeUrl(url)
-  if (safe) window.open(safe, '_blank', 'noopener,noreferrer')
+async function openResonanceHit(sim) {
+  const safe = safeUrl(sim?.url)
+  if (safe) {
+    window.open(safe, '_blank', 'noopener,noreferrer')
+    return
+  }
+  if (sim?.id === null || sim?.id === undefined) return
+  if (!visibleItems.value.some(it => String(it.id) === String(sim.id))) {
+    if (props.records.items.some(it => String(it.id) === String(sim.id))) {
+      activeLens.value = 'all'
+      selectedTags.value = []
+      await nextTick()
+    }
+  }
+  scrollToRecordId(sim.id)
 }
 
 function itemTags(item) {

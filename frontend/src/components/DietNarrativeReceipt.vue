@@ -95,6 +95,25 @@
         <button
           type="button"
           class="receipt-tool-btn"
+          :class="{ done: justExportedMd }"
+          data-testid="export-diet-markdown"
+          @click="exportMarkdownDigest"
+        >
+          <svg v-if="!justExportedMd" viewBox="0 0 24 24" width="13" height="13" stroke="currentColor" stroke-width="1.8" fill="none" aria-hidden="true">
+            <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
+            <polyline points="14 2 14 8 20 8"></polyline>
+            <line x1="8" y1="13" x2="16" y2="13"></line>
+            <line x1="8" y1="17" x2="13" y2="17"></line>
+          </svg>
+          <svg v-else viewBox="0 0 24 24" width="13" height="13" stroke="currentColor" stroke-width="2.1" fill="none" aria-hidden="true">
+            <polyline points="20 6 9 17 4 12"></polyline>
+          </svg>
+          <span>{{ justExportedMd ? t.exportMarkdownDone : t.exportMarkdownBtn }}</span>
+        </button>
+
+        <button
+          type="button"
+          class="receipt-tool-btn"
           :class="{ done: justExportedPng }"
           data-testid="export-diet-card"
           @click="exportShareCardPng"
@@ -254,12 +273,16 @@
 import { ref, computed, onUnmounted } from 'vue'
 import { formatDwellDuration, classifyDigestionTier } from '../dashboard-data.js'
 import { resolveStarCategory } from '../cyber-charts.js'
+import { useMarkdownExport } from '../composables/useMarkdownExport.js'
+import { copyTextToClipboard, localIsoDate } from '../composables/useErrorFormatting.js'
 
 const props = defineProps({
   connected: { type: Boolean, default: false },
   recordsTotal: { type: Number, default: null },
   hasActiveFilters: { type: Boolean, default: false },
   demoMode: { type: Boolean, default: false },
+  isSample: { type: Boolean, default: false },
+  dietMode: { type: String, default: 'balanced' },
   analysis: { type: Object, required: true },
   metabolism: { type: Object, default: null },
   recordsItems: { type: Array, default: () => [] },
@@ -279,12 +302,38 @@ defineEmits(['select-category', 'open-drawer-lens', 'spotlight-bridges', 'reques
 
 const justCopied = ref(false)
 const justExportedPng = ref(false)
+const { justExportedMd, downloadMarkdownDigest } = useMarkdownExport()
 let copyTimer = null
 let pngTimer = null
+let unmounted = false
+let copySeq = 0
 onUnmounted(() => {
+  unmounted = true
+  copySeq++
   clearTimeout(copyTimer)
   clearTimeout(pngTimer)
 })
+
+function exportMarkdownDigest() {
+  downloadMarkdownDigest({
+    analysis: props.analysis,
+    metabolism: props.metabolism,
+    topicBreakdown: props.topicBreakdown,
+    digestionStats: digestionStats.value,
+    archetype: archetype.value,
+    echoMeta: props.echoMeta,
+    domainNutrition: domainNutrition.value,
+    recordsItems: props.recordsItems,
+    windowDays: effectiveWindowDays.value,
+    activeCategory: props.activeCategory,
+    activeTopicLabel: props.activeTopicLabel,
+    crossBridgeCount: props.crossBridgeCount,
+    dietMode: props.dietMode,
+    lang: props.lang,
+    date: localIsoDate(),
+    isSample: props.isSample,
+  })
+}
 
 function onPointerMove(event) {
   const card = event.currentTarget
@@ -720,48 +769,17 @@ function buildMarkdownSummary() {
   return lines.join('\n')
 }
 
-function legacyCopyText(text) {
-  const area = document.createElement('textarea')
-  area.value = text
-  area.setAttribute('readonly', '')
-  area.style.position = 'fixed'
-  area.style.top = '-9999px'
-  area.style.opacity = '0'
-  document.body.appendChild(area)
-  try {
-    area.select()
-    return Boolean(document.execCommand && document.execCommand('copy'))
-  } catch {
-    return false
-  } finally {
-    area.remove()
-  }
-}
-
 async function copyMarkdownBrief() {
+  if (unmounted) return
+  const seq = ++copySeq
   const md = buildMarkdownSummary()
-  let copied = false
-  if (navigator?.clipboard?.writeText) {
-    try {
-      await navigator.clipboard.writeText(md)
-      copied = true
-    } catch {
-      copied = legacyCopyText(md)
-    }
-  } else {
-    copied = legacyCopyText(md)
-  }
-  if (!copied) return
+  const copied = await copyTextToClipboard(md)
+  if (unmounted || seq !== copySeq || !copied) return
   justCopied.value = true
   clearTimeout(copyTimer)
-  copyTimer = setTimeout(() => { justCopied.value = false }, 1800)
-}
-
-function localIsoDate(date = new Date()) {
-  const y = date.getFullYear()
-  const m = String(date.getMonth() + 1).padStart(2, '0')
-  const d = String(date.getDate()).padStart(2, '0')
-  return `${y}-${m}-${d}`
+  copyTimer = setTimeout(() => {
+    if (!unmounted && seq === copySeq) justCopied.value = false
+  }, 1800)
 }
 
 function drawRoundedRect(ctx, x, y, w, h, r) {

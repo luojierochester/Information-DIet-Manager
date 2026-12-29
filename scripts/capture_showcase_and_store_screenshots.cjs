@@ -427,6 +427,23 @@ function buildExtensionStageHtml(popupDataUrl, iconDataUrl) {
 async function captureExtensionPopupPng(apiUrl, collectorKey, tempRoot) {
   const profileDir = path.join(tempRoot, 'ext-profile');
   fs.mkdirSync(profileDir, { recursive: true });
+  const stagedExtDir = path.join(tempRoot, 'ext-staged-v060');
+  fs.cpSync(EXTENSION_DIR, stagedExtDir, {
+    recursive: true,
+    filter: src => {
+      const rel = path.relative(EXTENSION_DIR, src);
+      if (!rel) return true;
+      const head = rel.split(path.sep)[0];
+      return head !== 'node_modules' && head !== 'tests' && head !== 'store-assets';
+    },
+  });
+  const stagedManifestPath = path.join(stagedExtDir, 'manifest.json');
+  const stagedManifest = JSON.parse(fs.readFileSync(stagedManifestPath, 'utf8'));
+  const hostPerms = Array.isArray(stagedManifest.host_permissions) ? stagedManifest.host_permissions.slice() : [];
+  if (!hostPerms.includes('http://reading.example/*')) hostPerms.push('http://reading.example/*');
+  stagedManifest.host_permissions = hostPerms;
+  fs.writeFileSync(stagedManifestPath, JSON.stringify(stagedManifest, null, 2), 'utf8');
+
   const articleServer = http.createServer((req, res) => {
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
     res.end(`<!doctype html><html lang="zh-CN"><head>
@@ -448,8 +465,8 @@ async function captureExtensionPopupPng(apiUrl, collectorKey, tempRoot) {
       colorScheme: 'dark',
       deviceScaleFactor: 2,
       args: [
-        `--disable-extensions-except=${EXTENSION_DIR}`,
-        `--load-extension=${EXTENSION_DIR}`,
+        `--disable-extensions-except=${stagedExtDir}`,
+        `--load-extension=${stagedExtDir}`,
         '--host-resolver-rules=MAP reading.example 127.0.0.1',
         '--no-proxy-server',
         '--hide-scrollbars',
@@ -463,6 +480,12 @@ async function captureExtensionPopupPng(apiUrl, collectorKey, tempRoot) {
     await popup.setViewportSize({ width: 372, height: 560 });
     await popup.goto(popupUrl);
     await popup.evaluate(() => document.fonts.ready);
+
+    // Ensure v0.6.0 dynamic content script is registered for the synthetic reading.example origin
+    await until(async () => {
+      const state = await popup.evaluate(() => chrome.runtime.sendMessage({ type: 'GET_PERMISSION_STATE' }));
+      return Array.isArray(state?.grantedOrigins) && state.grantedOrigins.includes('http://reading.example/*');
+    }, 'v0.6.0 synthetic origin permission');
 
     // Pair with synthetic collector key & configure endpoint
     await popup.locator('#settingsDetails').evaluate(el => { el.open = true; });

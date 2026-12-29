@@ -79,7 +79,7 @@
                 class="curtain-clear-icon"
                 :class="{ 'is-empty': !filterDraft.q && !filterDraft.source && !hasActiveFilters && !rankedData }"
                 @click="$emit('clear-filter')"
-                :disabled="!connected || maintenance || recordsLoading || rankedLoading || (!hasActiveFilters && !filterDraft.q && !filterDraft.source && !rankedData)"
+                :disabled="!connected || maintenance || recordsLoading || (!hasActiveFilters && !filterDraft.q && !filterDraft.source && !rankedData)"
                 :title="t.resetFilterBtn"
                 :aria-label="t.resetFilterBtn"
                 data-testid="clear-filter"
@@ -110,7 +110,7 @@
                 :value="filterDraft.mode"
                 @change="$emit('update-mode', $event.target.value)"
                 :aria-label="t.searchModeLabel"
-                :disabled="!connected || maintenance || recordsLoading || rankedLoading"
+                :disabled="!connected || maintenance || recordsLoading"
                 data-testid="search-mode"
               >
                 <option value="snapshot">{{ t.searchModes.snapshot }}</option>
@@ -125,7 +125,7 @@
                 type="button"
                 class="scope-tab"
                 :class="{ active: filterDraft.mode === modeId }"
-                :disabled="!connected || maintenance || recordsLoading || rankedLoading"
+                :disabled="!connected || maintenance || recordsLoading"
                 @click="$emit('update-mode', modeId)"
               >
                 {{ t.searchModes[modeId] }}
@@ -138,7 +138,7 @@
                 :value="filterDraft.source"
                 @change="$emit('update-source', $event.target.value)"
                 :aria-label="t.sourceFilterLabel"
-                :disabled="!connected || maintenance || recordsLoading || rankedLoading"
+                :disabled="!connected || maintenance || recordsLoading"
                 data-testid="records-source"
               >
                 <option v-for="src in sourceOptions" :key="src.val || 'all'" :value="src.val">
@@ -192,6 +192,28 @@
                     </span>
                     <kbd class="idm-kbd row-enter-key" aria-hidden="true">↵</kbd>
                   </a>
+                  <button
+                    v-else-if="hit.id !== null && hit.id !== undefined"
+                    type="button"
+                    class="arrow-row-btn"
+                    :class="{ 'is-key-selected': activeRowIndex === idx }"
+                    :data-key-selected="activeRowIndex === idx ? 'true' : null"
+                    @mouseenter="activeRowIndex = idx"
+                    @click="$emit('inspect-item', hit.id)"
+                  >
+                    <span class="row-monogram" :style="monogramStyle(hit.url)" aria-hidden="true">{{ monogramChar(hit.url, hit.title) }}</span>
+                    <span class="arrow-row-title">
+                      <template v-for="(seg, sIdx) in highlightSegments(hit.title || t.untitled)" :key="sIdx">
+                        <mark v-if="seg.match" class="match-hl">{{ seg.text }}</mark>
+                        <template v-else>{{ seg.text }}</template>
+                      </template>
+                    </span>
+                    <span class="arrow-row-meta" :title="matchScoreTitle(hit)">
+                      <span v-if="hostnameOf(hit.url)" class="meta-host">{{ hostnameOf(hit.url) }}</span>
+                      <span v-if="matchCueLabel(hit, idx)" class="meta-badge" :class="{ 'is-top': idx === 0 && typeof hit?.search_meta?.score === 'number' }">{{ matchCueLabel(hit, idx) }}</span>
+                    </span>
+                    <kbd class="idm-kbd row-enter-key" aria-hidden="true">↵</kbd>
+                  </button>
                   <div
                     v-else
                     class="arrow-row-link is-static"
@@ -245,10 +267,12 @@
                     class="arrow-row-btn"
                     :class="{ 'is-key-selected': !rankedData && activeRowIndex === idx }"
                     :data-key-selected="!rankedData && activeRowIndex === idx ? 'true' : null"
-                    @click="$emit('update-query', item.title || ''); $emit('apply-filter')"
+                    @mouseenter="!rankedData && (activeRowIndex = idx)"
+                    @click="item.id !== null && item.id !== undefined ? $emit('inspect-item', item.id) : ($emit('update-query', item.title || ''), $emit('apply-filter'))"
                   >
                     <span class="row-monogram" :style="monogramStyle(item.url)" aria-hidden="true">{{ monogramChar(item.url, item.title) }}</span>
                     <span class="arrow-row-title">{{ item.title || t.untitled }}</span>
+                    <span class="arrow-row-meta"><span v-if="hostnameOf(item.url)" class="meta-host">{{ hostnameOf(item.url) }}</span></span>
                     <kbd class="idm-kbd row-enter-key" aria-hidden="true">↵</kbd>
                   </button>
                 </li>
@@ -281,6 +305,20 @@
                     </span>
                     <kbd class="idm-kbd row-enter-key" aria-hidden="true">↵</kbd>
                   </a>
+                  <button
+                    v-else-if="sim.id !== null && sim.id !== undefined"
+                    type="button"
+                    class="arrow-row-btn"
+                    @click="$emit('inspect-item', sim.id)"
+                  >
+                    <span class="row-monogram" :style="monogramStyle(sim.url)" aria-hidden="true">{{ monogramChar(sim.url, sim.title) }}</span>
+                    <span class="arrow-row-title">{{ sim.title || t.untitled }}</span>
+                    <span class="arrow-row-meta">
+                      <span v-if="hostnameOf(sim.url)" class="meta-host">{{ hostnameOf(sim.url) }}</span>
+                      <span class="meta-badge">{{ formatSimilarityScore(sim.similarity_score) }}</span>
+                    </span>
+                    <kbd class="idm-kbd row-enter-key" aria-hidden="true">↵</kbd>
+                  </button>
                   <div v-else class="arrow-row-link is-static">
                     <span class="row-monogram" :style="monogramStyle(sim.url)" aria-hidden="true">{{ monogramChar(sim.url, sim.title) }}</span>
                     <span class="arrow-row-title">{{ sim.title || t.untitled }}</span>
@@ -334,10 +372,10 @@
                 type="button"
                 class="footer-submit-btn"
                 @click="$emit('apply-filter')"
-                :disabled="!connected || maintenance || recordsLoading || rankedLoading"
+                :disabled="!connected || maintenance || recordsLoading"
                 data-testid="apply-filter"
               >
-                <span>{{ rankedLoading || recordsLoading ? t.loading : t.filterBtn }}</span>
+                <span>{{ recordsLoading ? t.loading : t.filterBtn }}</span>
                 <kbd class="idm-kbd">↵</kbd>
               </button>
             </div>
@@ -353,12 +391,13 @@
 
 <script setup>
 import { ref, computed, watch, nextTick, onUnmounted } from 'vue'
-import { safeHttpUrl } from '../dashboard-data.js'
+import { safeExternalHttpUrl } from '../composables/useErrorFormatting.js'
 
 const props = defineProps({
   open: { type: Boolean, default: false },
   isLightMode: { type: Boolean, default: false },
   connected: { type: Boolean, default: false },
+  isSample: { type: Boolean, default: false },
   maintenance: { type: Boolean, default: false },
   recordsLoading: { type: Boolean, default: false },
   rankedLoading: { type: Boolean, default: false },
@@ -383,6 +422,7 @@ const emit = defineEmits([
   'clear-filter',
   'select-record',
   'find-similar',
+  'inspect-item',
 ])
 
 const queryInputRef = ref(null)
@@ -499,6 +539,10 @@ function onEnterKey(event) {
       window.open(href, '_blank', 'noopener,noreferrer')
       return
     }
+    if (target.id !== null && target.id !== undefined) {
+      emit('inspect-item', target.id)
+      return
+    }
     if (target.title) {
       emit('update-query', target.title)
     }
@@ -538,7 +582,7 @@ function matchScoreTitle(hit) {
   return `${isRrf ? 'Raw RRF score' : 'Raw match score'}: ${score.toFixed(3)}`
 }
 
-const safeUrl = url => safeHttpUrl(url)
+const safeUrl = url => safeExternalHttpUrl(url, { isSample: props.isSample })
 const formatSimilarityScore = score => (
   typeof score === 'number' && Number.isFinite(score) ? `${Math.round(score * 100)}%` : '—'
 )

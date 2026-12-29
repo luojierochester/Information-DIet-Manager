@@ -93,14 +93,14 @@ async function run() {
   backend.on('error', error => { backendLog += error.message; });
   await until(async () => { try { return (await fetch(api + '/health')).ok; } catch { return false; } }, 'backend');
   for (let i = 0; i < 2; i++) assert.equal((await fetch(api + '/collect', { method: 'POST', headers: { Authorization: 'Bearer ' + collector, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ url: 'https://example.invalid/' + i, title: 'Synthetic page ' + i, text: 'Synthetic content', tags: ['W'.repeat(40)], ts: Date.now(), source: 'plugin' }) })).status, 200);
+    body: JSON.stringify({ url: 'https://example.com/' + i, title: 'Synthetic page ' + i, text: 'Synthetic content', tags: ['W'.repeat(40)], ts: Date.now(), source: 'plugin' }) })).status, 200);
   await command(['-c', [
     'import sqlite3, sys',
     'from src.hyh.utils import normalize_text, sha256_hex',
     'with sqlite3.connect(sys.argv[1]) as conn:',
     '    for index, text in enumerate((sys.argv[2], None)):',
     '        title = "Synthetic page " + str(index)',
-    '        result = conn.execute("UPDATE items SET text = ?, content_hash = ? WHERE url = ?", (text, sha256_hex(normalize_text(title, text)), "https://example.invalid/" + str(index)))',
+    '        result = conn.execute("UPDATE items SET text = ?, content_hash = ? WHERE url = ?", (text, sha256_hex(normalize_text(title, text)), "https://example.com/" + str(index)))',
     '        assert result.rowcount == 1',
   ].join('\n'), database, legacyText], { cwd: root, env: { ...process.env, PYTHONUTF8: '1' } }, pythonExec);
   await command([path.join(root, 'frontend/node_modules/vite/bin/vite.js'), 'build', '--outDir', dist], {
@@ -315,8 +315,8 @@ async function run() {
   const downloadPromise = page.waitForEvent('download'); await page.getByTestId('backup').click();
   const download = await downloadPromise, backupPath = path.join(temp, 'backup.json'); await download.saveAs(backupPath);
   const backup = JSON.parse(fs.readFileSync(backupPath, 'utf8')); assert.equal(backup.items.length, 2);
-  assert.equal(backup.items.find(item => item.url === 'https://example.invalid/0').text, legacyText);
-  assert.equal(backup.items.find(item => item.url === 'https://example.invalid/1').text, null);
+  assert.equal(backup.items.find(item => item.url === 'https://example.com/0').text, legacyText);
+  assert.equal(backup.items.find(item => item.url === 'https://example.com/1').text, null);
   assert.equal(fs.readFileSync(backupPath, 'utf8').includes(admin), false);
   await until(async () => !(await page.getByTestId('backup').isDisabled()), 'backup complete');
   await page.screenshot({ path: path.join(artifacts, 'connected.png'), fullPage: true });
@@ -332,11 +332,11 @@ async function run() {
     '    return hashlib.sha256("\\n".join(conn.iterdump()).encode("utf-8")).hexdigest()',
     'with sqlite3.connect(database) as conn:',
     '    if action == "seed":',
-    '        row = conn.execute("SELECT id, url, url_hash FROM items WHERE url = ?", ("https://example.invalid/1",)).fetchone()',
+    '        row = conn.execute("SELECT id, url, url_hash FROM items WHERE url = ?", ("https://example.com/1",)).fetchone()',
     '        assert row is not None',
     '        revision = conn.execute("SELECT revision FROM items_revision WHERE singleton = 1").fetchone()[0]',
     '        state = {"row": row, "revision": revision, "before": snapshot(conn)}',
-    '        conn.execute("UPDATE items SET url = ?, url_hash = NULL WHERE id = ?", ("https://EXAMPLE.invalid:443/0#backup-409-fixture", row[0]))',
+    '        conn.execute("UPDATE items SET url = ?, url_hash = NULL WHERE id = ?", ("https://EXAMPLE.com:443/0#backup-409-fixture", row[0]))',
     '        conn.commit()',
     '        state["conflict"] = snapshot(conn)',
     '        state_file.write_text(json.dumps(state), encoding="utf-8")',
@@ -475,7 +475,7 @@ async function run() {
   }, { times: 1 });
   await hideSettings();
   await until(() => Boolean(releaseBackground), 'real background poll in flight', 35000);
-  const duringPollUrl = 'https://example.invalid/arrived-during-background-poll';
+  const duringPollUrl = 'https://example.com/arrived-during-background-poll';
   const duringPollCollection = await fetch(api + '/collect', { method: 'POST', headers: { Authorization: 'Bearer ' + collector, 'Content-Type': 'application/json' },
     body: JSON.stringify({ url: duringPollUrl, title: 'Page collected after background snapshot', text: 'Synthetic polling race', ts: Date.now(), source: 'plugin' }) });
   assert.equal(duringPollCollection.status, 200);
@@ -538,7 +538,7 @@ async function run() {
   // Cursor snapshot pagination
   for (let i = 2; i < 53; i++) {
     const response = await fetch(api + '/collect', { method: 'POST', headers: { Authorization: 'Bearer ' + collector, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ url: 'https://example.invalid/' + i, title: 'Synthetic page ' + i, text: 'Synthetic pagination content', ts: Date.now(), source: 'plugin' }) });
+      body: JSON.stringify({ url: 'https://example.com/' + i, title: 'Synthetic page ' + i, text: 'Synthetic pagination content', ts: Date.now(), source: 'plugin' }) });
     assert.equal(response.status, 200); assert.equal((await response.json()).inserted, 1);
   }
   const seededPageResponse = page.waitForResponse(response => {
@@ -574,7 +574,7 @@ async function run() {
   const expectedSnapshotUrls = (await (await fetch(api + '/items?page_size=200', { headers })).json()).items.map(item => item.url);
   const paginationBackup = await (await fetch(api + '/data/backup', { headers })).json();
   const snapshotStatus = await page.getByTestId('records-status').textContent();
-  const arrivalUrl = 'https://example.invalid/new-during-pagination';
+  const arrivalUrl = 'https://example.com/new-during-pagination';
   const arrivalResponse = await fetch(api + '/collect', { method: 'POST', headers: { Authorization: 'Bearer ' + collector, 'Content-Type': 'application/json' },
     body: JSON.stringify({ url: arrivalUrl, title: 'New arrival during pagination', text: 'Synthetic arrival', ts: Date.now(), source: 'plugin' }) });
   assert.equal(arrivalResponse.status, 200); assert.equal((await arrivalResponse.json()).inserted, 1);
@@ -723,8 +723,8 @@ async function run() {
   const importTs = Date.now() - 2000;
   fs.writeFileSync(csvPath, [
     'url,title,text,ts,source,channel',
-    `https://example.invalid/import-alpha,Quantum Rust Architecture,Deep systems notes and async runtime,${importTs},import,edu`,
-    `https://example.invalid/import-beta,Quantum Rust Benchmarks,Deep systems notes and scheduler latency,${importTs + 1000},import,edu`,
+    `https://example.com/import-alpha,Quantum Rust Architecture,Deep systems notes and async runtime,${importTs},import,edu`,
+    `https://example.com/import-beta,Quantum Rust Benchmarks,Deep systems notes and scheduler latency,${importTs + 1000},import,edu`,
   ].join('\n'), 'utf8');
   await page.getByTestId('import-file').setInputFiles(csvPath);
   await page.getByTestId('import-submit').click();
@@ -776,7 +776,7 @@ async function run() {
   assert.equal((await fetch(api + '/analyze/run', { method: 'POST', headers })).status, 200);
   assert.equal((await fetch(api + '/collect/visit', {
     method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ url: 'https://example.invalid/import-alpha', visited_at: importTs, active_dwell_ms: 150000, max_scroll_pct: 88 }),
+    body: JSON.stringify({ url: 'https://example.com/import-alpha', visited_at: importTs, active_dwell_ms: 150000, max_scroll_pct: 88 }),
   })).status, 200);
 
   // Verify Cognitive Metabolism Rings and Diet Mode Dock -> /diet/pulse

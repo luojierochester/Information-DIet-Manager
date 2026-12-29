@@ -165,5 +165,7 @@ export function createLocalApi(base, fetchImpl = fetch) {
     get: (path, options) => request('GET', path, undefined, options),
     post: (path, data, options) => request('POST', path, data, options),
     delete: (path, options) => request('DELETE', path, undefined, options),
+    getModelsStatus: (options) => request('GET', '/models/status', undefined, options),
+    getDiagnosticsBundle: (options) => request('GET', '/diagnostics/bundle', undefined, options),
   }
 }
