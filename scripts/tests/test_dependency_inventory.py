@@ -71,7 +71,15 @@ class DependencyInventoryTests(unittest.TestCase):
                 locked["packages"]["node_modules/sample"]["dev"] = True
             self.put_json(f"{directory}/package.json", manifest)
             self.put_json(f"{directory}/package-lock.json", locked)
-        self.put_json(inventory.EXTENSION_MANIFEST, {"content_scripts": [{"js": ["readability.js", "content.js"]}]})
+        self.put_json(inventory.EXTENSION_MANIFEST, {
+            "manifest_version": 3,
+            "permissions": ["storage", "alarms", "scripting", "activeTab"],
+            "optional_host_permissions": ["http://*/*", "https://*/*"],
+        })
+        self.put(
+            inventory.EXTENSION_BACKGROUND,
+            "chrome.scripting.registerContentScripts([{ id: 'idm-collector-content', js: ['readability.js', 'content.js'] }]);\n",
+        )
         self.put(inventory.VENDOR_PATH, "/* Synthetic license declaration */\n/* Based on ancestor 1.7.1 */\nfunction Readability() {}\n")
         self.put_json(inventory.PROVENANCE_PATH, provenance((self.root / inventory.VENDOR_PATH).read_bytes()))
 
@@ -294,9 +302,22 @@ class DependencyInventoryTests(unittest.TestCase):
         vendor = self.build()["vendored_files"][0]
         self.assertIsNone(vendor["header_declarations"])
         self.assertIsNone(vendor["version"])
+        self.assertEqual(vendor["referenced_by"], inventory.EXTENSION_BACKGROUND)
+        # Missing reference in both manifest and background.js fails closed
+        self.put(inventory.EXTENSION_BACKGROUND, "console.log('no dynamic script');\n")
+        with self.assertRaisesRegex(ValueError, "readability.js"):
+            self.build()
+        # Static content_scripts without readability.js also fails closed
         self.put_json(inventory.EXTENSION_MANIFEST, {"content_scripts": [{"js": ["content.js"]}]})
         with self.assertRaises(ValueError):
             self.build()
+        # Restoring background.js dynamic executeScript reference succeeds cleanly
+        self.put_json(inventory.EXTENSION_MANIFEST, {"manifest_version": 3})
+        self.put(
+            inventory.EXTENSION_BACKGROUND,
+            "chrome.scripting.executeScript({ target: { tabId: 1 }, files: ['readability.js', 'content.js'] });\n",
+        )
+        self.assertEqual(self.build()["vendored_files"][0]["referenced_by"], inventory.EXTENSION_BACKGROUND)
 
     def test_lf_and_crlf_source_matches_keep_actual_raw_hash_distinct(self):
         source = self.root / inventory.VENDOR_PATH
@@ -306,7 +327,7 @@ class DependencyInventoryTests(unittest.TestCase):
         second = self.build()
         vendor_lf, vendor_crlf = first["vendored_files"][0], second["vendored_files"][0]
         self.assertEqual(first["schema_version"], 2)
-        self.assertEqual(len(first["inputs"]), 14)
+        self.assertEqual(len(first["inputs"]), 15)
         self.assertEqual(vendor_lf["source_match"]["method"], "byte-identical")
         self.assertEqual(vendor_crlf["source_match"]["method"], "crlf-only")
         self.assertEqual(vendor_lf["source_match"]["upstream_lf"], vendor_crlf["source_match"]["upstream_lf"])
@@ -492,6 +513,7 @@ class DependencyInventoryTests(unittest.TestCase):
         actual = json.loads(first.read_bytes())
         self.assertEqual([row["path"] for row in actual["inputs"]], list(inventory.INPUT_PATHS))
         self.assertEqual(actual["vendored_files"][0]["path"], inventory.VENDOR_PATH)
+        self.assertEqual(actual["vendored_files"][0]["referenced_by"], inventory.EXTENSION_BACKGROUND)
         self.assertEqual(actual["vendored_files"][0]["source_match"]["upstream_commit"],
                          "d7949dc47dd9ed9ee1d3b34ffdcf3bce28cde435")
         self.assertIn(actual["vendored_files"][0]["source_match"]["method"], ("byte-identical", "crlf-only"))

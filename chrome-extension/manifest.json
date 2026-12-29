@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "default_locale": "zh_CN",
   "name": "__MSG_extName__",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "minimum_chrome_version": "120",
   "incognito": "not_allowed",
   "description": "__MSG_extDescription__",
@@ -14,9 +14,19 @@
   },
   "permissions": [
     "storage",
-    "alarms"
+    "alarms",
+    "scripting",
+    "activeTab"
   ],
   "host_permissions": [
+    "http://127.0.0.1/*",
+    "http://localhost/*",
+    "http://[::1]/*",
+    "https://127.0.0.1/*",
+    "https://localhost/*",
+    "https://[::1]/*"
+  ],
+  "optional_host_permissions": [
     "http://*/*",
     "https://*/*"
   ],
@@ -35,24 +45,5 @@
     },
     "default_title": "__MSG_extName__",
     "default_popup": "popup.html"
-  },
-  "content_scripts": [
-    {
-      "matches": ["http://*/*", "https://*/*"],
-      "exclude_matches": [
-        "http://localhost/*",
-        "https://localhost/*",
-        "http://*.localhost/*",
-        "https://*.localhost/*",
-        "http://127.0.0.1/*",
-        "https://127.0.0.1/*",
-        "http://[::1]/*",
-        "https://[::1]/*",
-        "http://0.0.0.0/*",
-        "https://0.0.0.0/*"
-      ],
-      "js": ["readability.js", "content.js"],
-      "run_at": "document_idle"
-    }
-  ]
+  }
 }

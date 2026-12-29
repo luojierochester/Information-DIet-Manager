@@ -4,7 +4,7 @@
     "description": "Extension name shown in Chrome toolbar, chrome://extensions, and Chrome Web Store (<= 75 chars)."
   },
   "extDescription": {
-    "message": "像管理日常饮食一样管理每天摄入的信息。经用户开启后，在本机提纯网页净菜摘要、度量阅读消化节律与瀑布流零嘴时长，仅限回环、零上云。",
+    "message": "像管理日常饮食一样管理每天摄入的信息。按站或全网授权并开启后，仅在本机回环提纯网页净菜摘要、阅读消化节律与瀑布流零嘴时长，零上云。",
     "description": "Plain-text extension description (<= 132 chars) aligned with the founding principle and explicit opt-in loopback-only design."
   }
 }

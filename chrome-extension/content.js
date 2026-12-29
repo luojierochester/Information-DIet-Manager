@@ -1,5 +1,7 @@
 (() => {
   'use strict';
+  if (globalThis.__idmCollectorMounted) return;
+  globalThis.__idmCollectorMounted = true;
   const monotonicNow = () => (typeof performance !== 'undefined' && typeof performance.now === 'function'
     ? performance.now() : Date.now());
   let lastAcknowledged = '', acknowledgedUrl = '', acknowledgedTs = 0;
@@ -525,6 +527,7 @@
   function teardown() {
     if (tornDown) return;
     tornDown = true;
+    globalThis.__idmCollectorMounted = false;
     clearTimeout(timer); timer = null;
     if (pollIntervalId !== null) { clearInterval(pollIntervalId); pollIntervalId = null; }
     if (mutationObserver) {
@@ -868,44 +871,49 @@
     observedUrl = cleanHref;
     schedule(300, true);
   }
-  chrome.runtime.onMessage.addListener(onRuntimeMessage);
-  document.addEventListener('visibilitychange', onVisibilityChange);
-  document.addEventListener('freeze', onFreeze);
-  window.addEventListener('scroll', updateScrollDepth, { passive: true });
-  window.addEventListener('pagehide', onPageHide);
-  window.addEventListener('pageshow', onPageShow);
-  window.addEventListener('popstate', onPopState);
-  window.addEventListener('focus', onWindowFocus);
-  window.addEventListener('blur', onWindowBlur);
-  window.addEventListener('pointerdown', onUserActivity, { passive: true });
-  window.addEventListener('mousemove', onMouseMove, { passive: true });
-  window.addEventListener('keydown', onUserActivity, { passive: true });
-  window.addEventListener('wheel', onUserActivity, { passive: true });
-  window.addEventListener('touchstart', onUserActivity, { passive: true });
-  mutationObserver = new MutationObserver(() => {
-    if (tornDown || !isContextAlive()) { teardown(); return; }
-    schedule();
-  });
-  mutationObserver.observe(document.documentElement, { childList: true, subtree: true, characterData: true });
-  // Content scripts run in an isolated world: patching history here does not intercept page-world SPA navigation.
-  pollIntervalId = setInterval(() => {
-    if (tornDown || !isContextAlive()) { teardown(); return; }
-    const cleanHref = cleanUrl(location.href);
-    const nowMono = monotonicNow();
-    if (observedUrl !== cleanHref) {
-      if (acknowledgedUrl && cleanHref !== acknowledgedUrl) flushVisitTelemetry(true, true);
-      if (feedUrl && cleanHref !== feedUrl) void flushFeedTelemetry(true, true);
-      observedUrl = cleanHref;
-      if (document.visibilityState === 'visible') schedule(300, true);
-    } else if (document.visibilityState === 'visible') {
-      syncDwellClock(nowMono);
-      if (acknowledgedUrl && cleanHref === acknowledgedUrl && nowMono - lastFlushedAt >= 30000) {
-        flushVisitTelemetry(false);
+  try {
+    if (!document.documentElement) { teardown(); return; }
+    chrome.runtime.onMessage.addListener(onRuntimeMessage);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    document.addEventListener('freeze', onFreeze);
+    window.addEventListener('scroll', updateScrollDepth, { passive: true });
+    window.addEventListener('pagehide', onPageHide);
+    window.addEventListener('pageshow', onPageShow);
+    window.addEventListener('popstate', onPopState);
+    window.addEventListener('focus', onWindowFocus);
+    window.addEventListener('blur', onWindowBlur);
+    window.addEventListener('pointerdown', onUserActivity, { passive: true });
+    window.addEventListener('mousemove', onMouseMove, { passive: true });
+    window.addEventListener('keydown', onUserActivity, { passive: true });
+    window.addEventListener('wheel', onUserActivity, { passive: true });
+    window.addEventListener('touchstart', onUserActivity, { passive: true });
+    mutationObserver = new MutationObserver(() => {
+      if (tornDown || !isContextAlive()) { teardown(); return; }
+      schedule();
+    });
+    mutationObserver.observe(document.documentElement, { childList: true, subtree: true, characterData: true });
+    // Content scripts run in an isolated world: patching history here does not intercept page-world SPA navigation.
+    pollIntervalId = setInterval(() => {
+      if (tornDown || !isContextAlive()) { teardown(); return; }
+      const cleanHref = cleanUrl(location.href);
+      const nowMono = monotonicNow();
+      if (observedUrl !== cleanHref) {
+        if (acknowledgedUrl && cleanHref !== acknowledgedUrl) flushVisitTelemetry(true, true);
+        if (feedUrl && cleanHref !== feedUrl) void flushFeedTelemetry(true, true);
+        observedUrl = cleanHref;
+        if (document.visibilityState === 'visible') schedule(300, true);
+      } else if (document.visibilityState === 'visible') {
+        syncDwellClock(nowMono);
+        if (acknowledgedUrl && cleanHref === acknowledgedUrl && nowMono - lastFlushedAt >= 30000) {
+          flushVisitTelemetry(false);
+        }
+        if (feedUrl && cleanHref === feedUrl && nowMono - feedLastFlushedAt >= 15000) {
+          void flushFeedTelemetry(false);
+        }
       }
-      if (feedUrl && cleanHref === feedUrl && nowMono - feedLastFlushedAt >= 15000) {
-        void flushFeedTelemetry(false);
-      }
-    }
-  }, 1000);
-  schedule(300);
+    }, 1000);
+    schedule(300);
+  } catch {
+    teardown();
+  }
 })();

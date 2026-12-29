@@ -19,9 +19,9 @@
       </div>
     </header>
 
-    <section id="optInBanner" class="zone disclosure-zone" role="region" aria-label="首次开启隐私告知">
+    <section id="optInBanner" class="zone disclosure-zone" role="region" aria-label="按需授权与隐私告知">
       <div class="disclosure-head">
-        <span class="disclosure-title">首次开启前请确认 · 默认关闭</span>
+        <span class="disclosure-title">选择允许记录的网站 · 默认关闭</span>
         <a id="privacyLink" class="disclosure-link" href="privacy.html" target="_blank" rel="noopener noreferrer">隐私说明 ↗</a>
       </div>
       <ul class="privacy-label-row" aria-label="本地处理摘要">
@@ -47,13 +47,21 @@
           <span>跳过无痕页</span>
         </li>
       </ul>
-      <p class="trust-note">仅向本机回环同步，零数据上云。</p>
+      <div class="consent-actions">
+        <button id="grantCurrentSiteBtn" type="button" class="consent-primary" disabled>仅授权当前站点</button>
+        <button id="grantAllSitesBtn" type="button" class="consent-secondary" disabled>授权所有网页</button>
+      </div>
+      <p id="optInScopeNote" class="trust-note">仅在你允许的网站记录阅读时长与文章摘要，绝不拦截网页，数据仅留本机回环。</p>
     </section>
 
     <section id="activeSiteCard" class="zone site-zone" aria-label="当前网页食材状态" aria-live="polite">
       <div class="site-head">
         <strong id="activeSiteHost" class="site-host">正在识别标签页…</strong>
-        <button id="toggleSiteBlockBtn" type="button" class="site-action-btn" hidden disabled>不记录此站</button>
+        <div class="site-actions">
+          <button id="grantSiteBtn" type="button" class="site-action-btn is-grant" hidden disabled>授权此站</button>
+          <button id="revokeSiteBtn" type="button" class="site-action-btn" hidden disabled>撤销此站授权</button>
+          <button id="toggleSiteBlockBtn" type="button" class="site-action-btn" hidden disabled>不记录此站</button>
+        </div>
       </div>
       <div class="site-status-row">
         <span id="activeSiteBadge" class="site-badge is-muted">待识别</span>
@@ -118,6 +126,17 @@
       </summary>
 
       <div class="settings-body">
+        <div class="perm-row" aria-live="polite">
+          <div class="check-copy">
+            <span class="check-title">网站访问权限</span>
+            <span id="permScopeSummary" class="check-sub">尚未授权</span>
+          </div>
+          <div class="perm-row-actions">
+            <button id="managePermsBtn" type="button" class="inline-action-btn" disabled>管理授权</button>
+            <button id="revokeAllPermsBtn" type="button" class="inline-danger-btn" hidden disabled>撤销全部</button>
+          </div>
+        </div>
+
         <label class="check-row" for="smartFilter">
           <div class="check-copy">
             <span class="check-title">净菜过滤</span>

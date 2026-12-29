@@ -26,6 +26,7 @@ const SERVER_MODE_LABELS = {
   exploration: '风味漫游',
   detox: '低钠清淡',
 };
+const ALL_WEB_ORIGINS = ['http://*/*', 'https://*/*'];
 function explain(reason) {
   return reasons[reason] || (/^http_\d+$/.test(reason || '') ? '服务返回 HTTP ' + reason.slice(5) : reason || '未知错误');
 }
@@ -39,6 +40,137 @@ function request(type, payload) {
   });
 }
 
+function toOriginMatchPattern(rawUrl) {
+  if (typeof rawUrl !== 'string') return null;
+  try {
+    const parsed = new URL(rawUrl);
+    if (!['http:', 'https:'].includes(parsed.protocol)) return null;
+    const host = parsed.hostname.toLowerCase().replace(/\.$/, '');
+    if (!host) return null;
+    return `${parsed.protocol}//${host}/*`;
+  } catch {
+    return null;
+  }
+}
+
+function urlMatchesOriginPattern(rawUrl, pattern) {
+  if (typeof rawUrl !== 'string' || typeof pattern !== 'string') return false;
+  try {
+    const parsed = new URL(rawUrl);
+    if (!['http:', 'https:'].includes(parsed.protocol)) return false;
+    const scheme = parsed.protocol.slice(0, -1).toLowerCase();
+    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+    if (!host) return false;
+    const lowerPat = pattern.toLowerCase();
+    if (lowerPat === '<all_urls>' || lowerPat === '*://*/*') return true;
+    if (lowerPat === 'http://*/*') return scheme === 'http';
+    if (lowerPat === 'https://*/*') return scheme === 'https';
+    const m = pattern.match(/^(https?):\/\/(\*\.[^/\s:*@]+|\[[^\]]+\]|[^/\s:*@]+)\/\*$/i);
+    if (!m) return false;
+    if (m[1].toLowerCase() !== scheme) return false;
+    const patHost = m[2].toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+    if (patHost.startsWith('*.')) {
+      const base = patHost.slice(2);
+      return Boolean(base) && (host === base || host.endsWith('.' + base));
+    }
+    return host === patHost;
+  } catch {
+    return false;
+  }
+}
+
+function isBlockedHostName(rawHost) {
+  if (typeof rawHost !== 'string') return true;
+  const host = rawHost.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  if (!host) return true;
+  if (typeof IDMCollector.isLoopbackHost === 'function' && IDMCollector.isLoopbackHost(host)) return true;
+  if (typeof IDMCollector.isBlockedHost === 'function' && IDMCollector.isBlockedHost(host)) return true;
+  return ['localhost', '0.0.0.0', '::1', '::'].includes(host)
+    || host.endsWith('.localhost')
+    || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host)
+    || /^::ffff:7f[0-9a-f]{2}:/i.test(host)
+    || /^::ffff:0:/i.test(host);
+}
+
+function sanitizeGrantedOrigins(origins = []) {
+  const unique = new Set();
+  for (const origin of origins || []) {
+    if (typeof origin !== 'string') continue;
+    const lower = origin.toLowerCase();
+    if (lower === '*://*/*' || lower === '<all_urls>') {
+      unique.add('http://*/*');
+      unique.add('https://*/*');
+      continue;
+    }
+    if (lower === 'http://*/*' || lower === 'https://*/*') {
+      unique.add(lower);
+      continue;
+    }
+    const m = origin.match(/^(https?):\/\/(\*\.[^/\s:*@]+|\[[^\]]+\]|[^/\s:*@]+)\/\*$/i);
+    if (!m) continue;
+    const scheme = m[1].toLowerCase();
+    const rawHost = m[2];
+    const isWildcardSub = rawHost.startsWith('*.');
+    const hostPart = isWildcardSub ? rawHost.slice(2) : rawHost;
+    try {
+      const parsed = new URL(`${scheme}://${hostPart}/`);
+      if (parsed.port || parsed.username || parsed.password) continue;
+      const isBracketedV6 = parsed.hostname.startsWith('[') && parsed.hostname.endsWith(']');
+      const bareHost = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+      if (!bareHost || bareHost.startsWith('.') || bareHost.includes('..')) continue;
+      if (isWildcardSub && isBracketedV6) continue;
+      if (isBlockedHostName(bareHost)) continue;
+      const canonicalHost = isWildcardSub ? `*.${bareHost}` : (isBracketedV6 ? `[${bareHost}]` : bareHost);
+      unique.add(`${scheme}://${canonicalHost}/*`);
+    } catch { /* ignore invalid origin */ }
+  }
+  return [...unique].sort();
+}
+
+function requestOriginsGesture(origins) {
+  if (typeof chrome.permissions?.request !== 'function' || !Array.isArray(origins) || origins.length === 0) {
+    return Promise.resolve(false);
+  }
+  return new Promise(resolve => {
+    try {
+      let settled = false;
+      const finish = granted => {
+        if (settled) return;
+        settled = true;
+        resolve(Boolean(granted) && !chrome.runtime?.lastError);
+      };
+      const maybe = chrome.permissions.request({ origins }, finish);
+      if (maybe && typeof maybe.then === 'function') {
+        maybe.then(finish, () => finish(false));
+      }
+    } catch {
+      resolve(false);
+    }
+  });
+}
+
+function removeOrigins(origins) {
+  if (typeof chrome.permissions?.remove !== 'function' || !Array.isArray(origins) || origins.length === 0) {
+    return Promise.resolve(false);
+  }
+  return new Promise(resolve => {
+    try {
+      let settled = false;
+      const finish = removed => {
+        if (settled) return;
+        settled = true;
+        resolve(Boolean(removed) && !chrome.runtime?.lastError);
+      };
+      const maybe = chrome.permissions.remove({ origins }, finish);
+      if (maybe && typeof maybe.then === 'function') {
+        maybe.then(finish, () => finish(false));
+      }
+    } catch {
+      resolve(false);
+    }
+  });
+}
+
 let enabled = false;
 let settingsLoaded = false;
 let hasApiToken = false;
@@ -47,8 +179,17 @@ let pairingPollBusy = false;
 let pairingEpoch = 0;
 let refreshInFlight = null;
 let refreshPending = false;
+let attentionTimer = null;
 let currentSettings = structuredClone(IDMCollector.DEFAULT_SETTINGS);
-let activeTabInfo = { url: '', host: '', isHttp: false, isLoopback: false, isPrivate: false };
+let activeTabInfo = { tabId: null, url: '', host: '', originPattern: null, isHttp: false, isLoopback: false, isPrivate: false };
+let permissionState = {
+  apiAvailable: false,
+  grantedOrigins: [],
+  hasAllSitesPermission: false,
+  activeTabGranted: false,
+  activeTabExactGrant: false,
+  activeTabCoveredByWildcard: false,
+};
 const operations = new Set();
 const CONFIRM_RESET_MS = 5000;
 const confirmStates = new Map();
@@ -93,14 +234,47 @@ function armOrConfirm(btn, { defaultLabel, confirmLabel, promptText }) {
   return false;
 }
 
+function isActiveTabGrantable() {
+  return Boolean(
+    activeTabInfo.isHttp
+    && !activeTabInfo.isLoopback
+    && !activeTabInfo.isPrivate
+    && activeTabInfo.originPattern,
+  );
+}
+
+function hasAnySiteGrant() {
+  return !permissionState.apiAvailable || permissionState.grantedOrigins.length > 0;
+}
+
+function pulseOptInBanner() {
+  const banner = $('optInBanner');
+  if (!banner) return;
+  banner.classList?.toggle?.('is-attention', true);
+  if (attentionTimer !== null && typeof clearTimeout === 'function') clearTimeout(attentionTimer);
+  if (typeof setTimeout === 'function') {
+    attentionTimer = setTimeout(() => {
+      banner.classList?.toggle?.('is-attention', false);
+      attentionTimer = null;
+    }, 1600);
+  }
+}
+
 function updateButtons() {
   const busySettings = operations.has('settings');
   const readySettings = settingsLoaded && !busySettings;
   for (const id of [
     'toggleBtn', 'pairBtn', 'smartFilter', 'ambientNudge', 'toggleSiteBlockBtn', 'disconnectBtn', 'saveBtn',
     'apiToken', 'endpoint', 'flushIntervalMinutes', 'minTextLength', 'blockedDomains',
+    'grantSiteBtn', 'revokeSiteBtn', 'managePermsBtn', 'revokeAllPermsBtn',
   ]) {
     if ($(id)) $(id).disabled = !readySettings;
+  }
+  if ($('grantCurrentSiteBtn')) {
+    $('grantCurrentSiteBtn').disabled = !readySettings || !isActiveTabGrantable() || permissionState.activeTabGranted;
+  }
+  if ($('grantAllSitesBtn')) {
+    $('grantAllSitesBtn').disabled = !readySettings || permissionState.hasAllSitesPermission;
   }
   for (const btn of document.querySelectorAll('#dietModeBar .mode-pill')) {
     btn.disabled = !readySettings;
@@ -142,7 +316,7 @@ async function detectActiveTab() {
       if (httpTab) candidate = httpTab;
     }
     if (!candidate?.url) {
-      activeTabInfo = { url: '', host: '', isHttp: false, isLoopback: false, isPrivate: false };
+      activeTabInfo = { tabId: null, url: '', host: '', originPattern: null, isHttp: false, isLoopback: false, isPrivate: false };
       return;
     }
     const parsed = new URL(candidate.url);
@@ -151,14 +325,124 @@ async function detectActiveTab() {
     const loopback = isHttp && typeof IDMCollector.isLoopbackHost === 'function' && IDMCollector.isLoopbackHost(host);
     const blockedPrivate = isHttp && !loopback && typeof IDMCollector.isBlockedHost === 'function' && IDMCollector.isBlockedHost(host);
     activeTabInfo = {
+      tabId: Number.isInteger(candidate.id) && candidate.id >= 0 ? candidate.id : null,
       url: candidate.url,
       host: host || parsed.protocol.replace(':', ''),
+      originPattern: isHttp && !loopback && !blockedPrivate ? toOriginMatchPattern(candidate.url) : null,
       isHttp,
       isLoopback: loopback,
       isPrivate: blockedPrivate,
     };
   } catch {
-    activeTabInfo = { url: '', host: '', isHttp: false, isLoopback: false, isPrivate: false };
+    activeTabInfo = { tabId: null, url: '', host: '', originPattern: null, isHttp: false, isLoopback: false, isPrivate: false };
+  }
+}
+
+async function detectPermissionState() {
+  if (typeof chrome.permissions?.getAll === 'function') {
+    try {
+      const res = await new Promise(resolve => {
+        let settled = false;
+        const finish = val => {
+          if (settled) return;
+          settled = true;
+          resolve(val || { origins: [] });
+        };
+        const maybe = chrome.permissions.getAll(finish);
+        if (maybe && typeof maybe.then === 'function') maybe.then(finish, () => finish({ origins: [] }));
+      });
+      const grantedOrigins = sanitizeGrantedOrigins(res?.origins || []);
+      const hasHttpWildcard = grantedOrigins.includes('http://*/*');
+      const hasHttpsWildcard = grantedOrigins.includes('https://*/*');
+      const hasAllSitesPermission = hasHttpWildcard && hasHttpsWildcard;
+      const grantable = isActiveTabGrantable();
+      const activeTabGranted = grantable && grantedOrigins.some(p => urlMatchesOriginPattern(activeTabInfo.url, p));
+      const activeTabCoveredByWildcard = grantable && (
+        (activeTabInfo.originPattern.startsWith('http://') && hasHttpWildcard)
+        || (activeTabInfo.originPattern.startsWith('https://') && hasHttpsWildcard)
+      );
+      const activeTabExactGrant = grantable && grantedOrigins.includes(activeTabInfo.originPattern);
+      permissionState = {
+        apiAvailable: true,
+        grantedOrigins,
+        hasAllSitesPermission,
+        activeTabGranted,
+        activeTabExactGrant,
+        activeTabCoveredByWildcard,
+      };
+      return;
+    } catch { /* fall through to worker check */ }
+  }
+  try {
+    const res = await request('GET_PERMISSION_STATE', { url: activeTabInfo.url || null });
+    if (res?.ok && res.permissionApiAvailable) {
+      permissionState = {
+        apiAvailable: true,
+        grantedOrigins: Array.isArray(res.grantedOrigins) ? res.grantedOrigins : [],
+        hasAllSitesPermission: Boolean(res.hasAllSitesPermission),
+        activeTabGranted: Boolean(res.activeTabGranted),
+        activeTabExactGrant: Boolean(res.activeTabExactGrant),
+        activeTabCoveredByWildcard: Boolean(res.activeTabCoveredByWildcard),
+      };
+      return;
+    }
+  } catch { /* ignore unavailable background permission query */ }
+  permissionState = {
+    apiAvailable: false,
+    grantedOrigins: [],
+    hasAllSitesPermission: false,
+    activeTabGranted: true,
+    activeTabExactGrant: false,
+    activeTabCoveredByWildcard: false,
+  };
+}
+
+function renderPermissionUI() {
+  const optInBanner = $('optInBanner');
+  if (optInBanner) {
+    optInBanner.hidden = enabled && hasAnySiteGrant();
+  }
+  const noteEl = $('optInScopeNote');
+  if (noteEl) {
+    if (permissionState.hasAllSitesPermission && !enabled) {
+      noteEl.textContent = '已授权全部 HTTP(S) 网页，点击右上角「开启」即可恢复记录。';
+    } else if (!isActiveTabGrantable()) {
+      noteEl.textContent = '打开想记录的网页即可按站授权，或点击右侧授权所有网页。';
+    } else if (permissionState.activeTabGranted) {
+      noteEl.textContent = '当前网站已授权，点击右上角「开启」即可记录，或扩展至所有网页。';
+    } else {
+      noteEl.textContent = '仅在你允许的网站记录阅读时长与文章摘要，绝不拦截网页，数据仅留本机回环。';
+    }
+  }
+  const summaryEl = $('permScopeSummary');
+  if (summaryEl) {
+    const origins = permissionState.grantedOrigins;
+    const hasHttpsWildcard = origins.includes('https://*/*');
+    const hasHttpWildcard = origins.includes('http://*/*');
+    const exactCount = origins.filter(o => o !== 'http://*/*' && o !== 'https://*/*').length;
+    if (!permissionState.apiAvailable) {
+      summaryEl.textContent = '由浏览器扩展设置管理';
+    } else if (origins.length === 0) {
+      summaryEl.textContent = '尚未授权';
+    } else if (permissionState.hasAllSitesPermission) {
+      summaryEl.textContent = '已授权全部 HTTP(S) 网页';
+    } else if (hasHttpsWildcard) {
+      summaryEl.textContent = exactCount > 0
+        ? `已授权全部 HTTPS 网页 + ${exactCount} 个站点`
+        : '已授权全部 HTTPS 网页';
+    } else if (hasHttpWildcard) {
+      summaryEl.textContent = exactCount > 0
+        ? `已授权全部 HTTP 网页 + ${exactCount} 个站点`
+        : '已授权全部 HTTP 网页';
+    } else {
+      summaryEl.textContent = `已授权 ${exactCount} 个站点`;
+    }
+  }
+  const revokeAllBtn = $('revokeAllPermsBtn');
+  if (revokeAllBtn) {
+    const canRevokeAny = permissionState.apiAvailable && permissionState.grantedOrigins.length > 0;
+    revokeAllBtn.hidden = !canRevokeAny;
+    if (!canRevokeAny) resetConfirm('revokeAllPermsBtn', { clearResult: true });
   }
 }
 
@@ -167,7 +451,12 @@ function renderActiveSiteCard() {
   const badgeEl = $('activeSiteBadge');
   const descEl = $('activeSiteDesc');
   const actionBtn = $('toggleSiteBlockBtn');
+  const grantBtn = $('grantSiteBtn');
+  const revokeBtn = $('revokeSiteBtn');
   if (!hostEl || !badgeEl || !descEl || !actionBtn) return;
+
+  if (grantBtn) grantBtn.hidden = true;
+  if (revokeBtn) revokeBtn.hidden = true;
 
   if (!activeTabInfo.url || !activeTabInfo.isHttp || activeTabInfo.isLoopback || activeTabInfo.isPrivate) {
     setTextWithTitle(
@@ -186,9 +475,9 @@ function renderActiveSiteCard() {
   }
 
   setTextWithTitle(hostEl, activeTabInfo.host);
-  actionBtn.hidden = false;
   const matchedBlock = findMatchingBlockedRule(activeTabInfo.host, currentSettings.blockedDomains);
   if (matchedBlock) {
+    actionBtn.hidden = false;
     badgeEl.className = 'site-badge is-blocked';
     badgeEl.textContent = '不记录此站';
     setTextWithTitle(
@@ -202,8 +491,21 @@ function renderActiveSiteCard() {
     return;
   }
 
+  if (permissionState.apiAvailable && !permissionState.activeTabGranted) {
+    actionBtn.hidden = true;
+    if (grantBtn) grantBtn.hidden = false;
+    badgeEl.className = 'site-badge is-muted';
+    badgeEl.textContent = '尚未授权此站';
+    setTextWithTitle(descEl, '仅在你允许的网站记录阅读时长与文章摘要，点击右侧即可按需开启');
+    return;
+  }
+
+  actionBtn.hidden = false;
   actionBtn.textContent = '不记录此站';
   actionBtn.className = 'site-action-btn';
+  if (revokeBtn) {
+    revokeBtn.hidden = !(permissionState.apiAvailable && permissionState.activeTabExactGrant && !permissionState.activeTabCoveredByWildcard);
+  }
 
   if (currentSettings.smartFilter !== false && IDMCollector.isNoiseUrl(activeTabInfo.url)) {
     if (typeof IDMCollector.isPortalFeedUrl === 'function' && IDMCollector.isPortalFeedUrl(activeTabInfo.url)) {
@@ -266,15 +568,16 @@ function renderTokenState() {
 async function doRefresh() {
   const [status] = await Promise.all([request('GET_STATUS'), detectActiveTab()]);
   if (!status.ok) throw new Error(explain(status.reason));
+  await detectPermissionState();
   enabled = status.enabled;
   hasApiToken = Boolean(status.paired);
   lastServerDietMode = status.serverDietMode || null;
 
-  const optInBanner = $('optInBanner');
-  if (optInBanner) optInBanner.hidden = enabled;
+  const granted = hasAnySiteGrant();
+  renderPermissionUI();
 
   const orb = $('statusOrb');
-  orb.className = !enabled ? 'orb' : (status.paired ? 'orb is-live' : 'orb is-unpaired');
+  orb.className = !enabled ? 'orb' : ((status.paired && granted) ? 'orb is-live' : 'orb is-unpaired');
 
   const toggle = $('toggleBtn');
   toggle.textContent = enabled ? '暂停' : '开启';
@@ -295,6 +598,7 @@ async function doRefresh() {
   $('lastError').textContent = status.stats.lastError ? '提示：' + explain(status.stats.lastError) : '';
   $('queueState').textContent = !enabled
     ? (status.queueSize > 0 ? `已暂停采集；队列中保留 ${status.queueSize} 条待同步。` : '')
+    : !granted ? '尚未授予任何网页访问权限；请在上方授权当前站点或所有网页。'
     : !status.paired ? '待配对（本地暂存）：已采集记录暂存在扩展本地队列中。'
     : status.syncing ? '正在与本机工作台同步入库…'
     : status.telemetryAuthBlocked ? '采集凭证已被工作台拒绝，请重新配对或点击「重试异常」'
@@ -361,6 +665,43 @@ async function update(patch) {
   return response.settings;
 }
 
+function handleOriginGrantClick(origins, { successMessage, enableIfPaused = true }) {
+  if (!settingsLoaded || operations.has('settings')) return;
+  const targetTabId = activeTabInfo.tabId;
+  const targetUrl = activeTabInfo.url || null;
+  const wasGrantable = isActiveTabGrantable();
+  const targetHost = activeTabInfo.host;
+  // Fire-and-forget grant intent synchronously BEFORE calling requestOriginsGesture (zero await
+  // before gesture) so background.js can fulfill enable + active-tab injection in permissions.onAdded
+  // even when Chrome closes the toolbar popup upon showing the native permission prompt.
+  try {
+    chrome.runtime.sendMessage(
+      { type: 'PREPARE_GRANT_INTENT', payload: { origins, tabId: targetTabId, enableIfPaused } },
+      () => { void chrome.runtime?.lastError; },
+    );
+  } catch { /* ignore */ }
+  // Invoke chrome.permissions.request synchronously inside the user-gesture click handler.
+  const grantPromise = requestOriginsGesture(origins);
+  return action(async () => {
+    const granted = await grantPromise;
+    if (!granted) {
+      $('result').textContent = '未授予网站访问权限，当前不会读取任何网页。随时想开启时，再点击授权即可。';
+      return;
+    }
+    if (enableIfPaused && !enabled) {
+      await update({ enabled: true });
+    }
+    const syncRes = await request('SYNC_PERMISSIONS', { injectActiveTab: true, tabId: targetTabId, url: targetUrl });
+    if (!syncRes?.ok) throw new Error(explain(syncRes?.reason));
+    if (wasGrantable && syncRes.injected === false) {
+      const scopeLabel = origins.length === 1 && targetHost ? targetHost : '所选网站';
+      $('result').textContent = `已授权 ${scopeLabel}，如当前页受浏览器限制或未自动注入，刷新页面后即可生效。`;
+    } else {
+      $('result').textContent = successMessage;
+    }
+  });
+}
+
 function resolveStudioOrigin(...candidates) {
   for (const raw of candidates) {
     const value = typeof raw === 'string' ? raw.trim() : '';
@@ -380,10 +721,90 @@ $('openStudioBtn').addEventListener('click', async () => {
   else window.open(studioOrigin, '_blank', 'noopener');
 });
 
+$('grantCurrentSiteBtn')?.addEventListener('click', () => {
+  if (!isActiveTabGrantable()) return;
+  const host = activeTabInfo.host;
+  return handleOriginGrantClick([activeTabInfo.originPattern], {
+    successMessage: `已授权 ${host} 并开启记录，当前页面无需刷新即可生效。`,
+  });
+});
+
+$('grantAllSitesBtn')?.addEventListener('click', () => handleOriginGrantClick(ALL_WEB_ORIGINS, {
+  successMessage: '已授权所有 HTTP(S) 网页并开启记录，数据仅保存在本机回环。',
+}));
+
+$('grantSiteBtn')?.addEventListener('click', () => {
+  if (!isActiveTabGrantable()) return;
+  const host = activeTabInfo.host;
+  return handleOriginGrantClick([activeTabInfo.originPattern], {
+    successMessage: `已授权 ${host}，当前页面无需刷新即可开始记录阅读时长与摘要。`,
+  });
+});
+
+$('revokeSiteBtn')?.addEventListener('click', () => {
+  if (!settingsLoaded || !isActiveTabGrantable() || !permissionState.activeTabExactGrant || permissionState.activeTabCoveredByWildcard) {
+    return;
+  }
+  const host = activeTabInfo.host;
+  const originPattern = activeTabInfo.originPattern;
+  return action(async () => {
+    const removed = await removeOrigins([originPattern]);
+    const syncRes = await request('SYNC_PERMISSIONS', { url: activeTabInfo.url || null });
+    $('result').textContent = removed && syncRes?.ok
+      ? `已撤销 ${host} 的网站访问权限，后续浏览该站不再留痕。`
+      : '未能撤销该站点权限，可在 chrome://extensions/ 扩展管理页中调整。';
+  });
+});
+
+$('managePermsBtn')?.addEventListener('click', async () => {
+  resetAllConfirms(null, { clearResult: true });
+  const extId = chrome.runtime?.id;
+  if (!extId || !chrome.tabs?.create) return;
+  await chrome.tabs.create({ url: `chrome://extensions/?id=${extId}` });
+});
+
+$('revokeAllPermsBtn')?.addEventListener('click', () => {
+  if (operations.has('settings') || !settingsLoaded || permissionState.grantedOrigins.length === 0) return;
+  const confirmed = armOrConfirm($('revokeAllPermsBtn'), {
+    defaultLabel: '撤销全部',
+    confirmLabel: '再次点击确认撤销',
+    promptText: '再次点击「撤销全部」将收回所有外部网页访问权限并暂停收录；5 秒后自动取消。',
+  });
+  if (!confirmed) return;
+  const toRemove = [...permissionState.grantedOrigins];
+  return action(async () => {
+    const removed = await removeOrigins(toRemove);
+    const syncRes = await request('SYNC_PERMISSIONS', { url: activeTabInfo.url || null });
+    const remaining = Array.isArray(syncRes?.grantedOrigins) ? syncRes.grantedOrigins : null;
+    if (removed === true && syncRes?.ok && remaining && remaining.length === 0) {
+      if (enabled) await update({ enabled: false });
+      $('result').textContent = '已撤销全部外部网站访问权限，当前不会读取任何网页。';
+    } else {
+      $('result').textContent = '未能完全撤销网站访问权限，请前往 chrome://extensions/ 管理或移除扩展的站点访问权限。';
+    }
+  });
+});
+$('revokeAllPermsBtn')?.addEventListener('keydown', event => {
+  if (event?.key === 'Escape' && $('revokeAllPermsBtn').dataset?.confirming === 'true') {
+    event.preventDefault?.();
+    resetConfirm('revokeAllPermsBtn');
+    $('result').textContent = '已取消撤销权限。';
+  }
+});
+
 $('toggleBtn').addEventListener('click', () => action(async () => {
   const nextEnabled = !enabled;
+  if (nextEnabled && !hasAnySiteGrant()) {
+    pulseOptInBanner();
+    $('result').textContent = '请先在上方选择「仅授权当前站点」或「授权所有网页」，授予访问权限后再开启记录。';
+    const focusTarget = ($('grantCurrentSiteBtn') && !$('grantCurrentSiteBtn').disabled)
+      ? $('grantCurrentSiteBtn')
+      : $('grantAllSitesBtn');
+    focusTarget?.focus?.();
+    return;
+  }
   await update({ enabled: nextEnabled });
-  $('result').textContent = nextEnabled ? '已开启。新浏览页面将按净菜规则收录。' : '已暂停采集与同步，队列保留。';
+  $('result').textContent = nextEnabled ? '已开启。已授权站点的页面将按净菜规则收录。' : '已暂停采集与同步，队列保留。';
 }));
 
 $('toggleSiteBlockBtn').addEventListener('click', () => {
@@ -574,5 +995,6 @@ const pollTimerId = setInterval(() => {
 }, 2000);
 window.addEventListener('pagehide', () => {
   clearInterval(pollTimerId);
+  if (attentionTimer !== null && typeof clearTimeout === 'function') clearTimeout(attentionTimer);
   resetAllConfirms();
 });

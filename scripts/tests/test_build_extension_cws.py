@@ -56,10 +56,17 @@ def test_reproducible_allowlist_zip_and_sidecar(tmp_path: Path) -> None:
         assert not any(name.startswith("tests/") or "node_modules/" in name for name in names)
         manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
         assert manifest["manifest_version"] == 3
-        assert manifest["version"] == res1.version
+        assert manifest["version"] == res1.version == "0.6.0"
         assert manifest["default_locale"] == "zh_CN"
         assert manifest["name"] == "__MSG_extName__"
         assert manifest["description"] == "__MSG_extDescription__"
+        assert set(manifest["permissions"]) == {"storage", "alarms", "scripting", "activeTab"}
+        assert "content_scripts" not in manifest
+        assert set(manifest["optional_host_permissions"]) == {"http://*/*", "https://*/*"}
+        assert all(
+            any(host in pattern for host in ("127.0.0.1", "localhost", "[::1]"))
+            for pattern in manifest["host_permissions"]
+        )
         zh_msgs = json.loads(zf.read("_locales/zh_CN/messages.json").decode("utf-8"))
         en_msgs = json.loads(zf.read("_locales/en/messages.json").decode("utf-8"))
         assert set(zh_msgs) == set(en_msgs) == {"extName", "extDescription"}
@@ -166,15 +173,102 @@ def test_fails_on_unsafe_csp_and_dangerous_permission(tmp_path: Path) -> None:
     assert "non-loopback" in msg
 
 
-def test_fails_on_missing_loopback_exclude_matches(tmp_path: Path) -> None:
+def test_fails_on_non_loopback_host_permissions_and_bad_optional_hosts(tmp_path: Path) -> None:
     ext = _copy_extension(tmp_path / "ext")
     manifest_path = ext / "manifest.json"
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    manifest["content_scripts"][0]["exclude_matches"] = ["http://localhost/*"]
+    manifest["host_permissions"].append("https://*/*")
+    manifest["optional_host_permissions"] = ["<all_urls>", "file:///*"]
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
 
-    with pytest.raises(BuildGateError, match="missing loopback exclude_matches"):
+    with pytest.raises(BuildGateError) as exc_info:
         build_cws_package(source_dir=ext, output_dir=tmp_path / "out")
+    msg = str(exc_info.value)
+    assert "non-loopback host_permissions forbidden" in msg
+    assert "disallowed optional_host_permissions pattern: '<all_urls>'" in msg
+    assert "disallowed optional_host_permissions pattern: 'file:///*'" in msg
+
+
+def test_fails_on_static_content_scripts_in_stage_b(tmp_path: Path) -> None:
+    ext = _copy_extension(tmp_path / "ext")
+    manifest_path = ext / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["content_scripts"] = [{"matches": ["https://*/*"], "js": ["readability.js", "content.js"]}]
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    with pytest.raises(BuildGateError, match="static content_scripts must be absent or empty"):
+        build_cws_package(source_dir=ext, output_dir=tmp_path / "out")
+
+
+def test_fails_on_missing_background_dynamic_registration_and_loopback_excludes(tmp_path: Path) -> None:
+    ext = _copy_extension(tmp_path / "ext")
+    bg_path = ext / "background.js"
+    original = bg_path.read_text(encoding="utf-8")
+    tampered = (
+        original
+        .replace("'http://[::1]/*',", "")
+        .replace("js: ['readability.js', 'content.js'],", "js: ['content.js'],")
+        .replace("allFrames: false,", "allFrames: true,")
+    )
+    bg_path.write_text(tampered, encoding="utf-8")
+
+    with pytest.raises(BuildGateError) as exc_info:
+        build_cws_package(source_dir=ext, output_dir=tmp_path / "out")
+    msg = str(exc_info.value)
+    assert "LOOPBACK_EXCLUDES missing loopback patterns" in msg
+    assert "http://[::1]/*" in msg
+    assert "js: ['readability.js', 'content.js']" in msg
+    assert "allFrames: false" in msg
+
+
+def test_fails_when_loopback_exclude_is_commented_out_and_allows_optional_semicolon(tmp_path: Path) -> None:
+    # 1) Single-line comment disabling 'http://[::1]/*' must fail the CWS security gate
+    ext_line_comment = _copy_extension(tmp_path / "ext_line_comment")
+    bg_path = ext_line_comment / "background.js"
+    original = bg_path.read_text(encoding="utf-8")
+    bg_path.write_text(
+        original.replace("'http://[::1]/*',", "// 'http://[::1]/*',"),
+        encoding="utf-8",
+    )
+    with pytest.raises(BuildGateError) as exc_info:
+        build_cws_package(source_dir=ext_line_comment, output_dir=tmp_path / "out_line")
+    msg = str(exc_info.value)
+    assert "LOOPBACK_EXCLUDES missing loopback patterns" in msg
+    assert "http://[::1]/*" in msg
+
+    # 2) Block comment disabling 'http://[::1]/*' must also fail the CWS security gate
+    ext_block_comment = _copy_extension(tmp_path / "ext_block_comment")
+    bg_block = ext_block_comment / "background.js"
+    bg_block.write_text(
+        original.replace("'http://[::1]/*',", "/* 'http://[::1]/*', */"),
+        encoding="utf-8",
+    )
+    with pytest.raises(BuildGateError) as exc_block:
+        build_cws_package(source_dir=ext_block_comment, output_dir=tmp_path / "out_block")
+    assert "http://[::1]/*" in str(exc_block.value)
+
+    # 3) Commenting out registerContentScripts call must fail even if the text stays in a comment
+    ext_reg_comment = _copy_extension(tmp_path / "ext_reg_comment")
+    bg_reg = ext_reg_comment / "background.js"
+    bg_reg.write_text(
+        original.replace(
+            "await chrome.scripting.registerContentScripts([spec]);",
+            "// await chrome.scripting.registerContentScripts([spec]);",
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(BuildGateError, match="registerContentScripts"):
+        build_cws_package(source_dir=ext_reg_comment, output_dir=tmp_path / "out_reg")
+
+    # 4) Omitting the trailing semicolon on LOOPBACK_EXCLUDES still passes cleanly
+    ext_no_semi = _copy_extension(tmp_path / "ext_no_semi")
+    bg_no_semi = ext_no_semi / "background.js"
+    bg_no_semi.write_text(
+        original.replace("'https://0.0.0.0/*',", "'https://0.0.0.0/*',").replace("]);\nconst tabUrlHistory", "])\nconst tabUrlHistory"),
+        encoding="utf-8",
+    )
+    res = build_cws_package(source_dir=ext_no_semi, output_dir=tmp_path / "out_no_semi")
+    assert res.zip_path.is_file()
 
 
 def test_fails_on_secret_and_dynamic_eval(tmp_path: Path) -> None:
@@ -278,14 +372,14 @@ def test_fails_on_duplicate_csp_optional_perms_sandbox_and_malformed_manifest(tm
     assert "dangerous optional_permissions forbidden: cookies" in msg
     assert "sandbox" in msg
     assert "externally_connectable" in msg
-    assert "content_scripts[0] must be an object" in msg
+    assert "static content_scripts must be absent or empty" in msg
     assert "path must be a string" in msg
 
 
 def test_fails_on_duplicate_keys_in_manifest_package_and_provenance(tmp_path: Path) -> None:
     ext = _copy_extension(tmp_path / "ext")
     (ext / "manifest.json").write_text('{"manifest_version":3,"manifest_version":3}', encoding="utf-8")
-    (ext / "package.json").write_text('{"version":"0.5.0","version":"0.5.0"}', encoding="utf-8")
+    (ext / "package.json").write_text('{"version":"0.6.0","version":"0.6.0"}', encoding="utf-8")
     (ext / "readability.provenance.json").write_text('{"files":{},"files":{}}', encoding="utf-8")
 
     with pytest.raises(BuildGateError) as exc_info:

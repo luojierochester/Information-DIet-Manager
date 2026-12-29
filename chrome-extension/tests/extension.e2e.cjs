@@ -1,4 +1,12 @@
 /* Real unpacked extension + real FastAPI, synthetic pages and a temporary profile/DB only.
+ * 2-Phase Stage B (v0.6.0) E2E (zero production bypasses!):
+ *   Phase A: Unmodified chrome-extension/ — verifies zero manifest errors, compact <=540px two-button
+ *            consent popup, zero injection on ungranted pages, and real loopback PKCE pairing before any
+ *            external website grant.
+ *   Phase B: Temp os.tmpdir() copy with synthetic test origins pre-granted in manifest host_permissions
+ *            ONLY (keeping content_scripts ABSENT so background.js chrome.scripting.registerContentScripts
+ *            runs live in Chromium) — exercises all capture/dwell/feed/SPA/block/password/restart/422/
+ *            Dynamic-Island/popup scenarios end-to-end.
  * Run: npm ci; npx playwright install chromium; set IDM_TEST_PYTHON; npm run test:e2e
  */
 const assert = require('node:assert/strict');
@@ -13,7 +21,9 @@ const { chromium } = require('playwright');
 const extension = path.resolve(__dirname, '..');
 const root = path.resolve(extension, '..');
 const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'idm-extension-e2e-'));
-const profile = path.join(temp, 'profile');
+const profileA = path.join(temp, 'profile-phase-a');
+const profileB = path.join(temp, 'profile-phase-b');
+const phaseBExtension = path.join(temp, 'ext-phase-b');
 const artifacts = path.join(root, 'output', 'playwright', 'round2');
 fs.mkdirSync(artifacts, { recursive: true });
 const checks = [];
@@ -57,7 +67,31 @@ async function stopProcess(proc, timeoutMs = 5000) {
     const giveUpTimer = setTimeout(finish, timeoutMs + 2000);
   });
 }
-let context, backend, backendLog = '', stubMode = 'invalid', stubRequests = 0;
+
+function buildPhaseBExtensionCopy() {
+  const skip = new Set(['node_modules', 'tests', 'store-assets', 'package.json', 'package-lock.json']);
+  fs.cpSync(extension, phaseBExtension, {
+    recursive: true,
+    filter: src => {
+      const rel = path.relative(extension, src);
+      if (!rel) return true;
+      const top = rel.split(path.sep)[0];
+      return !skip.has(top);
+    },
+  });
+  const manifestPath = path.join(phaseBExtension, 'manifest.json');
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+  assert.equal('content_scripts' in manifest, false, 'Production manifest.json must NOT contain static content_scripts');
+  manifest.host_permissions = [
+    ...(manifest.host_permissions || []),
+    'http://fixture.test/*',
+    'http://video.bilibili.com/*',
+    'http://www.weibo.com/*',
+  ];
+  fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
+}
+
+let contextA, context, backend, backendLog = '', stubMode = 'invalid', stubRequests = 0;
 const pageServer = http.createServer((_request, response) => {
   response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
   response.end(`<!doctype html><html lang="en"><head>
@@ -76,26 +110,167 @@ const stub = http.createServer((request, response) => {
   response.writeHead(stubMode === 'reject' ? 422 : 200, { 'Content-Type': 'application/json' });
   response.end(JSON.stringify(stubMode === 'ok' ? { inserted: 1, duplicates: 0, failed: 0 } : {}));
 });
-async function run() {
-  const pagePort = await listen(pageServer), stubPort = await listen(stub);
-  const portProbe = http.createServer(); const apiPort = await listen(portProbe); await close(portProbe);
-  const api = `http://127.0.0.1:${apiPort}`;
-  backend = spawn(resolvePython(), ['-m', 'uvicorn', 'src.backend_api.app:app', '--host', '127.0.0.1', '--port', String(apiPort)], {
-    cwd: root, windowsHide: true, env: { ...process.env, IDM_DB_PATH: path.join(temp, 'synthetic.sqlite3'), IDM_ADMIN_TOKEN: adminKey, IDM_COLLECTOR_TOKEN: collectorKey, HF_HUB_OFFLINE: '1', TRANSFORMERS_OFFLINE: '1', PYTHONUTF8: '1' },
-    stdio: ['ignore', 'pipe', 'pipe'],
+
+async function runPhaseA(api, pagePort) {
+  const optionsA = {
+    channel: 'chromium',
+    headless: true,
+    args: [
+      `--disable-extensions-except=${extension}`,
+      `--load-extension=${extension}`,
+      '--host-resolver-rules=MAP fixture.test 127.0.0.1',
+      '--no-proxy-server',
+    ],
+  };
+  contextA = await chromium.launchPersistentContext(profileA, optionsA);
+  const workerA = contextA.serviceWorkers()[0] || await contextA.waitForEvent('serviceworker');
+  const extIdA = new URL(workerA.url()).host;
+
+  // Verify zero manifest/runtime/install warnings via chrome://extensions
+  const extPage = await contextA.newPage();
+  await extPage.goto('chrome://extensions/');
+  await delay(400);
+  const extInfo = await extPage.evaluate(async id => {
+    if (typeof chrome !== 'undefined' && chrome.developerPrivate?.getExtensionsInfo) {
+      const list = await new Promise(resolve => chrome.developerPrivate.getExtensionsInfo({}, resolve));
+      return (list || []).find(item => item.id === id) || null;
+    }
+    return null;
+  }, extIdA);
+  if (extInfo) {
+    assert.deepEqual(extInfo.manifestErrors || [], [], 'Unmodified v0.6.0 manifest must have zero manifestErrors');
+    assert.deepEqual(extInfo.runtimeErrors || [], [], 'Unmodified v0.6.0 extension must have zero runtimeErrors');
+    assert.deepEqual(extInfo.installWarnings || [], [], 'Unmodified v0.6.0 extension must have zero installWarnings');
+  }
+  await extPage.close();
+
+  const swAudit = await workerA.evaluate(async () => ({
+    manifest: chrome.runtime.getManifest(),
+    registered: await chrome.scripting.getRegisteredContentScripts(),
+    perms: await chrome.permissions.getAll(),
+  }));
+  assert.equal(swAudit.manifest.version, '0.6.0');
+  assert.equal('content_scripts' in swAudit.manifest, false);
+  assert.deepEqual(swAudit.registered, [], 'Zero external grants -> zero registered dynamic content scripts');
+  pass('Phase A: unmodified v0.6.0 loads with zero manifest warnings and zero dynamic script registrations');
+
+  const popupUrlA = `chrome-extension://${extIdA}/popup.html`;
+  const popupA = await contextA.newPage();
+  const errorsA = [];
+  popupA.on('pageerror', err => errorsA.push(err.message));
+  await popupA.goto(popupUrlA);
+  const msgA = (type, payload) => popupA.evaluate(({ type, payload }) => chrome.runtime.sendMessage({ type, payload }), { type, payload });
+
+  assert.equal((await msgA('GET_STATUS')).enabled, false);
+  const restingHeightA = await popupA.evaluate(() => Math.ceil(document.querySelector('.wrap').getBoundingClientRect().height));
+  assert.ok(restingHeightA <= 540, `Phase A collapsed popup height must be <= 540px, got ${restingHeightA}px`);
+  assert.equal(await popupA.locator('#optInBanner').isVisible(), true, 'Consent banner must be visible on fresh v0.6.0 install');
+  assert.equal(await popupA.locator('#grantCurrentSiteBtn').textContent(), '仅授权当前站点');
+  assert.equal(await popupA.locator('#grantAllSitesBtn').textContent(), '授权所有网页');
+  assert.equal(await popupA.locator('#grantAllSitesBtn').isEnabled(), true);
+  assert.equal(await popupA.locator('#privacyLink').getAttribute('href'), 'privacy.html');
+
+  // Verify privacy.html discloses all 6 endpoints and v0.6.0 optional_host_permissions without scripts/external assets
+  const privacyPage = await contextA.newPage();
+  const privacyErrors = [];
+  privacyPage.on('pageerror', err => privacyErrors.push(err.message));
+  await privacyPage.goto(`chrome-extension://${extIdA}/privacy.html`);
+  const privacyCheck = await privacyPage.evaluate(() => {
+    const text = document.body.innerText;
+    const endpoints = ['/collect', '/collect/visit', '/collect/feed', '/diet/pulse', '/pair/request', '/pair/claim'];
+    const externalRefs = [...document.querySelectorAll('script, link[href^="http"], img[src^="http"]')].length;
+    return {
+      missing: endpoints.filter(ep => !text.includes(ep)),
+      hasVersion: text.includes('0.6.0'),
+      hasOptionalPerms: text.includes('optional_host_permissions'),
+      externalRefs,
+    };
   });
-  backend.stdout.on('data', data => { backendLog += data; }); backend.stderr.on('data', data => { backendLog += data; });
-  backend.on('error', error => { backendLog += error.message; });
-  await until(async () => { try { return (await fetch(api + '/health')).ok; } catch { return false; } }, 'API ready');
-  assert.equal((await fetch(api + '/items')).status, 401);
-  const options = { channel: 'chromium', headless: true, args: [
-    `--disable-extensions-except=${extension}`, `--load-extension=${extension}`,
-    '--host-resolver-rules=MAP fixture.test 127.0.0.1,MAP video.bilibili.com 127.0.0.1,MAP www.weibo.com 127.0.0.1', '--no-proxy-server',
-  ] };
-  context = await chromium.launchPersistentContext(profile, options);
+  assert.deepEqual(privacyCheck.missing, [], 'privacy.html must disclose all 6 endpoints');
+  assert.equal(privacyCheck.hasVersion, true, 'privacy.html must reflect v0.6.0');
+  assert.equal(privacyCheck.hasOptionalPerms, true, 'privacy.html must disclose optional_host_permissions');
+  assert.equal(privacyCheck.externalRefs, 0, 'privacy.html must have zero scripts or external assets');
+  assert.deepEqual(privacyErrors, []);
+  await privacyPage.close();
+  pass(`Phase A: compact ${restingHeightA}px two-button consent popup and v0.6.0 privacy.html verified`);
+
+  // Clicking toggleBtn before granting any website keeps enabled: false and #optInBanner visible
+  await popupA.bringToFront();
+  await popupA.locator('#toggleBtn').click();
+  await delay(200);
+  assert.equal((await msgA('GET_STATUS')).enabled, false, 'toggleBtn must not claim enabled with zero granted sites');
+  assert.equal(await popupA.locator('#optInBanner').isVisible(), true);
+  assert.ok((await popupA.locator('#result').textContent()).includes('仅授权当前站点'));
+
+  // Visiting an ungranted external page produces zero content script injection and zero queue entries
+  const ungrantedPage = await contextA.newPage();
+  await ungrantedPage.goto(`http://fixture.test:${pagePort}/ungranted`);
+  await delay(1400);
+  const mountedOnUngranted = await ungrantedPage.evaluate(() => Boolean(window.__idmCollectorMounted));
+  assert.equal(mountedOnUngranted, false, 'Ungranted page must receive zero content script injection');
+  assert.equal((await msgA('GET_STATUS')).queueSize, 0);
+  await ungrantedPage.close();
+  pass('Phase A: zero injection on ungranted pages and truthful toggle guard before authorization');
+
+  // Real loopback PKCE 1-click pairing works BEFORE any external site permission is granted!
+  await popupA.bringToFront();
+  await popupA.locator('#settingsDetails').evaluate(el => { el.open = true; });
+  assert.equal(await popupA.locator('#permScopeSummary').textContent(), '尚未授权');
+  await popupA.locator('#endpoint').fill(api + '/collect');
+  await popupA.locator('#saveBtn').click();
+  await popupA.waitForFunction(() => document.querySelector('#result').textContent === '配置已保存。' && !document.querySelector('#saveBtn').disabled);
+  await popupA.locator('#pairBtn').click();
+  await until(async () => (await popupA.locator('#pairHint').textContent()).includes('校验码：'), 'Phase A loopback PKCE initiated');
+  const pendingA = (await (await fetch(api + '/pair/pending', { headers: authHeaders })).json()).pending;
+  assert.equal(pendingA.length, 1);
+  assert.ok((await popupA.locator('#pairHint').textContent()).includes(pendingA[0].verification_code));
+  assert.equal((await fetch(`${api}/pair/approve/${pendingA[0].request_id}`, {
+    method: 'POST', headers: { ...authHeaders, 'X-IDM-Confirm': 'approve-pairing' },
+  })).status, 200);
+  await until(async () => (await msgA('GET_STATUS')).paired && await popupA.locator('#disconnectBtn').isVisible(), 'Phase A loopback PKCE approved');
+  const settingsAfterA = await msgA('GET_SETTINGS');
+  assert.equal(settingsAfterA.settings.hasApiToken, true);
+  assert.equal('apiToken' in settingsAfterA.settings, false);
+  assert.deepEqual(errorsA, []);
+  await contextA.close();
+  contextA = null;
+  pass('Phase A: real loopback PKCE 1-click pairing succeeds before any external website grant');
+}
+
+async function runPhaseB(api, pagePort, stubPort) {
+  buildPhaseBExtensionCopy();
+  const options = {
+    channel: 'chromium',
+    headless: true,
+    args: [
+      `--disable-extensions-except=${phaseBExtension}`,
+      `--load-extension=${phaseBExtension}`,
+      '--host-resolver-rules=MAP fixture.test 127.0.0.1,MAP video.bilibili.com 127.0.0.1,MAP www.weibo.com 127.0.0.1',
+      '--no-proxy-server',
+    ],
+  };
+  context = await chromium.launchPersistentContext(profileB, options);
   const worker = context.serviceWorkers()[0] || await context.waitForEvent('serviceworker');
   const extensionId = new URL(worker.url()).host;
   const popupUrl = `chrome-extension://${extensionId}/popup.html`;
+
+  // Verify real dynamic chrome.scripting.registerContentScripts registered cleanly (no static content_scripts!)
+  await until(async () => {
+    const scripts = await worker.evaluate(() => chrome.scripting.getRegisteredContentScripts({ ids: ['idm-collector-content'] }));
+    return scripts.length === 1;
+  }, 'Phase B dynamic content script registered');
+  const [dynSpec] = await worker.evaluate(() => chrome.scripting.getRegisteredContentScripts({ ids: ['idm-collector-content'] }));
+  assert.deepEqual(
+    [...dynSpec.matches].sort(),
+    ['http://fixture.test/*', 'http://video.bilibili.com/*', 'http://www.weibo.com/*'],
+    'Dynamic registration must include only sanitized non-loopback granted test origins',
+  );
+  assert.deepEqual(dynSpec.js, ['readability.js', 'content.js']);
+  assert.equal(dynSpec.allFrames, false);
+  assert.equal(dynSpec.persistAcrossSessions, true);
+  assert.equal(dynSpec.excludeMatches.length, 10, 'All 10 loopback excludeMatches must be registered');
+  pass('Phase B: background.js dynamically registers idm-collector-content with 10 loopback excludes and zero static content_scripts');
+
   let popup = await context.newPage(); await popup.goto(popupUrl);
   const errors = [];
   popup.on('pageerror', error => errors.push(error.message));
@@ -115,32 +290,18 @@ async function run() {
     await popup.bringToFront(); await popup.locator('#flushBtn').click();
     await popup.waitForFunction(() => !document.querySelector('#flushBtn').disabled && !document.querySelector('#result').textContent.includes('正在等待'));
   }
+
   assert.equal((await status()).enabled, false);
   const restingHeightDisabled = await popup.evaluate(() => Math.ceil(document.querySelector('.wrap').getBoundingClientRect().height));
-  assert.ok(restingHeightDisabled <= 600, `Expected collapsed popup height <= 600px when disabled, got ${restingHeightDisabled}px`);
   assert.ok(restingHeightDisabled <= 540, `Expected collapsed popup height <= 540px when disabled, got ${restingHeightDisabled}px`);
-  assert.equal(await popup.locator('#optInBanner').isVisible(), true, 'First-run opt-in disclosure banner must be visible before enabling');
-  assert.equal(await popup.locator('#privacyLink').getAttribute('href'), 'privacy.html', '#privacyLink must open local privacy.html');
-  const privacyPage = await context.newPage();
-  const privacyErrors = [];
-  privacyPage.on('pageerror', err => privacyErrors.push(err.message));
-  await privacyPage.goto(`chrome-extension://${extensionId}/privacy.html`);
-  const privacyCheck = await privacyPage.evaluate(() => {
-    const text = document.body.innerText;
-    const endpoints = ['/collect', '/collect/visit', '/collect/feed', '/diet/pulse', '/pair/request', '/pair/claim'];
-    const externalRefs = [...document.querySelectorAll('script, link[href^="http"], img[src^="http"]')].length;
-    return { missing: endpoints.filter(ep => !text.includes(ep)), externalRefs };
-  });
-  assert.deepEqual(privacyCheck.missing, [], 'privacy.html must disclose all 6 endpoints');
-  assert.equal(privacyCheck.externalRefs, 0, 'privacy.html must have zero scripts or external assets');
-  assert.deepEqual(privacyErrors, []);
-  await privacyPage.close();
-  await popup.bringToFront();
-  pass('privacy.html opens cleanly with all 6 endpoints and zero scripts or external assets');
+  assert.equal(await popup.locator('#optInBanner').isVisible(), true);
+
   let page = await context.newPage(); await page.goto(`http://fixture.test:${pagePort}/first?token=SECRET_QUERY&topic=tests`);
   await delay(1800); assert.equal((await status()).queueSize, 0);
-  pass(`fresh install stays disabled on a static page with compact ${restingHeightDisabled}px opt-in disclosure banner`);
+  pass(`Phase B: fresh install stays disabled on a static page with compact ${restingHeightDisabled}px opt-in banner`);
+
   await settings(api + '/collect');
+  assert.equal(await popup.locator('#permScopeSummary').textContent(), '已授权 3 个站点');
   const redacted = await message('GET_SETTINGS');
   assert.equal(redacted.settings.hasApiToken, true);
   assert.equal('apiToken' in redacted.settings, false, 'GET_SETTINGS must not expose raw apiToken');
@@ -149,18 +310,20 @@ async function run() {
   await popup.locator('#settingsDetails').evaluate(el => { el.open = false; });
   const restingHeightEnabled = await popup.evaluate(() => Math.ceil(document.querySelector('.wrap').getBoundingClientRect().height));
   assert.ok(restingHeightEnabled <= 540, `Expected collapsed popup height <= 540px when enabled, got ${restingHeightEnabled}px`);
-  assert.equal(await popup.locator('#optInBanner').isHidden(), true, 'Opt-in banner hides once enabled');
+  assert.equal(await popup.locator('#optInBanner').isHidden(), true, 'Opt-in banner hides once enabled with grants');
   await page.bringToFront();
   await until(async () => (await status()).queueSize === 1, 'initial page collection');
-  pass('explicit enable collects an already loaded static page');
+  pass('Phase B: explicit enable collects an already loaded static page via dynamic content script');
+
   await flush(); assert.equal((await status()).queueSize, 0);
   let rows = await (await fetch(api + '/items', { headers: authHeaders })).json(); assert.equal(rows.total, 1);
   const saved = rows.items[0];
   assert.equal(saved.url.includes('SECRET_QUERY'), false); assert.equal(saved.url.includes('topic=tests'), true);
   assert.equal(saved.text.includes('PRIVATE_'), false); assert.deepEqual(Object.keys(saved.meta), ['pluginVersion']);
+  assert.equal(saved.meta.pluginVersion, '0.6.0');
   assert.equal(saved.author, 'Synthetic Reviewer');
   assert.deepEqual(saved.tags, ['WAL模式', '架构设计', '存储引擎', 'SQLite']);
-  pass('real API confirms saved record with distilled nutrition tags and author; form/editor text, token and referrer are absent');
+  pass('Phase B: real API confirms saved v0.6.0 record with distilled nutrition tags and author; form/editor text, token and referrer absent');
 
   // Smart Ingredient Gate automatically skips search result noise pages
   await page.bringToFront();
@@ -169,7 +332,7 @@ async function run() {
   assert.equal((await status()).queueSize, 0);
   await popup.bringToFront();
   await until(async () => (await popup.locator('#activeSiteBadge').textContent()) === '净菜自动跳过', 'popup identifies noise URL');
-  pass('smartFilter skips search result noise pages and surfaces live ingredient badge in popup');
+  pass('Phase B: smartFilter skips search result noise pages and surfaces live ingredient badge in popup');
 
   // Dual-Ledger Portal Feed Snacking tracks rhythm on /collect/feed without scraping DOM into /items
   await page.bringToFront();
@@ -189,21 +352,24 @@ async function run() {
     return m?.feed_snacking?.session_count >= 1 && m.feed_snacking.top_hosts?.some(h => h.host === 'weibo.com');
   }, 'Portal feed snacking session recorded in /dashboard/metabolism');
   assert.equal((await (await fetch(api + '/items', { headers: authHeaders })).json()).total, 1, 'Portal feed leaves saved /items count untouched');
-  pass('dual-ledger portal feed tracks foreground rhythm in /collect/feed without polluting saved /items');
+  pass('Phase B: dual-ledger portal feed tracks foreground rhythm in /collect/feed without polluting saved /items');
+
   await page.bringToFront();
   await page.goto(`http://fixture.test:${pagePort}/first?topic=tests`);
   await page.bringToFront();
   await page.evaluate(() => { history.pushState({}, '', '/spa'); document.title = 'Synthetic SPA route'; });
   await until(async () => (await status()).queueSize === 1, 'SPA route collection');
   await flush(); rows = await (await fetch(api + '/items', { headers: authHeaders })).json(); assert.equal(rows.total, 2);
-  pass('page-world SPA navigation is collected without reloading');
+  pass('Phase B: page-world SPA navigation is collected without reloading');
+
   await settings(api + '/collect', 'fixture.test'); await page.bringToFront(); await page.goto(`http://fixture.test:${pagePort}/blocked`);
   await delay(1800); assert.equal((await status()).queueSize, 0);
-  pass('domain exclusion blocks fresh page collection');
+  pass('Phase B: domain exclusion blocks fresh page collection');
+
   await settings(api + '/collect'); await page.bringToFront(); await page.goto(`http://fixture.test:${pagePort}/password`);
   await page.evaluate(() => { const input = document.createElement('input'); input.type = 'password'; document.body.appendChild(input); });
   await delay(1800); assert.equal((await status()).queueSize, 0);
-  pass('password page is skipped');
+  pass('Phase B: password page is skipped');
 
   // Offline endpoint uses an ephemeral port whose probe has just been closed.
   const offlineProbe = http.createServer(); const offlinePort = await listen(offlineProbe); await close(offlineProbe);
@@ -211,22 +377,32 @@ async function run() {
   await page.bringToFront(); await page.goto(`http://fixture.test:${pagePort}/offline`);
   await until(async () => (await status()).queueSize === 1, 'offline queued'); await flush();
   assert.equal((await status()).queueSize, 1); assert.equal((await status()).stats.lastError, 'network_error');
-  await context.close(); context = await chromium.launchPersistentContext(profile, options);
+  await context.close(); context = await chromium.launchPersistentContext(profileB, options);
+  const workerAfterRestart = context.serviceWorkers()[0] || await context.waitForEvent('serviceworker');
+  await until(async () => {
+    const scripts = await workerAfterRestart.evaluate(() => chrome.scripting.getRegisteredContentScripts({ ids: ['idm-collector-content'] }));
+    return scripts.length === 1;
+  }, 'Dynamic content script reconciled after Chromium restart');
+  const persistedScripts = await workerAfterRestart.evaluate(() => chrome.scripting.getRegisteredContentScripts({ ids: ['idm-collector-content'] }));
+  assert.equal(persistedScripts.length, 1, 'Dynamic content script must survive/reconcile across full Chromium restart');
+  assert.equal(persistedScripts[0].persistAcrossSessions, true);
   popup = await context.newPage(); await popup.goto(popupUrl);
   assert.equal((await status()).queueSize, 1); assert.equal((await status()).enabled, true);
   await settings(api + '/collect'); await flush();
   assert.equal((await status()).queueSize, 0); rows = await (await fetch(api + '/items', { headers: authHeaders })).json(); assert.equal(rows.total, 3);
-  pass('offline data and opt-in survive browser/worker restart, then reach real API');
+  pass('Phase B: offline data, opt-in, and dynamic script registration survive browser/worker restart, then reach real API');
 
   await settings(`http://127.0.0.1:${stubPort}/collect`);
   page = await context.newPage(); await page.goto(`http://fixture.test:${pagePort}/bad-ack`);
   await until(async () => (await status()).queueSize === 1, 'bad ack page queued'); await flush();
   assert.equal((await status()).queueSize, 1); assert.equal((await status()).stats.lastError, 'invalid_ack');
-  pass('HTTP 200 with invalid acknowledgement keeps the record');
+  pass('Phase B: HTTP 200 with invalid acknowledgement keeps the record');
+
   stubMode = 'reject'; await flush(); assert.equal((await status()).blockedCount, 1);
   stubMode = 'ok'; await popup.locator('#retryBtn').click();
   await until(async () => (await status()).queueSize === 0, 'manual retry recovers');
-  pass('422 quarantines a record; explicit retry can recover');
+  pass('Phase B: 422 quarantines a record; explicit retry can recover');
+
   stubMode = 'hold';
   await page.bringToFront(); await page.goto(`http://fixture.test:${pagePort}/pause-in-flight`);
   await until(async () => (await status()).queueSize === 1, 'in-flight page queued');
@@ -241,7 +417,8 @@ async function run() {
   assert.equal((await status()).queueSize, 1, 'first click on clearBtn must not clear queue immediately');
   await popup.locator('#clearBtn').click();
   await until(async () => (await status()).queueSize === 0, 'clear queue');
-  pass('popup pause stays usable during request and inline two-step clear removes only pending queue');
+  pass('Phase B: popup pause stays usable during request and inline two-step clear removes only pending queue');
+
   await openSettings();
   await popup.locator('#disconnectBtn').click();
   await until(async () => (await popup.locator('#disconnectBtn').textContent()) === '再次点击确认断开', 'disconnectBtn armed for inline confirmation');
@@ -278,7 +455,7 @@ async function run() {
   const afterPairSettings = await message('GET_SETTINGS');
   assert.equal(afterPairSettings.settings.hasApiToken, true);
   assert.equal('apiToken' in afterPairSettings.settings, false);
-  pass('extension popup 1-click PKCE handshake pairs write-only collector key without exposing raw token');
+  pass('Phase B: extension popup 1-click PKCE handshake pairs write-only collector key without exposing raw token');
 
   // Verify closed Shadow-DOM Dynamic Island Ambient Focus Capsule on Diet Mode drift
   assert.equal((await fetch(api + '/diet/mode', {
@@ -298,7 +475,7 @@ async function run() {
   });
   assert.equal(capsuleInfo.attr, 'diet_drift', 'Dynamic Island capsule reports diet_drift attribute');
   assert.equal(capsuleInfo.shadowRootIsNull, true, 'Dynamic Island capsule uses closed Shadow DOM');
-  pass('closed Shadow-DOM Dynamic Island diet capsule attaches cleanly on recipe drift');
+  pass('Phase B: closed Shadow-DOM Dynamic Island diet capsule attaches cleanly on recipe drift');
 
   // Verify 1-click site block/restore and pocket diet mode switcher in popup
   await popup.bringToFront();
@@ -320,7 +497,7 @@ async function run() {
   await popup.locator('#dietModeBar [data-mode="deep_work"]').focus();
   await popup.keyboard.press('ArrowRight');
   await until(async () => (await status()).localDietMode === 'exploration', 'keyboard ArrowRight switches diet mode');
-  pass('popup 1-click site block/restore, pocket recipe switcher, and keyboard radiogroup persist cleanly');
+  pass('Phase B: popup 1-click site block/restore, pocket recipe switcher, and keyboard radiogroup persist cleanly');
 
   // Verify delayed GET_SETTINGS keeps toggleSiteBlockBtn and settings controls disabled until loaded
   const delayedPopup = await context.newPage();
@@ -350,7 +527,7 @@ async function run() {
     assert.equal(await delayedPopup.locator(sel).isDisabled(), false, `${sel} must enable after GET_SETTINGS resolves`);
   }
   await delayedPopup.close();
-  pass('delayed GET_SETTINGS keeps toggleSiteBlockBtn and settings controls disabled until loaded');
+  pass('Phase B: delayed GET_SETTINGS keeps toggleSiteBlockBtn and settings controls disabled until loaded');
 
   await popup.bringToFront();
   await popup.locator('#settingsDetails').evaluate(el => { el.open = false; });
@@ -361,7 +538,27 @@ async function run() {
   fs.writeFileSync(path.join(artifacts, 'verification.json'), JSON.stringify({ browser: context.browser()?.version(), checks, temporaryData: true }, null, 2));
   console.log(JSON.stringify({ passed: checks.length, artifacts, temp }, null, 2));
 }
+
+async function run() {
+  const pagePort = await listen(pageServer), stubPort = await listen(stub);
+  const portProbe = http.createServer(); const apiPort = await listen(portProbe); await close(portProbe);
+  const api = `http://127.0.0.1:${apiPort}`;
+  backend = spawn(resolvePython(), ['-m', 'uvicorn', 'src.backend_api.app:app', '--host', '127.0.0.1', '--port', String(apiPort)], {
+    cwd: root, windowsHide: true, env: { ...process.env, IDM_DB_PATH: path.join(temp, 'synthetic.sqlite3'), IDM_ADMIN_TOKEN: adminKey, IDM_COLLECTOR_TOKEN: collectorKey, HF_HUB_OFFLINE: '1', TRANSFORMERS_OFFLINE: '1', PYTHONUTF8: '1' },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  backend.stdout.on('data', data => { backendLog += data; }); backend.stderr.on('data', data => { backendLog += data; });
+  backend.on('error', error => { backendLog += error.message; });
+  await until(async () => { try { return (await fetch(api + '/health')).ok; } catch { return false; } }, 'API ready');
+  assert.equal((await fetch(api + '/items')).status, 401);
+
+  await runPhaseA(api, pagePort);
+  await runPhaseB(api, pagePort, stubPort);
+}
 run().catch(error => { console.error(error); console.error(backendLog.slice(-3000)); process.exitCode = 1; }).finally(async () => {
+  if (contextA) {
+    try { await contextA.close(); } catch (err) { console.error('Teardown contextA.close failed:', err); }
+  }
   if (context) {
     try { await context.close(); } catch (err) { console.error('Teardown context.close failed:', err); }
   }

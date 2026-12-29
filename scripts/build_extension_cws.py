@@ -58,7 +58,19 @@ MAX_EXT_NAME_LENGTH = 75
 MAX_EXT_DESCRIPTION_LENGTH = 132
 MSG_PLACEHOLDER_PATTERN = re.compile(r"^__MSG_([A-Za-z0-9_@]+)__$")
 
-ALLOWED_PERMISSIONS = frozenset({"storage", "alarms"})
+ALLOWED_PERMISSIONS = frozenset({"storage", "alarms", "scripting", "activeTab"})
+ALLOWED_LOOPBACK_HOST_PERMISSIONS = frozenset({
+    "http://127.0.0.1/*",
+    "http://localhost/*",
+    "http://[::1]/*",
+    "https://127.0.0.1/*",
+    "https://localhost/*",
+    "https://[::1]/*",
+})
+ALLOWED_OPTIONAL_HOST_PERMISSIONS = frozenset({
+    "http://*/*",
+    "https://*/*",
+})
 DANGEROUS_PERMISSIONS = frozenset({
     "bookmarks", "clipboardRead", "cookies", "debugger", "downloads",
     "history", "management", "nativeMessaging", "privacy", "proxy",
@@ -567,26 +579,25 @@ def _validate_manifest_and_csp(
                     if not LOOPBACK_CONNECT_TOKEN.match(token):
                         errors.append(f"CSP: non-loopback or invalid connect-src token: {token!r}")
 
-    content_scripts = manifest.get("content_scripts")
-    if not isinstance(content_scripts, list) or not content_scripts:
-        errors.append("manifest.json: content_scripts must be a non-empty list")
+    host_permissions = manifest.get("host_permissions")
+    if not isinstance(host_permissions, list) or not host_permissions or not all(isinstance(h, str) for h in host_permissions):
+        errors.append("manifest.json: host_permissions must be a non-empty list of loopback match patterns")
     else:
-        for idx, entry in enumerate(content_scripts):
-            if not isinstance(entry, dict):
-                errors.append(f"manifest.json: content_scripts[{idx}] must be an object")
-                continue
-            raw_excludes = entry.get("exclude_matches")
-            if not isinstance(raw_excludes, list) or not all(isinstance(x, str) for x in raw_excludes):
-                errors.append(
-                    f"manifest.json: content_scripts[{idx}].exclude_matches must be a list of strings"
-                )
-                continue
-            excludes = set(raw_excludes)
-            missing = sorted(REQUIRED_LOOPBACK_EXCLUDES - excludes)
-            if missing:
-                errors.append(
-                    f"manifest.json: content_scripts[{idx}] missing loopback exclude_matches: {missing}"
-                )
+        for pattern in host_permissions:
+            if pattern not in ALLOWED_LOOPBACK_HOST_PERMISSIONS:
+                errors.append(f"manifest.json: non-loopback host_permissions forbidden: {pattern!r}")
+
+    optional_hosts = manifest.get("optional_host_permissions")
+    if not isinstance(optional_hosts, list) or not optional_hosts or not all(isinstance(h, str) for h in optional_hosts):
+        errors.append("manifest.json: optional_host_permissions must be a non-empty list of HTTP(S) match patterns")
+    else:
+        for pattern in optional_hosts:
+            if pattern not in ALLOWED_OPTIONAL_HOST_PERMISSIONS:
+                errors.append(f"manifest.json: disallowed optional_host_permissions pattern: {pattern!r}")
+
+    content_scripts = manifest.get("content_scripts")
+    if content_scripts is not None and content_scripts != []:
+        errors.append("manifest.json: static content_scripts must be absent or empty in Stage B")
 
     icon_maps: List[tuple[str, object]] = [("icons", manifest.get("icons"))]
     action = manifest.get("action")
@@ -618,6 +629,218 @@ def _decode_utf8_strict(rel_path: str, data: bytes, errors: List[str]) -> str | 
     except UnicodeDecodeError as exc:
         errors.append(f"{rel_path}: invalid UTF-8 ({exc})")
         return None
+
+
+_JS_REGEX_PREFIX_KEYWORDS = frozenset({
+    "return", "case", "throw", "in", "of", "typeof", "void",
+    "delete", "new", "else", "do", "yield", "await", "export", "default",
+})
+_JS_REGEX_PREFIX_PUNCT = frozenset("([{,;:=!&|?+-*%^~<>")
+_JS_ARRAY_BODY = r"""(?:[^\]'"`]|'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`(?:\\.|[^`\\])*`)*"""
+
+
+def _strip_js_comments(source: str) -> str:
+    """Strip JS // and /* */ comments while preserving string, template, and regex literals."""
+    out: List[str] = []
+    n = len(source)
+    i = 0
+    prev_token = ""
+    template_brace_stack: List[int] = []
+
+    def _can_start_regex(token: str) -> bool:
+        return not token or token in _JS_REGEX_PREFIX_PUNCT or token in _JS_REGEX_PREFIX_KEYWORDS
+
+    def _scan_template(idx: int) -> int:
+        while idx < n:
+            ch = source[idx]
+            if ch == "\\":
+                out.append(source[idx:idx + 2])
+                idx += 2
+                continue
+            if ch == "`":
+                out.append("`")
+                return idx + 1
+            if ch == "$" and idx + 1 < n and source[idx + 1] == "{":
+                out.append("${")
+                template_brace_stack.append(0)
+                return idx + 2
+            out.append(ch)
+            idx += 1
+        return idx
+
+    while i < n:
+        ch = source[i]
+
+        if ch == "/" and i + 1 < n and source[i + 1] == "/":
+            i += 2
+            while i < n and source[i] not in ("\n", "\r"):
+                i += 1
+            continue
+
+        if ch == "/" and i + 1 < n and source[i + 1] == "*":
+            i += 2
+            has_newline = False
+            while i < n:
+                if source[i] == "\n":
+                    has_newline = True
+                if source[i] == "*" and i + 1 < n and source[i + 1] == "/":
+                    i += 2
+                    break
+                i += 1
+            out.append("\n" if has_newline else " ")
+            continue
+
+        if ch in ("'", '"'):
+            quote = ch
+            start = i
+            i += 1
+            while i < n:
+                c = source[i]
+                if c == "\\":
+                    i += 2
+                    continue
+                if c == quote:
+                    i += 1
+                    break
+                if c in ("\n", "\r"):
+                    break
+                i += 1
+            out.append(source[start:i])
+            prev_token = "LITERAL"
+            continue
+
+        if ch == "`":
+            out.append("`")
+            i = _scan_template(i + 1)
+            prev_token = "{" if template_brace_stack and source[i - 2:i] == "${" else "LITERAL"
+            continue
+
+        if ch == "/" and _can_start_regex(prev_token):
+            start = i
+            i += 1
+            in_class = False
+            while i < n:
+                c = source[i]
+                if c == "\\":
+                    i += 2
+                    continue
+                if c == "[" and not in_class:
+                    in_class = True
+                    i += 1
+                    continue
+                if c == "]" and in_class:
+                    in_class = False
+                    i += 1
+                    continue
+                if c == "/" and not in_class:
+                    i += 1
+                    while i < n and source[i].isalpha():
+                        i += 1
+                    break
+                if c in ("\n", "\r"):
+                    break
+                i += 1
+            out.append(source[start:i])
+            prev_token = "LITERAL"
+            continue
+
+        if template_brace_stack:
+            if ch == "{":
+                template_brace_stack[-1] += 1
+                out.append(ch)
+                prev_token = "{"
+                i += 1
+                continue
+            if ch == "}":
+                if template_brace_stack[-1] == 0:
+                    template_brace_stack.pop()
+                    out.append("}")
+                    i = _scan_template(i + 1)
+                    prev_token = "{" if template_brace_stack and source[i - 2:i] == "${" else "LITERAL"
+                    continue
+                template_brace_stack[-1] -= 1
+                out.append(ch)
+                prev_token = "}"
+                i += 1
+                continue
+
+        if ch.isalpha() or ch in ("_", "$"):
+            start = i
+            i += 1
+            while i < n and (source[i].isalnum() or source[i] in ("_", "$")):
+                i += 1
+            word = source[start:i]
+            out.append(word)
+            prev_token = word
+            continue
+
+        if ch.isdigit():
+            start = i
+            i += 1
+            while i < n and (source[i].isalnum() or source[i] in (".", "_")):
+                i += 1
+            out.append(source[start:i])
+            prev_token = "NUMBER"
+            continue
+
+        if ch.isspace():
+            out.append(ch)
+            i += 1
+            continue
+
+        out.append(ch)
+        prev_token = ch
+        i += 1
+
+    return "".join(out)
+
+
+def _validate_dynamic_content_scripts(
+    payloads: Dict[str, bytes],
+    errors: List[str],
+) -> None:
+    raw_bg = _decode_utf8_strict("background.js", payloads["background.js"], errors)
+    if raw_bg is None:
+        return
+    bg = _strip_js_comments(raw_bg)
+
+    if not re.search(r"""\bconst\s+DYNAMIC_SCRIPT_ID\s*=\s*['"]idm-collector-content['"]""", bg):
+        errors.append("background.js: missing DYNAMIC_SCRIPT_ID = 'idm-collector-content' declaration")
+
+    if "chrome.scripting.registerContentScripts" not in bg:
+        errors.append("background.js: missing chrome.scripting.registerContentScripts call")
+
+    excludes_match = re.search(
+        rf"""\bconst\s+LOOPBACK_EXCLUDES\s*=\s*(?:Object\.freeze\s*\(\s*\[({_JS_ARRAY_BODY})\]\s*\)|\[({_JS_ARRAY_BODY})\])\s*;?""",
+        bg,
+        flags=re.DOTALL,
+    )
+    if excludes_match is None:
+        errors.append("background.js: missing LOOPBACK_EXCLUDES array declaration")
+    else:
+        body = excludes_match.group(1) if excludes_match.group(1) is not None else excludes_match.group(2)
+        found_excludes = {
+            s1 or s2
+            for s1, s2 in re.findall(r"'((?:\\.|[^'\\])*)'|\"((?:\\.|[^\"\\])*)\"", body)
+        }
+        missing = sorted(REQUIRED_LOOPBACK_EXCLUDES - found_excludes)
+        if missing:
+            errors.append(f"background.js: LOOPBACK_EXCLUDES missing loopback patterns: {missing}")
+
+    if not re.search(r"""\bexcludeMatches\s*:\s*(?:\[\s*\.\.\.\s*LOOPBACK_EXCLUDES\s*\]|LOOPBACK_EXCLUDES\b)""", bg):
+        errors.append("background.js: dynamic registration must bind excludeMatches to LOOPBACK_EXCLUDES")
+
+    if not re.search(r"""\bid\s*:\s*DYNAMIC_SCRIPT_ID\b""", bg):
+        errors.append("background.js: dynamic registration spec must use id: DYNAMIC_SCRIPT_ID")
+
+    if not re.search(r"""\bjs\s*:\s*\[\s*['"]readability\.js['"]\s*,\s*['"]content\.js['"]\s*\]""", bg):
+        errors.append("background.js: dynamic registration must keep js: ['readability.js', 'content.js']")
+
+    if re.search(r"""\ballFrames\s*:\s*true\b""", bg) or not re.search(r"""\ballFrames\s*:\s*false\b""", bg):
+        errors.append("background.js: dynamic registration must enforce allFrames: false")
+
+    if not re.search(r"""\bpersistAcrossSessions\s*:\s*true\b""", bg):
+        errors.append("background.js: dynamic registration must enforce persistAcrossSessions: true")
 
 
 def _validate_readability_and_licenses(
@@ -786,6 +1009,7 @@ def build_cws_package(
         raise BuildGateError(errors)
 
     version = _validate_manifest_and_csp(resolved_source, payloads, errors)
+    _validate_dynamic_content_scripts(payloads, errors)
     _validate_readability_and_licenses(
         payloads,
         normalize_readability_lf=normalize_readability_lf or normalize_text_lf,

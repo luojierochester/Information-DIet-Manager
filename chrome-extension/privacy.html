@@ -342,7 +342,7 @@
   <main class="page">
     <nav class="top-nav" aria-label="页面导航">
       <a class="back-link" href="popup.html">← 返回扩展弹窗</a>
-      <span class="meta">扩展版本 0.5.0 · 更新日期 2026-12-27</span>
+      <span class="meta">扩展版本 0.6.0 · 更新日期 2026-12-29</span>
     </nav>
 
     <section class="card" aria-labelledby="pageTitle">
@@ -371,10 +371,17 @@
           <span><code>connect-src</code> 仅允许 <code>127.0.0.1</code>、<code>localhost</code> 与 <code>[::1]</code>。</span>
         </div>
         <div class="label-tile" role="listitem">
-          <span class="tile-tag is-amber">默认关闭 · 随时撤回</span>
-          <strong>显式开启才运行</strong>
-          <span>安装后不读取任何网页；可随时暂停、拉黑站点、清空队列或断开配对。</span>
+          <span class="tile-tag is-amber">按需授权 · 随时撤回</span>
+          <strong>默认不申请网页权限</strong>
+          <span>仅在你点击「仅授权当前站点」或「授权所有网页」后才读取对应网页，绝不拦截浏览。</span>
         </div>
+      </div>
+
+      <div class="note-box">
+        <strong>最小权限声明（MV3 v0.6.0）：</strong>
+        <code>permissions</code> 仅包含 <code>storage</code>、<code>alarms</code>、<code>scripting</code> 与 <code>activeTab</code>；
+        <code>host_permissions</code> 仅包含本机回环地址（<code>127.0.0.1</code>、<code>localhost</code>、<code>[::1]</code> 的 HTTP/HTTPS）用于本机配对与同步；
+        外部网页（<code>http://*/*</code>、<code>https://*/*</code>）全部放在 <code>optional_host_permissions</code> 中，按需由用户点击触发原生授权；无静态 <code>content_scripts</code>，仅在授权后通过 <code>chrome.scripting.registerContentScripts</code> 动态注册（ID：<code>idm-collector-content</code>，<code>persistAcrossSessions: true</code>、<code>allFrames: false</code>）并在撤销权限时立即注销及清理历史记录。
       </div>
     </section>
 
@@ -428,8 +435,8 @@
       <div class="note-box">
         <strong>关于本机 HTTP 明文与回环阻断边界（Transport &amp; Loopback Isolation）：</strong><br>
         1. <strong>回环明文说明：</strong>默认本机地址使用 <code>http://127.0.0.1:&lt;port&gt;</code>，流量严格限制在操作系统本地回环（OS loopback），不会离开您的设备或经过公共网络；同时扩展 CSP 与校验器也完整支持 HTTPS 本机回环（<code>https://127.0.0.1:*</code>、<code>https://localhost:*</code>、<code>https://[::1]:*</code>）。<br>
-        2. <strong>双重回环与私有局域网排除机制：</strong>清单文件 <code>exclude_matches</code> 静态排除了 <code>localhost</code>、<code>*.localhost</code>、<code>127.0.0.1</code>、<code>[::1]</code> 与 <code>0.0.0.0</code>；扩展 JavaScript URL 校验层（<code>isBlockedHost</code>）还额外拦截 <code>[::]</code>（<code>::</code>）、IPv4 回环（<code>^127\.</code>）、IPv4 映射 IPv6 回环/未指定地址（<code>^::ffff:7f[0-9a-f]{2}:</code>、<code>^::ffff:0:</code>）、RFC1918 私有网段（<code>10.0.0.0/8</code>、<code>172.16.0.0/12</code>、<code>192.168.0.0/16</code>）、链路本地（<code>169.254.0.0/16</code>、<code>fe80::/10</code>）、ULA（<code>fc00::/7</code>）、CGNAT（<code>100.64.0.0/10</code>）及 <code>*.local</code> / <code>*.internal</code> / <code>*.lan</code> 局域网主机。<br>
-        3. <strong>关闭净菜过滤时的行为（<code>smartFilter</code> 关闭）：</strong>停用双账本 <code>/collect/feed</code> 瀑布流节律模式；门户首页、搜索结果页与工具页会回退为常规 <code>/collect</code> 页面提取，但仍受回环排除、<code>blockedDomains</code>、无痕窗口禁止、密码/敏感字段拦截与 <code>minTextLength</code> 字数门槛约束。
+        2. <strong>双重回环与私有局域网排除机制：</strong>动态内容脚本注册（<code>idm-collector-content</code>）强制附加全部 10 条回环 <code>excludeMatches</code>（<code>localhost</code>、<code>*.localhost</code>、<code>127.0.0.1</code>、<code>[::1]</code> 与 <code>0.0.0.0</code>），并在注册与 <code>executeScript</code> 前过滤回环及内网来源；扩展 JavaScript URL 校验层（<code>isBlockedHost</code>）还额外拦截 <code>[::]</code>（<code>::</code>）、IPv4 回环（<code>^127\.</code>）、IPv4 映射 IPv6 回环/未指定地址（<code>^::ffff:7f[0-9a-f]{2}:</code>、<code>^::ffff:0:</code>）、RFC1918 私有网段（<code>10.0.0.0/8</code>、<code>172.16.0.0/12</code>、<code>192.168.0.0/16</code>）、链路本地（<code>169.254.0.0/16</code>、<code>fe80::/10</code>）、ULA（<code>fc00::/7</code>）、CGNAT（<code>100.64.0.0/10</code>）及 <code>*.local</code> / <code>*.internal</code> / <code>*.lan</code> 局域网主机。<br>
+        3. <strong>关闭净菜过滤时的行为（<code>smartFilter</code> 关闭）：</strong>停用双账本 <code>/collect/feed</code> 瀑布流节律模式；门户首页、搜索结果页与工具页会回退为常规 <code>/collect</code> 页面提取，但仍受网站授权状态、回环排除、<code>blockedDomains</code>、无痕窗口禁止、密码/敏感字段拦截与 <code>minTextLength</code> 字数门槛约束。
       </div>
     </section>
 
@@ -453,8 +460,8 @@
             </tr>
             <tr>
               <td><code>chrome.storage.session</code><br>（会话级临时，<code>TRUSTED_CONTEXTS</code>）</td>
-              <td><code>idm_session_state_v1</code>：轻提醒静默截止时间（<code>snoozedUntil</code>）、近 10 分钟最多 30 条访问记录（<code>recentVisits</code>，仅含时间戳与停留时长，不含 URL）、缓存的食谱脉搏（<code>cachedPulse</code>）以及待重试的 <code>visitQueue</code> 与 <code>feedQueue</code>（各上限 100 条）。<br><code>idm_pending_pairing_v1</code>：临时 PKCE S256 配对握手状态（<code>requestId</code>、<code>codeVerifier</code>、<code>verificationCode</code>、<code>baseUrl</code>、<code>collectHref</code>、<code>expiresAt</code>）。<br><code>idm_tab_url_history_v1</code>：会话级 <code>tabUrlHistory</code> LRU，最多追踪 <code>100</code> 个标签页、每个标签页保留最近 <code>5</code> 条规范化 URL，仅用于跨 MV3 工作线程休眠校验 <code>pagehide</code> 遥测并防止来源伪造。</td>
-              <td>浏览器重启自动清空；<code>recentVisits</code> 超过 10 分钟自动过期；<code>idm_pending_pairing_v1</code> 在配对完成、被拒、过期或修改地址/密钥时清除；<code>idm_tab_url_history_v1</code> 在暂停采集时立即全部清空、关闭标签页时删除对应条目；「清空队列」清空 <code>visitQueue</code> 与 <code>feedQueue</code>。</td>
+              <td><code>idm_session_state_v1</code>：轻提醒静默截止时间（<code>snoozedUntil</code>）、近 10 分钟最多 30 条访问记录（<code>recentVisits</code>，仅含时间戳与停留时长，不含 URL）、缓存的食谱脉搏（<code>cachedPulse</code>）以及待重试的 <code>visitQueue</code> 与 <code>feedQueue</code>（各上限 100 条）。<br><code>idm_pending_pairing_v1</code>：临时 PKCE S256 配对握手状态（<code>requestId</code>、<code>codeVerifier</code>、<code>verificationCode</code>、<code>baseUrl</code>、<code>collectHref</code>、<code>expiresAt</code>）。<br><code>idm_pending_grant_intent_v1</code>：临时网站授权意图状态（目标来源列表、当前标签页 ID、自动开启标志与 60 秒过期时间 <code>expiresAt</code>），用于在浏览器原生授权弹窗关闭扩展弹窗后，由 <code>chrome.permissions.onAdded</code> 完成自动开启与当页注入。<br><code>idm_tab_url_history_v1</code>：会话级 <code>tabUrlHistory</code> LRU，最多追踪 <code>100</code> 个标签页、每个标签页保留最近 <code>5</code> 条规范化 URL，仅用于跨 MV3 工作线程休眠校验 <code>pagehide</code> 遥测并防止来源伪造。</td>
+              <td>浏览器重启自动清空；<code>recentVisits</code> 超过 10 分钟自动过期；<code>idm_pending_pairing_v1</code> 在配对完成、被拒、过期或修改地址/密钥时清除；<code>idm_pending_grant_intent_v1</code> 在 60 秒过期、授权完成消费或 <code>SYNC_PERMISSIONS</code> 同步时立即清除；<code>idm_tab_url_history_v1</code> 在暂停采集时立即全部清空、关闭标签页时删除对应条目、撤销权限时立即剔除已撤权域名条目；「清空队列」清空 <code>visitQueue</code> 与 <code>feedQueue</code>。</td>
             </tr>
           </tbody>
         </table>
@@ -464,6 +471,7 @@
     <section class="card" aria-labelledby="neverTitle">
       <h2 id="neverTitle">绝不采集的数据（Data Never Collected）</h2>
       <ul>
+        <li>您尚未主动授予 <code>optional_host_permissions</code> 访问权限的任何外部网站。</li>
         <li>无痕 / 隐私浏览窗口（<code>"incognito": "not_allowed"</code>）。</li>
         <li>浏览器内部页面（<code>chrome://</code>、<code>edge://</code>、<code>about:</code>、扩展页面）及全部本机回环地址。</li>
         <li>含密码框或 <code>current-password</code> / <code>new-password</code> / <code>one-time-code</code> / <code>cc-number</code> / <code>cc-csc</code> / <code>cc-exp</code> 字段的页面，含开放与封闭 Shadow DOM 迭代扫描（超过 25,000 个元素或嵌套超过 12 层时安全失败关闭，直接跳过采集）。</li>
@@ -480,11 +488,12 @@
         数据仅用于向您本人提供纯本地阅读营养分析、消化节律度量与轻提醒功能；绝不出售、绝不转让给第三方、绝不用于广告投放或信用评估，也绝不用于训练通用外部 AI/ML 模型。
       </p>
       <p>
-        In compliance with the Chrome Web Store User Data Policy (including Limited Use requirements), this loopback-only extension processes data strictly on your own device after explicit opt-in, stores persistent state and the write-only <code>collector_token</code> in <code>TRUSTED_CONTEXTS</code>-restricted <code>chrome.storage.local</code>, stores ephemeral session state (<code>idm_session_state_v1</code>) and PKCE handshake state (<code>idm_pending_pairing_v1</code>) in <code>TRUSTED_CONTEXTS</code>-restricted <code>chrome.storage.session</code>, and never transmits browsing data to external servers.
+        In compliance with the Chrome Web Store User Data Policy (including Limited Use requirements), this loopback-only extension processes data strictly on your own device after explicit opt-in, stores persistent state and the write-only <code>collector_token</code> in <code>TRUSTED_CONTEXTS</code>-restricted <code>chrome.storage.local</code>, stores ephemeral session state (<code>idm_session_state_v1</code>), PKCE handshake state (<code>idm_pending_pairing_v1</code>), short-lived site-grant intent state (<code>idm_pending_grant_intent_v1</code>), and bounded tab URL validation history (<code>idm_tab_url_history_v1</code>) in <code>TRUSTED_CONTEXTS</code>-restricted <code>chrome.storage.session</code>, and never transmits browsing data to external servers.
       </p>
       <ul>
+        <li><strong>按需授权与撤销：</strong>随时可在弹窗中点击「仅授权当前站点」或「授权所有网页」，在当前网站卡片点击「撤销此站授权」，或在设置中「撤销全部」/ 打开 <code>chrome://extensions/</code> 调整站点访问范围。撤销权限后立即注销或收缩动态脚本并清除 <code>tabUrlHistory</code>（<code>idm_tab_url_history_v1</code>）中的对应记录。</li>
         <li><strong>暂停与隔离：</strong>随时在弹窗点击「暂停」会立即终止在途请求并清空 <code>tabUrlHistory</code>（<code>idm_tab_url_history_v1</code>）；点击「不记录此站」可一键拉黑当前域名。</li>
-        <li><strong>清空队列（<code>CLEAR_QUEUE</code>）与断连：</strong>点击「清空队列」永久删除 <code>chrome.storage.local</code>（<code>idm_state_v1</code>）中的待同步文章队列并重置 <code>lastError</code>，同时清空 <code>chrome.storage.session</code>（<code>idm_session_state_v1</code>）中的 <code>visitQueue</code> 与 <code>feedQueue</code>；该操作不清除不含 URL 的 <code>recentVisits</code>（10 分钟或重启浏览器后自动过期）、<code>snoozedUntil</code>、<code>cachedPulse</code> 或 <code>tabUrlHistory</code>（<code>idm_tab_url_history_v1</code>，暂停、关闭标签页或重启浏览器时清空）。在设置中点击「断开配对」仅清除本地 <code>collector_token</code> 并作废未完成的配对握手。</li>
+        <li><strong>清空队列（<code>CLEAR_QUEUE</code>）与断连：</strong>点击「清空队列」永久删除 <code>chrome.storage.local</code>（<code>idm_state_v1</code>）中的待同步文章队列并重置 <code>lastError</code>，同时清空 <code>chrome.storage.session</code>（<code>idm_session_state_v1</code>）中的 <code>visitQueue</code> 与 <code>feedQueue</code>；该操作不清除不含 URL 的 <code>recentVisits</code>（10 分钟或重启浏览器后自动过期）、<code>snoozedUntil</code>、<code>cachedPulse</code>、<code>idm_pending_grant_intent_v1</code>（60 秒或消费后自动清除）或 <code>tabUrlHistory</code>（<code>idm_tab_url_history_v1</code>，暂停、关闭标签页、撤销权限或重启浏览器时清空）。在设置中点击「断开配对」仅清除本地 <code>collector_token</code> 并作废未完成的配对握手。</li>
         <li><strong>工作台数据：</strong>已入库记录保存在您电脑上的本地 SQLite 文件中，可在工作台内删除或直接移除数据库文件。</li>
       </ul>
     </section>

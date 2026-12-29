@@ -7,12 +7,83 @@ const core = require('../collector-core.js');
 const source = file => fs.readFileSync(path.join(__dirname, '..', file), 'utf8');
 const tick = () => new Promise(setImmediate);
 
-async function worker() {
-  let listener, accessLevel, sessionAccessLevel, queryFilter, stored = {}, sessionStored = {};
+async function worker(opts = {}) {
+  let listener, accessLevel, sessionAccessLevel, queryFilter;
+  const stored = structuredClone(opts.stored ?? {});
+  const sessionStored = structuredClone(opts.sessionStored ?? {});
+  let onInstalledListener, onStartupListener, onPermAddedListener, onPermRemovedListener;
+  let onTabUpdatedListener, onTabRemovedListener;
+  const grantedOrigins = new Set(opts.grantedOrigins ?? [
+    'http://127.0.0.1/*',
+    'http://localhost/*',
+    'http://[::1]/*',
+    'https://127.0.0.1/*',
+    'https://localhost/*',
+    'https://[::1]/*',
+    'https://example.test/*',
+  ]);
+  const registeredScripts = new Map();
+  const scriptOps = [];
+  const executeCalls = [];
+  const alarmCreates = [];
+  const notifyCalls = [];
+  let tabState = opts.tabState ?? { id: 1, url: 'https://example.test/article', incognito: false };
   const chrome = {
-    runtime: { id: 'id', getURL: name => `chrome-extension://id/${name}`, getManifest: () => ({ version: 'test' }),
-      onMessage: { addListener: value => { listener = value; } }, onInstalled: { addListener() {} }, onStartup: { addListener() {} } },
-    alarms: { get: async () => null, create: async () => {}, onAlarm: { addListener() {} } },
+    runtime: {
+      id: 'id',
+      getURL: name => `chrome-extension://id/${name}`,
+      getManifest: () => ({ version: 'test' }),
+      onMessage: { addListener: value => { listener = value; } },
+      onInstalled: { addListener: fn => { onInstalledListener = fn; } },
+      onStartup: { addListener: fn => { onStartupListener = fn; } },
+    },
+    alarms: {
+      get: async () => null,
+      create: async (name, info) => { alarmCreates.push({ name, info }); },
+      clear: async () => true,
+      onAlarm: { addListener() {} },
+    },
+    permissions: {
+      getAll: async () => {
+        if (typeof opts.permissionsGetAllImpl === 'function') {
+          return opts.permissionsGetAllImpl([...grantedOrigins]);
+        }
+        return { permissions: ['storage', 'alarms', 'scripting', 'activeTab'], origins: [...grantedOrigins] };
+      },
+      contains: async ({ origins = [] } = {}) => origins.every(o => grantedOrigins.has(o)),
+      onAdded: { addListener: fn => { onPermAddedListener = fn; } },
+      onRemoved: { addListener: fn => { onPermRemovedListener = fn; } },
+    },
+    scripting: {
+      getRegisteredContentScripts: async ({ ids } = {}) => {
+        const list = [...registeredScripts.values()];
+        return Array.isArray(ids) ? structuredClone(list.filter(s => ids.includes(s.id))) : structuredClone(list);
+      },
+      registerContentScripts: async specs => {
+        for (const spec of specs) {
+          if (registeredScripts.has(spec.id)) throw new Error(`Duplicate script ID '${spec.id}'`);
+          registeredScripts.set(spec.id, structuredClone(spec));
+          scriptOps.push({ op: 'register', spec: structuredClone(spec) });
+        }
+      },
+      updateContentScripts: async specs => {
+        for (const spec of specs) {
+          if (!registeredScripts.has(spec.id)) throw new Error(`Nonexistent script ID '${spec.id}'`);
+          registeredScripts.set(spec.id, structuredClone(spec));
+          scriptOps.push({ op: 'update', spec: structuredClone(spec) });
+        }
+      },
+      unregisterContentScripts: async ({ ids } = {}) => {
+        for (const id of ids || [...registeredScripts.keys()]) {
+          registeredScripts.delete(id);
+          scriptOps.push({ op: 'unregister', id });
+        }
+      },
+      executeScript: async details => {
+        executeCalls.push(structuredClone(details));
+        return [{ frameId: 0, result: null }];
+      },
+    },
     storage: {
       local: {
         get: async keys => structuredClone(Object.fromEntries(keys.map(key => [key, stored[key]]))),
@@ -25,14 +96,48 @@ async function worker() {
         setAccessLevel: async value => { sessionAccessLevel = value.accessLevel; },
       },
     },
-    tabs: { get: async () => ({ url: 'https://example.test/article', incognito: false }), query: async filter => { queryFilter = filter; return []; }, sendMessage: async () => {} },
+    tabs: {
+      get: async id => {
+        if (typeof opts.tabGetImpl === 'function') return opts.tabGetImpl(id);
+        return { ...tabState, id: Number.isInteger(id) ? id : tabState.id };
+      },
+      query: async filter => {
+        queryFilter = filter;
+        if (filter?.active) return [{ ...tabState }];
+        return Array.isArray(opts.openTabs) ? structuredClone(opts.openTabs) : [];
+      },
+      sendMessage: async (tabId, payload) => { notifyCalls.push({ tabId, payload }); },
+      onUpdated: { addListener: fn => { onTabUpdatedListener = fn; } },
+      onRemoved: { addListener: fn => { onTabRemovedListener = fn; } },
+    },
   };
-  vm.runInNewContext(source('background.js'), { chrome, IDMCollector: core, importScripts() {}, fetch, URL });
+  const fetchImpl = opts.fetchImpl || fetch;
+  const vmCtx = { chrome, IDMCollector: core, importScripts() {}, fetch: fetchImpl, URL };
+  if (opts.DateImpl) vmCtx.Date = opts.DateImpl;
+  vm.runInNewContext(source('background.js'), vmCtx);
   const send = (message, sender) => new Promise(resolve => { assert.equal(listener(message, sender, resolve), true); });
   const popup = { id: 'id', url: chrome.runtime.getURL('popup.html') };
   const content = { id: 'id', tab: { id: 1, incognito: false }, frameId: 0, url: 'https://example.test/article' };
   await send({ type: 'GET_STATUS' }, popup);
-  return { send, popup, content, accessLevel, sessionAccessLevel, getQueryFilter: () => queryFilter, setTabUrl: url => { chrome.tabs.get = async () => ({ url, incognito: false }); } };
+  return {
+    send, popup, content, accessLevel, sessionAccessLevel, stored, sessionStored,
+    grantedOrigins, registeredScripts, scriptOps, executeCalls, alarmCreates, notifyCalls,
+    getQueryFilter: () => queryFilter,
+    setTabUrl: url => { tabState = { ...tabState, url }; },
+    setTabState: next => { tabState = { ...tabState, ...next }; },
+    fireInstalled: details => onInstalledListener?.(details),
+    fireStartup: () => onStartupListener?.(),
+    fireTabUpdated: (tabId, changeInfo, tab) => onTabUpdatedListener?.(tabId, changeInfo, tab),
+    fireTabRemoved: tabId => onTabRemovedListener?.(tabId),
+    firePermAdded: perms => {
+      for (const o of perms?.origins || []) grantedOrigins.add(o);
+      onPermAddedListener?.(perms);
+    },
+    firePermRemoved: perms => {
+      for (const o of perms?.origins || []) grantedOrigins.delete(o);
+      onPermRemovedListener?.(perms);
+    },
+  };
 }
 test('worker storage is trusted-only; content gets policy but cannot read/control queue', async () => {
   const w = await worker(); assert.equal(w.accessLevel, 'TRUSTED_CONTEXTS');
@@ -878,7 +983,8 @@ test('privacy.html and PRIVACY.md stay aligned on storage areas, keys, LRU, smar
   const requiredShared = [
     '/collect', '/collect/visit', '/collect/feed', '/diet/pulse', '/pair/request', '/pair/claim',
     'chrome.storage.local', 'chrome.storage.session', 'TRUSTED_CONTEXTS',
-    'idm_state_v1', 'idm_session_state_v1', 'idm_pending_pairing_v1', 'idm_tab_url_history_v1',
+    'idm_state_v1', 'idm_session_state_v1', 'idm_pending_pairing_v1', 'idm_pending_grant_intent_v1',
+    'idm_tab_url_history_v1',
     'tabUrlHistory', '100', '5', 'smartFilter', 'CLEAR_QUEUE', 'recentVisits', '4', '10', '[::]',
     'cc-number', '*.local',
   ];
@@ -887,6 +993,16 @@ test('privacy.html and PRIVACY.md stay aligned on storage areas, keys, LRU, smar
     assert.ok(enSection.includes(token), `PRIVACY.md English missing ${token}`);
     assert.ok(zhSection.includes(token), `PRIVACY.md Chinese missing ${token}`);
   }
+  assert.ok(html.includes('撤销权限'), 'privacy.html must mention 撤销权限');
+  assert.ok(zhSection.includes('撤销权限'), 'PRIVACY.md Chinese must mention 撤销权限');
+
+  const popupCss = source('popup.css');
+  const forcedColorsCss = popupCss.slice(popupCss.indexOf('@media (forced-colors: active)'));
+  assert.ok(forcedColorsCss.includes('.perm-row'), 'popup.css forced-colors must style .perm-row');
+  assert.ok(
+    forcedColorsCss.includes('.site-actions .site-action-btn:last-child'),
+    'popup.css forced-colors must match .site-actions .site-action-btn:last-child specificity',
+  );
 });
 
 test('P1-8: settingsEpoch prevents stale read from resurrecting collectionEnabled, clears alarm, guards isContent tab.id, and filters onUpdated', async () => {
@@ -2257,4 +2373,909 @@ test('R20.1 P1 #3, #6 & P2 #8: popup allows 127.com, guards isPrivate on toggleS
   const updatesBefore = sentMessages.filter(m => m.type === 'UPDATE_SETTINGS').length;
   await elements.get('toggleSiteBlockBtn').listeners.click();
   assert.equal(sentMessages.filter(m => m.type === 'UPDATE_SETTINGS').length, updatesBefore, 'toggleSiteBlockBtn must guard activeTabInfo.isPrivate');
+});
+
+test('v0.6.0 Stage B #1: sanitizeGrantedMatches drops loopback & private origins while keeping public domains including 127.com', async () => {
+  const w = await worker({
+    grantedOrigins: [
+      'http://127.0.0.1/*',
+      'https://127.0.0.1/*',
+      'http://localhost/*',
+      'https://localhost/*',
+      'http://sub.localhost/*',
+      'http://[::1]/*',
+      'https://[::1]/*',
+      'http://0.0.0.0/*',
+      'https://0.0.0.0/*',
+      'http://192.168.1.10/*',
+      'http://printer.local/*',
+      'https://127.com/*',
+      'https://example.test/*',
+    ],
+  });
+  const state = await w.send({ type: 'GET_PERMISSION_STATE', payload: { url: 'https://127.com/blog' } }, w.popup);
+  assert.equal(state.ok, true);
+  assert.deepEqual(structuredClone(state.grantedOrigins), ['https://127.com/*', 'https://example.test/*']);
+  assert.equal(state.activeTabGranted, true);
+  assert.equal(state.activeTabExactGrant, true);
+  assert.equal(state.hasAllSitesPermission, false);
+  const reg = w.registeredScripts.get('idm-collector-content');
+  assert.ok(reg, 'dynamic content script must register for sanitized non-loopback origins');
+  assert.deepEqual(structuredClone(reg.matches), ['https://127.com/*', 'https://example.test/*']);
+});
+
+test('v0.6.0 Stage B #2: onInstalled (install/update) and onStartup re-register surviving origins with persistAcrossSessions, allFrames:false, and all 10 LOOPBACK_EXCLUDES', async () => {
+  const w = await worker({
+    grantedOrigins: [
+      'http://127.0.0.1/*',
+      'http://localhost/*',
+      'http://[::1]/*',
+      'https://example.test/*',
+      'https://docs.python.org/*',
+    ],
+  });
+  const expectedExcludes = [
+    'http://localhost/*', 'https://localhost/*',
+    'http://*.localhost/*', 'https://*.localhost/*',
+    'http://127.0.0.1/*', 'https://127.0.0.1/*',
+    'http://[::1]/*', 'https://[::1]/*',
+    'http://0.0.0.0/*', 'https://0.0.0.0/*',
+  ];
+  // Simulate extension upgrade wiping previous registration, then firing install + update + startup concurrently
+  w.registeredScripts.clear();
+  w.scriptOps.length = 0;
+  w.fireInstalled({ reason: 'install' });
+  w.fireInstalled({ reason: 'update' });
+  w.fireStartup();
+  await tick(); await tick(); await tick(); await tick();
+
+  const reg = w.registeredScripts.get('idm-collector-content');
+  assert.ok(reg, 'surviving granted origins must be re-registered on install/update/startup');
+  assert.equal(reg.id, 'idm-collector-content');
+  assert.deepEqual(reg.matches, ['https://docs.python.org/*', 'https://example.test/*']);
+  assert.deepEqual(reg.excludeMatches, expectedExcludes);
+  assert.deepEqual(reg.js, ['readability.js', 'content.js']);
+  assert.equal(reg.runAt, 'document_idle');
+  assert.equal(reg.allFrames, false);
+  assert.equal(reg.persistAcrossSessions, true);
+  assert.equal(w.scriptOps.filter(o => o.op === 'register').length, 1, 'serialized sync must register once without duplicate ID race');
+  assert.ok(w.scriptOps.filter(o => o.op === 'update').length >= 1, 'subsequent syncs update idempotently');
+});
+
+test('v0.6.0 Stage B #3: permissions.onRemoved shrinks/unregisters dynamic scripts and evicts revoked-origin URLs from tabUrlHistory so stale RECORD_VISIT and RECORD_FEED return invalid_url', async () => {
+  const mockFetch = async () => ({ ok: true, status: 200, text: async () => JSON.stringify({ recorded: 1 }) });
+  const w = await worker({
+    grantedOrigins: [
+      'http://127.0.0.1/*',
+      'https://example.test/*',
+      'https://www.zhihu.com/*',
+    ],
+    fetchImpl: mockFetch,
+  });
+  await w.send({ type: 'UPDATE_SETTINGS', payload: { enabled: true, apiToken: 't'.repeat(43) } }, w.popup);
+
+  // Seed tabUrlHistory with both example.test and zhihu.com URLs
+  w.setTabUrl('https://example.test/article-1');
+  assert.equal((await w.send({ type: 'CAN_COLLECT' }, w.content)).allowed, true);
+  w.setTabUrl('https://www.zhihu.com/hot');
+  const zhihuSender = { ...w.content, tab: { id: 2, incognito: false }, url: 'https://www.zhihu.com/hot' };
+  assert.equal((await w.send({ type: 'CAN_COLLECT' }, zhihuSender)).feedMode, true);
+
+  // Revoke https://example.test/* while keeping https://www.zhihu.com/*
+  w.firePermRemoved({ origins: ['https://example.test/*'] });
+  await tick(); await tick(); await tick(); await tick();
+
+  const shrunk = w.registeredScripts.get('idm-collector-content');
+  assert.deepEqual(shrunk?.matches, ['https://www.zhihu.com/*'], 'dynamic registration must shrink to remaining origin');
+
+  // Stale RECORD_VISIT for revoked origin fails closed with invalid_url even while navigated away
+  w.setTabUrl('about:blank');
+  const revokedVisit = await w.send({
+    type: 'RECORD_VISIT',
+    payload: { url: 'https://example.test/article-1', visitedAt: 1000, activeDwellMs: 8000 },
+  }, w.content);
+  assert.equal(revokedVisit.reason, 'invalid_url', 'revoked-origin RECORD_VISIT must fail closed with invalid_url');
+
+  // Remaining granted origin still succeeds for post-navigation RECORD_FEED
+  const stillAllowedFeed = await w.send({
+    type: 'RECORD_FEED',
+    payload: { url: 'https://www.zhihu.com/hot', channel: 'soc', startedAt: 2000, activeDwellMs: 8000, scrollBursts: 2 },
+  }, zhihuSender);
+  assert.equal(stillAllowedFeed.ok, true, 'non-revoked origin RECORD_FEED must remain valid');
+
+  // Revoke the final external origin -> script must be completely unregistered and RECORD_FEED fails closed
+  w.firePermRemoved({ origins: ['https://www.zhihu.com/*'] });
+  await tick(); await tick(); await tick(); await tick();
+  assert.equal(w.registeredScripts.has('idm-collector-content'), false, 'zero granted origins must unregister dynamic content script');
+
+  const revokedFeed = await w.send({
+    type: 'RECORD_FEED',
+    payload: { url: 'https://www.zhihu.com/hot', channel: 'soc', startedAt: 3000, activeDwellMs: 9000, scrollBursts: 3 },
+  }, zhihuSender);
+  assert.equal(revokedFeed.reason, 'invalid_url', 'revoked-origin RECORD_FEED must fail closed with invalid_url');
+
+  // Verify persisted session tabUrlHistory has zero revoked URLs remaining
+  const persisted = w.sessionStored.idm_tab_url_history_v1 || [];
+  assert.equal(persisted.length, 0, 'revoked origins must be purged from persisted session tabUrlHistory');
+});
+
+test('v0.6.0 Stage B #4: SYNC_PERMISSIONS executeScript never fires for loopback, private LAN, incognito, chrome://, or ungranted tabs', async () => {
+  const w = await worker({
+    grantedOrigins: [
+      'http://127.0.0.1/*',
+      'http://localhost/*',
+      'https://granted.example/*',
+    ],
+  });
+
+  const forbiddenTabs = [
+    { id: 10, url: 'http://127.0.0.1:8000/', incognito: false },
+    { id: 11, url: 'http://localhost:5173/dashboard', incognito: false },
+    { id: 12, url: 'http://[::1]:8000/', incognito: false },
+    { id: 13, url: 'http://192.168.1.1/admin', incognito: false },
+    { id: 14, url: 'https://granted.example/secret', incognito: true },
+    { id: 15, url: 'chrome://extensions/', incognito: false },
+    { id: 16, url: 'https://ungranted.example/article', incognito: false },
+  ];
+  for (const tab of forbiddenTabs) {
+    w.setTabState(tab);
+    const res = await w.send({ type: 'SYNC_PERMISSIONS', payload: { injectActiveTab: true, tabId: tab.id, url: tab.url } }, w.popup);
+    assert.equal(res.ok, true);
+    assert.equal(res.injected, false, `executeScript must NOT fire for ${tab.url} (incognito=${tab.incognito})`);
+  }
+  assert.equal(w.executeCalls.length, 0);
+
+  // Content message cannot trigger SYNC_PERMISSIONS or GET_PERMISSION_STATE
+  assert.equal((await w.send({ type: 'SYNC_PERMISSIONS', payload: { injectActiveTab: true } }, w.content)).reason, 'unauthorized');
+  assert.equal((await w.send({ type: 'GET_PERMISSION_STATE' }, w.content)).reason, 'unauthorized');
+
+  // Granted non-loopback non-incognito tab injects once with allFrames: false and ['readability.js', 'content.js']
+  w.setTabState({ id: 17, url: 'https://granted.example/essay', incognito: false });
+  const okRes = await w.send({ type: 'SYNC_PERMISSIONS', payload: { injectActiveTab: true, tabId: 17, url: 'https://granted.example/essay' } }, w.popup);
+  assert.equal(okRes.ok, true);
+  assert.equal(okRes.injected, true);
+  assert.equal(w.executeCalls.length, 1);
+  assert.deepEqual(w.executeCalls[0], {
+    target: { tabId: 17, allFrames: false },
+    files: ['readability.js', 'content.js'],
+  });
+});
+
+test('v0.6.0 Stage B #5: content.js __idmCollectorMounted prevents double-injection and resets on teardown', async () => {
+  let observerCount = 0, intervalCount = 0, msgListenerCount = 0, intervalFn = null;
+  const requests = [];
+  const chrome = {
+    runtime: {
+      id: 'id',
+      onMessage: { addListener() { msgListenerCount++; }, removeListener() {} },
+      sendMessage: (msg, cb) => { requests.push(msg); cb({ ok: true, enabled: false, allowed: true }); },
+    },
+  };
+  const document = {
+    visibilityState: 'visible', title: 'Guard Test', documentElement: { lang: 'en' },
+    querySelector: () => null, cloneNode: () => ({ querySelectorAll: () => [], querySelector: () => null }),
+    addEventListener() {}, removeEventListener() {},
+  };
+  const sandbox = vm.createContext({
+    chrome, location: { href: 'https://example.test/double' }, document, navigator: { language: 'en' },
+    window: { addEventListener() {}, removeEventListener() {} },
+    MutationObserver: class { constructor() { observerCount++; } observe() {} disconnect() {} },
+    setTimeout: () => 1, clearTimeout() {},
+    setInterval: fn => { intervalCount++; intervalFn = fn; return intervalCount; },
+    clearInterval() {},
+  });
+  const code = source('content.js');
+  vm.runInContext(code, sandbox);
+  vm.runInContext(code, sandbox);
+
+  assert.equal(sandbox.__idmCollectorMounted, true);
+  assert.equal(observerCount, 1, 'second injection must not mount a duplicate MutationObserver');
+  assert.equal(intervalCount, 1, 'second injection must not mount a duplicate poll interval');
+  assert.equal(msgListenerCount, 1, 'second injection must not add a duplicate runtime message listener');
+
+  // Context invalidation triggers teardown() and clears __idmCollectorMounted
+  delete chrome.runtime.id;
+  intervalFn();
+  assert.equal(sandbox.__idmCollectorMounted, false, 'teardown must reset __idmCollectorMounted');
+});
+
+test('v0.6.0 Stage B popup UX: two-button consent, denial handling, zero-grant toggle truth, activeSiteCard grant/revoke, and wildcard summary', async () => {
+  const sentMessages = [], permissionCalls = [], removedCalls = [], elements = new Map();
+  const makeEl = id => {
+    const classes = new Set();
+    const el = {
+      id, value: '', textContent: '', hidden: false, disabled: false, checked: false,
+      className: '', placeholder: '', open: false, attrs: {}, listeners: {}, dataset: {}, tabIndex: 0,
+      focused: false,
+      focus() { this.focused = true; },
+      classList: {
+        toggle(cls, force) {
+          if (force === undefined) { if (classes.has(cls)) classes.delete(cls); else classes.add(cls); }
+          else if (force) classes.add(cls);
+          else classes.delete(cls);
+        },
+        contains(cls) { return classes.has(cls); },
+      },
+      setAttribute(k, v) { this.attrs[k] = v; },
+      removeAttribute(k) { delete this.attrs[k]; },
+      addEventListener(ev, fn) { this.listeners[ev] = fn; },
+    };
+    elements.set(id, el);
+    return el;
+  };
+  for (const id of [
+    'openStudioBtn', 'toggleBtn', 'toggleSiteBlockBtn', 'grantCurrentSiteBtn', 'grantAllSitesBtn',
+    'grantSiteBtn', 'revokeSiteBtn', 'managePermsBtn', 'revokeAllPermsBtn', 'optInScopeNote',
+    'permScopeSummary', 'smartFilter', 'ambientNudge', 'saveBtn', 'disconnectBtn', 'pairBtn',
+    'flushBtn', 'retryBtn', 'clearBtn', 'dietModeBar', 'endpoint', 'apiToken',
+    'flushIntervalMinutes', 'minTextLength', 'blockedDomains', 'result', 'pairHint',
+    'activeSiteHost', 'activeSiteBadge', 'activeSiteDesc', 'optInBanner', 'statusOrb', 'pairBadge',
+    'ackCount', 'queueSize', 'blockedCount', 'lastError', 'queueState', 'dietModeHint', 'settingsDetails',
+  ]) makeEl(id);
+
+  let enabled = false;
+  let nextGrantResult = false;
+  let grantedOrigins = ['http://127.0.0.1/*'];
+  const activeTab = { id: 33, url: 'https://reading.example/essay' };
+
+  const chrome = {
+    runtime: {
+      id: 'ext-id',
+      lastError: null,
+      sendMessage(msg, cb) {
+        sentMessages.push(msg);
+        if (msg.type === 'GET_SETTINGS') {
+          cb({ ok: true, settings: { ...core.DEFAULT_SETTINGS, enabled, hasApiToken: false } });
+        } else if (msg.type === 'GET_STATUS') {
+          cb({
+            ok: true, enabled, paired: false, queueSize: 0, visitQueueSize: 0, feedQueueSize: 0,
+            blockedCount: 0, syncing: false, stats: { acknowledged: 0, lastError: null },
+            localDietMode: 'sync', serverDietMode: null,
+          });
+        } else if (msg.type === 'UPDATE_SETTINGS') {
+          if (typeof msg.payload?.enabled === 'boolean') enabled = msg.payload.enabled;
+          cb({ ok: true, settings: { ...core.DEFAULT_SETTINGS, enabled, hasApiToken: false } });
+        } else if (msg.type === 'SYNC_PERMISSIONS') {
+          cb({ ok: true, grantedOrigins: grantedOrigins.filter(o => !o.includes('127.0.0.1')), injected: true });
+        } else if (msg.type === 'PAIRING_STATUS') {
+          cb({ ok: true, pending: false, verificationCode: null });
+        } else cb({ ok: true });
+      },
+    },
+    permissions: {
+      getAll(cb) { cb({ origins: [...grantedOrigins] }); },
+      request(opts, cb) {
+        permissionCalls.push(structuredClone(opts));
+        if (nextGrantResult) {
+          for (const o of opts.origins || []) {
+            if (!grantedOrigins.includes(o)) grantedOrigins.push(o);
+          }
+        }
+        cb(nextGrantResult);
+      },
+      remove(opts, cb) {
+        removedCalls.push(structuredClone(opts));
+        grantedOrigins = grantedOrigins.filter(o => !(opts.origins || []).includes(o));
+        cb(true);
+      },
+    },
+    tabs: {
+      query: async () => [activeTab],
+      getCurrent: async () => null,
+      create: async () => {},
+    },
+  };
+  vm.runInNewContext(source('popup.js'), {
+    chrome,
+    window: { addEventListener() {} },
+    document: { getElementById: id => elements.get(id) || null, querySelectorAll: () => [], activeElement: null },
+    IDMCollector: core, URL, structuredClone, Date,
+    setTimeout: () => 1, clearTimeout() {}, setInterval: () => 1, clearInterval() {},
+  });
+  await tick(); await tick(); await tick();
+
+  // Initial zero-grant state
+  assert.equal(elements.get('optInBanner').hidden, false);
+  assert.equal(elements.get('activeSiteBadge').textContent, '尚未授权此站');
+  assert.equal(elements.get('grantSiteBtn').hidden, false);
+  assert.equal(elements.get('revokeSiteBtn').hidden, true);
+  assert.equal(elements.get('permScopeSummary').textContent, '尚未授权');
+  assert.equal(elements.get('grantCurrentSiteBtn').disabled, false);
+  assert.equal(elements.get('grantAllSitesBtn').disabled, false);
+
+  // Clicking toggleBtn with zero grants keeps optInBanner visible and never enables/claims normal recording
+  await elements.get('toggleBtn').listeners.click();
+  assert.equal(enabled, false);
+  assert.equal(elements.get('optInBanner').hidden, false);
+  assert.equal(elements.get('activeSiteBadge').textContent, '尚未授权此站');
+
+  // Denial on single-site grant stays disabled with calm feedback
+  nextGrantResult = false;
+  await elements.get('grantCurrentSiteBtn').listeners.click();
+  assert.deepEqual(permissionCalls[0], { origins: ['https://reading.example/*'] });
+  assert.equal(enabled, false);
+  assert.ok(elements.get('result').textContent.includes('未授予网站访问权限'));
+
+  // Approval on single-site grant enables collection, invokes SYNC_PERMISSIONS, hides banner, shows revokeSiteBtn
+  nextGrantResult = true;
+  await elements.get('grantCurrentSiteBtn').listeners.click();
+  assert.equal(enabled, true);
+  assert.equal(elements.get('optInBanner').hidden, true);
+  assert.equal(elements.get('activeSiteBadge').textContent, '● 正常收录食材');
+  assert.equal(elements.get('revokeSiteBtn').hidden, false);
+  assert.equal(elements.get('permScopeSummary').textContent, '已授权 1 个站点');
+  assert.ok(sentMessages.some(m => m.type === 'SYNC_PERMISSIONS' && m.payload?.injectActiveTab === true && m.payload?.tabId === 33));
+
+  // Per-site revoke calls chrome.permissions.remove and returns to ungranted state
+  await elements.get('revokeSiteBtn').listeners.click();
+  assert.deepEqual(removedCalls[0], { origins: ['https://reading.example/*'] });
+  assert.equal(elements.get('activeSiteBadge').textContent, '尚未授权此站');
+  assert.equal(elements.get('optInBanner').hidden, false);
+
+  // Wildcard all-sites grant hides per-site revoke button and shows all-sites summary
+  nextGrantResult = true;
+  await elements.get('grantAllSitesBtn').listeners.click();
+  assert.deepEqual(permissionCalls[permissionCalls.length - 1], { origins: ['http://*/*', 'https://*/*'] });
+  assert.equal(elements.get('revokeSiteBtn').hidden, true, 'wildcard grant must not offer broken per-site remove');
+  assert.equal(elements.get('permScopeSummary').textContent, '已授权全部 HTTP(S) 网页');
+});
+
+test('F3 P0-1: toolbar-popup close intent fulfillment in permissions.onAdded (in-memory, SW restart, expiry, SYNC_PERMISSIONS clear, and synchronous popup ordering)', async () => {
+  // 1) Popup sends PREPARE_GRANT_INTENT synchronously BEFORE calling chrome.permissions.request (zero await)
+  {
+    const order = [], elements = new Map();
+    const makeEl = id => {
+      const classes = new Set();
+      const el = {
+        id, value: '', textContent: '', hidden: false, disabled: false, checked: false,
+        className: '', placeholder: '', open: false, attrs: {}, listeners: {}, dataset: {}, tabIndex: 0,
+        focus() {},
+        classList: {
+          toggle(cls, force) {
+            if (force === undefined) { if (classes.has(cls)) classes.delete(cls); else classes.add(cls); }
+            else if (force) classes.add(cls);
+            else classes.delete(cls);
+          },
+          contains(cls) { return classes.has(cls); },
+        },
+        setAttribute(k, v) { this.attrs[k] = v; },
+        removeAttribute(k) { delete this.attrs[k]; },
+        addEventListener(ev, fn) { this.listeners[ev] = fn; },
+      };
+      elements.set(id, el);
+      return el;
+    };
+    for (const id of [
+      'openStudioBtn', 'toggleBtn', 'toggleSiteBlockBtn', 'grantCurrentSiteBtn', 'grantAllSitesBtn',
+      'grantSiteBtn', 'revokeSiteBtn', 'managePermsBtn', 'revokeAllPermsBtn', 'optInScopeNote',
+      'permScopeSummary', 'smartFilter', 'ambientNudge', 'saveBtn', 'disconnectBtn', 'pairBtn',
+      'flushBtn', 'retryBtn', 'clearBtn', 'dietModeBar', 'endpoint', 'apiToken',
+      'flushIntervalMinutes', 'minTextLength', 'blockedDomains', 'result', 'pairHint',
+      'activeSiteHost', 'activeSiteBadge', 'activeSiteDesc', 'optInBanner', 'statusOrb', 'pairBadge',
+      'ackCount', 'queueSize', 'blockedCount', 'lastError', 'queueState', 'dietModeHint', 'settingsDetails',
+    ]) makeEl(id);
+
+    let intentPayload = null;
+    const chrome = {
+      runtime: {
+        id: 'ext-id',
+        lastError: null,
+        sendMessage(msg, cb) {
+          if (msg.type === 'PREPARE_GRANT_INTENT') {
+            order.push('PREPARE_GRANT_INTENT');
+            intentPayload = structuredClone(msg.payload);
+            chrome.runtime.lastError = { message: 'simulated harmless error' };
+            cb?.();
+            chrome.runtime.lastError = null;
+            return;
+          }
+          if (msg.type === 'GET_SETTINGS') cb({ ok: true, settings: { ...core.DEFAULT_SETTINGS, enabled: false, hasApiToken: false } });
+          else if (msg.type === 'GET_STATUS') cb({
+            ok: true, enabled: false, paired: false, queueSize: 0, visitQueueSize: 0, feedQueueSize: 0,
+            blockedCount: 0, syncing: false, stats: { acknowledged: 0, lastError: null },
+            localDietMode: 'sync', serverDietMode: null,
+          });
+          else if (msg.type === 'PAIRING_STATUS') cb({ ok: true, pending: false, verificationCode: null });
+          else cb({ ok: true });
+        },
+      },
+      permissions: {
+        getAll(cb) { cb({ origins: ['http://127.0.0.1/*'] }); },
+        request(opts, _cb) {
+          order.push('permissions.request:' + opts.origins.join(','));
+          // Simulate Windows Chrome destroying toolbar popup -> callback never fires!
+        },
+      },
+      tabs: { query: async () => [{ id: 88, url: 'https://reading.example/article' }], getCurrent: async () => null },
+    };
+    vm.runInNewContext(source('popup.js'), {
+      chrome,
+      window: { addEventListener() {} },
+      document: { getElementById: id => elements.get(id) || null, querySelectorAll: () => [], activeElement: null },
+      IDMCollector: core, URL, structuredClone, Date,
+      setTimeout: () => 1, clearTimeout() {}, setInterval: () => 1, clearInterval() {},
+    });
+    await tick(); await tick(); await tick();
+
+    // Invoke synchronously and assert both calls happened BEFORE any microtask yield!
+    elements.get('grantCurrentSiteBtn').listeners.click();
+    assert.deepEqual(order, ['PREPARE_GRANT_INTENT', 'permissions.request:https://reading.example/*']);
+    assert.deepEqual(intentPayload, {
+      origins: ['https://reading.example/*'],
+      tabId: 88,
+      enableIfPaused: true,
+    });
+  }
+
+  // 2) Background fulfills in-memory intent on permissions.onAdded even if popup closed and never sent UPDATE_SETTINGS/SYNC_PERMISSIONS
+  {
+    let now = 500000;
+    class Clock extends Date { static now() { return now; } }
+    const w = await worker({
+      grantedOrigins: ['http://127.0.0.1/*'],
+      tabState: { id: 88, url: 'https://reading.example/article', incognito: false },
+      openTabs: [{ id: 88, url: 'https://reading.example/article' }],
+      DateImpl: Clock,
+    });
+    // Content script cannot call PREPARE_GRANT_INTENT
+    assert.equal((await w.send({ type: 'PREPARE_GRANT_INTENT', payload: { origins: ['https://reading.example/*'] } }, w.content)).reason, 'unauthorized');
+    // Invalid payloads rejected
+    assert.equal((await w.send({ type: 'PREPARE_GRANT_INTENT', payload: { origins: [] } }, w.popup)).reason, 'invalid_message');
+    assert.equal((await w.send({ type: 'PREPARE_GRANT_INTENT', payload: { origins: ['http://127.0.0.1/*'] } }, w.popup)).reason, 'invalid_url');
+    assert.equal((await w.send({ type: 'PREPARE_GRANT_INTENT', payload: { origins: ['https://reading.example/*'], tabId: -1 } }, w.popup)).reason, 'invalid_message');
+    assert.equal((await w.send({ type: 'PREPARE_GRANT_INTENT', payload: { origins: ['https://reading.example/*'], enableIfPaused: 'yes' } }, w.popup)).reason, 'invalid_message');
+
+    // Popup stores intent synchronously before toolbar popup closes
+    const prep = await w.send({
+      type: 'PREPARE_GRANT_INTENT',
+      payload: { origins: ['https://reading.example/*'], tabId: 88, enableIfPaused: true },
+    }, w.popup);
+    assert.equal(prep.ok, true);
+    assert.equal(w.sessionStored.idm_pending_grant_intent_v1?.tabId, 88);
+    assert.equal(w.sessionStored.idm_pending_grant_intent_v1?.expiresAt, now + 60000);
+    assert.equal((await w.send({ type: 'GET_STATUS' }, w.popup)).enabled, false);
+
+    // Chrome native permission prompt approves -> permissions.onAdded fires while popup is GONE
+    w.firePermAdded({ origins: ['https://reading.example/*'] });
+    await tick(); await tick(); await tick(); await tick(); await tick();
+
+    assert.equal(w.sessionStored.idm_pending_grant_intent_v1, undefined, 'consumed intent must be cleared from session storage');
+    assert.equal((await w.send({ type: 'GET_STATUS' }, w.popup)).enabled, true, 'permissions.onAdded must auto-enable when intent.enableIfPaused is true');
+    assert.ok(w.alarmCreates.some(a => a.name === 'idm_flush_alarm'), 'permissions.onAdded must ensure flush alarm');
+    assert.deepEqual(w.registeredScripts.get('idm-collector-content')?.matches, ['https://reading.example/*']);
+    assert.equal(w.executeCalls.length, 1, 'permissions.onAdded must inject saved tabId');
+    assert.deepEqual(w.executeCalls[0], { target: { tabId: 88, allFrames: false }, files: ['readability.js', 'content.js'] });
+    assert.ok(w.notifyCalls.some(c => c.tabId === 88 && c.payload?.type === 'COLLECTION_SETTINGS_CHANGED'));
+
+    // Second onAdded must NOT double-consume or re-inject
+    w.firePermAdded({ origins: ['https://reading.example/*'] });
+    await tick(); await tick(); await tick();
+    assert.equal(w.executeCalls.length, 1, 'intent must not be double-consumed');
+  }
+
+  // 3) Simulated SW restart loads intent from chrome.storage.session, handles *://*/* expansion, ignores expired intents, and clears on SYNC_PERMISSIONS
+  {
+    let now = 600000;
+    class Clock extends Date { static now() { return now; } }
+    const wRestart = await worker({
+      grantedOrigins: ['http://127.0.0.1/*'],
+      sessionStored: {
+        idm_pending_grant_intent_v1: {
+          origins: ['http://*/*', 'https://*/*'],
+          tabId: 77,
+          enableIfPaused: true,
+          expiresAt: now + 30000,
+        },
+      },
+      tabState: { id: 77, url: 'https://essay.example/longread', incognito: false },
+      openTabs: [{ id: 77, url: 'https://essay.example/longread' }],
+      DateImpl: Clock,
+    });
+    wRestart.firePermAdded({ origins: ['*://*/*'] });
+    await tick(); await tick(); await tick(); await tick(); await tick();
+    assert.equal((await wRestart.send({ type: 'GET_STATUS' }, wRestart.popup)).enabled, true, 'restarted SW must load session intent and enable');
+    assert.equal(wRestart.executeCalls.length, 1);
+    assert.equal(wRestart.executeCalls[0].target.tabId, 77);
+    assert.equal(wRestart.sessionStored.idm_pending_grant_intent_v1, undefined);
+
+    // Expired intent must be cleared and NOT auto-enable or inject
+    const wExpired = await worker({
+      grantedOrigins: ['http://127.0.0.1/*'],
+      sessionStored: {
+        idm_pending_grant_intent_v1: {
+          origins: ['https://reading.example/*'],
+          tabId: 91,
+          enableIfPaused: true,
+          expiresAt: now - 1,
+        },
+      },
+      tabState: { id: 91, url: 'https://reading.example/p', incognito: false },
+      DateImpl: Clock,
+    });
+    wExpired.firePermAdded({ origins: ['https://reading.example/*'] });
+    await tick(); await tick(); await tick(); await tick();
+    assert.equal((await wExpired.send({ type: 'GET_STATUS' }, wExpired.popup)).enabled, false, 'expired intent must not auto-enable');
+    assert.equal(wExpired.executeCalls.length, 0, 'expired intent must not inject');
+    assert.equal(wExpired.sessionStored.idm_pending_grant_intent_v1, undefined, 'expired intent must be removed from session storage');
+
+    // SYNC_PERMISSIONS clears pending intent cleanly so a later onAdded does not re-enable/re-inject
+    const wSync = await worker({
+      grantedOrigins: ['http://127.0.0.1/*'],
+      tabState: { id: 92, url: 'https://reading.example/p2', incognito: false },
+      DateImpl: Clock,
+    });
+    await wSync.send({
+      type: 'PREPARE_GRANT_INTENT',
+      payload: { origins: ['https://reading.example/*'], tabId: 92, enableIfPaused: true },
+    }, wSync.popup);
+    assert.ok(wSync.sessionStored.idm_pending_grant_intent_v1);
+    await wSync.send({ type: 'SYNC_PERMISSIONS', payload: { url: 'https://reading.example/p2' } }, wSync.popup);
+    assert.equal(wSync.sessionStored.idm_pending_grant_intent_v1, undefined, 'SYNC_PERMISSIONS must clear pending intent');
+    wSync.firePermAdded({ origins: ['https://reading.example/*'] });
+    await tick(); await tick(); await tick();
+    assert.equal((await wSync.send({ type: 'GET_STATUS' }, wSync.popup)).enabled, false);
+    assert.equal(wSync.executeCalls.length, 0);
+  }
+});
+
+test('F3 P1-1: content.js missing document.documentElement or init exception calls teardown and un-wedges __idmCollectorMounted', async () => {
+  let removedMsgListeners = 0, removedDocListeners = 0, removedWinListeners = 0, observerAttempts = 0;
+  let throwOnObserve = true;
+  const chrome = {
+    runtime: {
+      id: 'id',
+      onMessage: { addListener() {}, removeListener() { removedMsgListeners++; } },
+      sendMessage: (_msg, cb) => cb({ ok: true, enabled: false, allowed: true }),
+    },
+  };
+  const doc = {
+    visibilityState: 'visible', title: 'Early Fail', documentElement: null,
+    querySelector: () => null, cloneNode: () => ({ querySelectorAll: () => [], querySelector: () => null }),
+    addEventListener() {}, removeEventListener() { removedDocListeners++; },
+  };
+  const sandbox = vm.createContext({
+    chrome, location: { href: 'https://example.test/early' }, document: doc, navigator: { language: 'en' },
+    window: { addEventListener() {}, removeEventListener() { removedWinListeners++; } },
+    MutationObserver: class {
+      observe() {
+        observerAttempts++;
+        if (throwOnObserve) throw new Error('DOM not ready');
+      }
+      disconnect() {}
+    },
+    setTimeout: () => 1, clearTimeout() {}, setInterval: () => 1, clearInterval() {},
+  });
+  const code = source('content.js');
+
+  // 1) Missing document.documentElement un-wedges __idmCollectorMounted immediately
+  vm.runInContext(code, sandbox);
+  assert.equal(sandbox.__idmCollectorMounted, false, 'missing documentElement must reset __idmCollectorMounted');
+  assert.equal(observerAttempts, 0);
+
+  // 2) Exception thrown during initialization (e.g., MutationObserver.observe) calls teardown and resets __idmCollectorMounted
+  doc.documentElement = { lang: 'en' };
+  vm.runInContext(code, sandbox);
+  assert.equal(observerAttempts, 1);
+  assert.equal(sandbox.__idmCollectorMounted, false, 'init exception must tear down and reset __idmCollectorMounted');
+  assert.ok(removedMsgListeners >= 1 && removedDocListeners >= 1 && removedWinListeners >= 1);
+
+  // 3) Retry succeeds cleanly once DOM is ready
+  throwOnObserve = false;
+  vm.runInContext(code, sandbox);
+  assert.equal(observerAttempts, 2);
+  assert.equal(sandbox.__idmCollectorMounted, true, 'subsequent injection must succeed after earlier init failure');
+});
+
+test('F3 P1-2: sanitizeGrantedMatches and sanitizeGrantedOrigins reject ports/userinfo, canonicalize hostnames, and expand *://*/* and <all_urls>', async () => {
+  const dirtyOrigins = [
+    'https://example.test:8443/*',
+    'http://example.test:80/*',
+    'https://user@example.test/*',
+    'https://user:pass@example.test/*',
+    'HTTPS://EXAMPLE.TEST./*',
+    'https://example.test/*',
+    'https://*.Sub.Example.Test./*',
+    'https://[2001:DB8::1]/*',
+    'http://LOCALHOST./*',
+    'http://*.LOCALHOST/*',
+    'http://[::1]/*',
+    'http://192.168.1.5/*',
+    'http://printer.local/*',
+  ];
+  const expectedClean = [
+    'https://*.sub.example.test/*',
+    'https://[2001:db8::1]/*',
+    'https://example.test/*',
+  ];
+
+  // Background sanitizeGrantedMatches
+  const w = await worker({ grantedOrigins: dirtyOrigins });
+  const state = await w.send({ type: 'GET_PERMISSION_STATE', payload: { url: 'https://example.test/read' } }, w.popup);
+  assert.deepEqual(structuredClone(state.grantedOrigins), expectedClean);
+  assert.deepEqual(structuredClone(w.registeredScripts.get('idm-collector-content')?.matches), expectedClean);
+  assert.equal(state.activeTabGranted, true);
+
+  // Background expansion of *://*/* and <all_urls>
+  for (const wildcard of ['*://*/*', '<all_urls>']) {
+    const wAll = await worker({ grantedOrigins: [wildcard] });
+    const stAll = await wAll.send({ type: 'GET_PERMISSION_STATE', payload: { url: 'https://any.example/' } }, wAll.popup);
+    assert.deepEqual(structuredClone(stAll.grantedOrigins), ['http://*/*', 'https://*/*']);
+    assert.equal(stAll.hasAllSitesPermission, true);
+    assert.deepEqual(structuredClone(wAll.registeredScripts.get('idm-collector-content')?.matches), ['http://*/*', 'https://*/*']);
+  }
+
+  // Popup sanitizeGrantedOrigins parity
+  const elements = new Map();
+  const makeEl = id => {
+    const el = {
+      id, value: '', textContent: '', hidden: false, disabled: false, checked: false,
+      className: '', placeholder: '', open: false, attrs: {}, listeners: {}, dataset: {}, tabIndex: 0,
+      focus() {}, classList: { toggle() {}, contains: () => false },
+      setAttribute() {}, removeAttribute() {}, addEventListener(ev, fn) { this.listeners[ev] = fn; },
+    };
+    elements.set(id, el);
+    return el;
+  };
+  for (const id of [
+    'openStudioBtn', 'toggleBtn', 'toggleSiteBlockBtn', 'grantCurrentSiteBtn', 'grantAllSitesBtn',
+    'grantSiteBtn', 'revokeSiteBtn', 'managePermsBtn', 'revokeAllPermsBtn', 'optInScopeNote',
+    'permScopeSummary', 'smartFilter', 'ambientNudge', 'saveBtn', 'disconnectBtn', 'pairBtn',
+    'flushBtn', 'retryBtn', 'clearBtn', 'dietModeBar', 'endpoint', 'apiToken',
+    'flushIntervalMinutes', 'minTextLength', 'blockedDomains', 'result', 'pairHint',
+    'activeSiteHost', 'activeSiteBadge', 'activeSiteDesc', 'optInBanner', 'statusOrb', 'pairBadge',
+    'ackCount', 'queueSize', 'blockedCount', 'lastError', 'queueState', 'dietModeHint', 'settingsDetails',
+  ]) makeEl(id);
+
+  let popupOrigins = [...dirtyOrigins];
+  const chrome = {
+    runtime: {
+      id: 'ext-id', lastError: null,
+      sendMessage(msg, cb) {
+        if (msg.type === 'GET_SETTINGS') cb({ ok: true, settings: { ...core.DEFAULT_SETTINGS, enabled: true, hasApiToken: false } });
+        else if (msg.type === 'GET_STATUS') cb({
+          ok: true, enabled: true, paired: false, queueSize: 0, visitQueueSize: 0, feedQueueSize: 0,
+          blockedCount: 0, syncing: false, stats: { acknowledged: 0, lastError: null },
+          localDietMode: 'sync', serverDietMode: null,
+        });
+        else if (msg.type === 'PAIRING_STATUS') cb({ ok: true, pending: false, verificationCode: null });
+        else cb({ ok: true });
+      },
+    },
+    permissions: { getAll(cb) { cb({ origins: [...popupOrigins] }); } },
+    tabs: { query: async () => [{ id: 1, url: 'https://example.test/read' }], getCurrent: async () => null },
+  };
+  vm.runInNewContext(source('popup.js'), {
+    chrome, window: { addEventListener() {} },
+    document: { getElementById: id => elements.get(id) || null, querySelectorAll: () => [], activeElement: null },
+    IDMCollector: core, URL, structuredClone, Date,
+    setTimeout: () => 1, clearTimeout() {}, setInterval: () => 1, clearInterval() {},
+  });
+  await tick(); await tick(); await tick();
+  assert.equal(elements.get('permScopeSummary').textContent, '已授权 3 个站点', 'ports/userinfo/loopback dropped and uppercase deduplicated to 3 clean entries');
+  assert.equal(elements.get('activeSiteBadge').textContent, '● 正常收录食材');
+});
+
+test('F3 P1-3 & P2-2: popup handles SYNC_PERMISSIONS injected:false/error, removeOrigins false/partial, paused-with-all-sites optInScopeNote, and partial wildcard summary', async () => {
+  const elements = new Map();
+  const makeEl = id => {
+    const classes = new Set();
+    const el = {
+      id, value: '', textContent: id === 'revokeAllPermsBtn' ? '撤销全部' : '',
+      hidden: false, disabled: false, checked: false, className: '', placeholder: '', open: false,
+      attrs: {}, listeners: {}, dataset: {}, tabIndex: 0, focus() {},
+      classList: {
+        toggle(cls, force) {
+          if (force === undefined) { if (classes.has(cls)) classes.delete(cls); else classes.add(cls); }
+          else if (force) classes.add(cls);
+          else classes.delete(cls);
+        },
+        contains(cls) { return classes.has(cls); },
+      },
+      setAttribute(k, v) { this.attrs[k] = v; },
+      removeAttribute(k) { delete this.attrs[k]; },
+      addEventListener(ev, fn) { this.listeners[ev] = fn; },
+    };
+    elements.set(id, el);
+    return el;
+  };
+  for (const id of [
+    'openStudioBtn', 'toggleBtn', 'toggleSiteBlockBtn', 'grantCurrentSiteBtn', 'grantAllSitesBtn',
+    'grantSiteBtn', 'revokeSiteBtn', 'managePermsBtn', 'revokeAllPermsBtn', 'optInScopeNote',
+    'permScopeSummary', 'smartFilter', 'ambientNudge', 'saveBtn', 'disconnectBtn', 'pairBtn',
+    'flushBtn', 'retryBtn', 'clearBtn', 'dietModeBar', 'endpoint', 'apiToken',
+    'flushIntervalMinutes', 'minTextLength', 'blockedDomains', 'result', 'pairHint',
+    'activeSiteHost', 'activeSiteBadge', 'activeSiteDesc', 'optInBanner', 'statusOrb', 'pairBadge',
+    'ackCount', 'queueSize', 'blockedCount', 'lastError', 'queueState', 'dietModeHint', 'settingsDetails',
+  ]) makeEl(id);
+
+  let enabled = false;
+  let grantedOrigins = ['http://127.0.0.1/*'];
+  let activeTab = { id: 44, url: 'https://reading.example/doc' };
+  let syncResponse = { ok: true, grantedOrigins: ['https://reading.example/*'], injected: false };
+  let removeResult = false;
+  let updateCalls = [];
+
+  const chrome = {
+    runtime: {
+      id: 'ext-id', lastError: null,
+      sendMessage(msg, cb) {
+        if (msg.type === 'PREPARE_GRANT_INTENT') { cb?.({ ok: true }); return; }
+        if (msg.type === 'GET_SETTINGS') cb({ ok: true, settings: { ...core.DEFAULT_SETTINGS, enabled, hasApiToken: false } });
+        else if (msg.type === 'GET_STATUS') cb({
+          ok: true, enabled, paired: false, queueSize: 0, visitQueueSize: 0, feedQueueSize: 0,
+          blockedCount: 0, syncing: false, stats: { acknowledged: 0, lastError: null },
+          localDietMode: 'sync', serverDietMode: null,
+        });
+        else if (msg.type === 'UPDATE_SETTINGS') {
+          updateCalls.push(structuredClone(msg.payload));
+          if (typeof msg.payload?.enabled === 'boolean') enabled = msg.payload.enabled;
+          cb({ ok: true, settings: { ...core.DEFAULT_SETTINGS, enabled, hasApiToken: false } });
+        } else if (msg.type === 'SYNC_PERMISSIONS') {
+          cb(structuredClone(syncResponse));
+        } else if (msg.type === 'PAIRING_STATUS') {
+          cb({ ok: true, pending: false, verificationCode: null });
+        } else cb({ ok: true });
+      },
+    },
+    permissions: {
+      getAll(cb) { cb({ origins: [...grantedOrigins] }); },
+      request(opts, cb) {
+        for (const o of opts.origins || []) {
+          if (!grantedOrigins.includes(o)) grantedOrigins.push(o);
+        }
+        cb(true);
+      },
+      remove(opts, cb) {
+        if (removeResult) {
+          grantedOrigins = grantedOrigins.filter(o => !(opts.origins || []).includes(o));
+        }
+        cb(removeResult);
+      },
+    },
+    tabs: { query: async () => [activeTab], getCurrent: async () => null },
+  };
+  let intervalFn = null;
+  vm.runInNewContext(source('popup.js'), {
+    chrome, window: { addEventListener() {} },
+    document: { getElementById: id => elements.get(id) || null, querySelectorAll: () => [], activeElement: null },
+    IDMCollector: core, URL, structuredClone, Date,
+    setTimeout: () => 1, clearTimeout() {},
+    setInterval: fn => { intervalFn = fn; return 1; }, clearInterval() {},
+  });
+  await tick(); await tick(); await tick();
+
+  // 1) P1-3: SYNC_PERMISSIONS injected === false shows truthful reload-fallback copy
+  await elements.get('grantCurrentSiteBtn').listeners.click();
+  assert.ok(elements.get('result').textContent.includes('刷新页面后即可生效'), 'injected:false must show truthful fallback copy');
+  assert.equal(enabled, true);
+
+  // 2) P1-3: SYNC_PERMISSIONS { ok: false } throws and displays error (never claims success)
+  grantedOrigins = ['http://127.0.0.1/*'];
+  enabled = false;
+  intervalFn();
+  await tick(); await tick(); await tick();
+  syncResponse = { ok: false, reason: 'storage_error' };
+  await elements.get('grantCurrentSiteBtn').listeners.click();
+  assert.equal(elements.get('result').textContent, '本地存储或扩展操作失败，请重试');
+
+  // 3) P1-3: revokeAllPermsBtn with removeOrigins === false does NOT disable collection and points to chrome://extensions/
+  grantedOrigins = ['https://reading.example/*'];
+  enabled = true;
+  removeResult = false;
+  syncResponse = { ok: true, grantedOrigins: ['https://reading.example/*'] };
+  intervalFn();
+  await tick(); await tick(); await tick();
+  const updatesBefore = updateCalls.length;
+  elements.get('revokeAllPermsBtn').listeners.click(); // arm
+  await elements.get('revokeAllPermsBtn').listeners.click(); // confirm
+  assert.equal(updateCalls.length, updatesBefore, 'failed removeOrigins must NOT call update({ enabled: false })');
+  assert.equal(enabled, true);
+  assert.ok(elements.get('result').textContent.includes('chrome://extensions/'));
+
+  // 4) P1-3: revokeAllPermsBtn with removeOrigins === true & empty remaining origins disables collection
+  removeResult = true;
+  syncResponse = { ok: true, grantedOrigins: [] };
+  elements.get('revokeAllPermsBtn').listeners.click(); // arm
+  await elements.get('revokeAllPermsBtn').listeners.click(); // confirm
+  assert.equal(enabled, false);
+  assert.ok(elements.get('result').textContent.includes('已撤销全部外部网站访问权限'));
+
+  // 5) P2-2: paused with hasAllSitesPermission shows accurate resume copy on both grantable and non-grantable tabs
+  grantedOrigins = ['*://*/*'];
+  enabled = false;
+  activeTab = { id: 45, url: 'chrome://extensions/' };
+  intervalFn();
+  await tick(); await tick(); await tick();
+  assert.equal(elements.get('optInScopeNote').textContent, '已授权全部 HTTP(S) 网页，点击右上角「开启」即可恢复记录。');
+  assert.equal(elements.get('permScopeSummary').textContent, '已授权全部 HTTP(S) 网页');
+  assert.equal(elements.get('grantAllSitesBtn').disabled, true);
+
+  activeTab = { id: 46, url: 'https://reading.example/doc' };
+  intervalFn();
+  await tick(); await tick(); await tick();
+  assert.equal(elements.get('optInScopeNote').textContent, '已授权全部 HTTP(S) 网页，点击右上角「开启」即可恢复记录。');
+
+  // 6) P2-2: partial scheme wildcards combined with exact site counts display accurately
+  grantedOrigins = ['https://*/*', 'http://legacy.example/*'];
+  intervalFn();
+  await tick(); await tick(); await tick();
+  assert.equal(elements.get('permScopeSummary').textContent, '已授权全部 HTTPS 网页 + 1 个站点');
+
+  grantedOrigins = ['http://*/*', 'https://a.example/*', 'https://b.example/*'];
+  intervalFn();
+  await tick(); await tick(); await tick();
+  assert.equal(elements.get('permScopeSummary').textContent, '已授权全部 HTTP 网页 + 2 个站点');
+});
+
+test('F3 P2-3: async tabs.onUpdated races across permission revocation, SYNC_PERMISSIONS, tab close, and settings pause never re-populate tabUrlHistory', async () => {
+  const pendingResolvers = [];
+  let interceptGetAll = false;
+  const mockFetch = async () => ({ ok: true, status: 200, text: async () => JSON.stringify({ recorded: 1 }) });
+  const w = await worker({
+    grantedOrigins: ['http://127.0.0.1/*', 'https://example.test/*', 'https://other.test/*'],
+    fetchImpl: mockFetch,
+    permissionsGetAllImpl: currentOrigins => {
+      if (!interceptGetAll) return { origins: currentOrigins };
+      const snapshot = [...currentOrigins];
+      return new Promise(resolve => {
+        pendingResolvers.push(() => resolve({ origins: snapshot }));
+      });
+    },
+  });
+  await w.send({ type: 'UPDATE_SETTINGS', payload: { enabled: true, apiToken: 't'.repeat(43) } }, w.popup);
+  w.setTabUrl('about:blank');
+
+  // Race 1: permissions.onRemoved fires while tabs.onUpdated is awaiting isUrlPermissionGranted()
+  interceptGetAll = true;
+  w.fireTabUpdated(60, { url: 'https://example.test/revoked-race' }, { incognito: false });
+  assert.equal(pendingResolvers.length, 1);
+  interceptGetAll = false;
+  w.firePermRemoved({ origins: ['https://example.test/*'] });
+  await tick(); await tick(); await tick();
+  // Resolve stale pre-revocation getAll snapshot -> must NOT re-populate tabUrlHistory!
+  pendingResolvers.shift()();
+  await tick(); await tick(); await tick();
+  const afterRevokeRace = await w.send({
+    type: 'RECORD_VISIT',
+    payload: { url: 'https://example.test/revoked-race', visitedAt: 1000, activeDwellMs: 5000 },
+  }, { id: 'id', tab: { id: 60, incognito: false }, frameId: 0, url: 'https://example.test/revoked-race' });
+  assert.equal(afterRevokeRace.reason, 'invalid_url');
+  assert.equal((w.sessionStored.idm_tab_url_history_v1 || []).some(([id]) => id === 60), false);
+
+  // Race 2: tabs.onRemoved fires while tabs.onUpdated is awaiting isUrlPermissionGranted()
+  interceptGetAll = true;
+  w.fireTabUpdated(61, { url: 'https://other.test/closed-race' }, { incognito: false });
+  assert.equal(pendingResolvers.length, 1);
+  interceptGetAll = false;
+  w.fireTabRemoved(61);
+  await tick(); await tick();
+  pendingResolvers.shift()();
+  await tick(); await tick(); await tick();
+  const afterCloseRace = await w.send({
+    type: 'RECORD_VISIT',
+    payload: { url: 'https://other.test/closed-race', visitedAt: 2000, activeDwellMs: 5000 },
+  }, { id: 'id', tab: { id: 61, incognito: false }, frameId: 0, url: 'https://other.test/closed-race' });
+  assert.equal(afterCloseRace.reason, 'invalid_url', 'closed tab must never be re-populated by stale async onUpdated');
+  assert.equal((w.sessionStored.idm_tab_url_history_v1 || []).some(([id]) => id === 61), false);
+
+  // Race 3: SYNC_PERMISSIONS bumps permissionEpoch while tabs.onUpdated is pending
+  interceptGetAll = true;
+  w.fireTabUpdated(62, { url: 'https://other.test/sync-race' }, { incognito: false });
+  assert.equal(pendingResolvers.length, 1);
+  interceptGetAll = false;
+  await w.send({ type: 'SYNC_PERMISSIONS', payload: { url: 'https://other.test/sync-race' } }, w.popup);
+  pendingResolvers.shift()();
+  await tick(); await tick(); await tick();
+  assert.equal((w.sessionStored.idm_tab_url_history_v1 || []).some(([id]) => id === 62), false, 'SYNC_PERMISSIONS must invalidate in-flight onUpdated');
+
+  // Race 4: UPDATE_SETTINGS (pause + re-enable) bumps settingsEpoch while tabs.onUpdated is pending
+  interceptGetAll = true;
+  w.fireTabUpdated(63, { url: 'https://other.test/pause-race' }, { incognito: false });
+  assert.equal(pendingResolvers.length, 1);
+  interceptGetAll = false;
+  await w.send({ type: 'UPDATE_SETTINGS', payload: { enabled: false } }, w.popup);
+  await w.send({ type: 'UPDATE_SETTINGS', payload: { enabled: true } }, w.popup);
+  pendingResolvers.shift()();
+  await tick(); await tick(); await tick();
+  assert.equal((w.sessionStored.idm_tab_url_history_v1 || []).some(([id]) => id === 63), false, 'pause/re-enable must invalidate pre-pause in-flight onUpdated');
 });

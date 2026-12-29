@@ -1,19 +1,19 @@
 # RFC: `v0.6.0` Stage B — Migration to `optional_host_permissions` & Dynamic Content Scripts
 
-- **Status:** Proposed (owner decision between `v0.5.0` Stage A and `v0.6.0` Stage B)
-- **Target Version:** `0.6.0` (baseline today is `0.5.0`, Stage A static `content_scripts`)
+- **Status:** Implemented in `v0.6.0` (verified on Playwright Chromium 151.0.7922.34 with zero manifest/runtime/install warnings)
+- **Target Version:** `0.6.0` (migrated from `v0.5.0` Stage A static `content_scripts`)
 - **Scope:** `chrome-extension/` runtime, CWS & portable packagers, offline inventory generator, unit/E2E verification
 - **Founding Principle Alignment:** *"Manage the information you take in every day just like you manage your diet."* Zero install-time overreach; explicit user consent before touching any site; loopback-only transmission; calm, non-punitive wording.
 
 ---
 
-## 1. Decision Summary: Stage A (`v0.5.0`) vs Stage B (`v0.6.0`)
+## 1. Decision Summary: Stage A (`v0.5.0`, legacy) vs Stage B (`v0.6.0`, implemented)
 
-`v0.5.0` intentionally ships **Stage A** (static `host_permissions` + static `content_scripts`) alongside bilingual `_locales/{zh_CN,en}/messages.json` and the Apple App Privacy Label opt-in banner so existing headless Playwright E2E checks continue to pass without native-dialog mocking.
+`v0.5.0` intentionally shipped **Stage A** (legacy static `host_permissions` + static `content_scripts`) alongside bilingual `_locales/{zh_CN,en}/messages.json` and the Apple App Privacy Label opt-in banner so existing headless Playwright E2E checks continued to pass without native-dialog mocking.
 
-**Stage B (`v0.6.0`)** replaces install-time `"http://*/*"` / `"https://*/*"` host access with runtime `optional_host_permissions` and dynamic `chrome.scripting.registerContentScripts`, granting the user a true two-choice consent moment (**current site only** vs **all websites**) and drastically reducing Chrome Web Store (CWS) install friction and review latency.
+**Stage B (`v0.6.0`, implemented)** replaces install-time `"http://*/*"` / `"https://*/*"` host access with runtime `optional_host_permissions` and dynamic `chrome.scripting.registerContentScripts`, granting the user a true two-choice consent moment (**current site only** vs **all websites**) and drastically reducing Chrome Web Store (CWS) install friction and review latency.
 
-| Dimension | Stage A (`v0.5.0`, current) | Stage B (`v0.6.0`, proposed) |
+| Dimension | Stage A (`v0.5.0`, legacy) | Stage B (`v0.6.0`, implemented) |
 |---|---|---|
 | Install-time permission warning | *"Read and change all your data on all websites"* | None for non-loopback sites (only loopback companion origins declared upfront) |
 | CWS review latency & scrutiny | **Extended / slower** (broad `<all_urls>` / `http(s)://*/*` static host permissions trigger manual Trust & Safety review) | **Shorter / lower friction** (least-privilege `optional_host_permissions` + explicit runtime gesture) |
@@ -93,7 +93,7 @@ Localization (`default_locale`, `__MSG_extName__`, `__MSG_extDescription__`), `i
  }
 ```
 
-> **Note on IPv6 loopback match patterns in Chromium:** Chrome match patterns omit port numbers, so `http://127.0.0.1/*` matches every loopback port (e.g. `:8000`). Confirm `http://[::1]/*` and `https://[::1]/*` load with zero warnings in target Chromium 120+ during the manual headed check (Section 6); if Chromium rejects bracketed IPv6 in `host_permissions`, keep `127.0.0.1` + `localhost` in `host_permissions` and rely on `optional_host_permissions` / documented IPv4 default.
+> **Empirical Chromium verification (`v0.6.0`):** Verified live in Playwright Chromium `151.0.7922.34` that all 6 loopback `host_permissions` patterns — including `"http://[::1]/*"` and `"https://[::1]/*"` — load with zero `manifestErrors`, zero `runtimeErrors`, and zero `installWarnings`, and `chrome.scripting.registerContentScripts` accepts all 10 `excludeMatches` cleanly. Chrome match patterns omit port numbers, so `http://127.0.0.1/*` matches every loopback port (e.g. `:8000`).
 
 ---
 
@@ -310,11 +310,11 @@ Use a clean temporary Chrome profile (`chrome.exe --user-data-dir=<temp>`) and s
 7. **Portal feed dual-ledger mode:** Visit `zhihu.com/hot` (or host-mapped fixture). Confirm popup badge shows `瀑布流仅计节律` and `/collect/feed` records origin-only telemetry while `/items` stays unchanged.
 8. **Persistence across SW sleep, reload, and browser restart:** Let the service worker terminate, trigger an extension reload in `chrome://extensions/` (`onInstalled({ reason: 'update' })`), and fully restart Chrome. Confirm granted origins stay registered and capture resumes without re-prompting.
 9. **Revocation cleanup:** Remove one granted site (or switch Site Access to "On click") in `chrome://extensions/`. Confirm `idm-collector-content` updates/unregisters immediately, popup updates to `尚未授权此站`, and closing/hiding that tab does not send stale `RECORD_VISIT` / `RECORD_FEED` payloads.
-10. **Clean packaging parity:** Run `scripts/build_extension_cws.py --normalize-readability-lf` twice and verify identical SHA-256 checksums, plus `build_portable_windows.py --layout-only`.
+10. **Clean packaging parity:** Run `scripts/build_extension_cws.py --normalize-readability-lf --normalize-text-lf` twice and verify identical SHA-256 checksums, plus `build_portable_windows.py --layout-only`.
 
 ---
 
-## 7. Open Owner Decision
+## 7. Implementation Status (`v0.6.0`)
 
-- **Ship `v0.5.0` as Stage A now** if immediate automated Playwright E2E coverage and zero UX disruption outweigh extended CWS review wait time.
-- **Cut `v0.6.0` as Stage B** when ready to run the headed Chrome verification checklist (Section 6), update the gated invariants (Section 5), and refresh `PRIVACY.md` / `privacy.html` / `STORE_LISTING.md` permission justifications before CWS submission.
+- **Stage B (`v0.6.0`) is now implemented and gated** across `chrome-extension/` (`manifest.json`, `package.json`, `package-lock.json`, `background.js`, `content.js`, `popup.html`, `popup.css`, `popup.js`, `_locales/{zh_CN,en}/messages.json`, `PRIVACY.md`, `privacy.html`, `STORE_LISTING.md`), `scripts/build_extension_cws.py`, `scripts/generate_dependency_inventory.py`, unit boundary tests (`chrome-extension/tests/boundaries.test.cjs`), and 2-phase Playwright Chromium E2E (`chrome-extension/tests/extension.e2e.cjs`: Phase A tests unmodified `chrome-extension/` for zero-grant isolation + loopback PKCE pairing; Phase B tests a temp `os.tmpdir()` copy with synthetic test origins pre-granted in `host_permissions` while keeping `content_scripts` absent so dynamic `chrome.scripting.registerContentScripts` runs live).
+- Complete the manual headed native-dialog confirmation steps in Section 6 (clicking Chrome's native runtime permission prompt for single-site and all-sites grants) prior to Chrome Web Store upload.

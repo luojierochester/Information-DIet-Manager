@@ -9,17 +9,368 @@ const collector = IDMCollector.createCollector({
 });
 const ALARM_NAME = 'idm_flush_alarm';
 const TAB_HISTORY_KEY = 'idm_tab_url_history_v1';
+const PENDING_GRANT_INTENT_KEY = 'idm_pending_grant_intent_v1';
+const GRANT_INTENT_TTL_MS = 60000;
 const MAX_TAB_URL_HISTORY = 5;
 const MAX_TRACKED_TABS = 100;
 const NOTIFY_TAB_TIMEOUT_MS = 1500;
+const DYNAMIC_SCRIPT_ID = 'idm-collector-content';
+const LOOPBACK_EXCLUDES = Object.freeze([
+  'http://localhost/*',
+  'https://localhost/*',
+  'http://*.localhost/*',
+  'https://*.localhost/*',
+  'http://127.0.0.1/*',
+  'https://127.0.0.1/*',
+  'http://[::1]/*',
+  'https://[::1]/*',
+  'http://0.0.0.0/*',
+  'https://0.0.0.0/*',
+]);
 const tabUrlHistory = new Map();
 const removedBeforeHydrate = new Set();
+const tabClosedGen = new Map();
 let tabHistoryHydrated = false;
 let tabHistoryWriteChain = Promise.resolve();
+let scriptSyncChain = Promise.resolve([]);
+let permAddedChain = Promise.resolve();
 let collectionEnabled = false;
 let blockedDomainSet = [];
 let settingsEpoch = 0;
+let permissionEpoch = 0;
+let pendingGrantIntent = null;
 let ready;
+
+function isLoopbackHostName(rawHost) {
+  if (typeof rawHost !== 'string') return true;
+  const host = rawHost.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  if (!host) return true;
+  if (typeof IDMCollector.isLoopbackHost === 'function' && IDMCollector.isLoopbackHost(host)) return true;
+  return ['localhost', '0.0.0.0', '::1', '::'].includes(host)
+    || host.endsWith('.localhost')
+    || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host)
+    || /^::ffff:7f[0-9a-f]{2}:/i.test(host)
+    || /^::ffff:0:/i.test(host);
+}
+
+function isBlockedHostName(rawHost) {
+  if (isLoopbackHostName(rawHost)) return true;
+  const host = rawHost.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  return typeof IDMCollector.isBlockedHost === 'function' && IDMCollector.isBlockedHost(host);
+}
+
+function isLoopbackOriginPattern(pattern) {
+  if (typeof pattern !== 'string') return true;
+  try {
+    const normalized = pattern.replace(/^(https?:\/\/)\*\./i, '$1').replace(/\/\*$/, '/');
+    const parsed = new URL(normalized);
+    return isLoopbackHostName(parsed.hostname);
+  } catch {
+    return true;
+  }
+}
+
+function isBlockedOriginPattern(pattern) {
+  if (typeof pattern !== 'string') return true;
+  if (isLoopbackOriginPattern(pattern)) return true;
+  try {
+    const normalized = pattern.replace(/^(https?:\/\/)\*\./i, '$1').replace(/\/\*$/, '/');
+    const parsed = new URL(normalized);
+    return isBlockedHostName(parsed.hostname);
+  } catch {
+    return true;
+  }
+}
+
+function sanitizeGrantedMatches(origins = []) {
+  const unique = new Set();
+  for (const origin of origins || []) {
+    if (typeof origin !== 'string') continue;
+    const lower = origin.toLowerCase();
+    if (lower === '*://*/*' || lower === '<all_urls>') {
+      unique.add('http://*/*');
+      unique.add('https://*/*');
+      continue;
+    }
+    if (lower === 'http://*/*' || lower === 'https://*/*') {
+      unique.add(lower);
+      continue;
+    }
+    const m = origin.match(/^(https?):\/\/(\*\.[^/\s:*@]+|\[[^\]]+\]|[^/\s:*@]+)\/\*$/i);
+    if (!m) continue;
+    const scheme = m[1].toLowerCase();
+    const rawHost = m[2];
+    const isWildcardSub = rawHost.startsWith('*.');
+    const hostPart = isWildcardSub ? rawHost.slice(2) : rawHost;
+    try {
+      const parsed = new URL(`${scheme}://${hostPart}/`);
+      if (parsed.port || parsed.username || parsed.password) continue;
+      const isBracketedV6 = parsed.hostname.startsWith('[') && parsed.hostname.endsWith(']');
+      const bareHost = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+      if (!bareHost || bareHost.startsWith('.') || bareHost.includes('..')) continue;
+      if (isWildcardSub && isBracketedV6) continue;
+      if (isBlockedHostName(bareHost)) continue;
+      const canonicalHost = isWildcardSub ? `*.${bareHost}` : (isBracketedV6 ? `[${bareHost}]` : bareHost);
+      unique.add(`${scheme}://${canonicalHost}/*`);
+    } catch { /* ignore invalid origin */ }
+  }
+  return [...unique].sort();
+}
+
+function toOriginMatchPattern(rawUrl) {
+  if (typeof rawUrl !== 'string') return null;
+  try {
+    const parsed = new URL(rawUrl);
+    if (!['http:', 'https:'].includes(parsed.protocol)) return null;
+    const host = parsed.hostname.toLowerCase().replace(/\.$/, '');
+    if (!host) return null;
+    return `${parsed.protocol}//${host}/*`;
+  } catch {
+    return null;
+  }
+}
+
+function urlMatchesOriginPattern(rawUrl, pattern) {
+  if (typeof rawUrl !== 'string' || typeof pattern !== 'string') return false;
+  try {
+    const parsed = new URL(rawUrl);
+    if (!['http:', 'https:'].includes(parsed.protocol)) return false;
+    const scheme = parsed.protocol.slice(0, -1).toLowerCase();
+    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+    if (!host) return false;
+    const lowerPat = pattern.toLowerCase();
+    if (lowerPat === '<all_urls>' || lowerPat === '*://*/*') return true;
+    if (lowerPat === 'http://*/*') return scheme === 'http';
+    if (lowerPat === 'https://*/*') return scheme === 'https';
+    const m = pattern.match(/^(https?):\/\/(\*\.[^/\s:*@]+|\[[^\]]+\]|[^/\s:*@]+)\/\*$/i);
+    if (!m) return false;
+    if (m[1].toLowerCase() !== scheme) return false;
+    const patHost = m[2].toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+    if (patHost.startsWith('*.')) {
+      const base = patHost.slice(2);
+      return Boolean(base) && (host === base || host.endsWith('.' + base));
+    }
+    return host === patHost;
+  } catch {
+    return false;
+  }
+}
+
+function originPatternsOverlap(intentOrigins, addedOrigins) {
+  const sanitizedAdded = sanitizeGrantedMatches(addedOrigins);
+  if (sanitizedAdded.length === 0 || !Array.isArray(intentOrigins) || intentOrigins.length === 0) return false;
+  for (const added of sanitizedAdded) {
+    if (intentOrigins.includes(added)) return true;
+    if (added === 'http://*/*' && intentOrigins.some(io => io.startsWith('http://'))) return true;
+    if (added === 'https://*/*' && intentOrigins.some(io => io.startsWith('https://'))) return true;
+  }
+  for (const io of intentOrigins) {
+    if (io === 'http://*/*' && sanitizedAdded.some(a => a.startsWith('http://'))) return true;
+    if (io === 'https://*/*' && sanitizedAdded.some(a => a.startsWith('https://'))) return true;
+  }
+  return false;
+}
+
+function normalizeStoredGrantIntent(raw) {
+  if (!raw || typeof raw !== 'object' || !Array.isArray(raw.origins)) return null;
+  if (!Number.isFinite(raw.expiresAt)) return null;
+  const origins = sanitizeGrantedMatches(raw.origins);
+  if (origins.length === 0) return null;
+  const tabId = Number.isInteger(raw.tabId) && raw.tabId >= 0 ? raw.tabId : null;
+  return {
+    origins,
+    tabId,
+    enableIfPaused: Boolean(raw.enableIfPaused),
+    expiresAt: raw.expiresAt,
+  };
+}
+
+async function savePendingGrantIntent(intent) {
+  pendingGrantIntent = intent;
+  const session = chrome.storage?.session;
+  if (typeof session?.set === 'function') {
+    try {
+      await session.set({ [PENDING_GRANT_INTENT_KEY]: intent });
+    } catch { /* ignore unavailable session storage */ }
+  }
+}
+
+async function clearPendingGrantIntent() {
+  pendingGrantIntent = null;
+  const session = chrome.storage?.session;
+  if (typeof session?.remove === 'function') {
+    try {
+      await session.remove([PENDING_GRANT_INTENT_KEY]);
+    } catch { /* ignore unavailable session storage */ }
+  } else if (typeof session?.set === 'function') {
+    try {
+      await session.set({ [PENDING_GRANT_INTENT_KEY]: null });
+    } catch { /* ignore unavailable session storage */ }
+  }
+}
+
+async function loadPendingGrantIntent() {
+  let candidate = pendingGrantIntent;
+  if (!candidate && typeof chrome.storage?.session?.get === 'function') {
+    try {
+      const stored = await chrome.storage.session.get([PENDING_GRANT_INTENT_KEY]);
+      candidate = normalizeStoredGrantIntent(stored?.[PENDING_GRANT_INTENT_KEY]);
+      if (candidate) pendingGrantIntent = candidate;
+    } catch { /* ignore unavailable session storage */ }
+  }
+  if (!candidate) return null;
+  if (candidate.expiresAt <= Date.now()) {
+    await clearPendingGrantIntent();
+    return null;
+  }
+  return candidate;
+}
+
+function isUrlCoveredByMatches(rawUrl, matches) {
+  return Array.isArray(matches) && matches.some(pattern => urlMatchesOriginPattern(rawUrl, pattern));
+}
+
+async function getGrantedMatches() {
+  if (typeof chrome.permissions?.getAll !== 'function') return null;
+  const { origins = [] } = (await chrome.permissions.getAll()) || {};
+  return sanitizeGrantedMatches(origins);
+}
+
+async function isUrlPermissionGranted(rawUrl) {
+  if (typeof chrome.permissions?.getAll !== 'function') return true;
+  try {
+    const matches = await getGrantedMatches();
+    return isUrlCoveredByMatches(rawUrl, matches);
+  } catch {
+    return false;
+  }
+}
+
+async function getPermissionState(rawUrl = null) {
+  if (typeof chrome.permissions?.getAll !== 'function') {
+    return {
+      permissionApiAvailable: false,
+      grantedOrigins: [],
+      hasAllSitesPermission: false,
+      activeTabGranted: false,
+      activeTabExactGrant: false,
+      activeTabCoveredByWildcard: false,
+      activeTabPattern: null,
+    };
+  }
+  const grantedOrigins = await getGrantedMatches();
+  const hasHttpWildcard = grantedOrigins.includes('http://*/*');
+  const hasHttpsWildcard = grantedOrigins.includes('https://*/*');
+  const hasAllSitesPermission = hasHttpWildcard && hasHttpsWildcard;
+  const activeTabPattern = rawUrl ? toOriginMatchPattern(rawUrl) : null;
+  const grantable = Boolean(activeTabPattern && !isBlockedOriginPattern(activeTabPattern));
+  const activeTabGranted = grantable && isUrlCoveredByMatches(rawUrl, grantedOrigins);
+  const activeTabCoveredByWildcard = grantable && (
+    (activeTabPattern.startsWith('http://') && hasHttpWildcard)
+    || (activeTabPattern.startsWith('https://') && hasHttpsWildcard)
+  );
+  const activeTabExactGrant = grantable && grantedOrigins.includes(activeTabPattern);
+  return {
+    permissionApiAvailable: true,
+    grantedOrigins,
+    hasAllSitesPermission,
+    activeTabGranted,
+    activeTabExactGrant,
+    activeTabCoveredByWildcard,
+    activeTabPattern: grantable ? activeTabPattern : null,
+  };
+}
+
+async function doSyncContentScriptRegistration() {
+  if (typeof chrome.permissions?.getAll !== 'function'
+    || typeof chrome.scripting?.registerContentScripts !== 'function'
+    || typeof chrome.scripting?.getRegisteredContentScripts !== 'function') {
+    return [];
+  }
+  const matches = await getGrantedMatches();
+  const existing = (await chrome.scripting.getRegisteredContentScripts({ ids: [DYNAMIC_SCRIPT_ID] })) || [];
+
+  if (matches.length === 0) {
+    if (existing.length > 0 && typeof chrome.scripting.unregisterContentScripts === 'function') {
+      await chrome.scripting.unregisterContentScripts({ ids: [DYNAMIC_SCRIPT_ID] });
+    }
+    return [];
+  }
+
+  const spec = {
+    id: DYNAMIC_SCRIPT_ID,
+    matches,
+    excludeMatches: [...LOOPBACK_EXCLUDES],
+    js: ['readability.js', 'content.js'],
+    runAt: 'document_idle',
+    allFrames: false,
+    persistAcrossSessions: true,
+  };
+
+  if (existing.length > 0 && typeof chrome.scripting.updateContentScripts === 'function') {
+    await chrome.scripting.updateContentScripts([spec]);
+  } else {
+    await chrome.scripting.registerContentScripts([spec]);
+  }
+  return matches;
+}
+
+function syncContentScriptRegistration() {
+  const next = scriptSyncChain.catch(() => []).then(() => doSyncContentScriptRegistration());
+  scriptSyncChain = next.catch(() => []);
+  return next;
+}
+
+async function injectTabIfAllowed(tabId, grantedMatches) {
+  if (typeof chrome.scripting?.executeScript !== 'function' || !Array.isArray(grantedMatches) || grantedMatches.length === 0) {
+    return false;
+  }
+  let tab = null;
+  try {
+    if (Number.isInteger(tabId) && tabId >= 0) {
+      tab = await chrome.tabs.get(tabId);
+    } else if (typeof chrome.tabs?.query === 'function') {
+      const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+      tab = tabs?.[0] || null;
+    }
+  } catch {
+    return false;
+  }
+  if (!tab || !Number.isInteger(tab.id) || tab.id < 0 || tab.incognito) return false;
+  if (typeof tab.url !== 'string' || !/^https?:\/\//i.test(tab.url)) return false;
+  const pattern = toOriginMatchPattern(tab.url);
+  if (!pattern || isBlockedOriginPattern(pattern)) return false;
+  if (!isUrlCoveredByMatches(tab.url, grantedMatches)) return false;
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId: tab.id, allFrames: false },
+      files: ['readability.js', 'content.js'],
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function evictRevokedTabHistory(removedOrigins = [], remainingMatches = null) {
+  if (tabUrlHistory.size === 0) return false;
+  let pruned = false;
+  for (const [tabId, urls] of [...tabUrlHistory.entries()]) {
+    const kept = urls.filter(url => {
+      const stillCovered = Array.isArray(remainingMatches) ? isUrlCoveredByMatches(url, remainingMatches) : null;
+      if (stillCovered === false) return false;
+      if (stillCovered === null && removedOrigins.some(pat => urlMatchesOriginPattern(url, pat))) return false;
+      return true;
+    });
+    if (kept.length !== urls.length) {
+      pruned = true;
+      if (kept.length > 0) tabUrlHistory.set(tabId, kept);
+      else tabUrlHistory.delete(tabId);
+    }
+  }
+  if (pruned && tabHistoryHydrated) persistTabHistory();
+  return pruned;
+}
 
 function clearFlushAlarm() {
   if (typeof chrome.alarms?.clear === 'function') {
@@ -232,6 +583,7 @@ function initialize() {
     await collector.initialize();
     await ensureAlarm();
     await hydrateTabHistory();
+    await syncContentScriptRegistration().catch(() => []);
   })().catch(error => { ready = null; throw error; });
   return ready;
 }
@@ -296,12 +648,21 @@ async function handleMessage(message, sender) {
       return { ok: false, reason: 'filtered' };
     }
     const epoch = settingsEpoch;
+    const permEpoch = permissionEpoch;
+    const closeGen = tabClosedGen.get(sender.tab.id) || 0;
     const settings = await collector.settings();
     if (epoch === settingsEpoch) {
       syncCollectionEnabled(settings.enabled, settings.blockedDomains);
     }
     const isEnabled = settings.enabled && (epoch === settingsEpoch || collectionEnabled);
-    if (!tabClosed && tab.url && isEnabled && epoch === settingsEpoch) rememberTabUrl(sender.tab.id, tab.url);
+    if (!tabClosed && tab.url && isEnabled && epoch === settingsEpoch) {
+      if (await isUrlPermissionGranted(tab.url)
+        && epoch === settingsEpoch
+        && permEpoch === permissionEpoch
+        && (tabClosedGen.get(sender.tab.id) || 0) === closeGen) {
+        rememberTabUrl(sender.tab.id, tab.url);
+      }
+    }
     if (message.type === 'RECORD_VISIT' || message.type === 'RECORD_FEED') {
       let payloadUrl;
       try {
@@ -310,6 +671,9 @@ async function handleMessage(message, sender) {
         return { ok: false, reason: 'invalid_url' };
       }
       if (!isEnabled) return { ok: false, reason: 'disabled' };
+      if (!(await isUrlPermissionGranted(payloadUrl))) {
+        return { ok: false, reason: 'invalid_url' };
+      }
       const urlAllowed = tabClosed
         ? (isAllowedTabUrl(sender.tab.id, null, payloadUrl) || matchesClosedTabSender(sender, payloadUrl))
         : isAllowedTabUrl(sender.tab.id, tab.url, payloadUrl);
@@ -323,8 +687,9 @@ async function handleMessage(message, sender) {
     }
     if (!tab.url) return { ok: false, reason: 'filtered' };
     const currentUrl = tab.url;
-    const allowed = IDMCollector.allowedUrl(currentUrl, settings);
-    const feedMode = Boolean(isEnabled && !allowed && IDMCollector.isFeedTrackingAllowed(currentUrl, settings));
+    const permitted = await isUrlPermissionGranted(currentUrl);
+    const allowed = permitted && IDMCollector.allowedUrl(currentUrl, settings);
+    const feedMode = Boolean(isEnabled && permitted && !allowed && IDMCollector.isFeedTrackingAllowed(currentUrl, settings));
     if (message.type === 'CHECK_AMBIENT_NUDGE') {
       if (!isEnabled) return { ok: false, reason: 'disabled' };
       if (!settings.ambientNudge || (!allowed && !feedMode)) return { ok: false, reason: 'filtered' };
@@ -346,6 +711,44 @@ async function handleMessage(message, sender) {
   switch (message.type) {
     case 'GET_STATUS': return { ok: true, ...await collector.status() };
     case 'GET_SETTINGS': return { ok: true, settings: redactSettings(await collector.settings()) };
+    case 'GET_PERMISSION_STATE': return { ok: true, ...await getPermissionState(message.payload?.url || null) };
+    case 'PREPARE_GRANT_INTENT': {
+      const rawOrigins = message.payload?.origins;
+      if (!Array.isArray(rawOrigins) || rawOrigins.length === 0 || !rawOrigins.every(o => typeof o === 'string')) {
+        return { ok: false, reason: 'invalid_message' };
+      }
+      const origins = sanitizeGrantedMatches(rawOrigins);
+      if (origins.length === 0) return { ok: false, reason: 'invalid_url' };
+      const rawTabId = message.payload?.tabId;
+      if (rawTabId !== undefined && rawTabId !== null && (!Number.isInteger(rawTabId) || rawTabId < 0)) {
+        return { ok: false, reason: 'invalid_message' };
+      }
+      const rawEnable = message.payload?.enableIfPaused;
+      if (rawEnable !== undefined && typeof rawEnable !== 'boolean') {
+        return { ok: false, reason: 'invalid_message' };
+      }
+      await savePendingGrantIntent({
+        origins,
+        tabId: Number.isInteger(rawTabId) ? rawTabId : null,
+        enableIfPaused: rawEnable !== undefined ? rawEnable : true,
+        expiresAt: Date.now() + GRANT_INTENT_TTL_MS,
+      });
+      return { ok: true };
+    }
+    case 'SYNC_PERMISSIONS': {
+      permissionEpoch++;
+      await clearPendingGrantIntent();
+      const grantedOrigins = await syncContentScriptRegistration();
+      evictRevokedTabHistory([], grantedOrigins);
+      await tabHistoryWriteChain;
+      let injected = false;
+      if (message.payload?.injectActiveTab) {
+        injected = await injectTabIfAllowed(message.payload?.tabId, grantedOrigins);
+      }
+      if (collectionEnabled) await notifyContent();
+      const state = await getPermissionState(message.payload?.url || null);
+      return { ok: true, ...state, grantedOrigins, injected };
+    }
     case 'UPDATE_SETTINGS': {
       const settings = await collector.updateSettings(message.payload);
       settingsEpoch++;
@@ -384,29 +787,96 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   });
   return true;
 });
+async function handlePermissionsAdded(added) {
+  await initialize();
+  const intent = await loadPendingGrantIntent();
+  const addedOrigins = Array.isArray(added?.origins) ? added.origins : [];
+  if (intent && originPatternsOverlap(intent.origins, addedOrigins)) {
+    await clearPendingGrantIntent();
+    if (intent.enableIfPaused && !collectionEnabled) {
+      const updated = await collector.updateSettings({ enabled: true });
+      settingsEpoch++;
+      syncCollectionEnabled(updated.enabled, updated.blockedDomains);
+      await tabHistoryWriteChain;
+      await ensureAlarm();
+    }
+    const granted = await syncContentScriptRegistration();
+    if (Number.isInteger(intent.tabId)) {
+      await injectTabIfAllowed(intent.tabId, granted);
+    }
+    await notifyContent();
+    return;
+  }
+  await syncContentScriptRegistration();
+  if (collectionEnabled) await notifyContent();
+}
 chrome.tabs?.onUpdated?.addListener?.((tabId, changeInfo, tab) => {
   if (!tab || tab.incognito || typeof changeInfo?.url !== 'string' || !/^https?:\/\//i.test(changeInfo.url)) return;
   const url = changeInfo.url;
+  const settingsBefore = settingsEpoch;
+  const permBefore = permissionEpoch;
+  const closeGenBefore = tabClosedGen.get(tabId) || 0;
   if (collectionEnabled && tabHistoryHydrated) {
-    rememberTabUrl(tabId, url);
+    isUrlPermissionGranted(url).then(permitted => {
+      if (permitted && collectionEnabled
+        && settingsBefore === settingsEpoch
+        && permBefore === permissionEpoch
+        && (tabClosedGen.get(tabId) || 0) === closeGenBefore) {
+        rememberTabUrl(tabId, url);
+      }
+    }).catch(() => {});
     return;
   }
-  const epochBefore = settingsEpoch;
-  initialize().then(() => {
-    if (epochBefore === settingsEpoch && collectionEnabled && !tab.incognito) {
+  initialize().then(async () => {
+    if (settingsBefore !== settingsEpoch || permBefore !== permissionEpoch || (tabClosedGen.get(tabId) || 0) !== closeGenBefore) return;
+    if (!collectionEnabled || tab.incognito) return;
+    const permitted = await isUrlPermissionGranted(url);
+    if (permitted && collectionEnabled
+      && settingsBefore === settingsEpoch
+      && permBefore === permissionEpoch
+      && (tabClosedGen.get(tabId) || 0) === closeGenBefore) {
       rememberTabUrl(tabId, url);
     }
   }).catch(() => {});
 });
 chrome.tabs?.onRemoved?.addListener?.(tabId => {
+  if (Number.isInteger(tabId)) {
+    const nextGen = (tabClosedGen.get(tabId) || 0) + 1;
+    tabClosedGen.delete(tabId);
+    tabClosedGen.set(tabId, nextGen);
+    if (tabClosedGen.size > MAX_TRACKED_TABS * 5) {
+      const oldest = tabClosedGen.keys().next().value;
+      tabClosedGen.delete(oldest);
+    }
+  }
   if (!tabHistoryHydrated && Number.isInteger(tabId)) removedBeforeHydrate.add(tabId);
   if (tabUrlHistory.delete(tabId) && tabHistoryHydrated) persistTabHistory();
   initialize().then(() => {
     if (tabUrlHistory.delete(tabId)) persistTabHistory();
   }).catch(() => {});
 });
-chrome.runtime.onInstalled.addListener(() => { initialize().catch(() => {}); });
-chrome.runtime.onStartup.addListener(() => { initialize().catch(() => {}); });
+chrome.permissions?.onAdded?.addListener?.(added => {
+  permAddedChain = permAddedChain.catch(() => {}).then(() => handlePermissionsAdded(added)).catch(() => {});
+});
+chrome.permissions?.onRemoved?.addListener?.(removed => {
+  permissionEpoch++;
+  const removedOrigins = Array.isArray(removed?.origins) ? removed.origins : [];
+  evictRevokedTabHistory(removedOrigins, null);
+  initialize()
+    .then(() => syncContentScriptRegistration())
+    .then(remainingMatches => {
+      evictRevokedTabHistory(removedOrigins, remainingMatches);
+      return persistTabHistory();
+    })
+    .then(() => notifyContent())
+    .catch(() => {});
+});
+chrome.runtime.onInstalled.addListener(() => {
+  initialize().then(() => syncContentScriptRegistration()).catch(() => {});
+});
+chrome.runtime.onStartup.addListener(() => {
+  initialize().then(() => syncContentScriptRegistration()).catch(() => {});
+});
 chrome.alarms.onAlarm.addListener(alarm => {
   if (alarm.name === ALARM_NAME) initialize().then(() => collector.flush()).catch(() => {});
 });

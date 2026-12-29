@@ -4,7 +4,7 @@
     "description": "Extension name shown in Chrome toolbar, chrome://extensions, and Chrome Web Store (<= 75 chars)."
   },
   "extDescription": {
-    "message": "Manage daily info like a diet. Opt-in only: sends excerpts, reading rhythm & feed dwell to your local loopback. Zero cloud.",
+    "message": "Manage daily info like a diet. Opt-in per site or web: sends excerpts, reading rhythm & feed dwell to local loopback only.",
     "description": "Plain-text extension description (<= 132 chars) aligned with the founding principle and explicit opt-in loopback-only design."
   }
 }

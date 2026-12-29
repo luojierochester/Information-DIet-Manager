@@ -24,7 +24,7 @@ else:
 
 ROOT = Path(__file__).resolve().parents[1]
 SCHEMA_VERSION = 2
-GENERATOR_VERSION = "1.1.0"
+GENERATOR_VERSION = "1.2.0"
 PYTHON_LOCKS = {
     "runtime": "requirements/locks/runtime-windows-py312.txt",
     "test": "requirements/locks/test-windows-py312.txt",
@@ -40,8 +40,10 @@ NPM_ROOTS = {"frontend": "frontend", "extension-test": "chrome-extension"}
 VENDOR_PATH = "chrome-extension/readability.js"
 PROVENANCE_PATH = "chrome-extension/readability.provenance.json"
 EXTENSION_MANIFEST = "chrome-extension/manifest.json"
+EXTENSION_BACKGROUND = "chrome-extension/background.js"
 INPUT_PATHS = tuple(sorted({
-    *PYTHON_LOCKS.values(), *DIRECT_INPUTS.values(), VENDOR_PATH, PROVENANCE_PATH, EXTENSION_MANIFEST,
+    *PYTHON_LOCKS.values(), *DIRECT_INPUTS.values(), VENDOR_PATH, PROVENANCE_PATH,
+    EXTENSION_MANIFEST, EXTENSION_BACKGROUND,
     *(f"{directory}/{filename}" for directory in NPM_ROOTS.values()
       for filename in ("package.json", "package-lock.json")),
 }))
@@ -324,9 +326,27 @@ def build_inventory(root: Path, revision: str) -> dict[str, Any]:
                      "extension-test scope permits only devDependencies")
     extension = _json(texts[EXTENSION_MANIFEST], EXTENSION_MANIFEST)
     scripts = extension.get("content_scripts")
-    _require(isinstance(scripts, list) and all(isinstance(entry, dict) and isinstance(entry.get("js"), list)
-             and all(isinstance(js, str) for js in entry["js"]) for entry in scripts), "Invalid extension content_scripts")
-    _require(any("readability.js" in entry["js"] for entry in scripts), "Vendored readability.js is not referenced by manifest")
+    if scripts:
+        _require(isinstance(scripts, list) and all(isinstance(entry, dict) and isinstance(entry.get("js"), list)
+                 and all(isinstance(js, str) for js in entry["js"]) for entry in scripts), "Invalid extension content_scripts")
+        _require(any("readability.js" in entry["js"] for entry in scripts), "Vendored readability.js is not referenced by manifest")
+        referenced_by = EXTENSION_MANIFEST
+    else:
+        _require(scripts is None or scripts == [], "Invalid extension content_scripts")
+        background = texts[EXTENSION_BACKGROUND]
+        has_dynamic_registration = (
+            "registerContentScripts" in background
+            and re.search(r"""js\s*:\s*\[\s*['"]readability\.js['"]""", background) is not None
+        )
+        has_dynamic_execute = (
+            "executeScript" in background
+            and re.search(r"""files\s*:\s*\[\s*['"]readability\.js['"]""", background) is not None
+        )
+        _require(
+            has_dynamic_registration or has_dynamic_execute,
+            "Vendored readability.js is not referenced by manifest or background.js",
+        )
+        referenced_by = EXTENSION_BACKGROUND
     source_match = _source_match(_json(texts[PROVENANCE_PATH], PROVENANCE_PATH), inputs[VENDOR_PATH])
     header = re.match(r"\s*(/\*.*?\*/\s*/\*.*?\*/)", texts[VENDOR_PATH], flags=re.DOTALL)
     return {
@@ -345,7 +365,7 @@ def build_inventory(root: Path, revision: str) -> dict[str, Any]:
         "inputs": [{"path": name, "sha256": hashlib.sha256(data).hexdigest()} for name, data in sorted(inputs.items())],
         "python": python, "npm": npm,
         "vendored_files": [{"path": VENDOR_PATH, "sha256": hashlib.sha256(inputs[VENDOR_PATH]).hexdigest(),
-                            "referenced_by": EXTENSION_MANIFEST, "version": None, "verified_source": None,
+                            "referenced_by": referenced_by, "version": None, "verified_source": None,
                             "verified_license": None, "source_match": source_match,
                             "header_declarations": header[1] if header else None}],
     }
