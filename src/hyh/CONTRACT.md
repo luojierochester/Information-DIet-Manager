@@ -124,6 +124,22 @@ Backend normalization:
   - returns `{item_id, items}` with the top semantically similar saved pages (`similarity_score`), or `404` if `item_id` does not exist
 - `GET /inference/status`
   - returns local inference capabilities (`onnxruntime_installed`, `onnx_providers`, `fast_tokenizer_installed`), active embedding engine/model/dimension & stale count (`needs_reindex`), `embedding.embedding_config_error` (boolean; `true` when an explicitly configured `IDM_EMBEDDING_MODEL_PATH` fails to load and the endpoint reports safe `hybrid-concept-v2` fallback metadata instead of failing with `500`), and experimental classifier/sentiment backend status without exposing filesystem paths
+- `GET /models/status`
+  - **admin** scope only (unauthenticated receives `401`; **collector** token receives `403`); protected by standard loopback/Host/Origin checks and `Cache-Control: no-store`
+  - pure-stdlib local intelligence readiness inspector; makes zero external internet requests
+  - inspects `<db_dir>/models/` (or configured `IDM_*_MODEL_PATH` targets) across `classifier`, `sentiment`, and `embedding` for regular non-empty `.onnx` bundles, valid `tokenizer.json`, and valid `id2label.json`, strictly refusing symlinks and Windows junctions/reparse points without following them
+  - probes local loopback Ollama `/api/tags` on the configured loopback Ollama endpoint (or default `http://127.0.0.1:11434`) using DNS-pinned loopback verification, a short strict timeout (`<= 0.8s`), redirect refusal, and a `<= 256 KiB` body cap; non-loopback hosts are blocked and offline Ollama returns `reachable: false, installed_models: []` without raising
+  - response shape: `{engine_tier: "ollama_hybrid" | "onnx_local" | "heuristic_only", models_dir: "<app_data>/models", onnx_runtime_available: bool, installed_onnx: [{task, filename, valid, size_mb, has_tokenizer, has_id2label}], ollama: {configured, reachable, endpoint, active_model, installed_models}, recommended_catalog: [{id, name, runtime, task, approx_size_mb, min_ram_gb, command, installed}]}`
+  - privacy/redaction guarantee: `models_dir` is always redacted to a relative logical hint (`<app_data>/models`) and never leaks OS usernames, drive letters, or absolute host paths
+- `GET /diagnostics/bundle`
+  - **admin** scope only (unauthenticated receives `401`; **collector** token receives `403`); protected by standard loopback/Host/Origin checks and `Cache-Control: no-store`
+  - returns a strictly scrubbed JSON bundle safe to attach to public GitHub Issues:
+    - `bundle_version`: `1`, `generated_at`: UTC ISO-8601, `app_version`: matches FastAPI `app.version`
+    - `platform`: `{os, python_version, arch}` (never exposes hostname, username, or executable paths)
+    - `database`: `{schema_version, journal_mode, item_count, visit_count, feed_session_count, sidecars: {fts5, curation, nutrition, diet_mode}}` (read-only counts and boolean presence flags only; never creates sidecars and never exposes database file paths)
+    - `engine`: `{tier, onnx_runtime_available, ollama_configured}`
+    - `recent_errors`: up to 10 most recent failed `analysis_jobs` rows reduced exclusively to sanitized fixed fields `{code: "analysis_failed", status: "failed", timestamp}` — raw `error` strings, stack traces, URLs, titles, tokens, and filesystem paths are never read or returned
+    - `privacy_guarantees`: `{contains_urls: false, contains_titles: false, contains_tokens: false, contains_user_paths: false}`
 - `POST /embeddings/reindex?force=false&limit=5000`
   - batch-recomputes missing or stale item embeddings under the currently active embedder (`onnxruntime` or `hybrid-concept-v2`), releasing SQLite write locks during `embed_texts(...)` and writing verified chunks in short `BEGIN IMMEDIATE` transactions (skipping rows deleted or edited mid-batch) before refreshing the in-memory vector search cache; `LocalAccessMiddleware` still serializes HTTP requests via `state.operation_lock`, and if the active model changes mid-batch, later chunks persist the newly returned `(model_id, dim)`, the response sets `model_changed: true`, refreshes `(model, dim, backend)` via `active_embedding_spec(...)`, and recounts `remaining` against that refreshed active spec
 - `POST /pair/request` & `POST /pair/claim` & `GET /pair/pending` & `POST /pair/approve/{request_id}` & `POST /pair/reject/{request_id}`
