@@ -27,7 +27,7 @@
   - Distills clean article excerpts, titles, authors, and up to 4 topic tags using Mozilla Readability (stripped of forms, editors, scripts, and sensitive query parameters).
   - Measures genuine digestion rhythm: foreground active reading duration and scroll depth.
   - Uses Dual-Ledger Feed Mode on major portal home/explore feeds: counts dwell time and scroll bursts only (origin-only URL, zero feed DOM text scraped).
-  - Surfaces a calm, closed Shadow-DOM rhythm capsule when switching rapidly across shallow pages or drifting from your selected four-mode recipe (`Balanced Diet`, `Whole-Food Read`, `Flavor Roam`, `Low-Sodium Calm`).
+  - Surfaces a calm, closed Shadow-DOM rhythm capsule when switching rapidly across shallow pages or spending extended time scrolling portal feeds according to your selected four-mode rhythm recipe (`Balanced`, `Deep`, `Roam`, `Calm`) — never policing or blocking websites by topic.
   - Stays 100% local: CSP restricts `connect-src` to loopback addresses only (`127.0.0.1`, `localhost`, `[::1]`). Incognito windows, password pages (including iterative open and closed Shadow DOM inspection that fails closed), internal pages, and loopback/intranet hosts (dynamic `excludeMatches` + origin sanitizer + `isBlockedHost` CIDR/mDNS guards) are excluded.
 
   **Privacy by design:** No accounts, no cloud servers, no ads, no analytics, no data resale. Grant per site, revoke any site or all sites, pause, exclude any site in one click, clear pending queues, or disconnect pairing at any time.
@@ -46,7 +46,7 @@
   - 使用 Mozilla Readability 提纯网页标题、正文摘录、作者及最多 4 个主题标签（自动剔除表单、输入框、脚本与敏感查询参数）。
   - 记录真实前台可见停留时长与滚动深度，区分“细嚼慢咽长文”与“短促快刷碎片”。
   - 门户信息流采用双账本节律模式：仅统计站点 Origin 与前台停留/滚动脉冲，绝不抓取信息流正文。
-  - 支持与本地工作台同步**四档**信息食谱（`均衡膳食` / `原切深读` / `风味漫游` / `低钠清淡`），也可在弹窗中一键切换本地覆盖档位（另含「跟随」选项）。
+  - 支持与本地工作台同步**四档**信息食谱节律（`均衡` / `深读` / `漫游` / `清淡`，双端短标签统一），也可在弹窗中一键切换本地覆盖档位（另含「跟随」选项）；仅基于真实快刷切换与瀑布流久刷节律轻声提醒，绝不按主题或站点偏见拦截。
   - 纯本机回环通信：CSP 严格限制 `connect-src` 仅允许 `127.0.0.1`、`localhost`、`[::1]`。天然跳过未授权站点、无痕窗口、密码页（含开放与封闭 Shadow DOM 失败关闭检测）、浏览器内部页及全部本机回环与内网网段。
 
 ---
@@ -93,7 +93,7 @@ Check all 3 certifications in the CWS Developer Dashboard:
 - `POST /collect` — sanitized article/media excerpt
 - `POST /collect/visit` — reading dwell & max scroll depth (tab URL verified against granted host permission + current or bounded last-5 per-tab LRU)
 - `POST /collect/feed` — origin-only portal feed dwell & scroll burst count
-- `GET /diet/pulse` — read-only local recipe mode & restricted channels for optional ambient nudges
+- `GET /diet/pulse` — read-only local recipe mode & digestion-rhythm thresholds (`restricted_channels: []` kept empty for legacy compatibility) for optional ambient nudges
 - `POST /pair/request` — PKCE S256 pairing initiation
 - `POST /pair/claim` — PKCE S256 pairing approval claim for write-only `collector_token`
 

@@ -342,7 +342,7 @@
               </div>
             </section>
 
-            <!-- TAB 3: ENGINE & LOCAL AI TELEMETRY -->
+            <!-- TAB 3: ANALYSIS & LOCAL AI -->
             <section
               id="pref-pane-engine"
               v-show="activeTab === 'engine'"
@@ -353,198 +353,20 @@
             >
               <p v-if="!connected" class="hint-copy">{{ t.connectHint }}</p>
               <template v-else>
+                <!-- Everyday Section 1: Statistical Window -->
                 <div class="pane-section">
-                  <div class="grid-3">
-                    <div class="field-block">
-                      <label for="analysis-days">{{ t.windowDaysLabel }}</label>
-                      <select id="analysis-days" class="glass-select" v-model.number="analysisOptions.days" :disabled="analysisLoading" data-testid="analysis-days">
-                        <option :value="7">7 {{ t.daysUnit }}</option>
-                        <option :value="14">14 {{ t.daysUnit }}</option>
-                        <option :value="30">30 {{ t.daysUnit }}</option>
-                        <option :value="90">90 {{ t.daysUnit }}</option>
-                      </select>
-                    </div>
-                    <div class="field-block">
-                      <label for="analysis-timezone">{{ t.timezoneLabel }}</label>
-                      <select id="analysis-timezone" class="glass-select" v-model="analysisOptions.timezone" :disabled="analysisLoading" data-testid="analysis-timezone">
-                        <option value="utc">UTC</option>
-                        <option value="local">{{ t.localTzOption }}</option>
-                      </select>
-                    </div>
-                    <div class="field-block">
-                      <label for="analysis-cache-mode">{{ t.cacheModeLabel }}</label>
-                      <select id="analysis-cache-mode" class="glass-select" v-model="analysisOptions.cacheMode" :disabled="analysisLoading" data-testid="analysis-cache-mode">
-                        <option value="force">{{ t.forceRecompute }}</option>
-                        <option value="reuse">{{ t.reuseCache }}</option>
-                      </select>
-                    </div>
+                  <div class="field-block window-days-field">
+                    <label for="analysis-days">{{ t.windowDaysLabel }}</label>
+                    <select id="analysis-days" class="glass-select" v-model.number="analysisOptions.days" :disabled="analysisLoading" data-testid="analysis-days">
+                      <option :value="7">7 {{ t.daysUnit }}</option>
+                      <option :value="14">14 {{ t.daysUnit }}</option>
+                      <option :value="30">30 {{ t.daysUnit }}</option>
+                      <option :value="90">90 {{ t.daysUnit }}</option>
+                    </select>
                   </div>
                 </div>
 
-                <div class="pane-section separated">
-                  <div class="btn-row">
-                    <button type="button" class="glass-pill-btn primary-btn" @click="$emit('run-summary')" :disabled="maintenance || summaryLoading" data-testid="run-summary">
-                      {{ summaryLoading ? t.loading : t.runSummary }}
-                    </button>
-                    <button type="button" class="glass-pill-btn" @click="$emit('run-attention')" :disabled="maintenance || attentionLoading" data-testid="run-attention">
-                      {{ attentionLoading ? t.loading : t.runAttention }}
-                    </button>
-                    <button type="button" class="glass-pill-btn" @click="$emit('load-history')" :disabled="maintenance || historyLoading" data-testid="load-history">
-                      {{ historyLoading ? t.loading : t.loadHistory }}
-                    </button>
-                  </div>
-                  <div class="btn-row">
-                    <button type="button" class="glass-pill-btn" @click="$emit('check-inference')" :disabled="maintenance || inferenceLoading" data-testid="check-inference">
-                      {{ inferenceLoading ? t.loading : t.checkInferenceBtn }}
-                    </button>
-                    <button type="button" class="glass-pill-btn" @click="$emit('reindex-embeddings')" :disabled="maintenance" data-testid="reindex-embeddings">
-                      {{ t.reindexBtn }}
-                    </button>
-                  </div>
-
-                  <div v-if="inferenceData" class="telemetry-card" data-testid="inference-status">
-                    <div class="telemetry-kv">
-                      <span>{{ t.infEmbedLabel }}: <strong>{{ inferenceData.embeddingModel }} ({{ inferenceData.embeddingDim }}d)</strong></span>
-                      <span>{{ t.infRuntimeLabel }}: <strong>{{ inferenceData.onnxInstalled ? 'ONNX Runtime' : t.infBuiltin }}</strong></span>
-                    </div>
-                    <div class="telemetry-kv">
-                      <span>{{ t.infSyncedLabel }}: <strong>{{ inferenceData.indexedActive }}/{{ inferenceData.totalItems }}</strong></span>
-                      <span>{{ t.infClsLabel }}: <strong>{{ inferenceData.classifierBackend }}</strong></span>
-                    </div>
-                    <div v-if="inferenceConfigWarnings.length" class="config-warn-stack" role="alert" data-testid="inference-config-error">
-                      <p v-for="warn in inferenceConfigWarnings" :key="warn" class="status-micro warn-micro warn-line">
-                        {{ warn }}
-                      </p>
-                    </div>
-                  </div>
-
-                  <div v-if="summaryData" class="telemetry-card" data-testid="library-summary">
-                    <div class="telemetry-kv">
-                      <span>{{ t.summaryTotal }}: <strong>{{ summaryData.totalCount }}</strong></span>
-                      <span>{{ t.summaryRepeat }}: <strong>{{ summaryData.repeatPercent !== null ? `${summaryData.repeatPercent}%` : '—' }}</strong></span>
-                    </div>
-                    <div class="mini-pills">
-                      <span v-for="(val, chKey) in summaryData.channels" :key="chKey" class="micro-pill">
-                        {{ t.channelNames[chKey] || chKey }}: {{ val }}
-                      </span>
-                    </div>
-                  </div>
-
-                  <div v-if="attentionData" class="telemetry-card" data-testid="attention-summary">
-                    <div class="telemetry-kv">
-                      <span>{{ t.attVisits }}: <strong>{{ attentionData.totalVisits }}</strong></span>
-                      <span>{{ t.attDwell }}: <strong>{{ formatDwell(attentionData.totalDwellMs) || '—' }}</strong></span>
-                    </div>
-                    <div class="telemetry-kv">
-                      <span>{{ t.attDeep }}: <strong>{{ attentionData.deepPercent !== null ? `${attentionData.deepPercent}%` : '—' }}</strong></span>
-                      <span>{{ t.attSwitch }}: <strong>{{ attentionData.switchPercent !== null ? `${attentionData.switchPercent}%` : '—' }}</strong></span>
-                    </div>
-                  </div>
-
-                  <ul v-if="historyData" class="compact-list" data-testid="analysis-history">
-                    <li v-if="!historyData.runs.length" class="hint-copy">{{ t.noHistory }}</li>
-                    <li v-for="run in historyData.runs" :key="run.id" class="compact-row">
-                      <span>#{{ run.id }} ({{ run.day }})</span>
-                      <span>{{ run.totalCount }}p / {{ run.repeatPercent !== null ? `${run.repeatPercent}%` : '—' }}</span>
-                    </li>
-                  </ul>
-                  <p v-if="summaryError" class="callout-banner is-error" role="alert">{{ summaryError }}</p>
-                </div>
-
-                <!-- Local Intelligence Engine / Model Hub Readiness -->
-                <div class="pane-section separated" data-testid="model-hub-panel">
-                  <div class="group-header">
-                    <h4>{{ t.modelHubTitle }}</h4>
-                    <button
-                      type="button"
-                      class="glass-pill-btn mini-btn"
-                      :disabled="maintenance || modelsLoading"
-                      data-testid="refresh-models-status"
-                      @click="$emit('refresh-models-status')"
-                    >
-                      {{ modelsLoading ? t.loading : t.modelHubRefreshBtn }}
-                    </button>
-                  </div>
-                  <p class="hint-copy">{{ t.modelHubHint }}</p>
-
-                  <div v-if="modelsStatus" class="telemetry-card model-hub-card">
-                    <div class="telemetry-kv">
-                      <span>
-                        {{ t.modelHubTierLabel }}:
-                        <strong class="model-tier-tag" :class="`tier-${modelsStatus.engineTier}`" data-testid="model-hub-tier">
-                          {{ modelTierLabel(modelsStatus.engineTier) }}
-                        </strong>
-                      </span>
-                      <span class="micro-pill" :class="{ 'accent-micro-pill': modelsStatus.onnxRuntimeAvailable }">
-                        {{ modelsStatus.onnxRuntimeAvailable ? t.modelHubOrtReady : t.modelHubOrtMissing }}
-                      </span>
-                    </div>
-
-                    <div class="telemetry-kv">
-                      <span>
-                        {{ t.modelHubOllamaSection }}:
-                        <strong>{{ modelsStatus.ollama.reachable ? t.modelHubOllamaReady : t.modelHubOllamaIdle }}</strong>
-                        <template v-if="modelsStatus.ollama.activeModel"> · {{ modelsStatus.ollama.activeModel }}</template>
-                      </span>
-                    </div>
-
-                    <div v-if="modelsStatus.ollama.installedModels.length" class="mini-pills">
-                      <span v-for="tag in modelsStatus.ollama.installedModels.slice(0, 6)" :key="tag" class="micro-pill">
-                        {{ tag }}
-                      </span>
-                    </div>
-
-                    <div class="model-subblock">
-                      <span class="model-subhead">{{ t.modelHubOnnxSection }}</span>
-                      <p v-if="!modelsStatus.installedOnnx.length" class="hint-copy">{{ t.modelHubOnnxEmpty }}</p>
-                      <ul v-else class="compact-list">
-                        <li v-for="bundle in modelsStatus.installedOnnx" :key="`${bundle.task}-${bundle.filename}`" class="compact-row">
-                          <span class="model-row-title">{{ bundle.task }} · {{ bundle.filename }}</span>
-                          <span class="mini-pills">
-                            <span v-if="bundle.sizeMb !== null" class="micro-pill">{{ bundle.sizeMb }} MB</span>
-                            <span class="micro-pill" :class="bundle.valid ? 'ok-pill' : 'warn-pill'">
-                              {{ bundle.valid ? t.modelHubOnnxValid : t.modelHubOnnxInvalid }}
-                            </span>
-                          </span>
-                        </li>
-                      </ul>
-                    </div>
-
-                    <div v-if="modelsStatus.recommendedCatalog.length" class="model-subblock">
-                      <span class="model-subhead">{{ t.modelHubCatalogTitle }}</span>
-                      <ul class="compact-list">
-                        <li v-for="entry in modelsStatus.recommendedCatalog" :key="entry.id" class="catalog-row">
-                          <div class="catalog-row-top">
-                            <span class="model-row-title">
-                              <strong>{{ entry.name }}</strong>
-                              <span class="status-micro"> · {{ entry.runtime }}{{ entry.task ? ` / ${entry.task}` : '' }}</span>
-                            </span>
-                            <span class="mini-pills">
-                              <span v-if="entry.approxSizeMb" class="micro-pill">~{{ entry.approxSizeMb }} MB</span>
-                              <span v-if="entry.minRamGb" class="micro-pill">{{ entry.minRamGb }} GB RAM</span>
-                              <span v-if="entry.installed" class="micro-pill ok-pill">{{ t.modelHubInstalledTag }}</span>
-                            </span>
-                          </div>
-                          <div v-if="entry.command" class="catalog-cmd-row">
-                            <code class="cmd-code">{{ entry.command }}</code>
-                            <button
-                              type="button"
-                              class="glass-pill-btn mini-btn"
-                              :aria-label="`${copiedModelCmdId === entry.id ? t.modelHubCopiedCmdBtn : t.modelHubCopyCmdBtn}: ${entry.name}`"
-                              :data-testid="`copy-model-cmd-${entry.id}`"
-                              @click="copyModelCommand(entry.id, entry.command)"
-                            >
-                              {{ copiedModelCmdId === entry.id ? t.modelHubCopiedCmdBtn : t.modelHubCopyCmdBtn }}
-                            </button>
-                          </div>
-                        </li>
-                      </ul>
-                    </div>
-                  </div>
-                  <p v-if="modelsError" class="callout-banner" role="status" data-testid="model-hub-error">{{ modelsError }}</p>
-                </div>
-
-                <!-- Optional Sidecar AI Nutritionist -->
+                <!-- Everyday Section 2: Optional Sidecar AI Nutritionist (Default OFF) -->
                 <div v-if="nutritionDraft" class="pane-section separated" data-testid="llm-nutrition-panel">
                   <div class="group-header">
                     <h4>{{ t.llmSectionTitle }}</h4>
@@ -588,8 +410,97 @@
                   </div>
 
                   <template v-if="nutritionDraft.provider === 'ollama'">
-                    <div class="grid-2">
-                      <div class="field-block">
+                    <!-- 1-Click Local Ollama Status & Auto-Detect Card -->
+                    <div class="ollama-status-card" data-testid="ollama-status-card">
+                      <div class="ollama-status-head">
+                        <span class="ollama-status-line" :class="ollamaStatusToneClass" data-testid="ollama-status-text">
+                          <span class="ollama-status-dot" aria-hidden="true"></span>
+                          <span>{{ ollamaStatusText }}</span>
+                        </span>
+                        <button
+                          type="button"
+                          class="glass-pill-btn mini-btn"
+                          :disabled="maintenance || nutritionSaving || nutritionTesting"
+                          @click="$emit('probe-ollama')"
+                          data-testid="probe-ollama"
+                        >{{ nutritionProbing ? t.llmProbingBtn : t.llmProbeBtn }}</button>
+                      </div>
+
+                      <!-- Running with 0 chat models: copyable 1-line pull command -->
+                      <div
+                        v-if="nutritionConfig?.ollama_detected === true && ollamaModelsInfo.chatModels.length === 0"
+                        class="ollama-pull-box"
+                        data-testid="ollama-pull-hint"
+                      >
+                        <span class="hint-copy">{{ t.llmOllamaPullHint }}</span>
+                        <div class="catalog-cmd-row">
+                          <code class="cmd-code">ollama pull qwen2.5:3b</code>
+                          <button
+                            type="button"
+                            class="glass-pill-btn mini-btn"
+                            data-testid="copy-ollama-pull"
+                            @click="copyModelCommand('ollama-quick-pull', 'ollama pull qwen2.5:3b')"
+                          >
+                            {{ copiedModelCmdId === 'ollama-quick-pull' ? t.modelHubCopiedCmdBtn : t.modelHubCopyCmdBtn }}
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+
+                    <!-- Clean Model Dropdown (chat models only, recommended first) with manual fallback -->
+                    <div class="field-block">
+                      <div class="label-inline-row">
+                        <label for="llm-ollama-model">{{ ollamaModelsInfo.chatModels.length > 0 && !manualOllamaModel ? t.llmOllamaSelectLabel : t.llmModelName }}</label>
+                        <button
+                          v-if="ollamaModelsInfo.chatModels.length > 0"
+                          type="button"
+                          class="inline-text-link"
+                          :disabled="maintenance || nutritionSaving"
+                          data-testid="ollama-manual-model-toggle"
+                          @click="manualOllamaModel = !manualOllamaModel"
+                        >{{ manualOllamaModel ? t.llmOllamaSelectToggle : t.llmOllamaManualToggle }}</button>
+                      </div>
+
+                      <select
+                        v-if="ollamaModelsInfo.chatModels.length > 0 && !manualOllamaModel"
+                        id="llm-ollama-model"
+                        class="glass-select"
+                        v-model="nutritionDraft.model"
+                        :disabled="maintenance || nutritionSaving"
+                        data-testid="llm-model"
+                      >
+                        <option
+                          v-for="tag in ollamaSelectOptions"
+                          :key="tag"
+                          :value="tag"
+                        >
+                          {{ tag === ollamaModelsInfo.recommended ? `${tag} · ${t.llmOllamaRecommendedTag}` : tag }}
+                        </option>
+                      </select>
+
+                      <input
+                        v-else
+                        id="llm-ollama-model"
+                        class="glass-input"
+                        v-model="nutritionDraft.model"
+                        placeholder="qwen2.5:3b"
+                        :disabled="maintenance || nutritionSaving"
+                        data-testid="llm-model"
+                      />
+                    </div>
+
+                    <!-- Subtle Custom Local URL Disclosure (collapsed when default 127.0.0.1:11434) -->
+                    <details
+                      class="inline-disclosure"
+                      :open="customOllamaUrlOpen"
+                      data-testid="ollama-custom-url-toggle"
+                      @toggle="onCustomUrlToggle"
+                    >
+                      <summary class="inline-disclosure-summary">
+                        <span>{{ t.llmOllamaCustomUrlToggle }}</span>
+                        <span class="disclosure-meta-url">{{ nutritionDraft.baseUrl || 'http://127.0.0.1:11434' }}</span>
+                      </summary>
+                      <div class="field-block inline-disclosure-body">
                         <label for="llm-ollama-url">{{ t.llmBaseUrl }}</label>
                         <input
                           id="llm-ollama-url"
@@ -601,31 +512,7 @@
                           data-testid="llm-base-url"
                         />
                       </div>
-                      <div class="field-block">
-                        <label for="llm-ollama-model">{{ t.llmModelName }}</label>
-                        <input
-                          id="llm-ollama-model"
-                          class="glass-input"
-                          v-model="nutritionDraft.model"
-                          list="ollama-models-datalist"
-                          placeholder="qwen2.5:3b"
-                          :disabled="maintenance || nutritionSaving"
-                          data-testid="llm-model"
-                        />
-                        <datalist id="ollama-models-datalist">
-                          <option v-for="m in (nutritionConfig?.ollama_models || [])" :key="m" :value="m"></option>
-                        </datalist>
-                      </div>
-                    </div>
-                    <p v-if="nutritionConfig?.ollama_detected === true && (nutritionConfig.ollama_models || []).length > 0" class="status-micro ok-micro">
-                      {{ t.llmOllamaDetected.replace('{models}', nutritionConfig.ollama_models.slice(0, 4).join(', ')) }}
-                    </p>
-                    <p v-else-if="nutritionConfig?.ollama_detected === true" class="status-micro warn-micro">
-                      {{ t.llmOllamaNoModels }}
-                    </p>
-                    <p v-else-if="nutritionConfig?.ollama_detected === false" class="status-micro warn-micro">
-                      {{ t.llmOllamaOffline }}
-                    </p>
+                    </details>
                   </template>
 
                   <template v-else-if="nutritionDraft.provider === 'openai_compatible'">
@@ -700,15 +587,15 @@
                       :disabled="maintenance || nutritionSaving"
                       @click="$emit('save-nutrition-config')"
                       data-testid="save-llm-config"
-                    >{{ nutritionSaving ? t.loading : t.llmSaveBtn }}</button>
+                    >{{ nutritionSaving ? t.loading : (nutritionDraft.provider === 'disabled' ? t.llmSaveOffBtn : t.llmSaveBtn) }}</button>
                     <button
                       v-if="nutritionDraft.provider === 'ollama'"
                       type="button"
                       class="glass-pill-btn"
-                      :disabled="maintenance || nutritionSaving"
-                      @click="$emit('probe-ollama')"
-                      data-testid="probe-ollama"
-                    >{{ t.llmProbeBtn }}</button>
+                      :disabled="maintenance || nutritionSaving || nutritionTesting"
+                      @click="$emit('test-ollama')"
+                      data-testid="test-ollama"
+                    >{{ nutritionTesting ? t.llmTestingBtn : t.llmTestBtn }}</button>
                     <button
                       v-if="nutritionConfig?.enabled"
                       type="button"
@@ -718,6 +605,15 @@
                       data-testid="batch-nutrition"
                     >{{ nutritionBatchLoading ? t.running : t.llmBatchBtn }}</button>
                   </div>
+
+                  <p
+                    v-if="ollamaTestBannerText"
+                    class="callout-banner"
+                    :class="ollamaTestResult?.ok ? 'is-ok' : 'is-error'"
+                    :role="ollamaTestResult?.ok ? 'status' : 'alert'"
+                    data-testid="ollama-test-result"
+                  >{{ ollamaTestBannerText }}</p>
+
                   <p
                     v-if="nutritionMessage"
                     class="callout-banner"
@@ -726,6 +622,205 @@
                     data-testid="llm-status-msg"
                   >{{ nutritionMessage }}</p>
                 </div>
+
+                <!-- Collapsible Advanced & Diagnostics Disclosure (default collapsed) -->
+                <details
+                  class="advanced-disclosure"
+                  data-testid="pref-engine-advanced"
+                  @toggle="onEngineAdvancedToggle"
+                >
+                  <summary class="advanced-summary">
+                    <div class="advanced-summary-copy">
+                      <span class="advanced-summary-title">{{ t.prefEngineAdvancedTitle }}</span>
+                      <span class="advanced-summary-hint">{{ t.prefEngineAdvancedHint }}</span>
+                    </div>
+                    <svg class="advanced-chevron" viewBox="0 0 24 24" width="14" height="14" stroke="currentColor" stroke-width="2" fill="none" aria-hidden="true">
+                      <polyline points="6 9 12 15 18 9"></polyline>
+                    </svg>
+                  </summary>
+
+                  <div class="advanced-body">
+                    <div class="grid-2">
+                      <div class="field-block">
+                        <label for="analysis-timezone">{{ t.timezoneLabel }}</label>
+                        <select id="analysis-timezone" class="glass-select" v-model="analysisOptions.timezone" :disabled="analysisLoading" data-testid="analysis-timezone">
+                          <option value="utc">UTC</option>
+                          <option value="local">{{ t.localTzOption }}</option>
+                        </select>
+                      </div>
+                      <div class="field-block">
+                        <label for="analysis-cache-mode">{{ t.cacheModeLabel }}</label>
+                        <select id="analysis-cache-mode" class="glass-select" v-model="analysisOptions.cacheMode" :disabled="analysisLoading" data-testid="analysis-cache-mode">
+                          <option value="force">{{ t.forceRecompute }}</option>
+                          <option value="reuse">{{ t.reuseCache }}</option>
+                        </select>
+                      </div>
+                    </div>
+
+                    <div class="pane-section separated">
+                      <div class="btn-row">
+                        <button type="button" class="glass-pill-btn primary-btn" @click="$emit('run-summary')" :disabled="maintenance || summaryLoading" data-testid="run-summary">
+                          {{ summaryLoading ? t.loading : t.runSummary }}
+                        </button>
+                        <button type="button" class="glass-pill-btn" @click="$emit('run-attention')" :disabled="maintenance || attentionLoading" data-testid="run-attention">
+                          {{ attentionLoading ? t.loading : t.runAttention }}
+                        </button>
+                        <button type="button" class="glass-pill-btn" @click="$emit('load-history')" :disabled="maintenance || historyLoading" data-testid="load-history">
+                          {{ historyLoading ? t.loading : t.loadHistory }}
+                        </button>
+                      </div>
+                      <div class="btn-row">
+                        <button type="button" class="glass-pill-btn" @click="$emit('check-inference')" :disabled="maintenance || inferenceLoading" data-testid="check-inference">
+                          {{ inferenceLoading ? t.loading : t.checkInferenceBtn }}
+                        </button>
+                        <button type="button" class="glass-pill-btn" @click="$emit('reindex-embeddings')" :disabled="maintenance" data-testid="reindex-embeddings">
+                          {{ t.reindexBtn }}
+                        </button>
+                      </div>
+
+                      <div v-if="inferenceData" class="telemetry-card" data-testid="inference-status">
+                        <div class="telemetry-kv">
+                          <span>{{ t.infEmbedLabel }}: <strong>{{ inferenceData.embeddingModel }} ({{ inferenceData.embeddingDim }}d)</strong></span>
+                          <span>{{ t.infRuntimeLabel }}: <strong>{{ inferenceData.onnxInstalled ? 'ONNX Runtime' : t.infBuiltin }}</strong></span>
+                        </div>
+                        <div class="telemetry-kv">
+                          <span>{{ t.infSyncedLabel }}: <strong>{{ inferenceData.indexedActive }}/{{ inferenceData.totalItems }}</strong></span>
+                          <span>{{ t.infClsLabel }}: <strong>{{ inferenceData.classifierBackend }}</strong></span>
+                        </div>
+                        <div v-if="inferenceConfigWarnings.length" class="config-warn-stack" role="alert" data-testid="inference-config-error">
+                          <p v-for="warn in inferenceConfigWarnings" :key="warn" class="status-micro warn-micro warn-line">
+                            {{ warn }}
+                          </p>
+                        </div>
+                      </div>
+
+                      <div v-if="summaryData" class="telemetry-card" data-testid="library-summary">
+                        <div class="telemetry-kv">
+                          <span>{{ t.summaryTotal }}: <strong>{{ summaryData.totalCount }}</strong></span>
+                          <span>{{ t.summaryRepeat }}: <strong>{{ summaryData.repeatPercent !== null ? `${summaryData.repeatPercent}%` : '—' }}</strong></span>
+                        </div>
+                        <div class="mini-pills">
+                          <span v-for="(val, chKey) in summaryData.channels" :key="chKey" class="micro-pill">
+                            {{ t.channelNames[chKey] || chKey }}: {{ val }}
+                          </span>
+                        </div>
+                      </div>
+
+                      <div v-if="attentionData" class="telemetry-card" data-testid="attention-summary">
+                        <div class="telemetry-kv">
+                          <span>{{ t.attVisits }}: <strong>{{ attentionData.totalVisits }}</strong></span>
+                          <span>{{ t.attDwell }}: <strong>{{ formatDwell(attentionData.totalDwellMs) || '—' }}</strong></span>
+                        </div>
+                        <div class="telemetry-kv">
+                          <span>{{ t.attDeep }}: <strong>{{ attentionData.deepPercent !== null ? `${attentionData.deepPercent}%` : '—' }}</strong></span>
+                          <span>{{ t.attSwitch }}: <strong>{{ attentionData.switchPercent !== null ? `${attentionData.switchPercent}%` : '—' }}</strong></span>
+                        </div>
+                      </div>
+
+                      <ul v-if="historyData" class="compact-list" data-testid="analysis-history">
+                        <li v-if="!historyData.runs.length" class="hint-copy">{{ t.noHistory }}</li>
+                        <li v-for="run in historyData.runs" :key="run.id" class="compact-row">
+                          <span>#{{ run.id }} ({{ run.day }})</span>
+                          <span>{{ run.totalCount }}p / {{ run.repeatPercent !== null ? `${run.repeatPercent}%` : '—' }}</span>
+                        </li>
+                      </ul>
+                      <p v-if="summaryError" class="callout-banner is-error" role="alert">{{ summaryError }}</p>
+                    </div>
+
+                    <!-- Local Intelligence Engine / Model Hub Readiness -->
+                    <div class="pane-section separated" data-testid="model-hub-panel">
+                      <div class="group-header">
+                        <h4>{{ t.modelHubTitle }}</h4>
+                        <button
+                          type="button"
+                          class="glass-pill-btn mini-btn"
+                          :disabled="maintenance || modelsLoading"
+                          data-testid="refresh-models-status"
+                          @click="$emit('refresh-models-status')"
+                        >
+                          {{ modelsLoading ? t.loading : t.modelHubRefreshBtn }}
+                        </button>
+                      </div>
+                      <p class="hint-copy">{{ t.modelHubHint }}</p>
+
+                      <div v-if="modelsStatus" class="telemetry-card model-hub-card">
+                        <div class="telemetry-kv">
+                          <span>
+                            {{ t.modelHubTierLabel }}:
+                            <strong class="model-tier-tag" :class="`tier-${modelsStatus.engineTier}`" data-testid="model-hub-tier">
+                              {{ modelTierLabel(modelsStatus.engineTier) }}
+                            </strong>
+                          </span>
+                          <span class="micro-pill" :class="{ 'accent-micro-pill': modelsStatus.onnxRuntimeAvailable }">
+                            {{ modelsStatus.onnxRuntimeAvailable ? t.modelHubOrtReady : t.modelHubOrtMissing }}
+                          </span>
+                        </div>
+
+                        <div class="telemetry-kv">
+                          <span>
+                            {{ t.modelHubOllamaSection }}:
+                            <strong>{{ modelsStatus.ollama.reachable ? t.modelHubOllamaReady : t.modelHubOllamaIdle }}</strong>
+                            <template v-if="modelsStatus.ollama.activeModel"> · {{ modelsStatus.ollama.activeModel }}</template>
+                          </span>
+                        </div>
+
+                        <div v-if="modelsStatus.ollama.installedModels.length" class="mini-pills">
+                          <span v-for="tag in modelsStatus.ollama.installedModels.slice(0, 6)" :key="tag" class="micro-pill">
+                            {{ tag }}
+                          </span>
+                        </div>
+
+                        <div class="model-subblock">
+                          <span class="model-subhead">{{ t.modelHubOnnxSection }}</span>
+                          <p v-if="!modelsStatus.installedOnnx.length" class="hint-copy">{{ t.modelHubOnnxEmpty }}</p>
+                          <ul v-else class="compact-list">
+                            <li v-for="bundle in modelsStatus.installedOnnx" :key="`${bundle.task}-${bundle.filename}`" class="compact-row">
+                              <span class="model-row-title">{{ bundle.task }} · {{ bundle.filename }}</span>
+                              <span class="mini-pills">
+                                <span v-if="bundle.sizeMb !== null" class="micro-pill">{{ bundle.sizeMb }} MB</span>
+                                <span class="micro-pill" :class="bundle.valid ? 'ok-pill' : 'warn-pill'">
+                                  {{ bundle.valid ? t.modelHubOnnxValid : t.modelHubOnnxInvalid }}
+                                </span>
+                              </span>
+                            </li>
+                          </ul>
+                        </div>
+
+                        <div v-if="modelsStatus.recommendedCatalog.length" class="model-subblock">
+                          <span class="model-subhead">{{ t.modelHubCatalogTitle }}</span>
+                          <ul class="compact-list">
+                            <li v-for="entry in modelsStatus.recommendedCatalog" :key="entry.id" class="catalog-row">
+                              <div class="catalog-row-top">
+                                <span class="model-row-title">
+                                  <strong>{{ entry.name }}</strong>
+                                  <span class="status-micro"> · {{ entry.runtime }}{{ entry.task ? ` / ${entry.task}` : '' }}</span>
+                                </span>
+                                <span class="mini-pills">
+                                  <span v-if="entry.approxSizeMb" class="micro-pill">~{{ entry.approxSizeMb }} MB</span>
+                                  <span v-if="entry.minRamGb" class="micro-pill">{{ entry.minRamGb }} GB RAM</span>
+                                  <span v-if="entry.installed" class="micro-pill ok-pill">{{ t.modelHubInstalledTag }}</span>
+                                </span>
+                              </div>
+                              <div v-if="entry.command" class="catalog-cmd-row">
+                                <code class="cmd-code">{{ entry.command }}</code>
+                                <button
+                                  type="button"
+                                  class="glass-pill-btn mini-btn"
+                                  :aria-label="`${copiedModelCmdId === entry.id ? t.modelHubCopiedCmdBtn : t.modelHubCopyCmdBtn}: ${entry.name}`"
+                                  :data-testid="`copy-model-cmd-${entry.id}`"
+                                  @click="copyModelCommand(entry.id, entry.command)"
+                                >
+                                  {{ copiedModelCmdId === entry.id ? t.modelHubCopiedCmdBtn : t.modelHubCopyCmdBtn }}
+                                </button>
+                              </div>
+                            </li>
+                          </ul>
+                        </div>
+                      </div>
+                      <p v-if="modelsError" class="callout-banner" role="status" data-testid="model-hub-error">{{ modelsError }}</p>
+                    </div>
+                  </div>
+                </details>
               </template>
             </section>
 
@@ -881,43 +976,59 @@
                   </div>
                 </div>
 
-                <!-- Sanitized Diagnostics Bundle Export -->
-                <div class="pane-section separated" data-testid="diagnostics-panel">
-                  <h4>{{ t.diagnosticsTitle }}</h4>
-                  <p class="hint-copy">{{ t.diagnosticsHint }}</p>
-                  <p class="status-micro ok-micro">{{ t.diagnosticsPrivacyNote }}</p>
-                  <div class="btn-row">
-                    <button
-                      type="button"
-                      class="glass-pill-btn"
-                      :disabled="maintenance || diagnosticsLoading"
-                      data-testid="copy-diagnostics"
-                      @click="$emit('copy-diagnostics')"
-                    >
-                      {{ diagnosticsLoading ? t.loading : (diagnosticsCopied ? t.diagnosticsCopiedBtn : t.diagnosticsCopyBtn) }}
-                    </button>
-                    <button
-                      type="button"
-                      class="glass-pill-btn primary-btn"
-                      :disabled="maintenance || diagnosticsLoading"
-                      data-testid="download-diagnostics"
-                      @click="$emit('download-diagnostics')"
-                    >
-                      {{ diagnosticsLoading ? t.loading : (diagnosticsDownloaded ? t.diagnosticsDownloadedBtn : t.diagnosticsDownloadBtn) }}
-                    </button>
-                  </div>
-                  <div v-if="diagnosticsBundle" class="telemetry-card" data-testid="diagnostics-preview">
-                    <div class="telemetry-kv">
-                      <span>{{ t.diagnosticsAppLabel }}: <strong>{{ diagnosticsBundle.appVersion }}</strong></span>
-                      <span>{{ diagnosticsBundle.platform.os }} · Python {{ diagnosticsBundle.platform.pythonVersion }}</span>
+                <!-- Collapsed Troubleshooting & Sanitized Diagnostics Bundle Export -->
+                <details
+                  class="advanced-disclosure"
+                  data-testid="pref-vault-diagnostics"
+                  @toggle="onDetailsToggle"
+                >
+                  <summary class="advanced-summary">
+                    <div class="advanced-summary-copy">
+                      <span class="advanced-summary-title">{{ t.prefVaultDiagnosticsTitle }}</span>
+                      <span class="advanced-summary-hint">{{ t.prefVaultDiagnosticsHint }}</span>
                     </div>
-                    <div class="telemetry-kv">
-                      <span>{{ t.diagnosticsDbLabel }}: <strong>{{ diagnosticsBundle.database.itemCount ?? '—' }}</strong> {{ t.diagnosticsItemsUnit }} · <strong>{{ diagnosticsBundle.database.visitCount ?? '—' }}</strong> {{ t.diagnosticsVisitsUnit }}</span>
-                      <span>{{ t.diagnosticsEngineLabel }}: <strong>{{ modelTierLabel(diagnosticsBundle.engine.tier) }}</strong></span>
+                    <svg class="advanced-chevron" viewBox="0 0 24 24" width="14" height="14" stroke="currentColor" stroke-width="2" fill="none" aria-hidden="true">
+                      <polyline points="6 9 12 15 18 9"></polyline>
+                    </svg>
+                  </summary>
+
+                  <div class="advanced-body" data-testid="diagnostics-panel">
+                    <h4>{{ t.diagnosticsTitle }}</h4>
+                    <p class="hint-copy">{{ t.diagnosticsHint }}</p>
+                    <p class="status-micro ok-micro">{{ t.diagnosticsPrivacyNote }}</p>
+                    <div class="btn-row">
+                      <button
+                        type="button"
+                        class="glass-pill-btn"
+                        :disabled="maintenance || diagnosticsLoading"
+                        data-testid="copy-diagnostics"
+                        @click="$emit('copy-diagnostics')"
+                      >
+                        {{ diagnosticsLoading ? t.loading : (diagnosticsCopied ? t.diagnosticsCopiedBtn : t.diagnosticsCopyBtn) }}
+                      </button>
+                      <button
+                        type="button"
+                        class="glass-pill-btn primary-btn"
+                        :disabled="maintenance || diagnosticsLoading"
+                        data-testid="download-diagnostics"
+                        @click="$emit('download-diagnostics')"
+                      >
+                        {{ diagnosticsLoading ? t.loading : (diagnosticsDownloaded ? t.diagnosticsDownloadedBtn : t.diagnosticsDownloadBtn) }}
+                      </button>
                     </div>
+                    <div v-if="diagnosticsBundle" class="telemetry-card" data-testid="diagnostics-preview">
+                      <div class="telemetry-kv">
+                        <span>{{ t.diagnosticsAppLabel }}: <strong>{{ diagnosticsBundle.appVersion }}</strong></span>
+                        <span>{{ diagnosticsBundle.platform.os }} · Python {{ diagnosticsBundle.platform.pythonVersion }}</span>
+                      </div>
+                      <div class="telemetry-kv">
+                        <span>{{ t.diagnosticsDbLabel }}: <strong>{{ diagnosticsBundle.database.itemCount ?? '—' }}</strong> {{ t.diagnosticsItemsUnit }} · <strong>{{ diagnosticsBundle.database.visitCount ?? '—' }}</strong> {{ t.diagnosticsVisitsUnit }}</span>
+                        <span>{{ t.diagnosticsEngineLabel }}: <strong>{{ modelTierLabel(diagnosticsBundle.engine.tier) }}</strong></span>
+                      </div>
+                    </div>
+                    <p v-if="diagnosticsError" class="callout-banner" role="status" data-testid="diagnostics-error">{{ diagnosticsError }}</p>
                   </div>
-                  <p v-if="diagnosticsError" class="callout-banner" role="status" data-testid="diagnostics-error">{{ diagnosticsError }}</p>
-                </div>
+                </details>
               </template>
             </section>
 
@@ -944,6 +1055,7 @@ import { ref, computed, watch, nextTick, onMounted, onUnmounted } from 'vue'
 import { formatDwellDuration } from '../dashboard-data.js'
 import { DEFAULT_FONT } from '../i18n/messages.js'
 import { copyTextToClipboard } from '../composables/useErrorFormatting.js'
+import { partitionOllamaModels, formatOllamaTestResultMessage } from '../composables/useNutritionSidecar.js'
 
 const REFINED_SWATCHES = [
   { id: 'slate', hex: '#6c8bb8', zh: '雾蓝', en: 'Slate Blue' },
@@ -1001,9 +1113,12 @@ const props = defineProps({
     }),
   },
   nutritionSaving: { type: Boolean, default: false },
+  nutritionProbing: { type: Boolean, default: false },
+  nutritionTesting: { type: Boolean, default: false },
   nutritionBatchLoading: { type: Boolean, default: false },
   nutritionMessage: { type: String, default: '' },
   nutritionError: { type: Boolean, default: false },
+  ollamaTestResult: { type: Object, default: null },
   modelsStatus: { type: Object, default: null },
   modelsLoading: { type: Boolean, default: false },
   modelsError: { type: String, default: '' },
@@ -1036,6 +1151,7 @@ const emit = defineEmits([
   'save-nutrition-config',
   'clear-nutrition-api-key',
   'probe-ollama',
+  'test-ollama',
   'run-batch-nutrition',
   'select-import',
   'submit-import',
@@ -1056,6 +1172,8 @@ const scrollFadeTop = ref(false)
 const scrollFadeBottom = ref(false)
 const isCompactViewport = ref(false)
 const copiedModelCmdId = ref('')
+const manualOllamaModel = ref(false)
+const customOllamaUrlOpen = ref(false)
 let copiedCmdTimer = null
 let copyCmdSeq = 0
 let unmounted = false
@@ -1163,7 +1281,7 @@ function onEscapeKey(event) {
 
 function onModalKeydown(event) {
   if (event.key !== 'Tab' || !modalRef.value) return
-  const selector = 'button:not(:disabled):not([tabindex="-1"]), a[href]:not([tabindex="-1"]), input:not(:disabled):not([tabindex="-1"]), select:not(:disabled):not([tabindex="-1"]), textarea:not(:disabled):not([tabindex="-1"]), [tabindex="0"]'
+  const selector = 'summary:not([tabindex="-1"]), button:not(:disabled):not([tabindex="-1"]), a[href]:not([tabindex="-1"]), input:not(:disabled):not([tabindex="-1"]), select:not(:disabled):not([tabindex="-1"]), textarea:not(:disabled):not([tabindex="-1"]), [tabindex="0"]'
   const focusable = [...modalRef.value.querySelectorAll(selector)].filter(el => {
     if (el.getClientRects().length === 0) return false
     const style = typeof getComputedStyle === 'function' ? getComputedStyle(el) : null
@@ -1241,19 +1359,94 @@ function isLoopbackOllamaUrl(rawUrl) {
   }
 }
 
+const ollamaModelsInfo = computed(() => partitionOllamaModels(
+  props.nutritionConfig?.ollama_models || [],
+  props.nutritionConfig?.recommended_ollama_model || null
+))
+
+const ollamaSelectOptions = computed(() => {
+  const list = [...ollamaModelsInfo.value.chatModels]
+  const current = String(props.nutritionDraft?.model || '').trim()
+  if (current && !list.includes(current)) {
+    list.push(current)
+  }
+  return list
+})
+
+const isCustomOllamaUrl = computed(() => {
+  const raw = String(props.nutritionDraft?.baseUrl || '').trim().replace(/\/+$/, '')
+  return Boolean(raw) && raw !== 'http://127.0.0.1:11434'
+})
+
+watch(
+  isCustomOllamaUrl,
+  isCustom => {
+    if (isCustom) customOllamaUrlOpen.value = true
+  },
+  { immediate: true }
+)
+
+function onCustomUrlToggle(event) {
+  customOllamaUrlOpen.value = Boolean(event?.target?.open)
+  onDetailsToggle()
+}
+
+const ollamaStatusToneClass = computed(() => {
+  if (props.nutritionProbing) return 'is-probing'
+  if (props.nutritionConfig?.ollama_detected === true) {
+    return ollamaModelsInfo.value.chatModels.length > 0 ? 'is-ready' : 'is-warn'
+  }
+  if (props.nutritionConfig?.ollama_detected === false) return 'is-warn'
+  return 'is-idle'
+})
+
+const ollamaStatusText = computed(() => {
+  if (props.nutritionProbing) return props.t.llmProbingBtn
+  if (props.nutritionConfig?.ollama_detected === true) {
+    const n = ollamaModelsInfo.value.chatModels.length
+    if (n > 0) return props.t.llmOllamaReadyCount.replace('{n}', String(n))
+    if (ollamaModelsInfo.value.embeddingModels.length > 0) return props.t.llmOllamaOnlyEmbed
+    return props.t.llmOllamaNoModels
+  }
+  if (props.nutritionConfig?.ollama_detected === false) {
+    return props.t.llmOllamaOffline
+  }
+  return props.t.llmProbeBtn
+})
+
+const ollamaTestBannerText = computed(() => formatOllamaTestResultMessage(props.ollamaTestResult, props.t))
+
+function onDetailsToggle() {
+  nextTick(updateScrollFades)
+}
+
+function onEngineAdvancedToggle(event) {
+  onDetailsToggle()
+  if (event?.target?.open && props.connected && !props.modelsStatus && !props.modelsLoading) {
+    emit('refresh-models-status')
+  }
+}
+
 function selectLlmProvider(provider) {
   if (!props.nutritionDraft || props.nutritionSaving) return
   if (props.nutritionDraft.provider === provider) return
   props.nutritionDraft.provider = provider
   props.nutritionDraft.allowRemoteApi = false
   props.nutritionDraft.apiKey = ''
+  manualOllamaModel.value = false
   if (provider === 'ollama') {
     if (!isLoopbackOllamaUrl(props.nutritionDraft.baseUrl)) {
       props.nutritionDraft.baseUrl = 'http://127.0.0.1:11434'
     }
-    const availableModels = Array.isArray(props.nutritionConfig?.ollama_models) ? props.nutritionConfig.ollama_models : []
-    if (!availableModels.includes(props.nutritionDraft.model)) {
-      props.nutritionDraft.model = availableModels[0] || 'qwen2.5:3b'
+    customOllamaUrlOpen.value = isCustomOllamaUrl.value
+    const { chatModels, recommended } = ollamaModelsInfo.value
+    if (recommended && !chatModels.includes(props.nutritionDraft.model)) {
+      props.nutritionDraft.model = recommended
+    } else if (!props.nutritionDraft.model) {
+      props.nutritionDraft.model = 'qwen2.5:3b'
+    }
+    if (props.connected) {
+      emit('probe-ollama', { silent: true })
     }
   } else if (provider === 'openai_compatible') {
     if (!props.nutritionDraft.baseUrl || isLoopbackOllamaUrl(props.nutritionDraft.baseUrl)) {
@@ -1325,6 +1518,7 @@ watch(
     () => props.nutritionConfig,
     () => props.nutritionDraft?.provider,
     () => props.nutritionMessage,
+    () => props.ollamaTestResult,
     () => props.summaryData,
     () => props.attentionData,
     () => props.historyData,
@@ -1681,6 +1875,11 @@ watch(
   border-left: 2px solid var(--primary-color);
   color: var(--text-primary);
 }
+.callout-banner.is-ok {
+  background: color-mix(in srgb, var(--ink-emerald) 10%, var(--glass-bg-subtle));
+  border-left-color: var(--ink-emerald);
+  color: var(--text-primary);
+}
 .callout-banner.is-error {
   background: color-mix(in srgb, var(--ink-rose) 10%, var(--glass-bg-subtle));
   border-left-color: var(--ink-rose);
@@ -1939,6 +2138,168 @@ watch(
   border-color: color-mix(in srgb, var(--primary-color) 42%, transparent);
   color: var(--accent-ink);
 }
+.window-days-field {
+  max-width: 240px;
+}
+
+.ollama-status-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--input-bg);
+  border: 1px solid var(--hairline);
+}
+.ollama-status-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.ollama-status-line {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 0.79rem;
+  color: var(--text-secondary);
+}
+.ollama-status-line.is-ready {
+  color: var(--ink-emerald);
+}
+.ollama-status-line.is-warn {
+  color: var(--ink-amber);
+}
+.ollama-status-dot {
+  width: 6.5px;
+  height: 6.5px;
+  border-radius: 50%;
+  background: currentColor;
+  flex-shrink: 0;
+}
+.ollama-pull-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--hairline);
+}
+.inline-text-link {
+  border: none;
+  background: transparent;
+  padding: 0;
+  font: inherit;
+  font-size: 0.74rem;
+  font-weight: 520;
+  color: var(--accent-ink);
+  cursor: pointer;
+}
+.inline-text-link:hover:not(:disabled) {
+  text-decoration: underline;
+}
+.inline-disclosure {
+  border-radius: 9px;
+  border: 1px solid var(--hairline);
+  background: var(--glass-bg-subtle);
+  padding: 7px 11px;
+}
+.inline-disclosure-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 0.76rem;
+  font-weight: 520;
+  color: var(--text-secondary);
+  cursor: pointer;
+  list-style: none;
+}
+.inline-disclosure-summary::-webkit-details-marker {
+  display: none;
+}
+.inline-disclosure-summary:hover {
+  color: var(--text-primary);
+}
+.inline-disclosure-summary:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+  border-radius: 6px;
+}
+.disclosure-meta-url {
+  font-family: ui-monospace, 'SF Mono', 'JetBrains Mono', 'Cascadia Code', monospace;
+  font-size: 0.71rem;
+  color: var(--text-tertiary);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.inline-disclosure-body {
+  margin-top: 10px;
+}
+
+/* Collapsible Advanced & Diagnostics Disclosure */
+.advanced-disclosure {
+  margin-top: 4px;
+  border-radius: 12px;
+  border: 1px solid var(--hairline);
+  background: var(--glass-bg-subtle);
+  overflow: hidden;
+}
+.advanced-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 11px 14px;
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+  transition: background-color 0.16s ease;
+}
+.advanced-summary::-webkit-details-marker {
+  display: none;
+}
+.advanced-summary:hover {
+  background: var(--glass-bg-hover);
+}
+.advanced-summary:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+  border-radius: 12px;
+}
+.advanced-summary-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.advanced-summary-title {
+  font-size: 0.82rem;
+  font-weight: 580;
+  color: var(--text-primary);
+}
+.advanced-summary-hint {
+  font-size: 0.73rem;
+  color: var(--text-tertiary);
+}
+.advanced-chevron {
+  flex-shrink: 0;
+  color: var(--text-tertiary);
+  transition: transform 0.2s var(--spring-out);
+}
+.advanced-disclosure[open] > .advanced-summary .advanced-chevron {
+  transform: rotate(180deg);
+}
+.advanced-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 12px 14px 14px;
+  border-top: 1px solid var(--hairline);
+}
+
 .ok-micro {
   color: var(--ink-emerald);
 }
@@ -2064,7 +2425,10 @@ watch(
   .catalog-row,
   .cmd-code,
   .service-pill,
-  .micro-pill {
+  .micro-pill,
+  .ollama-status-card,
+  .inline-disclosure,
+  .advanced-disclosure {
     border: 1px solid ButtonBorder;
     background: Canvas;
     color: CanvasText;
@@ -2072,8 +2436,15 @@ watch(
   .callout-banner.is-error {
     border-left-width: 3px;
   }
-  .clear-key-link {
+  .clear-key-link,
+  .inline-text-link {
     color: LinkText;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .advanced-chevron {
+    transition-duration: 0.01ms !important;
   }
 }
 

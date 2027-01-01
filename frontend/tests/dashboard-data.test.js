@@ -550,3 +550,46 @@ test('R20.1 P2 #12: cognitiveMetabolismSnapshot aligns constellation nodeCount/e
   assert.equal(metab.constellation.nodeCount, 2, 'nodeCount must equal cleanNodes.length so App.vue and cyber-charts.js agree')
   assert.equal(metab.constellation.edgeCount, 1, 'edgeCount must equal cleanEdges.length')
 })
+
+test('Contract C & D: cognitiveMetabolismSnapshot preserves crossTopicBridges + edge.cross_topic and isNonReadingUtilityUrl distinguishes shopping/apps from docs', async () => {
+  const { isNonReadingUtilityUrl, isExcludedFromContinueReading } = await import('../src/dashboard-data.js')
+  const metab = cognitiveMetabolismSnapshot({
+    generated_at: 1700000000000,
+    window_days: 7,
+    diet_mode: { mode: 'balanced' },
+    rings: {
+      deep_signal: { score: 60, target: 50 },
+      focus_calm: { score: 82, target: 80 },
+      perspective_entropy: { score: 45, target: 40 },
+    },
+    circadian_hours: Array.from({ length: 24 }, (_, hour) => ({
+      hour, item_count: 0, visit_count: 0, dwell_ms: 0, deep_dwell_ms: 0, feed_dwell_ms: 0,
+    })),
+    constellation: {
+      dim: 256,
+      node_count: 2,
+      edge_count: 1,
+      cross_domain_bridges: 1,
+      cross_topic_bridges: 1,
+      nodes: [
+        { id: 1, title: 'Edge AI', category: 'learning', x: -0.3, y: 0.2, dwell_ms: 120000 },
+        { id: 2, title: '36kr Local LLM', category: 'news', x: 0.3, y: -0.2, dwell_ms: 90000 },
+      ],
+      edges: [
+        { source: 1, target: 2, similarity: 0.34, bridge: true, cross_topic: true },
+      ],
+    },
+    serendipity: [],
+  })
+  assert.equal(metab.constellation.crossTopicBridges, 1)
+  assert.equal(metab.constellation.edges[0].cross_topic, true)
+
+  assert.equal(isNonReadingUtilityUrl('https://item.jd.com/1000889911.html'), true)
+  assert.equal(isNonReadingUtilityUrl('https://www.amazon.com/dp/B09V3KXJPB'), true)
+  assert.equal(isNonReadingUtilityUrl('https://console.aws.amazon.com/ec2/'), true)
+  assert.equal(isNonReadingUtilityUrl('https://docs.aws.amazon.com/lambda/latest/dg/welcome.html'), false)
+  assert.equal(isNonReadingUtilityUrl('https://book.douban.com/review/16003344/'), false)
+  assert.equal(isNonReadingUtilityUrl('https://developer.mozilla.org/en-US/docs/Web/API/Fetch_API'), false)
+  assert.equal(isExcludedFromContinueReading({ url: 'https://item.jd.com/1.html', channel: 'web', starred: false }), true)
+  assert.equal(isExcludedFromContinueReading({ url: 'https://item.jd.com/1.html', channel: 'web', starred: true }), false)
+})

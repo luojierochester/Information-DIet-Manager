@@ -287,24 +287,29 @@ test('Sample Preview integrates both 4-axis Reading Balance Compass and 3-item C
 })
 
 test('Signature SFC contracts: clean compilation, a11y/forced-colors/reduced-motion guards, and 100% ZH/EN i18n parity without awkward food puns', () => {
+  const studio = loadSfc('../src/components/CognitiveMetabolismStudio.vue')
+  assert.ok(studio.source.includes('ReadingBalanceCompass'))
+  assert.ok(studio.source.includes('data-testid="compass-axis-revisit"'))
+
   const compass = loadSfc('../src/components/ReadingBalanceCompass.vue')
   assert.ok(compass.source.includes('id="compass-heading"') && compass.source.includes('aria-labelledby="compass-heading"'))
-  assert.ok(compass.source.includes('role="img"') && compass.source.includes(':aria-label="compassAriaLabel"'))
-  assert.ok(compass.source.includes('forced-colors: active') && compass.source.includes('CanvasText') && compass.source.includes('Highlight'))
+  assert.ok(compass.source.includes('data-testid="compass-summary"') && compass.source.includes('data-testid="compass-status"'))
+  assert.equal(compass.source.includes('<svg'), false, 'Hero must not render redundant diamond SVG alongside Chronograph Dial')
+  assert.equal(compass.source.includes('compass-axis-depth'), false, 'Hero must not duplicate depth/pace/variety metrics')
+  assert.ok(compass.source.includes('forced-colors: active') && compass.source.includes('CanvasText'))
   assert.ok(compass.source.includes('prefers-reduced-motion: reduce'))
 
   const shelf = loadSfc('../src/components/ContinueReadingShelf.vue')
   assert.ok(shelf.source.includes("window.open(target.url, '_blank', 'noopener,noreferrer')"))
   assert.ok(shelf.source.includes("digestion_override: 'deep'"))
+  assert.ok(shelf.source.includes("digestion_override: 'dismissed'") && shelf.source.includes('data-testid="continue-dismiss-btn"'))
   assert.ok(shelf.source.includes('pendingIds') && shelf.source.includes('actionError') && shelf.source.includes('role="alert"'))
   assert.ok(shelf.source.includes('forced-colors: active') && shelf.source.includes('Highlight') && shelf.source.includes('GrayText'))
   assert.ok(shelf.source.includes('prefers-reduced-motion: reduce'))
 
-  const studio = loadSfc('../src/components/CognitiveMetabolismStudio.vue')
-  assert.ok(studio.source.includes('ReadingBalanceCompass'))
-
   const app = loadSfc('../src/App.vue')
   assert.ok(app.source.includes('ContinueReadingShelf'))
+  assert.ok(app.source.includes('@dismiss-item="dismissContinueItem"'))
 
   // 100% ZH/EN leaf key parity
   const zhKeys = collectLeafKeys(MESSAGES.zh)
@@ -312,6 +317,11 @@ test('Signature SFC contracts: clean compilation, a11y/forced-colors/reduced-mot
   const missEn = zhKeys.filter(k => !enKeys.includes(k))
   const missZh = enKeys.filter(k => !zhKeys.includes(k))
   assert.deepEqual({ missEn, missZh }, { missEn: [], missZh: [] })
+
+  // Verify calm non-preachy ring label & standardized cross-surface mode short pills
+  assert.equal(MESSAGES.zh.ringCalm, '浏览节奏')
+  assert.equal(MESSAGES.en.ringCalm, 'Reading pace')
+  assert.equal(MESSAGES.en.sysUi, 'Appearance & Typography')
 
   // Verify natural everyday copy (zero forced restaurant puns in signature labels)
   const newKeys = zhKeys.filter(k => k.startsWith('compass') || k.startsWith('continue'))
@@ -321,4 +331,63 @@ test('Signature SFC contracts: clean compilation, a11y/forced-colors/reduced-mot
       assert.equal(String(MESSAGES.zh[key]).includes(forbidden), false, `Key ${key} must avoid awkward food pun "${forbidden}"`)
     }
   }
+})
+
+test('ContinueReadingShelf hygiene: excludes Shopping & utility Tools (and e-commerce/utility URLs) unless starred or curated, keeping 3 surfaces 100% aligned', () => {
+  const mixed = [
+    // Shopping via channel (e.g. demo showcase item.jd.com)
+    { id: 101, url: 'https://item.jd.com/1000889911.html', channel: 'shopping', title: '4K Monitor', attention: { total_dwell_ms: 65_000, max_scroll_pct: 58 } },
+    // Shopping via URL fallback when Chrome extension captures channel='web'
+    { id: 102, url: 'https://item.taobao.com/item.htm?id=999', channel: 'web', title: 'Mechanical Keyboard', attention: { total_dwell_ms: 80_000, max_scroll_pct: 55 } },
+    { id: 103, url: 'https://www.amazon.com/dp/B09V3KXJPB', channel: 'other', title: 'Headphones', attention: { total_dwell_ms: 70_000, max_scroll_pct: 48 } },
+    // Utility web app URL fallback
+    { id: 104, url: 'https://mail.google.com/mail/u/0/#inbox', channel: 'web', title: 'Inbox', attention: { total_dwell_ms: 95_000, max_scroll_pct: 42 } },
+    // Utility Tools via channel (excluded from Continue Reading, demoted to steady)
+    { id: 105, url: 'https://obsidian.md/Canvas', channel: 'tools', title: 'Canvas Tool', attention: { total_dwell_ms: 75_000, max_scroll_pct: 50 } },
+    // Deep Tools read MUST still stay 'deep' (hygiene only demotes 'continue' -> 'steady')
+    { id: 106, url: 'https://echarts.apache.org/handbook/en/how-to/chart-types/scatter/basic-scatter', channel: 'tools', title: 'Deep Viz Docs', attention: { total_dwell_ms: 210_000, max_scroll_pct: 86 } },
+    // Starred Shopping item IS kept because user explicitly starred it
+    { id: 107, url: 'https://item.jd.com/2000112233.html', channel: 'shopping', title: 'Starred Espresso Grinder', attention: { total_dwell_ms: 85_000, max_scroll_pct: 54 }, curation: { starred: true } },
+    // Priority-0 human curation override 'Learning' overrides shopping URL
+    { id: 108, url: 'https://detail.tmall.com/item.htm?id=123', channel: 'shopping', title: 'Curated Study Gear', attention: { total_dwell_ms: 90_000, max_scroll_pct: 49 }, curation: { custom_category: 'Learning' } },
+    // Priority-0 human curation override 'Tools' excludes a reading URL
+    { id: 109, url: 'https://zhuanlan.zhihu.com/p/999', channel: 'edu', title: 'Curated As Tool', attention: { total_dwell_ms: 90_000, max_scroll_pct: 45 }, curation: { custom_category: 'Tools' } },
+    // Docs subdomain on amazon.com is reading, NEVER excluded by shopping fallback
+    { id: 110, url: 'https://docs.aws.amazon.com/lambda/latest/dg/welcome.html', channel: 'web', title: 'AWS Lambda Guide', attention: { total_dwell_ms: 110_000, max_scroll_pct: 44 } },
+    // Genuine reading article whose categoryMap says 'shopping' -> excluded unless starred
+    { id: 111, url: 'https://custom-review.example.com/item/1', channel: 'other', title: 'Mapped Shopping', attention: { total_dwell_ms: 95_000, max_scroll_pct: 51 } },
+  ]
+
+  const categoryMap = new Map([['111', 'shopping']])
+  const shelf = selectContinueReadingItems(mixed, { categoryMap })
+  assert.deepEqual(shelf.map(e => e.id), [107, 108, 110], 'Only starred, curated-as-reading, and real reading/docs pages enter Continue Reading shelf')
+
+  // Verify 100% alignment with classifyDigestionTier / classifyRecordDigestionTier
+  assert.equal(classifyDigestionTier({ url: mixed[0].url, dwellMs: 65_000, scrollPct: 58, channel: 'shopping' }), 'steady')
+  assert.equal(classifyDigestionTier({ url: mixed[5].url, dwellMs: 210_000, scrollPct: 86, channel: 'tools' }), 'deep')
+  assert.equal(classifyDigestionTier({ url: mixed[6].url, dwellMs: 85_000, scrollPct: 54, channel: 'shopping', starred: true }), 'continue')
+
+  // Dismissing a sample item removes it from shelf without turning it into a deep read
+  const langRef = ref('zh')
+  const preview = useSamplePreview(langRef)
+  preview.enterSamplePreview()
+  const before = selectContinueReadingItems(preview.sampleRecords.value.items)
+  assert.equal(before.length, 3)
+  const targetId = before[0].id
+  preview.curateSampleItem({ item_id: targetId, digestion_override: 'dismissed' })
+  const after = selectContinueReadingItems(preview.sampleRecords.value.items)
+  assert.equal(after.length, 2)
+  const dismissedRec = preview.sampleRecords.value.items.find(it => it.id === targetId)
+  assert.equal(classifyDigestionTier({
+    url: dismissedRec.url,
+    dwellMs: dismissedRec.attention.total_dwell_ms,
+    scrollPct: dismissedRec.attention.max_scroll_pct,
+    digestionOverride: dismissedRec.curation.digestion_override,
+  }), 'steady', 'Dismissed article becomes steady, never falsely counted as deep')
+})
+
+test('DIET_MODES short pill labels match cross-surface parity contract', async () => {
+  const { DIET_MODES } = await import('../src/i18n/messages.js')
+  assert.deepEqual(DIET_MODES.map(m => m.shortZh), ['均衡', '深读', '漫游', '清淡'])
+  assert.deepEqual(DIET_MODES.map(m => m.shortEn), ['Balanced', 'Deep', 'Roam', 'Calm'])
 })

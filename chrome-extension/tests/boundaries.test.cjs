@@ -619,7 +619,7 @@ test('content script uses closed Shadow DOM without innerHTML and sends snooze m
         requests.push(msg);
         if (msg.type === 'CAN_COLLECT') cb({ ok: true, enabled: true, allowed: true, minTextLength: 40 });
         else if (msg.type === 'INGEST_ITEM') cb({ ok: true, reason: 'queued' });
-        else if (msg.type === 'CHECK_AMBIENT_NUDGE') cb({ ok: true, show: true, kind: 'diet_drift', mode: 'deep_work' });
+        else if (msg.type === 'CHECK_AMBIENT_NUDGE') cb({ ok: true, show: true, kind: 'rapid_switch', mode: 'deep_work', count: 3, threshold: 3 });
         else cb({ ok: true });
       },
     },
@@ -640,10 +640,12 @@ test('content script uses closed Shadow DOM without innerHTML and sends snooze m
   assert.ok(closedRoot);
   const host = docEl.children[0];
   assert.equal(host.id, 'idm-ambient-focus-host');
-  assert.equal(host.attrs['data-idm-capsule'], 'diet_drift');
+  assert.equal(host.attrs['data-idm-capsule'], 'rapid_switch');
+  assert.equal(host.attrs['data-idm-mode'], 'deep_work');
   const island = closedRoot.children.find(c => c.className === 'island');
   const msgEl = island.children.find(c => c.className === 'msg');
-  assert.ok(msgEl.textContent.includes('原切深读食谱'));
+  assert.equal(msgEl.textContent, '近 10 分钟快速切过 3 页，慢下来挑一篇细读吧');
+  assert.equal(msgEl.textContent.includes('提醒 ·'), false, 'capsule copy must omit preachy prefix');
   const snoozeBtn = island.children.find(c => c.id === 'idm-nudge-snooze');
   snoozeBtn.listeners.click();
   assert.equal(host.removed, true);
@@ -1467,7 +1469,7 @@ test('P2: Dynamic Island capsule uses Object.hasOwn, live-region isolation, aria
         requests.push(msg);
         if (msg.type === 'CAN_COLLECT') cb({ ok: true, enabled: true, allowed: true, minTextLength: 40 });
         else if (msg.type === 'INGEST_ITEM') cb({ ok: true, reason: 'queued' });
-        else if (msg.type === 'CHECK_AMBIENT_NUDGE') cb({ ok: true, show: true, kind: 'diet_drift', mode: 'toString' });
+        else if (msg.type === 'CHECK_AMBIENT_NUDGE') cb({ ok: true, show: true, kind: 'unexpected_legacy', mode: 'toString' });
         else cb({ ok: true });
       },
     },
@@ -1514,8 +1516,9 @@ test('P2: Dynamic Island capsule uses Object.hasOwn, live-region isolation, aria
   const msg1 = island1.children.find(c => c.className === 'msg');
   assert.equal(msg1.attrs.role, 'status');
   assert.equal(msg1.attrs['aria-live'], 'polite');
-  assert.ok(msg1.textContent.includes('原切深读食谱'), 'Object.hasOwn must prevent prototype property leakage');
+  assert.ok(msg1.textContent.includes('均衡'), 'Object.hasOwn must prevent prototype property leakage');
   assert.equal(msg1.textContent.includes('function'), false);
+  assert.equal(host1.attrs['data-idm-mode'], undefined, 'prototype mode must not leak into data-idm-mode attribute');
 
   island1.listeners.pointerenter();
   await advanceTimers(20000);
@@ -1936,7 +1939,7 @@ test('B5, B10, B12, A5: constructable CSSStyleSheet, non-HTML guard, #hash stabi
         sendMessage: (msg, cb) => {
           if (msg.type === 'CAN_COLLECT') cb({ ok: true, enabled: true, allowed: true, minTextLength: 40 });
           else if (msg.type === 'INGEST_ITEM') cb({ ok: true, reason: 'queued' });
-          else if (msg.type === 'CHECK_AMBIENT_NUDGE') cb({ ok: true, show: true, kind: 'diet_drift', mode: 'deep_work' });
+          else if (msg.type === 'CHECK_AMBIENT_NUDGE') cb({ ok: true, show: true, kind: 'rapid_switch', mode: 'deep_work', count: 3 });
           else cb({ ok: true });
         },
       },
@@ -2038,7 +2041,7 @@ test('B5, B10, B12, A5: constructable CSSStyleSheet, non-HTML guard, #hash stabi
     assert.equal(frozenVisits[0].payload.activeDwellMs, 12000);
     // Navigate to a different path before stale CHECK_AMBIENT_NUDGE resolves -> must NOT render capsule
     location.href = 'https://example.test/other-page';
-    nudgeCallback({ ok: true, show: true, kind: 'diet_drift', mode: 'deep_work' });
+    nudgeCallback({ ok: true, show: true, kind: 'rapid_switch', mode: 'deep_work', count: 3 });
     await tick();
     assert.equal(docEl.children.length, 0, 'stale CHECK_AMBIENT_NUDGE after navigation must not render capsule');
   }
@@ -3278,4 +3281,102 @@ test('F3 P2-3: async tabs.onUpdated races across permission revocation, SYNC_PER
   pendingResolvers.shift()();
   await tick(); await tick(); await tick();
   assert.equal((w.sessionStored.idm_tab_url_history_v1 || []).some(([id]) => id === 63), false, 'pause/re-enable must invalidate pre-pause in-flight onUpdated');
+});
+
+test('v0.6.1 Contract A: content.js feed pre-gate allows detox 2m/6-burst capsule with calm copy, and popup uses unified mode pills', async () => {
+  // 1) Popup HTML/JS mode pill parity & plain-language rhythm copy
+  const html = source('popup.html');
+  const popupJs = source('popup.js');
+  for (const label of ['>跟随<', '>均衡<', '>深读<', '>漫游<', '>清淡<']) {
+    assert.ok(html.includes(label), `popup.html must include unified mode pill ${label}`);
+  }
+  assert.equal(html.includes('>低钠<'), false, 'popup.html must use unified 清淡 pill instead of 低钠');
+  assert.equal(html.includes('偏离食谱'), false, 'popup.html must not contain topic-policing copy');
+  assert.equal(html.includes('本机回环接口'), false, 'popup.html must use plain-language local service label');
+  assert.equal(popupJs.includes('入库确认契约'), false, 'popup.js must use plain-language ack error copy');
+  assert.equal(popupJs.includes('innerHTML'), false, 'popup.js must never use innerHTML');
+  assert.equal(source('content.js').includes('innerHTML'), false, 'content.js must never use innerHTML');
+
+  // 2) content.js feedMode pre-gate triggers CHECK_AMBIENT_NUDGE at 2m / 6 bursts (detox budget < old 3m/8 floor)
+  let now = 500000, nextId = 0, intervalFn = null, closedRoot = null;
+  const timers = new Map(), requests = [], winListeners = {};
+  const location = { href: 'https://www.zhihu.com/hot' };
+  const docEl = { lang: 'zh-CN', children: [], appendChild(c) { this.children.push(c); } };
+  function makeEl(tag) {
+    return {
+      tagName: tag.toUpperCase(), id: '', className: '', textContent: '', attrs: {}, children: [], listeners: {},
+      setAttribute(k, v) { this.attrs[k] = v; },
+      appendChild(c) { this.children.push(c); return c; },
+      addEventListener(ev, fn) { this.listeners[ev] = fn; },
+      contains() { return false; },
+      remove() { this.removed = true; },
+      attachShadow(opts) {
+        assert.equal(opts.mode, 'closed');
+        closedRoot = { children: [], appendChild(c) { this.children.push(c); return c; } };
+        return closedRoot;
+      },
+    };
+  }
+  const document = {
+    visibilityState: 'visible', title: '知乎热榜', documentElement: docEl,
+    hasFocus: () => true,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    cloneNode: () => { throw new Error('feedMode must never clone DOM'); },
+    createElement: makeEl,
+    addEventListener() {},
+  };
+  const win = {
+    innerHeight: 800, scrollY: 0,
+    addEventListener: (ev, fn) => { winListeners[ev] = fn; },
+  };
+  const chrome = {
+    runtime: {
+      id: 'id',
+      onMessage: { addListener() {} },
+      sendMessage: (msg, cb) => {
+        requests.push(msg);
+        if (msg.type === 'CAN_COLLECT') cb({ ok: true, enabled: true, allowed: false, feedMode: true, minTextLength: 80 });
+        else if (msg.type === 'CHECK_AMBIENT_NUDGE') {
+          const hit = msg.payload?.feedMode && msg.payload.activeDwellMs >= 120000 && msg.payload.scrollBursts >= 6;
+          cb(hit
+            ? { ok: true, show: true, kind: 'feed_snacking', mode: 'detox', minutes: 2, bursts: msg.payload.scrollBursts }
+            : { ok: true, show: false });
+        } else cb({ ok: true });
+      },
+    },
+  };
+  class Clock extends Date { static now() { return now; } }
+  vm.runInNewContext(source('content.js'), {
+    chrome, location, document, navigator: { language: 'zh-CN' }, Date: Clock,
+    performance: { now: () => now },
+    URL, HTMLElement: function FakeHTMLElement() {},
+    window: win,
+    MutationObserver: class { observe() {} },
+    setTimeout: (fn, delay) => { const id = ++nextId; timers.set(id, { fn, due: now + delay }); return id; },
+    clearTimeout: id => timers.delete(id),
+    setInterval: fn => { intervalFn = fn; return 1; },
+  });
+  now += 301;
+  for (const [id, t] of [...timers]) if (t.due <= now) { timers.delete(id); t.fn(); }
+  await tick(); await tick();
+
+  // Simulate 120s foreground feed dwell + 6 scroll bursts (detox budget: 2m / 6 bursts)
+  for (let step = 1; step <= 6; step++) {
+    now += 20000;
+    win.scrollY = step * 500;
+    winListeners.scroll();
+    intervalFn();
+    await tick();
+  }
+  await tick();
+  assert.ok(requests.some(r => r.type === 'CHECK_AMBIENT_NUDGE' && r.payload?.feedMode === true), 'detox feed check must not be masked by old 3m/8 floor');
+  assert.equal(docEl.children.length, 1);
+  const host = docEl.children[0];
+  assert.equal(host.attrs['data-idm-capsule'], 'feed_snacking');
+  assert.equal(host.attrs['data-idm-mode'], 'detox');
+  const island = closedRoot.children.find(c => c.className === 'island');
+  const msgEl = island.children.find(c => c.className === 'msg');
+  assert.equal(msgEl.textContent, '已在信息流刷了 2 分钟，要不要换篇想读的长文？');
+  assert.equal(msgEl.textContent.includes('提醒 ·'), false);
 });

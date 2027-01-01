@@ -1,17 +1,17 @@
 # 2026-12-27 质量状态与迭代记录
 
-> 本文取代历史快照 [2026-11-26 质量状态](quality-status-2026-11-26.md)，记录截至 **`ed4e479`**（Round 1–20 全部已推送里程碑）及 **Round 21**（`v0.6.0` 企业级模块化架构、独创交互体验、扩展 `optional_host_permissions`、Windows 原生打包与三路独立对抗 QA 清零）的当前仓库状态。各项检查按**证据边界**严格分开陈述，不将合成回归、静态校验或本地 Windows 构建与真实语料模型效果或远端 Linux/macOS CI 状态混为一谈。
+> 本文取代历史快照 [2026-11-26 质量状态](quality-status-2026-11-26.md)，记录截至 **`f881a3a`**（Round 1–21 全部已推送里程碑）及 **Round 22**（`v0.6.0` 初心纯节律轻提醒、统一去重主舞台、待续读架净化、一键本机离线 Ollama、得分感知混合检索与文档/截图对齐）的当前仓库状态。各项检查按**证据边界**严格分开陈述，不将合成回归、静态校验或本地 Windows 构建与真实语料模型效果或远端 Linux/macOS CI 状态混为一谈。
 
 ## 当前依赖审计状态
 
 - **前端 npm 审计**：`scripts/npm-audit-allowlist.json` 已清空（`allowed: []`），`frontend/package.json` 依赖为 **`vite 8.4.1`**、`vue ^3.5.46`、`echarts 6.1.0`、`@vitejs/plugin-vue 6.1.1`。2026-11-26 快照中的 8 个 npm Advisory 豁免条目与 `vite 8.3.2` 描述已正式过期。
 - **本轮只读 `npm audit` 实测（2026-12-27，基于 `12fe42e` 锁文件）**：使用 `npm audit --registry=https://registry.npmjs.org --package-lock-only --include=dev --include=optional --include=peer --audit-level=low` 实测：
   - `frontend/`：**`found 0 vulnerabilities`**（退出码 `0`）
-  - `chrome-extension/`：**`found 0 vulnerabilities`**（退出码 `0`；扩展版本 **`0.5.0`**，无允许列表）
+  - `chrome-extension/`：**`found 0 vulnerabilities`**（退出码 `0`；当时 `12fe42e` 为 `0.5.0`，当前已升级至 `0.6.0`，依赖锁未引入新漏洞且无允许列表）
   - *镜像说明*：本机默认 npm 镜像 `registry.npmmirror.com` 对 `/-/npm/v1/security/advisories/bulk` 返回 `404 [NOT_IMPLEMENTED]`，审计需显式指向官方 `https://registry.npmjs.org`。
 - **Python 依赖锁定**：`requirements/locks/` 继续维持 Windows CPython 3.12 AMD64 全量 SHA-256 哈希锁（`installer.txt`、`runtime-windows-py312.txt`、`test-windows-py312.txt`、`toolchain-windows-py312.txt`），与 `pip-audit` 和 `scripts/verify_python_dependencies.py` 配合执行。
 
-## 已推送的关键里程碑（21 个 Round）
+## 已推送的关键里程碑（22 个 Round）
 
 | 提交 | 变更规模 | 内容摘要 |
 | --- | :---: | --- |
@@ -34,18 +34,19 @@
 | `cdc5aaf` | `37` 文件 | **Round 18 剩余盲区全量收尾清零**：钉死 `python-3.12.10-embed-amd64.zip` 官方 SHA-256、临时下载/HTTPS 跳转校验、确定性原子便携包与 CWS 打包、桌面回环 TOCTOU 与 `NOTIFYICONDATAW` V1；`export-blind` 白名单、8 数据集加载器、`static_ui`/NumPy 2.x/`markdown_builder`/`sentiment_data_collector`/`fetch_data` 及 18 份文档同步 |
 | `7da7a3f` | `10` 文件 | **Round 19 资产刷新**：按 Round 18 双语文案刷新全部 5 张 CWS 24-bit RGB 商店截图与 5 张 README 展示图 |
 | `ed4e479` | `66` 文件 | **Round 20 全仓深度审计 + macOS/Linux 跨平台支持 + 红队交叉 Review 清零**：新增 macOS/Linux 标准路径与 `O_NOFOLLOW`/`fchmod`/`fsync_directory` 原语、11 同步路由接入 `WorkOwner`、配对槽隔离、`llm_nutrition`/`search_engine`/`evaluator`/`sentiment` 深度修复、`run_desktop.py` 跨平台与 `start-idm-*.sh`、`quality.yml` `ubuntu-latest`/`macos-latest` CI 矩阵、前端 IME/焦点/超时修复、扩展内联二次确认与会话 `tabUrlHistory` |
-| *(Round 21)* | *本轮* | **企业级 `v0.6.0` 架构升级 + 独创自然交互体验 + 扩展 `optional_host_permissions` + Windows 原生打包流水线 + 三路独立对抗 QA 全量清零**：`src/hyh/app.py`（2,552→1,066 行）拆分为 7 个 `routers/`，新增本地模型中心 `model_manager.py` 与零隐私泄漏 `diagnostics.py`；扩展升级 `v0.6.0`（仅回环 `host_permissions` + `optional_host_permissions` + 动态 `registerContentScripts` + 真实 Chrome 弹窗销毁容错 `PREPARE_GRANT_INTENT`）；前端 `App.vue`（2,924→1,443 行）拆分为 11 个组合式函数，新增自然人话首屏引导卡、交互式示例预览、四维阅读均衡仪、反囤积 3 篇续读架与防链接注入 Obsidian Markdown 导出；桌面端新增 Win32 单实例 `WM_APP` 无感解锁与 `HKCU` 开机自启，新增 MSIX/Inno/Winget 模板与 `.github/workflows/release-windows.yml` 及中文签名/上架实战手册；论文协议补齐官方 CCF 级别/2025–2026 现代基线与纯标准库 `EC-TS`（未改动 `main_lncs.tex`/`references.bib`） |
+| `b3e33ac`..`f881a3a` | `4` 提交 | **Round 21 企业级 `v0.6.0` 架构升级 + 独创自然交互体验 + 扩展 `optional_host_permissions` + Windows 原生打包流水线**：`src/hyh/app.py`（2,552→1,066 行）拆分为 7 个 `routers/`，新增本地模型中心 `model_manager.py` 与零隐私泄漏 `diagnostics.py`；扩展升级 `v0.6.0`（仅回环 `host_permissions` + `optional_host_permissions` + 动态 `registerContentScripts` + `PREPARE_GRANT_INTENT`）；前端 `App.vue` 拆分为 11 个组合式函数，新增首屏引导卡、交互式示例预览、四维阅读均衡仪、3 篇续读架与 Obsidian Markdown 导出；桌面端新增 Win32 单实例 `WM_APP` 无感解锁与 `HKCU` 开机自启，新增 MSIX/Inno/Winget 模板与 `.github/workflows/release-windows.yml` 及中文签名/上架实战手册；论文协议补齐官方 CCF 级别/2025–2026 现代基线与纯标准库 `EC-TS`（未改动 `main_lncs.tex`/`references.bib`） |
+| *(Round 22)* | *本轮* | **初心纯节律轻提醒 + 主舞台去重 + 续读架净化 + 一键本机 Ollama + NLP 检索/分类/情感升级 + 文档/资产同步**：废除按频道盲目提醒的 `diet_drift`（`/diet/pulse` 下发四档节律阈值且 `restricted_channels: []` 向后兼容），双端短标签统一为 `均衡/深读/漫游/清淡`；新增统一 DNS 钉死回环 Ollama 探测与独立 `nutrition_lock` 实测接口 `POST /nutrition/ollama/test`（过滤向量模型、`think: false` + JSON Schema 约束、默认关闭）；新增显式 `constellation.cross_topic_bridges` 与 `edge.cross_topic`；混合检索升级为得分感知凸组合（凹函数 BM25 饱和归一化，合成 48 篇 `hybrid MRR@10` `0.8854→0.9792`、`Recall@5` `1.0000`），`hybrid-concept-v2` 平衡至 `(0.72, 0.694)`，规则分类引入子路径/意图优先（`Macro-F1 0.9203`），情感分析消除 `O(clauses × terms)` 复杂度（`3,826 ms→12 ms`，`Neutral` 召回 `1.0000`）；前端主舞台零重复指标（保留独特第 4 维 `持续回看`）、待续读架过滤购物/工具页并加 `×` 暂不续读、偏好设置折叠 `进阶与诊断`、修复 Vue 3 `:global()` 作用域 CSS 截断缺陷并补齐编译门禁；同步全部过时 `0.5.0`/`optional_host_permissions` 文档并重采全部 10 张官方展示/商店截图 |
 
-## 已验证证据边界（截至 Round 21 本地 Windows 复核）
+## 已验证证据边界（截至 Round 22 本地 Windows 复核）
 
 | 检查维度 | 结果 / 口径 |
 | --- | --- |
-| **Python 单元测试与脚本测试** | `python -m pytest src/hyh/tests src/lsj/tests scripts/tests -q`：**`2,453 passed, 1 skipped, 201 subtests passed, 0 failed`**（**`7m50s`**；`1` 条 `test_r5_2_hardening.py` 故意触发的 NumPy `overflow` 警告；`1` 条 symlink 用例因 Windows 非提权跳过）。仅基于合成数据与临时库，不代表真实语料准确率 |
-| **前端单元 / 构建 / E2E / 多语言** | 本轮单测 **`79/79`**、Vite 生产构建 **`0 warnings`**、实机 Chromium E2E **`36/36`**（含 `Meta+K` 与安全外链拦截）、ZH/EN 叶子键对称性 **`447/447`** |
-| **Chrome 扩展单测 / E2E / 打包** | 扩展 **`0.6.0`** 单测 **`91/91`**、双阶段实机 Chromium E2E **`21/21`**（Phase A 未改源码 `v0.6.0` 零授权安全 + `420px` 双按钮弹窗 + 仅回环 PKCE；Phase B 真实动态 `registerContentScripts` 全 17 项闭环）；跨 OS 确定性 CWS 打包（`--normalize-readability-lf --normalize-text-lf`）双次位一致 **`19 files, 131,844 bytes, e3cbac05ff04b7a8a74f527f6b306d4a0656d4087dad425c2915bcf9fbe044bb`** |
-| **便携布局、桌面自检、原生清单与论文烟雾** | `build_portable_windows.py --layout-only` **`ok`**；`run_desktop.py --headless-check` **`passed`**、`--autostart status` **`ok`**；`generate_windows_release_manifests.py --version 0.6.0 --validate-only` **`ok`**（3 张 `packaging/windows/Assets/*.png` 实盘尺寸验证通过）；`generate_dependency_inventory.py` 双次复现一致（`15` 固定输入、`GENERATOR_VERSION 1.2.0`）；`run_paper_experiments.py --smoke-synthetic --seed 42 --n-resamples 50` **`1.37s`、`27` 产物 + `provenance.json`**（`SMOKE_RC=0`） |
-| **10k 基准与全量依赖审计** | `b23111c`：冷 FTS5 **`506.06 ms`**、`21,625.4 items/s`、`cursor_page_50` P95 **`0.162 ms`**、`fts5_bm25` **`3.479 ms`**、`semantic_256d` **`5.501 ms`**、`hybrid_rrf` **`7.724 ms`**；官方源 `npm audit` 双锁 **`0` 漏洞**；4 份 Python 哈希锁 `pip-audit --strict --require-hashes` 全部 **`0` 漏洞、`0` 跳过**。详见 [`docs/BENCHMARKS.md`](BENCHMARKS.md) |
-| **CWS 图形资产、README 展示图与多视口溢出** | 重采 `5 × 1280×800` 24-bit RGB 无透明通道商店截图（含 `v0.6.0` 实机按站授权弹窗）与 `5 × 1280×800` README 展示图（含四维均衡仪与 3 篇续读架，`test_cws_screenshots.py` **`6 passed, 5 subtests`**）；`1440×900`、`1280×720`、`390×844` 明暗 6 个视口 **`0` 横向溢出**，已逐张像素目检 |
+| **Python 单元测试与脚本测试** | `python -m pytest src/hyh/tests src/lsj/tests scripts/tests -q`：**`2,491 passed, 1 skipped, 201 subtests passed, 0 failed`**（含 `test_intelligence_quality.py` 27 项新回归与 `test_paper_pipeline.py` 修正后复核；`1` 条 `test_r5_2_hardening.py` 故意触发的 NumPy `overflow` 警告；`1` 条 symlink 用例因 Windows 非提权跳过）。仅基于合成数据与临时库，不代表真实语料准确率 |
+| **前端单元 / 构建 / E2E / 多语言** | 本轮单测 **`86/86`**（含 `:global()` `compileStyle` 门禁）、Vite 生产构建 **`0 warnings`**、实机 Chromium E2E **`36/36`**（含 Ollama stub 与安全外链拦截）、ZH/EN 叶子键对称性 **`473/473`** |
+| **Chrome 扩展单测 / E2E / 打包** | 扩展 **`0.6.0`** 单测 **`93/93`**、双阶段实机 Chromium E2E **`21/21`**（Phase A 未改源码 `v0.6.0` 零授权安全 + `420px` 弹窗 + 仅回环 PKCE；Phase B 真实动态 `registerContentScripts`、`deep_work` 下打开 B 站零偏见提醒 + `<15s` 快刷触发闭源 Shadow DOM `rapid_switch` 胶囊）；跨 OS 确定性 CWS 打包（`--normalize-readability-lf --normalize-text-lf`）双次位一致 **`19 files, 132,722 bytes, 65dc04880108ce02192ad99fa4e7e9a7679b5fe617fc92f61133c70145c82319`** |
+| **便携布局、桌面自检、原生清单与卫生门禁** | `build_portable_windows.py --layout-only` **`ok`**；`run_desktop.py --headless-check` **`passed`**；`generate_windows_release_manifests.py --version 0.6.0 --validate-only` **`ok`**；`check_repository_hygiene.py` **`414 indexed paths checked`** 通过 |
+| **48 篇合成回归与 10k 规模基准** | Round 22 实测（详见 [`docs/BENCHMARKS.md`](BENCHMARKS.md)）：`hybrid` `MRR@10` **`0.9792`**（`+0.0938`）、`Recall@5` **`1.0000`**、`X-Ling Recall@5` **`1.0000`**；7 类分类 **`91.67% / Macro-F1 0.9203`**；双语情感 **`95.83% / Macro-F1 0.9634`**（`Neutral` 召回 `1.0000`）；10,000 篇 / 40,000 访问磁盘 **`53.06 MiB`**、暖缓存 RSS 增量 **`+67.48 MiB`**（本机高负载下 `cursor_page_50` P95 `1.46 ms`、`fts5_bm25` `23.53 ms`、`semantic_256d` `31.17 ms`、`hybrid` `47.35 ms`）。仍披露 2 处跨语言 URL 词段重叠，仅作合成回归用途 |
+| **CWS 图形资产、README 展示图与多视口溢出** | 重采 `5 × 1280×800` 24-bit RGB 无透明通道商店截图（含 `v0.6.0` 统一短标签弹窗）与 `5 × 1280×800` README 展示图（含去重主舞台、零购物 3 篇续读架与 4 座跨主题桥，`test_cws_screenshots.py` + `test_build_extension_cws.py` **`29 passed, 5 subtests`**）；`1440×900`、`1280×720`、`390×844` 明暗 6 个视口 **`0` 横向溢出**，已逐张像素目检 |
 | **LNCS 论文初稿、BibTeX 与独立预览件** | `main_lncs.tex` 与 `references.bib` 保持未改动，TeX Live 2025 基线 `15` 页 Springer LNCS PDF（`0` errors、`0` BibTeX warnings、`0` Overfull hboxes），`46/46` 引用核验，`scripts/verify_paper_draft.py` 返回 `ok: true`；独立 `algorithm1_gated_intake.tex` 与 `tables_booktabs_preview.tex` 均为 `0` errors / `0` Overfull（正文采用显式 `\TBD{}` 占位，零伪造实验数字） |
 | **仓库卫生与静态治理** | `check_repository_hygiene.py` 通过（含 `desktop.instance.json` 新规则）；历史 `docs/audit-2026-09-24/` 保持未追踪且不进入提交；`output/cws/` 受 `.gitignore` 忽略，仅作本地发行包验证 |
 

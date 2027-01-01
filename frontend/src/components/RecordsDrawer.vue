@@ -471,12 +471,13 @@
 
 <script setup>
 import { ref, reactive, computed, watch, nextTick } from 'vue'
-import { formatDwellDuration, isMediaConsumptionUrl, classifyDigestionTier } from '../dashboard-data.js'
+import { formatDwellDuration, isMediaConsumptionUrl, classifyRecordDigestionTier } from '../dashboard-data.js'
 import { safeExternalHttpUrl } from '../composables/useErrorFormatting.js'
 
 const props = defineProps({
   open: { type: Boolean, default: false },
   records: { type: Object, required: true },
+  categoryMap: { type: Object, default: null },
   isSample: { type: Boolean, default: false },
   recordsLoading: { type: Boolean, default: false },
   recordsError: { type: Boolean, default: false },
@@ -749,12 +750,7 @@ function visitsOf(item) {
 }
 
 function digestionTier(item) {
-  return classifyDigestionTier({
-    url: item?.url || '',
-    dwellMs: dwellMsOf(item),
-    scrollPct: scrollPctOf(item),
-    digestionOverride: item?.curation?.digestion_override || null,
-  })
+  return classifyRecordDigestionTier(item, { categoryMap: props.categoryMap })
 }
 
 function tierBadgeText(item) {

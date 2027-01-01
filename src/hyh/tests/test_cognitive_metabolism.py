@@ -52,17 +52,70 @@ def test_diet_mode_and_collector_pulse_boundary(isolated_client: TestClient):
     assert isolated_client.get("/dashboard/metabolism", headers=collector_headers).status_code == 403
     assert isolated_client.post("/diet/mode", json={"mode": "deep_work"}, headers=collector_headers).status_code == 403
 
-    # Admin updates diet mode; collector reads non-private pulse policy
-    res = isolated_client.post("/diet/mode", json={"mode": "deep_work"}, headers=admin_headers)
-    assert res.status_code == 200
-    assert res.json()["mode"] == "deep_work"
-    assert "ent" in res.json()["targets"]["restricted_channels"]
+    expected_modes = {
+        "balanced": {
+            "target_deep_pct": 35.0,
+            "max_rapid_switch_pct": 35.0,
+            "target_entropy_pct": 50.0,
+            "restricted_channels": [],
+            "rapid_switch_threshold": 4,
+            "feed_snack_budget_minutes": 5,
+            "feed_scroll_burst_limit": 12,
+            "sodium_sensitivity": "standard",
+        },
+        "deep_work": {
+            "target_deep_pct": 55.0,
+            "max_rapid_switch_pct": 20.0,
+            "target_entropy_pct": 35.0,
+            "restricted_channels": [],
+            "rapid_switch_threshold": 3,
+            "feed_snack_budget_minutes": 3,
+            "feed_scroll_burst_limit": 8,
+            "sodium_sensitivity": "standard",
+        },
+        "exploration": {
+            "target_deep_pct": 30.0,
+            "max_rapid_switch_pct": 40.0,
+            "target_entropy_pct": 68.0,
+            "restricted_channels": [],
+            "rapid_switch_threshold": 6,
+            "feed_snack_budget_minutes": 6,
+            "feed_scroll_burst_limit": 14,
+            "sodium_sensitivity": "relaxed",
+        },
+        "detox": {
+            "target_deep_pct": 40.0,
+            "max_rapid_switch_pct": 15.0,
+            "target_entropy_pct": 45.0,
+            "restricted_channels": [],
+            "rapid_switch_threshold": 3,
+            "feed_snack_budget_minutes": 2,
+            "feed_scroll_burst_limit": 6,
+            "sodium_sensitivity": "strict",
+        },
+    }
 
-    pulse = isolated_client.get("/diet/pulse", headers=collector_headers)
-    assert pulse.status_code == 200
-    pulse_body = pulse.json()
-    assert pulse_body["mode"] == "deep_work"
-    assert set(pulse_body.keys()) == {"mode", "updated_at", "targets"}
+    # Admin updates each diet mode; collector reads non-private rhythm-only pulse policy
+    for mode_id, expected_targets in expected_modes.items():
+        res = isolated_client.post("/diet/mode", json={"mode": mode_id}, headers=admin_headers)
+        assert res.status_code == 200
+        body = res.json()
+        assert body["mode"] == mode_id
+        assert body["targets"] == expected_targets
+
+        pulse = isolated_client.get("/diet/pulse", headers=collector_headers)
+        assert pulse.status_code == 200
+        assert len(pulse.content) < 400
+        pulse_body = pulse.json()
+        assert pulse_body["mode"] == mode_id
+        assert set(pulse_body.keys()) == {"mode", "updated_at", "targets"}
+        assert pulse_body["targets"] == expected_targets
+        # Zero blanket channel policing in any diet mode
+        assert pulse_body["targets"]["restricted_channels"] == []
+
+        meta = isolated_client.get(f"/dashboard/metabolism?diet_mode={mode_id}", headers=admin_headers)
+        assert meta.status_code == 200
+        assert meta.json()["diet_mode"]["targets"] == expected_targets
 
 
 def test_metabolism_rings_pca_constellation_and_serendipity_end_to_end(isolated_client: TestClient):
@@ -490,6 +543,8 @@ def test_metabolism_channel_canonicalization_window_truncation_and_visit_bounds(
         snap_alias = compute_cognitive_metabolism(conn, db_file, days=7, now_ms=now_ms)
         assert snap_alias["constellation"]["edge_count"] >= 1
         assert snap_alias["constellation"]["cross_domain_bridges"] == 0
+        assert snap_alias["constellation"]["cross_topic_bridges"] == 0
+        assert all(edge["cross_topic"] is False for edge in snap_alias["constellation"]["edges"])
 
         # Exact 160 items -> window_truncated False; 161 items -> window_truncated True.
         conn.execute("DELETE FROM items")
@@ -662,4 +717,114 @@ def test_metabolism_window_delta_rounding_serendipity_and_pca_guards(
         ])
         assert len(coords) == 3
         assert all(-1.0 <= x <= 1.0 and -1.0 <= y <= 1.0 for x, y in coords)
+
+
+def test_constellation_cross_topic_bridges_and_top1_cross_category_preservation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import sqlite3
+    import struct
+    from src.hyh import cognitive_metabolism as cm
+
+    db_file = tmp_path / "cross_topic.sqlite3"
+    now_ms = 1_760_000_000_000
+
+    def pack_vec(vals: list[float]) -> bytes:
+        return struct.pack(f"<{len(vals)}f", *vals)
+
+    with sqlite3.connect(db_file) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.executescript(
+            """
+            CREATE TABLE items (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                url TEXT NOT NULL,
+                title TEXT NOT NULL,
+                text TEXT,
+                ts INTEGER NOT NULL,
+                source TEXT NOT NULL DEFAULT 'plugin',
+                channel TEXT
+            );
+            CREATE TABLE embeddings (
+                item_id INTEGER PRIMARY KEY,
+                vector BLOB,
+                model TEXT,
+                dim INTEGER
+            );
+            CREATE TABLE page_visits (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                item_id INTEGER NOT NULL,
+                visited_at INTEGER NOT NULL,
+                active_dwell_ms INTEGER NOT NULL,
+                max_scroll_pct INTEGER
+            );
+            """
+        )
+        # Anchor (learning, host-a) has TWO very close same-category neighbors (sim ~0.99 & ~0.97)
+        # plus ONE cross-category neighbor (news, sim ~0.55 >= 0.28). Top-2 overall alone would
+        # eclipse the cross-category bridge; top-2 + top-1 cross-category MUST preserve it!
+        # Also include an isolated cross-category node below threshold (< 0.28) that MUST NOT bridge.
+        rows = [
+            ("https://host-a.example/anchor", "Anchor Systems", "edu", [1.0, 0.0, 0.0, 0.0]),
+            ("https://host-b.example/same-1", "Same Cluster One", "edu", [0.99, 0.14, 0.0, 0.0]),
+            ("https://host-c.example/same-2", "Same Cluster Two", "edu", [0.97, 0.24, 0.0, 0.0]),
+            ("https://news-x.example/bridge", "Cross Topic News", "news", [0.55, 0.0, 0.835, 0.0]),
+            ("https://ent-y.example/distant", "Unrelated Clip", "ent", [0.0, 0.0, 0.0, 1.0]),
+        ]
+        id_by_url: dict[str, int] = {}
+        for idx, (url, title, channel, vec) in enumerate(rows):
+            cur = conn.execute(
+                "INSERT INTO items (url, title, text, ts, channel) VALUES (?, ?, '', ?, ?)",
+                (url, title, now_ms - (idx + 1) * 1000, channel),
+            )
+            iid = int(cur.lastrowid)
+            id_by_url[url] = iid
+            conn.execute(
+                "INSERT INTO embeddings (item_id, vector, model, dim) VALUES (?, ?, 'test-m', 4)",
+                (iid, pack_vec(vec)),
+            )
+
+        # Verify both NumPy path and pure-Python fallback produce identical truthful cross-topic results.
+        snap_np = cm.compute_cognitive_metabolism(conn, db_file, days=7, now_ms=now_ms)
+        monkeypatch.setattr(cm, "_np", None)
+        snap_py = cm.compute_cognitive_metabolism(conn, db_file, days=7, now_ms=now_ms)
+
+        anchor_id = id_by_url["https://host-a.example/anchor"]
+        news_id = id_by_url["https://news-x.example/bridge"]
+        distant_id = id_by_url["https://ent-y.example/distant"]
+
+        for snap in (snap_np, snap_py):
+            const = snap["constellation"]
+            edges = const["edges"]
+            assert const["cross_topic_bridges"] == sum(1 for e in edges if e["cross_topic"])
+            assert const["cross_domain_bridges"] == sum(1 for e in edges if e["bridge"])
+            assert const["cross_topic_bridges"] >= 1
+            assert const["cross_domain_bridges"] > const["cross_topic_bridges"]
+
+            # Anchor <-> News bridge MUST survive even though Anchor had 2 closer same-category neighbors
+            bridge_edge = next(
+                (
+                    e
+                    for e in edges
+                    if {e["source"], e["target"]} == {anchor_id, news_id}
+                ),
+                None,
+            )
+            assert bridge_edge is not None
+            assert bridge_edge["cross_topic"] is True
+            assert bridge_edge["bridge"] is True
+            assert bridge_edge["similarity"] >= 0.50
+
+            # Same-category cross-domain edge stays bridge=True, cross_topic=False
+            same_cat_edges = [e for e in edges if not e["cross_topic"]]
+            assert len(same_cat_edges) >= 1
+            assert all(e["bridge"] is True for e in same_cat_edges)
+
+            # Distant unrelated node below 0.28 has zero edges
+            assert all(distant_id not in (e["source"], e["target"]) for e in edges)
+
+        # NumPy and pure-Python edge sets match exactly
+        np_edge_keys = {(e["source"], e["target"], e["cross_topic"], e["bridge"]) for e in snap_np["constellation"]["edges"]}
+        py_edge_keys = {(e["source"], e["target"], e["cross_topic"], e["bridge"]) for e in snap_py["constellation"]["edges"]}
+        assert np_edge_keys == py_edge_keys
 

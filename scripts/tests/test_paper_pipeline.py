@@ -769,8 +769,12 @@ def test_run_benchmarks_true_recall_overlap_audit_and_provenance():
     for mode in ("fts", "chargram-v1", "semantic", "hybrid"):
         assert ret[mode]["recall_at_5"] <= ret[mode]["hit_at_5"]
         assert ret[mode]["recall_at_10"] <= ret[mode]["hit_at_10"]
-    # Because 2 monolingual queries have 2 relevant docs and semantic returns 1, true Recall@5 < Hit@5!
-    assert ret["semantic"]["recall_at_5"] < ret["semantic"]["hit_at_5"]
+    # Multi-relevant queries separate true Recall@5 from Hit@5 on partial-recall baselines
+    # without penalizing semantic/hybrid when both relevant targets are retrieved.
+    assert ret["fts"]["recall_at_5"] < ret["fts"]["hit_at_5"]
+    assert ret["chargram-v1"]["recall_at_5"] < ret["chargram-v1"]["hit_at_5"]
+    assert ret["semantic"]["recall_at_5"] >= 0.9583
+    assert ret["hybrid"]["recall_at_5"] >= 0.9792
 
 
 def test_route_b_metrics_degenerate_slices_and_combmnz_compat(tmp_path: Path):

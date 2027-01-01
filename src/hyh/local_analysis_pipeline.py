@@ -10,6 +10,7 @@ Used automatically when legacy optional packages (``jieba`` / ``scikit-learn`` /
 """
 from __future__ import annotations
 
+from bisect import bisect_right
 from collections import Counter
 import json
 import logging
@@ -75,20 +76,51 @@ _POS_TERMS = (
     "突破", "优化", "提升", "高效", "严谨", "可靠", "清晰", "深入", "创新", "成功",
     "优秀", "出色", "完善", "稳定", "流畅", "精准", "治愈", "干货", "推荐", "受益",
     "开源", "安全", "提速", "实用", "精读", "解决", "进步", "高质量", "喜悦", "认可",
+    "精妙", "克制", "轻盈", "从容", "温润", "充实", "宁静", "扎实", "优雅", "深刻",
+    "迷人", "动人", "惊艳", "纯粹", "透彻", "丰沛", "耐读", "值得", "回味", "典范",
+    "务实", "可贵", "舒缓", "启发", "洞见", "匠心", "赞叹", "欣喜", "温暖", "舒适",
+    "精彩", "出彩", "难忘", "酣畅", "清爽", "焦香", "多汁", "精致", "宏大", "安静细看",
     "breakthrough", "improved", "efficient", "reliable", "robust", "clear", "innovative",
     "excellent", "accurate", "helpful", "solved", "fast", "clean", "secure", "effective",
     "success", "great", "insightful", "recommended", "optimal",
+    "thoughtful", "graceful", "gracefully", "compelling", "nuanced", "lucid", "elegant",
+    "illuminating", "rewarding", "refreshing", "inspiring", "serene", "resonant", "masterful",
+    "craftsmanship", "pragmatic", "delightful", "beautiful", "enriching", "nourishing",
+    "constructive", "meaningful", "wonderful", "impressive", "remarkable", "admirable",
+    "praised", "superb", "brilliant", "engaging", "enjoyable", "captivating", "eloquent",
+    "coherent", "satisfying", "memorable", "restful", "restrained", "durability",
 )
 _NEG_TERMS = (
     "焦虑", "崩溃", "愤怒", "谣言", "震惊", "骂战", "骗局", "灾难", "恶化", "暴跌",
     "失败", "漏洞", "故障", "瘫痪", "泄露", "违规", "槽点", "垃圾", "坑人", "窒息",
     "绝望", "恐慌", "低俗", "标题党", "翻车", "烂尾", "维权", "虚假", "毒性", "疲劳",
+    "引战", "煽动", "疯传", "吵翻", "指责", "站队", "虚标", "敷衍", "倦怠", "疲惫",
+    "浮躁", "哗众取宠", "博眼球", "割韭菜", "智商税", "带节奏", "网暴", "互撕", "撕逼",
+    "拉踩", "捧杀", "口水战", "水军", "造谣", "传谣", "失实", "夸大", "耸人听闻", "危言耸听",
+    "惨败", "暴雷", "爆雷", "血亏", "避雷", "劝退", "失望", "混乱", "糟糕", "恶劣",
+    "刺耳", "压抑", "内耗", "失控", "荒谬", "离谱", "炸锅", "怒斥", "惊掉下巴", "真假难辨",
+    "不忍直视", "反感", "烂片", "差评", "毫无底线", "八卦", "传闻", "过载", "麻木",
     "crisis", "outage", "vulnerability", "crash", "leak", "fraud", "scam", "toxic",
     "anxiety", "outrage", "panic", "failure", "broken", "harmful", "worst", "angry",
     "disaster", "corrupt", "misleading", "fatal",
+    "clickbait", "rage-bait", "ragebait", "hostile", "burnout", "exhausting", "exhausted",
+    "obsolete", "shocking", "furious", "infuriating", "divisive", "polarized", "backlash",
+    "scandal", "shameful", "absurd", "ridiculous", "pathetic", "disappointing", "disappointed",
+    "mediocre", "bloated", "slop", "doomscrolling", "manipulative", "sensational", "alarmist",
+    "fearmongering", "deceptive", "overhyped", "unverified", "rumor", "rumors", "gossip",
+    "rant", "relentless", "overwhelming", "frustrating", "frustrated", "dread", "bleak",
+    "grim", "terrible", "horrible", "awful", "unpaid", "slams", "destroys", "endless",
 )
 _CLAUSE_SPLIT_RE = re.compile(r"[，。！？；：,.!?;:\n]")
-_ASCII_NEGATION_PREFIX_RE = re.compile(r"(?<![a-z])(?:not|never|no|without)\s+$")
+_SENTIMENT_MAX_CHARS = 32_000
+# Linear-time bounded English negation pattern (contractions + optional linking verb & degree adverb).
+_ASCII_NEGATION_PREFIX_RE = re.compile(
+    r"(?<![a-z])(?:not|never|no|without|zero|hardly|barely|neither|nor|"
+    r"isn't|aren't|wasn't|weren't|don't|doesn't|didn't|won't|wouldn't|"
+    r"can't|cannot|couldn't|lacks?|lack of|far from|failed to|free of)"
+    r"\s+(?:(?:be|seem|look|feel|appear|sound|become|stay|remain)\s+)?"
+    r"(?:(?:very|really|truly|quite|so|too|ever|particularly|especially|remotely|at all)\s+)?$"
+)
 _CJK_NON_NEGATION_COMPOUNDS = (
     "不错", "不少", "不过", "不断", "不愧", "不赖", "不凡", "不仅", "不止", "不妨",
     "不同", "不均",
@@ -101,9 +133,54 @@ _CJK_NON_NEGATION_RE = re.compile(
     r"不足(?!以)|" + "|".join(re.escape(w) for w in _CJK_NON_NEGATION_COMPOUNDS)
 )
 _CJK_NEGATION_PREFIX_RE = re.compile(
-    r"(?:并非|毫无|不足以|没有|不|没|未|无)(?:太|够|很|算|真|特别|明显|容易|可能|可|能|会|再|再也)?$"
+    r"(?:(?:并非|毫无|不足以|没有|不|没|未|无)(?:太|够|很|算|真|特别|明显|容易|可能|可|能|会|再|再也)?|"
+    r"(?:对抗|摆脱|避免|告别|拒绝)[\u4e00-\u9fff]{0,5})$"
+)
+# Linear-time concessive/contrastive discourse clause cues (discounts pre-pivot setup, boosts post-pivot verdict).
+_CONCESSIVE_CLAUSE_RE = re.compile(
+    r"虽然|尽管|虽说|固然|表面(?:上)?|(?<![a-z])(?:although|though|while|despite|admittedly|superficially)(?![a-z])"
+)
+# Anchored via `.match(lowered, start, end)` at each clause start (zero substring allocation).
+_CONTRAST_PIVOT_RE = re.compile(
+    r"(?:但是|但|实则|然而|却|不过|反而|实际上|其实|(?:but|however|yet|actually|instead|nevertheless)(?![a-z]))"
+)
+# Precompiled single-pass ASCII lexicon patterns (word-boundary isolated, linear-time, O(N) total scan).
+_POS_ASCII_TERMS = tuple(sorted((t for t in _POS_TERMS if t.isascii()), key=len, reverse=True))
+_POS_CJK_TERMS = tuple(t for t in _POS_TERMS if not t.isascii())
+_NEG_ASCII_TERMS = tuple(sorted((t for t in _NEG_TERMS if t.isascii()), key=len, reverse=True))
+_NEG_CJK_TERMS = tuple(t for t in _NEG_TERMS if not t.isascii())
+_POS_ASCII_RE = re.compile(
+    r"(?<![a-z])(?:" + "|".join(re.escape(t) for t in _POS_ASCII_TERMS) + r")(?![a-z])"
+)
+_NEG_ASCII_RE = re.compile(
+    r"(?<![a-z])(?:" + "|".join(re.escape(t) for t in _NEG_ASCII_TERMS) + r")(?![a-z])"
+)
+# Linear-time 4-channel clickbait / outrage framing intensity cues (strictly bounded, zero ReDoS).
+_CLICKBAIT_OUTRAGE_RE = re.compile(
+    r"won't believe|you need to see|worst in history|"
+    r"every [a-z0-9_-]{1,24} (?:you use )?is dead|"
+    r"震惊[！!]|惊呆了|内幕曝光|彻底凉了|全网怒了|炸锅了?|彻底吵翻|史上最[差烂惨]|"
+    r"[!！]{2,}|[?？][!！]|[!！][?？]"
 )
 _DISALLOWED_MODEL_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\ud800-\udfff]")
+
+# Multi-purpose platform intent resolution helpers (linear-time, precompiled).
+_VIDEO_PLATFORM_HOSTS = frozenset({"bilibili.com", "youtube.com", "youtu.be"})
+_ZHIHU_COLUMN_HOST = "zhuanlan.zhihu.com"
+_VIDEO_LEARNING_STRONG_RE = re.compile(
+    r"科普|公开课|教程|教学|讲义|课程|原理|精读|论文|天体物理|天文科普|物理课|数学课|"
+    r"编程|源码|算法讲解|系统架构|微积分|线性代数|量子力学|分子生物|深度学习|机器学习|"
+    r"(?<![a-z0-9])(?:tutorial|course|lecture|masterclass|how it works|explained|"
+    r"astrophysics|physics|mathematics|computer science|programming|algorithm|calculus|chemistry|neuroscience)(?![a-z0-9])",
+    re.IGNORECASE,
+)
+_VIDEO_ENTERTAINMENT_GUARD_RE = re.compile(
+    r"游戏|独立游戏|影评|电影|烂片|番剧|动漫|综艺|八卦|明星|穿搭|搞笑|纪录片|演唱会|翻唱|vlog|开箱|"
+    r"(?<![a-z0-9])(?:game|gaming|cinema|movie|film|films|miyazaki|ghibli|anime|documentary|wildlife|music|concert|gameplay|trailer|comedy)(?![a-z0-9])",
+    re.IGNORECASE,
+)
+_PLATFORM_SELF_MENTION_RE = re.compile(r"知乎|(?<![a-z0-9-])zhihu\.com(?![a-z0-9-])", re.IGNORECASE)
+_CLASSIFY_MAX_CHARS = 16_000
 
 
 def _sanitize_model_text(value: str) -> str:
@@ -209,26 +286,87 @@ def _parse_url_host_path(url: str) -> Tuple[str, str]:
         return ("", "")
 
 
+def _host_matches(host: str, target_host: str) -> bool:
+    return host == target_host or host.endswith(f".{target_host}")
+
+
+def _vote_text_category(
+    title_lower: str,
+    body_lower: str,
+    text_rules: Sequence[Tuple[str, Pattern[str]]],
+    *,
+    exclude_categories: Optional[Sequence[str]] = None,
+) -> Optional[str]:
+    excluded = set(exclude_categories or ())
+    best_cat: Optional[str] = None
+    best_score = 0.0
+    for category, text_pat in text_rules:
+        if category in excluded:
+            continue
+        score = 0.0
+        if title_lower:
+            title_hits = {m.lower() for m in text_pat.findall(title_lower)}
+            score += 2.0 * len(title_hits)
+        if body_lower:
+            body_hits = {m.lower() for m in text_pat.findall(body_lower)}
+            score += 1.0 * len(body_hits)
+        if score > best_score:
+            best_score = score
+            best_cat = category
+    return best_cat
+
+
 def _classify_by_rules(url: str, title: str, body: str) -> Optional[str]:
     domain_rules, text_rules = _load_compiled_default_rules()
-    url_lower = url.lower()
+    url_lower = (url or "").lower()
+    title_lower = (title or "")[:_CLASSIFY_MAX_CHARS].lower()
+    body_lower = (body or "")[:_CLASSIFY_MAX_CHARS].lower()
+
+    coarse_platform_fallback: Optional[str] = None
     if url_lower:
         host, path = _parse_url_host_path(url_lower)
         if host:
-            for category, d_host, d_path, _dom_pat in domain_rules:
-                if host == d_host or host.endswith(f".{d_host}"):
-                    if not d_path or path == d_path or path.startswith(f"{d_path}/"):
-                        return category
-    for field_val in (title.lower(), body.lower()):
+            # Stage 1A: Multi-purpose platform subpath overrides before coarse root-domain fallback.
+            if _host_matches(host, "github.com"):
+                path_segments = [seg for seg in path.split("/") if seg]
+                if "discussions" in path_segments:
+                    return "Social"
+
+            # Stage 1B: Defer coarse multi-purpose platforms to content-intent refinement.
+            if host == _ZHIHU_COLUMN_HOST:
+                cleaned_title = _PLATFORM_SELF_MENTION_RE.sub(" ", title_lower)
+                cleaned_body = _PLATFORM_SELF_MENTION_RE.sub(" ", body_lower)
+                intent_cat = _vote_text_category(cleaned_title, cleaned_body, text_rules)
+                if intent_cat is not None:
+                    return intent_cat
+                coarse_platform_fallback = "Social"
+            elif any(_host_matches(host, vh) for vh in _VIDEO_PLATFORM_HOSTS):
+                learn_title = len(set(_VIDEO_LEARNING_STRONG_RE.findall(title_lower))) if title_lower else 0
+                learn_body = len(set(_VIDEO_LEARNING_STRONG_RE.findall(body_lower))) if body_lower else 0
+                ent_title = len(set(_VIDEO_ENTERTAINMENT_GUARD_RE.findall(title_lower))) if title_lower else 0
+                ent_body = len(set(_VIDEO_ENTERTAINMENT_GUARD_RE.findall(body_lower))) if body_lower else 0
+                learn_score = 2 * learn_title + learn_body
+                ent_score = 2 * ent_title + ent_body
+                if learn_score >= 2 and (ent_score == 0 or learn_score >= ent_score + 2):
+                    return "Learning"
+                coarse_platform_fallback = "Entertainment"
+            else:
+                for category, d_host, d_path, _dom_pat in domain_rules:
+                    if _host_matches(host, d_host):
+                        if not d_path or path == d_path or path.startswith(f"{d_path}/"):
+                            return category
+
+    if coarse_platform_fallback is not None:
+        return coarse_platform_fallback
+
+    # Stage 4: Unlisted domains — check domain references in title/body, then weighted multi-hit text vote.
+    for field_val in (title_lower, body_lower):
         if not field_val:
             continue
         for category, _d_host, _d_path, dom_pat in domain_rules:
             if dom_pat.search(field_val):
                 return category
-        for category, text_pat in text_rules:
-            if text_pat.search(field_val):
-                return category
-    return None
+    return _vote_text_category(title_lower, body_lower, text_rules)
 
 
 def _term_match_spans(text: str, term: str) -> List[int]:
@@ -247,43 +385,125 @@ def _term_match_spans(text: str, term: str) -> List[int]:
 
 
 def _is_negated(lowered: str, idx: int) -> bool:
-    raw_prefix = lowered[max(0, idx - 12) : idx]
+    raw_prefix = lowered[max(0, idx - 28) : idx]
     parts = _CLAUSE_SPLIT_RE.split(raw_prefix)
     clause_prefix = parts[-1] if parts else raw_prefix
     if _ASCII_NEGATION_PREFIX_RE.search(clause_prefix):
         return True
-    cleaned_cjk = _CJK_NON_NEGATION_RE.sub(lambda m: " " * len(m.group(0)), clause_prefix).rstrip()
+    cjk_window = clause_prefix[-12:]
+    cleaned_cjk = _CJK_NON_NEGATION_RE.sub(lambda m: " " * len(m.group(0)), cjk_window).rstrip()
     return bool(_CJK_NEGATION_PREFIX_RE.search(cleaned_cjk))
+
+
+def _build_clause_weight_index(lowered: str) -> Tuple[List[int], List[float]]:
+    """Build O(N) clause start offsets and discourse weights with zero substring allocation."""
+    starts: List[int] = []
+    ends: List[int] = []
+    n = len(lowered)
+    pos = 0
+    for sep in _CLAUSE_SPLIT_RE.finditer(lowered):
+        seg_start = pos
+        seg_end = sep.start()
+        while seg_start < seg_end and lowered[seg_start].isspace():
+            seg_start += 1
+        if seg_start < seg_end:
+            starts.append(seg_start)
+            ends.append(seg_end)
+        pos = sep.end()
+    if pos < n:
+        seg_start = pos
+        while seg_start < n and lowered[seg_start].isspace():
+            seg_start += 1
+        if seg_start < n:
+            starts.append(seg_start)
+            ends.append(n)
+
+    num_clauses = len(starts)
+    if num_clauses == 0:
+        return ([], [])
+
+    weights = [1.0] * num_clauses
+    for i in range(num_clauses):
+        s_idx = starts[i]
+        e_idx = ends[i]
+        if _CONTRAST_PIVOT_RE.match(lowered, s_idx, e_idx) is not None:
+            weights[i] = 1.55
+            if i > 0:
+                weights[i - 1] = 0.55
+        elif i + 1 < num_clauses and _CONCESSIVE_CLAUSE_RE.search(lowered, s_idx, e_idx) is not None:
+            weights[i] = 0.55
+            if weights[i + 1] == 1.0:
+                weights[i + 1] = 1.35
+    return (starts, weights)
+
+
+def _scan_lexicon_match_indices(
+    lowered: str,
+    ascii_pattern: Pattern[str],
+    cjk_terms: Sequence[str],
+) -> List[int]:
+    """Scan full text once (O(N)) rather than per-clause, preventing O(clauses x terms) blowup."""
+    indices: List[int] = [m.start() for m in ascii_pattern.finditer(lowered)]
+    for term in cjk_terms:
+        idx = lowered.find(term)
+        while idx != -1:
+            indices.append(idx)
+            idx = lowered.find(term, idx + len(term))
+    return indices
 
 
 def _score_bilingual_sentiment_with_hits(text: str) -> Tuple[Optional[str], Optional[float], bool, int]:
     cleaned = (text or "").strip()
     if not cleaned:
         return (None, None, False, 0)
-    lowered = cleaned.lower()
+    lowered = cleaned[:_SENTIMENT_MAX_CHARS].lower()
+
+    pos_indices = _scan_lexicon_match_indices(lowered, _POS_ASCII_RE, _POS_CJK_TERMS)
+    neg_indices = _scan_lexicon_match_indices(lowered, _NEG_ASCII_RE, _NEG_CJK_TERMS)
+    clickbait_hits = len(_CLICKBAIT_OUTRAGE_RE.findall(lowered))
+
+    if not pos_indices and not neg_indices and clickbait_hits == 0:
+        # Preserve Neutral/valid contract for zero-hit lexicon entries (locked by test_step2_onnx_and_inference.py).
+        return ("Neutral", 0.0, True, 0)
+
+    clause_starts, clause_weights = (
+        _build_clause_weight_index(lowered) if (pos_indices or neg_indices) else ([], [])
+    )
+
+    def _clause_info_at(match_idx: int) -> Tuple[int, float]:
+        if not clause_starts:
+            return (0, 1.0)
+        slot = bisect_right(clause_starts, match_idx) - 1
+        if 0 <= slot < len(clause_weights):
+            return (clause_starts[slot], clause_weights[slot])
+        return (0, 1.0)
+
     pos_score = 0.0
     neg_score = 0.0
-    hit_count = 0
+    hit_count = len(pos_indices) + len(neg_indices)
 
-    for term in _POS_TERMS:
-        for idx in _term_match_spans(lowered, term):
-            hit_count += 1
-            if _is_negated(lowered, idx):
-                neg_score += 1.0
-            else:
-                pos_score += 1.0
+    for idx in pos_indices:
+        c_start, w = _clause_info_at(idx)
+        if idx > c_start and _is_negated(lowered, idx):
+            neg_score += 1.0 * w
+        else:
+            pos_score += 1.0 * w
 
-    for term in _NEG_TERMS:
-        for idx in _term_match_spans(lowered, term):
-            hit_count += 1
-            if _is_negated(lowered, idx):
-                pos_score += 0.7
-            else:
-                neg_score += 1.0
+    for idx in neg_indices:
+        c_start, w = _clause_info_at(idx)
+        if idx > c_start and _is_negated(lowered, idx):
+            pos_score += 0.7 * w
+        else:
+            neg_score += 1.0 * w
+
+    # Bounded high-arousal clickbait / outrage framing boost (zero impact on neutral docs).
+    if clickbait_hits > 0:
+        capped_cb = min(clickbait_hits, 4)
+        hit_count += capped_cb
+        neg_score += 0.85 * capped_cb
 
     total = pos_score + neg_score
     if total == 0.0:
-        # Preserve Neutral/valid contract for zero-hit lexicon entries (locked by test_step2_onnx_and_inference.py).
         return ("Neutral", 0.0, True, 0)
     raw_polarity = (pos_score - neg_score) / (total + 1.0)
     if not math.isfinite(raw_polarity):
@@ -787,7 +1007,13 @@ def execute_local_lightweight_pipeline(
                         prepared[i]["sentiment_valid"] = True
     else:
         for i, txt in enumerate(analysis_texts):
-            lbl, pol, is_valid, hit_count = _score_bilingual_sentiment_with_hits(txt)
+            title_part = str(prepared[i]["title"] or "").strip()
+            body_part = str(txt or "").strip()
+            if title_part and title_part.lower() not in body_part.lower():
+                lex_input = f"{title_part}。{body_part}" if body_part else title_part
+            else:
+                lex_input = body_part
+            lbl, pol, is_valid, hit_count = _score_bilingual_sentiment_with_hits(lex_input)
             prepared[i]["sentiment"] = lbl
             prepared[i]["polarity"] = pol
             prepared[i]["sentiment_valid"] = is_valid

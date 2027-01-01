@@ -43,13 +43,21 @@ VALID_DIET_MODES: dict[str, dict[str, Any]] = {
         "max_rapid_switch_pct": 35.0,
         "target_entropy_pct": 50.0,
         "restricted_channels": [],
+        "rapid_switch_threshold": 4,
+        "feed_snack_budget_minutes": 5,
+        "feed_scroll_burst_limit": 12,
+        "sodium_sensitivity": "standard",
     },
     "deep_work": {
         "id": "deep_work",
         "target_deep_pct": 55.0,
         "max_rapid_switch_pct": 20.0,
         "target_entropy_pct": 35.0,
-        "restricted_channels": ["ent", "soc"],
+        "restricted_channels": [],
+        "rapid_switch_threshold": 3,
+        "feed_snack_budget_minutes": 3,
+        "feed_scroll_burst_limit": 8,
+        "sodium_sensitivity": "standard",
     },
     "exploration": {
         "id": "exploration",
@@ -57,13 +65,21 @@ VALID_DIET_MODES: dict[str, dict[str, Any]] = {
         "max_rapid_switch_pct": 40.0,
         "target_entropy_pct": 68.0,
         "restricted_channels": [],
+        "rapid_switch_threshold": 6,
+        "feed_snack_budget_minutes": 6,
+        "feed_scroll_burst_limit": 14,
+        "sodium_sensitivity": "relaxed",
     },
     "detox": {
         "id": "detox",
         "target_deep_pct": 40.0,
         "max_rapid_switch_pct": 15.0,
         "target_entropy_pct": 45.0,
-        "restricted_channels": ["ent", "soc", "news"],
+        "restricted_channels": [],
+        "rapid_switch_threshold": 3,
+        "feed_snack_budget_minutes": 2,
+        "feed_scroll_burst_limit": 6,
+        "sodium_sensitivity": "strict",
     },
 }
 
@@ -189,6 +205,10 @@ def _format_diet_mode(mode_id: str, updated_at: int) -> dict[str, Any]:
             "max_rapid_switch_pct": spec["max_rapid_switch_pct"],
             "target_entropy_pct": spec["target_entropy_pct"],
             "restricted_channels": list(spec["restricted_channels"]),
+            "rapid_switch_threshold": spec["rapid_switch_threshold"],
+            "feed_snack_budget_minutes": spec["feed_snack_budget_minutes"],
+            "feed_scroll_burst_limit": spec["feed_scroll_burst_limit"],
+            "sodium_sensitivity": spec["sodium_sensitivity"],
         },
     }
 
@@ -382,17 +402,7 @@ def compute_cognitive_metabolism(
     current_db_id = _read_db_id_from_conn(conn)
     active_mode = get_active_diet_mode(db_path, database_id=current_db_id)
     if diet_mode and diet_mode in VALID_DIET_MODES:
-        spec = VALID_DIET_MODES[diet_mode]
-        active_mode = {
-            "mode": spec["id"],
-            "updated_at": active_mode["updated_at"],
-            "targets": {
-                "target_deep_pct": spec["target_deep_pct"],
-                "max_rapid_switch_pct": spec["max_rapid_switch_pct"],
-                "target_entropy_pct": spec["target_entropy_pct"],
-                "restricted_channels": list(spec["restricted_channels"]),
-            },
-        }
+        active_mode = _format_diet_mode(diet_mode, active_mode["updated_at"])
 
     # 1. Measured Attention Rings + Dual-Ledger Feed Snacking + Previous-Window Delta
     def _query_visit_window(start_ts: int, end_ts: int) -> tuple[int, int, int, int, int, int]:
@@ -672,6 +682,22 @@ def compute_cognitive_metabolism(
     constellation_nodes: list[dict[str, Any]] = []
     constellation_edges: list[dict[str, Any]] = []
     cross_domain_bridges = 0
+    cross_topic_bridges = 0
+
+    def _select_node_neighbors(
+        node_idx: int,
+        row_sims: list[tuple[float, int]],
+    ) -> list[tuple[float, int]]:
+        row_sims.sort(key=lambda pair: (pair[0], -pair[1]), reverse=True)
+        selected = list(row_sims[:2])
+        selected_indices = {j for _, j in selected}
+        cat_i = galaxy_items[node_idx]["category"]
+        for s_val, j in row_sims:
+            if galaxy_items[j]["category"] != cat_i:
+                if j not in selected_indices:
+                    selected.append((s_val, j))
+                break
+        return selected
 
     if len(galaxy_items) >= 3 and target_dim:
         galaxy_categories = classify_items_categories(galaxy_items, db_path=db_path)
@@ -695,7 +721,7 @@ def compute_cognitive_metabolism(
 
         # Pairwise cosine edges (120x120 is tiny: < 0.4ms in NumPy)
         g_len = len(galaxy_items)
-        candidate_edges: list[tuple[float, int, int, bool]] = []
+        candidate_edges: list[tuple[float, int, int, bool, bool]] = []
         if _np is not None:
             gmat = _np.asarray([it["vec"] for it in galaxy_items], dtype=_np.float32)
             gnorms = _np.linalg.norm(gmat, axis=1, keepdims=True)
@@ -710,11 +736,11 @@ def compute_cognitive_metabolism(
                     s_val = float(sim_mat[i, j])
                     if math.isfinite(s_val) and s_val >= 0.28:
                         row_sims.append((s_val, j))
-                row_sims.sort(reverse=True)
-                for s_val, j in row_sims[:2]:
+                for s_val, j in _select_node_neighbors(i, row_sims):
                     a, b = (i, j) if i < j else (j, i)
+                    is_cross_topic = galaxy_items[a]["category"] != galaxy_items[b]["category"]
                     is_bridge = (
-                        galaxy_items[a]["category"] != galaxy_items[b]["category"]
+                        is_cross_topic
                         or galaxy_items[a]["canonical_channel"] != galaxy_items[b]["canonical_channel"]
                         or (
                             bool(galaxy_items[a]["domain"])
@@ -722,7 +748,7 @@ def compute_cognitive_metabolism(
                             and galaxy_items[a]["domain"] != galaxy_items[b]["domain"]
                         )
                     )
-                    candidate_edges.append((s_val, a, b, is_bridge))
+                    candidate_edges.append((s_val, a, b, is_bridge, is_cross_topic))
         else:
             for i in range(g_len):
                 row_sims = []
@@ -734,11 +760,11 @@ def compute_cognitive_metabolism(
                     s_val = math.fsum(x * y for x, y in zip(vi, vj))
                     if math.isfinite(s_val) and s_val >= 0.28:
                         row_sims.append((s_val, j))
-                row_sims.sort(reverse=True)
-                for s_val, j in row_sims[:2]:
+                for s_val, j in _select_node_neighbors(i, row_sims):
                     a, b = (i, j) if i < j else (j, i)
+                    is_cross_topic = galaxy_items[a]["category"] != galaxy_items[b]["category"]
                     is_bridge = (
-                        galaxy_items[a]["category"] != galaxy_items[b]["category"]
+                        is_cross_topic
                         or galaxy_items[a]["canonical_channel"] != galaxy_items[b]["canonical_channel"]
                         or (
                             bool(galaxy_items[a]["domain"])
@@ -746,21 +772,24 @@ def compute_cognitive_metabolism(
                             and galaxy_items[a]["domain"] != galaxy_items[b]["domain"]
                         )
                     )
-                    candidate_edges.append((s_val, a, b, is_bridge))
+                    candidate_edges.append((s_val, a, b, is_bridge, is_cross_topic))
 
         seen_pairs: set[tuple[int, int]] = set()
         candidate_edges.sort(key=lambda t: t[0], reverse=True)
-        for s_val, a, b, is_bridge in candidate_edges:
+        for s_val, a, b, is_bridge, is_cross_topic in candidate_edges:
             if (a, b) in seen_pairs:
                 continue
             seen_pairs.add((a, b))
             if is_bridge:
                 cross_domain_bridges += 1
+            if is_cross_topic:
+                cross_topic_bridges += 1
             constellation_edges.append({
                 "source": galaxy_items[a]["id"],
                 "target": galaxy_items[b]["id"],
                 "similarity": round(s_val, 3),
                 "bridge": is_bridge,
+                "cross_topic": is_cross_topic,
             })
             if len(constellation_edges) >= 110:
                 break
@@ -941,6 +970,7 @@ def compute_cognitive_metabolism(
             "node_count": len(constellation_nodes),
             "edge_count": len(constellation_edges),
             "cross_domain_bridges": cross_domain_bridges,
+            "cross_topic_bridges": cross_topic_bridges,
             "nodes": constellation_nodes,
             "edges": constellation_edges,
         },

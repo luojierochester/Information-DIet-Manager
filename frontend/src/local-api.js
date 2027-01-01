@@ -5,6 +5,7 @@ export const DEFAULT_REQUEST_TIMEOUT_MS = 30000
 export function defaultTimeoutForRequest(method, pathname) {
   const upper = String(method || 'GET').toUpperCase()
   const path = String(pathname || '')
+  if (upper === 'POST' && path === '/nutrition/ollama/test') return 15000
   if (upper === 'POST' && path === '/nutrition/analyze_batch') return 180000
   if (upper === 'POST' && path.startsWith('/nutrition/analyze/')) return 90000
   if (upper === 'POST' && path === '/embeddings/reindex') return 120000
@@ -167,5 +168,6 @@ export function createLocalApi(base, fetchImpl = fetch) {
     delete: (path, options) => request('DELETE', path, undefined, options),
     getModelsStatus: (options) => request('GET', '/models/status', undefined, options),
     getDiagnosticsBundle: (options) => request('GET', '/diagnostics/bundle', undefined, options),
+    testOllamaConnection: (data, options) => request('POST', '/nutrition/ollama/test', data, options),
   }
 }

@@ -123,6 +123,7 @@ test('P1-2: strips caller authorization and JSON content-type case-insensitively
 
 test('B2 & B7: configurable timeoutMs validation, long-route defaults, and 429/413/422 error metadata', async () => {
   assert.equal(DEFAULT_REQUEST_TIMEOUT_MS, 30000)
+  assert.equal(defaultTimeoutForRequest('POST', '/nutrition/ollama/test'), 15000)
   assert.equal(defaultTimeoutForRequest('POST', '/nutrition/analyze_batch'), 180000)
   assert.equal(defaultTimeoutForRequest('POST', '/nutrition/analyze/42'), 90000)
   assert.equal(defaultTimeoutForRequest('POST', '/embeddings/reindex'), 120000)
@@ -197,4 +198,23 @@ test('getModelsStatus and getDiagnosticsBundle enforce admin Bearer auth and hit
   assert.equal(diag.data.bundle_version, '1.0')
   assert.equal(seen[2].url, 'http://127.0.0.1:8000/diagnostics/bundle')
   assert.equal(seen[2].options.headers.Authorization, 'Bearer ' + key)
+})
+
+test('testOllamaConnection enforces admin Bearer auth and posts to /nutrition/ollama/test', async () => {
+  const seen = []
+  const api = createLocalApi('http://127.0.0.1:8000', async (url, options) => {
+    seen.push({ url, options })
+    if (url.endsWith('/session')) return ok({ role: 'admin' })
+    if (url.endsWith('/nutrition/ollama/test')) return ok({ ok: true, status_code: 'ready', latency_ms: 210 })
+    return new Response('{}', { status: 404 })
+  })
+  await assert.rejects(api.testOllamaConnection({ model: 'qwen2.5:3b' }), /NOT_PAIRED/)
+  assert.equal(seen.length, 0)
+
+  await api.pair(key)
+  const res = await api.testOllamaConnection({ base_url: 'http://127.0.0.1:11434', model: 'qwen2.5:3b' })
+  assert.equal(res.data.ok, true)
+  assert.equal(seen[1].url, 'http://127.0.0.1:8000/nutrition/ollama/test')
+  assert.equal(seen[1].options.method, 'POST')
+  assert.equal(seen[1].options.headers.Authorization, 'Bearer ' + key)
 })

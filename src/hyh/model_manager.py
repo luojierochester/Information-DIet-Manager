@@ -11,31 +11,28 @@ filesystem paths in API responses.
 """
 from __future__ import annotations
 
-import http.client
 import importlib.util
 import json
 import math
 import os
 from pathlib import Path
-import socket
-import ssl
 import stat
-import time
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
-import urllib.parse
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .llm_nutrition import (
+    DEFAULT_OLLAMA_PROBE_TIMEOUT_SECONDS,
     DEFAULT_OLLAMA_URL,
+    MAX_OLLAMA_MODELS_RETURNED,
+    MAX_OLLAMA_PROBE_TIMEOUT_SECONDS,
+    MAX_OLLAMA_TAGS_BODY_BYTES,
     NutritionConfigError,
-    _PinnedHTTPConnection,
-    _PinnedHTTPSConnection,
-    _clean_text,
-    _create_tls_context,
-    _extract_response_socket,
-    _read_with_deadline,
+    _ProbePinnedHTTPConnection,
+    _ProbePinnedHTTPSConnection,
+    _compute_probe_per_address_timeout,
+    _is_ollama_model_installed,
     _reject_json_constant,
-    _resolve_and_verify_loopback_ips,
     load_raw_llm_config,
+    probe_local_ollama,
     validate_llm_endpoint,
 )
 from .local_inference import (
@@ -57,11 +54,6 @@ _PREFERRED_ONNX_FILENAMES: Tuple[str, ...] = (
     "model_int8.onnx",
     "model.onnx",
 )
-
-MAX_OLLAMA_PROBE_TIMEOUT_SECONDS = 0.8
-DEFAULT_OLLAMA_PROBE_TIMEOUT_SECONDS = 0.5
-MAX_OLLAMA_TAGS_BODY_BYTES = 256 * 1024
-MAX_OLLAMA_MODELS_RETURNED = 64
 
 _MAX_TOKENIZER_JSON_BYTES = 32 * 1024 * 1024
 _MAX_VOCAB_TXT_BYTES = 32 * 1024 * 1024
@@ -362,104 +354,6 @@ def inspect_installed_onnx_models(
     return installed
 
 
-def _compute_probe_per_address_timeout(
-    pinned_addrs: Sequence[Tuple[int, str]],
-    idx: int,
-    remaining: float,
-) -> float:
-    """Split short probe deadlines proportionally so IPv6 never starves IPv4 on localhost."""
-    total = len(pinned_addrs)
-    if idx >= total - 1:
-        return remaining
-    if remaining <= 2.0:
-        return remaining / (total - idx)
-    per_addr = min(remaining, max(2.0, remaining / (total - idx)))
-    family = pinned_addrs[idx][0]
-    has_other_family = any(other_fam != family for other_fam, _ in pinned_addrs[idx + 1 :])
-    if has_other_family:
-        per_addr = min(per_addr, 5.0)
-    return per_addr
-
-
-class _ProbePinnedHTTPConnection(_PinnedHTTPConnection):
-    """Pinned loopback HTTP connection with proportional per-address timeout splitting."""
-
-    def connect(self) -> None:
-        if self._tunnel_host:
-            raise RuntimeError("HTTP tunneling is disallowed for pinned LLM connections.")
-        last_error: Optional[BaseException] = None
-        for idx, (family, ip_str) in enumerate(self._pinned_addrs):
-            remaining = self._deadline_monotonic - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError("Ollama probe connection exceeded wall-clock deadline.")
-            per_addr_timeout = _compute_probe_per_address_timeout(self._pinned_addrs, idx, remaining)
-            sock: Optional[socket.socket] = None
-            try:
-                sock = socket.socket(family, socket.SOCK_STREAM)
-                sock.settimeout(per_addr_timeout)
-                sock.connect((ip_str, self.port))
-                post_remaining = self._deadline_monotonic - time.monotonic()
-                if post_remaining <= 0:
-                    raise TimeoutError("Ollama probe connection exceeded wall-clock deadline.")
-                sock.settimeout(post_remaining)
-                self.sock = sock
-                sock = None
-                return
-            except OSError as exc:
-                last_error = exc
-                if sock is not None:
-                    try:
-                        sock.close()
-                    except OSError:
-                        pass
-        if last_error is not None:
-            raise last_error
-        raise OSError("No verified loopback IP addresses available for Ollama probe.")
-
-
-class _ProbePinnedHTTPSConnection(_PinnedHTTPSConnection):
-    """Pinned loopback HTTPS connection with proportional per-address timeout splitting."""
-
-    def connect(self) -> None:
-        if self._tunnel_host:
-            raise RuntimeError("HTTP tunneling is disallowed for pinned LLM connections.")
-        last_error: Optional[BaseException] = None
-        for idx, (family, ip_str) in enumerate(self._pinned_addrs):
-            remaining = self._deadline_monotonic - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError("Ollama probe connection exceeded wall-clock deadline.")
-            per_addr_timeout = _compute_probe_per_address_timeout(self._pinned_addrs, idx, remaining)
-            sock: Optional[socket.socket] = None
-            try:
-                sock = socket.socket(family, socket.SOCK_STREAM)
-                sock.settimeout(per_addr_timeout)
-                sock.connect((ip_str, self.port))
-                post_remaining = self._deadline_monotonic - time.monotonic()
-                if post_remaining <= 0:
-                    raise TimeoutError("Ollama probe TLS handshake exceeded wall-clock deadline.")
-                sock.settimeout(post_remaining)
-                self.sock = self._context.wrap_socket(sock, server_hostname=self._sni_hostname)
-                sock = None
-                return
-            except ssl.SSLError:
-                if sock is not None:
-                    try:
-                        sock.close()
-                    except OSError:
-                        pass
-                raise
-            except OSError as exc:
-                last_error = exc
-                if sock is not None:
-                    try:
-                        sock.close()
-                    except OSError:
-                        pass
-        if last_error is not None:
-            raise last_error
-        raise OSError("No verified loopback IP addresses available for Ollama probe.")
-
-
 def probe_ollama_tags(
     endpoint: str = DEFAULT_OLLAMA_URL,
     *,
@@ -468,107 +362,10 @@ def probe_ollama_tags(
 ) -> Tuple[bool, List[str]]:
     """Probe local loopback Ollama ``/api/tags`` with DNS-pinned loopback verification.
 
-    Strictly rejects non-loopback hosts, never follows HTTP redirects, caps timeout
-    to <= 0.8s and response body to <= 256 KiB, and never raises on offline Ollama.
+    Delegates to ``llm_nutrition.probe_local_ollama`` so all Ollama probing shares a
+    single hardened loopback/timeout/redirect/body-cap implementation.
     """
-    try:
-        clean_url = validate_llm_endpoint("ollama", endpoint, allow_remote_api=False)
-    except NutritionConfigError:
-        return False, []
-
-    parsed = urllib.parse.urlsplit(clean_url)
-    host = (parsed.hostname or "").strip().lower().rstrip(".")
-    port = parsed.port or (443 if parsed.scheme == "https" else 80)
-    path = f"{parsed.path.rstrip('/')}/api/tags"
-
-    clamped_timeout = max(0.05, min(float(timeout), MAX_OLLAMA_PROBE_TIMEOUT_SECONDS))
-    deadline = time.monotonic() + clamped_timeout
-    conn: Optional[http.client.HTTPConnection] = None
-    try:
-        pinned_loopback = _resolve_and_verify_loopback_ips(host, port, resolver=resolver)
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return False, []
-        if parsed.scheme == "https":
-            tls_ctx = _create_tls_context()
-            conn = _ProbePinnedHTTPSConnection(
-                host,
-                port,
-                pinned_addrs=pinned_loopback,
-                deadline_monotonic=deadline,
-                context=tls_ctx,
-                sni_hostname=host,
-            )
-        else:
-            conn = _ProbePinnedHTTPConnection(
-                host,
-                port,
-                pinned_addrs=pinned_loopback,
-                deadline_monotonic=deadline,
-            )
-
-        conn.request("GET", path, headers={"Accept": "application/json", "Connection": "close"})
-        if conn.sock is not None:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return False, []
-            conn.sock.settimeout(remaining)
-
-        resp = conn.getresponse()
-        # Reject all non-200 responses, explicitly including 3xx redirects.
-        if resp.status != 200:
-            return False, []
-
-        resp_sock = _extract_response_socket(conn, resp)
-        raw_bytes = _read_with_deadline(
-            resp,
-            MAX_OLLAMA_TAGS_BODY_BYTES + 1,
-            deadline,
-            sock=resp_sock,
-        )
-        if len(raw_bytes) > MAX_OLLAMA_TAGS_BODY_BYTES:
-            return False, []
-
-        data = json.loads(raw_bytes.decode("utf-8", errors="replace"), parse_constant=_reject_json_constant)
-        if not isinstance(data, dict):
-            return False, []
-
-        models: List[str] = []
-        seen = set()
-        for entry in data.get("models") or []:
-            if not isinstance(entry, dict):
-                continue
-            raw_name = entry.get("name") if isinstance(entry.get("name"), str) else entry.get("model")
-            if not isinstance(raw_name, str):
-                continue
-            cleaned = _clean_text(raw_name, 120)
-            if cleaned and cleaned not in seen:
-                seen.add(cleaned)
-                models.append(cleaned)
-                if len(models) >= MAX_OLLAMA_MODELS_RETURNED:
-                    break
-        return True, models
-    except Exception:
-        return False, []
-    finally:
-        if conn is not None:
-            try:
-                conn.close()
-            except Exception:
-                pass
-
-
-def _is_ollama_model_installed(model_id: str, installed_models: List[str]) -> bool:
-    target = model_id.strip().lower()
-    if not target:
-        return False
-    candidates = {target}
-    if ":" not in target:
-        candidates.add(f"{target}:latest")
-    for name in installed_models:
-        if name.strip().lower() in candidates:
-            return True
-    return False
+    return probe_local_ollama(endpoint, timeout=timeout, resolver=resolver)
 
 
 def _build_recommended_catalog(

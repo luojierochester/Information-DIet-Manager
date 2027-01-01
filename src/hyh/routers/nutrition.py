@@ -5,23 +5,37 @@ import asyncio
 from typing import Any, Dict, Optional
 
 from fastapi import APIRouter, HTTPException, Query, Request
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from ..llm_nutrition import (
     NutritionConfigError,
     NutritionConflictError,
     NutritionInferenceError,
+    test_local_ollama_connection,
 )
 from ..models import (
     DietModePayload,
     MAX_INGEST_TS,
     NutritionBatchPayload,
     NutritionConfigPayload,
+    _reject_optional_bad_chars,
 )
 from ..owned_work import run_owned_sync
 
 router = APIRouter(tags=["nutrition"])
 
 DEFAULT_VIS_DAYS = 7
+
+
+class OllamaTestPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    base_url: Optional[str] = Field(default=None, max_length=512)
+    model: Optional[str] = Field(default=None, max_length=120)
+
+    @field_validator("base_url", "model")
+    @classmethod
+    def validate_optional_strings(cls, value: Optional[str]) -> Optional[str]:
+        return _reject_optional_bad_chars(value)
 
 
 def _app():
@@ -124,9 +138,45 @@ async def read_diet_pulse() -> Dict[str, Any]:
 
 
 @router.get("/nutrition/config")
-async def read_nutrition_config(probe_ollama: bool = Query(False)) -> Dict[str, Any]:
+async def read_nutrition_config(
+    probe_ollama: bool = Query(False),
+    ollama_endpoint: Optional[str] = Query(None, max_length=512),
+) -> Dict[str, Any]:
     api = _app()
-    return await run_owned_sync(api.get_public_llm_config, db_path=api.db.DB_PATH, probe_ollama=probe_ollama)
+    try:
+        return await run_owned_sync(
+            api.get_public_llm_config,
+            db_path=api.db.DB_PATH,
+            probe_ollama=probe_ollama,
+            ollama_endpoint=ollama_endpoint,
+        )
+    except NutritionConfigError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+
+
+@router.post("/nutrition/ollama/test")
+async def test_ollama_connection(payload: OllamaTestPayload, request: Request) -> Dict[str, Any]:
+    api = _app()
+    nutrition_lock = request.app.state.nutrition_lock
+    try:
+        await asyncio.wait_for(nutrition_lock.acquire(), timeout=2)
+    except TimeoutError:
+        raise HTTPException(
+            status_code=503,
+            detail="AI Nutritionist is busy; retry later",
+            headers={"Retry-After": "5"},
+        ) from None
+    try:
+        return await run_owned_sync(
+            test_local_ollama_connection,
+            db_path=api.db.DB_PATH,
+            base_url=payload.base_url,
+            model=payload.model,
+        )
+    except NutritionConfigError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    finally:
+        nutrition_lock.release()
 
 
 @router.post("/nutrition/config")

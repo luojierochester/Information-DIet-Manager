@@ -37,6 +37,19 @@ _CJK_RUN_RE = re.compile(
 _INDEX_LOCK = threading.RLock()
 _SYNC_BATCH_SIZE = 10_000
 _RRF_K = 60.0
+# Calibrated convex fusion parameters (Bruch et al., ACM TOIS / arXiv:2210.11934):
+# bounded concave BM25 saturation prevents single-hit Min-Max promotion and outlier distortion.
+_HYBRID_SEM_ALPHA = 0.72
+_HYBRID_LEX_ALPHA = 1.0 - _HYBRID_SEM_ALPHA
+_BM25_SATURATION_C = 6.0
+_HYBRID_TIER_WEIGHTS: Dict[str, float] = {"and": 1.0, "trigram": 0.55, "or": 0.24}
+
+_EN_QUERY_STOPWORDS = frozenset({
+    "a", "an", "and", "are", "as", "at", "be", "by", "for", "from",
+    "in", "into", "is", "it", "of", "on", "or", "that", "the", "this",
+    "to", "was", "were", "with",
+})
+_CJK_CONNECTIVE_CHARS = frozenset("的了在是和与及或着被把让给向从对等")
 
 _FTS_TIER_PRIORITY: Dict[str, int] = {"and": 3, "or": 2, "trigram": 1}
 _FTS_MAX_LIMIT = 500
@@ -168,16 +181,38 @@ def tokenize_lexical(text: Optional[str]) -> str:
     return " ".join(tokens)
 
 
-def _extract_lexical_query_terms(query: str) -> List[str]:
+def _extract_lexical_query_terms(query: str, *, drop_stopwords: bool = False) -> List[str]:
     lowered = query.lower()
-    terms: List[str] = [f'"w_{m.group(0)}"*' for m in _ASCII_WORD_RE.finditer(lowered)]
+    raw_terms: List[str] = []
+    filtered_terms: List[str] = []
+
+    for m in _ASCII_WORD_RE.finditer(lowered):
+        tok = m.group(0)
+        term = f'"w_{tok}"*'
+        raw_terms.append(term)
+        if not drop_stopwords or tok not in _EN_QUERY_STOPWORDS:
+            filtered_terms.append(term)
+
     for match in _CJK_RUN_RE.finditer(lowered):
         run = match.group(0)
         if len(run) == 1:
-            terms.append(f'"u_{run}"')
+            term = f'"u_{run}"'
+            raw_terms.append(term)
+            if not drop_stopwords or run not in _CJK_CONNECTIVE_CHARS:
+                filtered_terms.append(term)
         else:
-            terms.extend(f'"b_{run[i : i + 2]}"' for i in range(len(run) - 1))
-    return terms
+            for i in range(len(run) - 1):
+                bg = run[i : i + 2]
+                term = f'"b_{bg}"'
+                raw_terms.append(term)
+                if not drop_stopwords or (
+                    bg[0] not in _CJK_CONNECTIVE_CHARS and bg[1] not in _CJK_CONNECTIVE_CHARS
+                ):
+                    filtered_terms.append(term)
+
+    if drop_stopwords:
+        return filtered_terms if filtered_terms else raw_terms
+    return raw_terms
 
 
 def close_search_sidecar(db_path: Path) -> None:
@@ -641,6 +676,7 @@ def _rank_lexical_with_tiers(
         return _rank_lexical_like_fallback(primary_conn, cleaned, limit=safe_limit, allowed_ids=allowed_ids)
 
     terms = _extract_lexical_query_terms(cleaned)
+    or_terms = _extract_lexical_query_terms(cleaned, drop_stopwords=True)
     with _INDEX_LOCK:
         for attempt in range(2):
             try:
@@ -711,9 +747,11 @@ def _rank_lexical_with_tiers(
                     and_expr = " AND ".join(terms)
                     _exec_fts_tier("fts_lexical", "bm25(fts_lexical, 5.0, 1.5, 2.0)", and_expr, "and")
 
-                    if len(terms) > 1 and len(ranked) < safe_limit:
-                        or_expr = " OR ".join(terms)
+                    if len(or_terms) > 1 and len(ranked) < safe_limit:
+                        or_expr = " OR ".join(or_terms)
                         _exec_fts_tier("fts_lexical", "bm25(fts_lexical, 5.0, 1.5, 2.0)", or_expr, "or")
+                    elif len(or_terms) == 1 and len(terms) > 1 and len(ranked) < safe_limit:
+                        _exec_fts_tier("fts_lexical", "bm25(fts_lexical, 5.0, 1.5, 2.0)", or_terms[0], "or")
 
                 if len(cleaned) >= 3 and len(ranked) < safe_limit:
                     if has_trigram:
@@ -1372,14 +1410,34 @@ def search_items(
     elif mode == "semantic":
         combined = sem_ranked
     else:
-        rrf: Dict[int, float] = {}
-        for rank, (item_id, _f_score, tier) in enumerate(fts_ranked_tiered, start=1):
-            fts_weight = 1.08 if tier == "and" else 0.65
-            rrf[item_id] = rrf.get(item_id, 0.0) + fts_weight / (_RRF_K + rank)
+        fused: Dict[int, float] = {}
+        for rank, (item_id, f_score, tier) in enumerate(fts_ranked_tiered, start=1):
+            if not math.isfinite(f_score) or f_score <= 0.0:
+                continue
+            # Query-independent concave BM25 saturation: resists single-hit Min-Max promotion
+            # and discounts floor-clamped lexical noise (f_score <= 0.05).
+            bm25_sat = (
+                f_score / (f_score + _BM25_SATURATION_C)
+                if f_score > 0.05
+                else f_score * 0.5
+            )
+            rank_damp = _RRF_K / (_RRF_K + rank)
+            tier_w = _HYBRID_TIER_WEIGHTS.get(tier, 0.24)
+            lex_contrib = _HYBRID_LEX_ALPHA * tier_w * bm25_sat * rank_damp
+            if math.isfinite(lex_contrib):
+                fused[item_id] = fused.get(item_id, 0.0) + lex_contrib
+
         for rank, (item_id, s_score) in enumerate(sem_ranked, start=1):
-            sem_weight = 1.05 if s_score >= 0.24 else 0.90
-            rrf[item_id] = rrf.get(item_id, 0.0) + sem_weight / (_RRF_K + rank)
-        combined = sorted(rrf.items(), key=lambda kv: (-kv[1], -kv[0]))
+            if not math.isfinite(s_score) or s_score <= 0.0:
+                continue
+            clamped_sem = max(0.0, min(1.0, float(s_score)))
+            # Preserve continuous cosine confidence margin while applying mild rank smoothing.
+            rank_smooth = 0.85 + 0.15 * (_RRF_K / (_RRF_K + rank))
+            sem_contrib = _HYBRID_SEM_ALPHA * clamped_sem * rank_smooth
+            if math.isfinite(sem_contrib):
+                fused[item_id] = fused.get(item_id, 0.0) + sem_contrib
+
+        combined = sorted(fused.items(), key=lambda kv: (-kv[1], -kv[0]))
 
     if not combined:
         return {

@@ -66,12 +66,87 @@ globalThis.IDMCollector = (() => {
       return false;
     }
   }
-  const LOCAL_MODE_RESTRICTED = Object.freeze({
-    balanced: [],
-    deep_work: ['ent', 'soc'],
-    exploration: [],
-    detox: ['ent', 'soc', 'news'],
+  const LOCAL_MODE_RHYTHM = Object.freeze({
+    balanced: Object.freeze({
+      rapidSwitchThreshold: 4,
+      feedSnackBudgetMinutes: 5,
+      feedScrollBurstLimit: 12,
+      sodiumSensitivity: 'standard',
+    }),
+    deep_work: Object.freeze({
+      rapidSwitchThreshold: 3,
+      feedSnackBudgetMinutes: 3,
+      feedScrollBurstLimit: 8,
+      sodiumSensitivity: 'standard',
+    }),
+    exploration: Object.freeze({
+      rapidSwitchThreshold: 6,
+      feedSnackBudgetMinutes: 6,
+      feedScrollBurstLimit: 14,
+      sodiumSensitivity: 'relaxed',
+    }),
+    detox: Object.freeze({
+      rapidSwitchThreshold: 3,
+      feedSnackBudgetMinutes: 2,
+      feedScrollBurstLimit: 6,
+      sodiumSensitivity: 'strict',
+    }),
   });
+  const VALID_SODIUM_SENSITIVITIES = new Set(['relaxed', 'standard', 'strict']);
+  const RHYTHM_BOUNDS = Object.freeze({
+    rapidSwitchThreshold: Object.freeze([2, 20]),
+    feedSnackBudgetMinutes: Object.freeze([1, 60]),
+    feedScrollBurstLimit: Object.freeze([3, 100]),
+  });
+  function getDefaultRhythm(mode) {
+    return (typeof mode === 'string' && Object.hasOwn(LOCAL_MODE_RHYTHM, mode))
+      ? LOCAL_MODE_RHYTHM[mode]
+      : LOCAL_MODE_RHYTHM.balanced;
+  }
+  function clampRhythmInt(value, min, max, fallback) {
+    if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
+    return Math.min(max, Math.max(min, Math.round(value)));
+  }
+  function parsePulseTargets(rawTargets, mode) {
+    const base = getDefaultRhythm(mode);
+    if (!rawTargets || typeof rawTargets !== 'object' || Array.isArray(rawTargets)) {
+      return { ...base };
+    }
+    const rapidRaw = Object.hasOwn(rawTargets, 'rapid_switch_threshold')
+      ? rawTargets.rapid_switch_threshold
+      : (Object.hasOwn(rawTargets, 'rapidSwitchThreshold') ? rawTargets.rapidSwitchThreshold : undefined);
+    const budgetRaw = Object.hasOwn(rawTargets, 'feed_snack_budget_minutes')
+      ? rawTargets.feed_snack_budget_minutes
+      : (Object.hasOwn(rawTargets, 'feedSnackBudgetMinutes') ? rawTargets.feedSnackBudgetMinutes : undefined);
+    const burstRaw = Object.hasOwn(rawTargets, 'feed_scroll_burst_limit')
+      ? rawTargets.feed_scroll_burst_limit
+      : (Object.hasOwn(rawTargets, 'feedScrollBurstLimit') ? rawTargets.feedScrollBurstLimit : undefined);
+    const sodiumRaw = Object.hasOwn(rawTargets, 'sodium_sensitivity')
+      ? rawTargets.sodium_sensitivity
+      : (Object.hasOwn(rawTargets, 'sodiumSensitivity') ? rawTargets.sodiumSensitivity : undefined);
+    return {
+      rapidSwitchThreshold: clampRhythmInt(
+        rapidRaw,
+        RHYTHM_BOUNDS.rapidSwitchThreshold[0],
+        RHYTHM_BOUNDS.rapidSwitchThreshold[1],
+        base.rapidSwitchThreshold,
+      ),
+      feedSnackBudgetMinutes: clampRhythmInt(
+        budgetRaw,
+        RHYTHM_BOUNDS.feedSnackBudgetMinutes[0],
+        RHYTHM_BOUNDS.feedSnackBudgetMinutes[1],
+        base.feedSnackBudgetMinutes,
+      ),
+      feedScrollBurstLimit: clampRhythmInt(
+        burstRaw,
+        RHYTHM_BOUNDS.feedScrollBurstLimit[0],
+        RHYTHM_BOUNDS.feedScrollBurstLimit[1],
+        base.feedScrollBurstLimit,
+      ),
+      sodiumSensitivity: typeof sodiumRaw === 'string' && VALID_SODIUM_SENSITIVITIES.has(sodiumRaw)
+        ? sodiumRaw : base.sodiumSensitivity,
+    };
+  }
   const PRIVATE_PARAMS = /^(access_token|refresh_token|id_token|token|auth_token|code|auth|authorization|password|passwd|pwd|pass|bearer|cookie|credential|api_key|apikey|key|session|sessionid|session_id|sid|phpsessid|jsessionid|csrf_token|xsrf_token|client_secret|secret|jwt|sig|signature|x-amz-signature|x-amz-credential|x-amz-security-token|x-goog-signature|ossaccesskeyid|x-oss-signature|x-oss-security-token|q-signature|googleaccessid|awsaccesskeyid|oauth_token|oauth_verifier|verify_token|confirm_token|state|nonce|reset_token|invite_token|magic_token|access_key|otp|email)$/i;
   const clone = value => structuredClone(value);
   const stripInvalidChars = value => value
@@ -248,7 +323,7 @@ globalThis.IDMCollector = (() => {
     random = Math.random, requestTimeoutMs = 10000, batchLimit = 20, batchBudgetMs = 20000, version = 'unknown' }) {
     let serial = Promise.resolve(), flight = null, flightGeneration = -1, flightForce = false, pendingForceFlush = null, pendingForceGeneration = -1, generation = 0, controller = null;
     let pendingPairing = null, pairingEpoch = 0, pairingPollFlight = null;
-    let recentVisits = [], snoozedUntil = 0, cachedPulse = { mode: null, restrictedChannels: [], fetchedAt: 0 };
+    let recentVisits = [], snoozedUntil = 0, cachedPulse = { mode: null, rhythm: null, fetchedAt: 0 };
     let visitQueue = [], feedQueue = [];
     let telemetryBackoff = { attempts: 0, nextAttemptAt: 0, authBlocked: false, lastError: null };
     let sessionHydrated = false, sessionHydratePromise = null, sessionMutatedSnooze = false, sessionMutatedPulse = false, sessionMutatedBackoff = false;
@@ -322,13 +397,14 @@ globalThis.IDMCollector = (() => {
               recentVisits = [...dedup.values()].sort((a, b) => a.at - b.at).slice(-30);
             }
             if (!sessionMutatedPulse && entry.cachedPulse && typeof entry.cachedPulse === 'object') {
-              const mode = typeof entry.cachedPulse.mode === 'string' && entry.cachedPulse.mode.trim()
-                ? entry.cachedPulse.mode : null;
-              const restrictedChannels = Array.isArray(entry.cachedPulse.restrictedChannels)
-                ? entry.cachedPulse.restrictedChannels.filter(ch => typeof ch === 'string') : [];
+              const rawMode = typeof entry.cachedPulse.mode === 'string' ? entry.cachedPulse.mode.trim() : '';
+              const mode = rawMode && Object.hasOwn(LOCAL_MODE_RHYTHM, rawMode) ? rawMode : null;
+              const rhythm = entry.cachedPulse.rhythm && typeof entry.cachedPulse.rhythm === 'object'
+                ? parsePulseTargets(entry.cachedPulse.rhythm, mode || 'balanced')
+                : (mode ? parsePulseTargets(null, mode) : null);
               const fetchedAt = Number.isFinite(entry.cachedPulse.fetchedAt) && entry.cachedPulse.fetchedAt >= 0
                 ? entry.cachedPulse.fetchedAt : 0;
-              cachedPulse = { mode, restrictedChannels, fetchedAt };
+              cachedPulse = { mode, rhythm, fetchedAt };
             }
             if (Array.isArray(entry.visitQueue)) {
               const existing = [...visitQueue];
@@ -493,7 +569,7 @@ globalThis.IDMCollector = (() => {
           await hydrateSessionState();
           clearEpoch = ++pairingEpoch;
           pendingPairing = null;
-          cachedPulse = { mode: null, restrictedChannels: [], fetchedAt: 0 };
+          cachedPulse = { mode: null, rhythm: null, fetchedAt: 0 };
           sessionMutatedPulse = true;
           resetTelemetryBackoff();
           for (const entry of state.queue) if (['http_401', 'http_403'].includes(entry.blocked)) {
@@ -1120,7 +1196,6 @@ globalThis.IDMCollector = (() => {
       if (!state.settings.enabled || !state.settings.ambientNudge || now < snoozedUntil) {
         return { ok: true, show: false };
       }
-      const channel = typeof raw?.channel === 'string' ? raw.channel.trim().toLowerCase() : 'web';
       if (state.settings.apiToken && now - cachedPulse.fetchedAt > 25000) {
         try {
           const baseOrigin = new URL(state.settings.endpoint).origin;
@@ -1140,10 +1215,10 @@ globalThis.IDMCollector = (() => {
               if (txt !== null) {
                 try { pulse = JSON.parse(txt); } catch { pulse = null; }
               }
-              if (pulse && typeof pulse.mode === 'string') {
+              if (pulse && typeof pulse.mode === 'string' && Object.hasOwn(LOCAL_MODE_RHYTHM, pulse.mode)) {
                 cachedPulse = {
                   mode: pulse.mode,
-                  restrictedChannels: Array.isArray(pulse.targets?.restricted_channels) ? pulse.targets.restricted_channels : [],
+                  rhythm: parsePulseTargets(pulse.targets, pulse.mode),
                   fetchedAt: now,
                 };
                 sessionMutatedPulse = true;
@@ -1156,32 +1231,43 @@ globalThis.IDMCollector = (() => {
         } catch { /* Offline or unreachable local service: skip diet pulse silently */ }
       }
       const localMode = state.settings.localDietMode || 'sync';
-      const effectiveMode = localMode !== 'sync' ? localMode : cachedPulse.mode;
-      const effectiveRestricted = localMode !== 'sync'
-        ? (LOCAL_MODE_RESTRICTED[effectiveMode] || [])
-        : cachedPulse.restrictedChannels;
+      const effectiveMode = localMode !== 'sync' ? localMode : (cachedPulse.mode || 'balanced');
+      const rhythm = localMode !== 'sync'
+        ? getDefaultRhythm(effectiveMode)
+        : (cachedPulse.rhythm || getDefaultRhythm(effectiveMode));
       if (raw?.feedMode === true) {
         const dwellMs = Number(raw?.activeDwellMs || 0);
         const bursts = Number(raw?.scrollBursts || 0);
-        if (dwellMs >= 180000 && bursts >= 8 && (effectiveRestricted.includes(channel) || bursts >= 14)) {
+        const budgetMs = rhythm.feedSnackBudgetMinutes * 60000;
+        if (
+          Number.isFinite(dwellMs) && Number.isFinite(bursts)
+          && dwellMs >= budgetMs && bursts >= rhythm.feedScrollBurstLimit
+        ) {
           return {
             ok: true,
             show: true,
             kind: 'feed_snacking',
             mode: effectiveMode,
-            minutes: Math.max(3, Math.round(dwellMs / 60000)),
-            bursts,
+            minutes: Math.max(rhythm.feedSnackBudgetMinutes, Math.round(dwellMs / 60000)),
+            bursts: Math.trunc(bursts),
+            budgetMinutes: rhythm.feedSnackBudgetMinutes,
+            burstLimit: rhythm.feedScrollBurstLimit,
           };
         }
         return { ok: true, show: false };
       }
-      if (effectiveRestricted.includes(channel)) {
-        return { ok: true, show: true, kind: 'diet_drift', mode: effectiveMode, channel };
-      }
+      // Never nudge content/media pages purely by channel or domain; evaluate measured rapid switching only.
       recentVisits = recentVisits.filter(v => now - v.at <= 600000);
       const shallowCount = recentVisits.filter(v => v.dwellMs > 0 && v.dwellMs < 15000).length;
-      if (shallowCount >= 4) {
-        return { ok: true, show: true, kind: 'rapid_switch', count: shallowCount };
+      if (shallowCount >= rhythm.rapidSwitchThreshold) {
+        return {
+          ok: true,
+          show: true,
+          kind: 'rapid_switch',
+          mode: effectiveMode,
+          count: shallowCount,
+          threshold: rhythm.rapidSwitchThreshold,
+        };
       }
       return { ok: true, show: false };
     }
@@ -1199,6 +1285,6 @@ globalThis.IDMCollector = (() => {
       pairingStatus, requestPairing, pollPairing, evaluateNudge, snoozeNudge,
     };
   }
-  return { STATE_KEY, DEFAULT_SETTINGS, normalizeUrl, normalizeItem, validateSettings, isLoopbackHost, isBlockedHost, allowedUrl, isNoiseUrl, isPortalFeedUrl, isFeedTrackingAllowed, acknowledgement, createCollector };
+  return { STATE_KEY, DEFAULT_SETTINGS, LOCAL_MODE_RHYTHM, normalizeUrl, normalizeItem, validateSettings, isLoopbackHost, isBlockedHost, allowedUrl, isNoiseUrl, isPortalFeedUrl, isFeedTrackingAllowed, acknowledgement, createCollector };
 })();
 if (typeof module !== 'undefined' && module.exports) module.exports = globalThis.IDMCollector;

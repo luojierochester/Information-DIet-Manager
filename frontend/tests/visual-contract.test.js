@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { readFileSync, readdirSync } from 'node:fs'
 import { parse, compileStyle } from '@vue/compiler-sfc'
 
 // Spatial Liquid Glass Architecture Contract:
@@ -101,4 +101,37 @@ test('RecordsDrawer stays fixed on the right with smooth slide/fade transitions 
   assert.ok(nodes.some(n => hasClass(n, 'drawer-overlay')))
   assert.equal(nodes.some(n => attr(n, 'data-testid') === 'delete-record'), false, 'Drawer must remain read-only')
   assert.ok(drawer.source.includes('position: fixed') && drawer.source.includes('right: 0'))
+})
+
+test('scoped <style> :global() selectors never truncate trailing descendants to bare .spatial-shell root rules', () => {
+  const componentFiles = readdirSync(new URL('../src/components', import.meta.url))
+    .filter(name => name.endsWith('.vue'))
+    .map(name => `../src/components/${name}`)
+  const allSfcs = ['../src/App.vue', ...componentFiles]
+
+  for (const relPath of allSfcs) {
+    const { descriptor } = loadSfc(relPath)
+    for (const styleBlock of descriptor.styles) {
+      if (!styleBlock.scoped) continue
+      const source = styleBlock.content
+      // Vue 3 scoped CSS drops trailing descendants after :global(A) B -> bare A
+      assert.equal(
+        /:global\([^)]+\)\s+[^\s{,]/.test(source),
+        false,
+        `${relPath} must wrap full descendant selectors inside :global(...) instead of ":global(A) B"`
+      )
+      const compiled = compileStyle({
+        source,
+        filename: relPath,
+        id: 'data-v-contract',
+        scoped: true,
+      })
+      assert.deepEqual(compiled.errors, [], `${relPath} scoped CSS must compile cleanly`)
+      assert.equal(
+        /(?:^|[},;\s])\.spatial-shell(?:\.light-mode|\[data-density=[^\]]+\])\s*\{/.test(compiled.code),
+        false,
+        `${relPath} scoped CSS must not compile to a bare .spatial-shell root rule`
+      )
+    }
+  }
 })

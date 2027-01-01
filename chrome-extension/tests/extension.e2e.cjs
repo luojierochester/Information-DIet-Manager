@@ -457,7 +457,8 @@ async function runPhaseB(api, pagePort, stubPort) {
   assert.equal('apiToken' in afterPairSettings.settings, false);
   pass('Phase B: extension popup 1-click PKCE handshake pairs write-only collector key without exposing raw token');
 
-  // Verify closed Shadow-DOM Dynamic Island Ambient Focus Capsule on Diet Mode drift
+  // Verify Founding Principle: opening Bilibili content in deep_work NEVER fires topic-bias nudge,
+  // while real rapid <15s bouncing DOES attach the closed Shadow-DOM Dynamic Island rapid_switch capsule.
   assert.equal((await fetch(api + '/diet/mode', {
     method: 'POST',
     headers: { ...authHeaders, 'Content-Type': 'application/json' },
@@ -466,16 +467,47 @@ async function runPhaseB(api, pagePort, stubPort) {
   await popup.bringToFront();
   await popup.locator('#toggleBtn').click();
   await until(async () => (await status()).enabled, 're-enabled after PKCE pairing');
+  const queueBeforeBili = (await status()).queueSize;
   await page.bringToFront();
-  await page.goto(`http://video.bilibili.com:${pagePort}/distraction`);
-  await page.locator('#idm-ambient-focus-host').waitFor({ state: 'attached', timeout: 10000 });
+  await page.goto(`http://video.bilibili.com:${pagePort}/documentary`);
+  await until(async () => (await status()).queueSize > queueBeforeBili, 'Bilibili documentary ingested in deep_work');
+  await delay(600);
+  assert.equal(
+    await page.locator('#idm-ambient-focus-host').count(),
+    0,
+    'Opening a Bilibili content page in deep_work must NEVER trigger a topic-bias capsule',
+  );
+  // Keep >=1.2s active dwell (<15s) per page to trigger mode-calibrated rapid_switch (deep_work threshold = 3)
+  await delay(700);
+  let capsuleAttached = false;
+  for (const slug of ['bounce-1', 'bounce-2', 'bounce-3', 'bounce-4']) {
+    const prevQ = (await status()).queueSize;
+    await page.bringToFront();
+    await page.goto(`http://video.bilibili.com:${pagePort}/${slug}`);
+    await until(
+      async () => (await status()).queueSize > prevQ || (await page.locator('#idm-ambient-focus-host').count()) > 0,
+      `rapid bounce ${slug} processed`,
+    );
+    await delay(400);
+    if ((await page.locator('#idm-ambient-focus-host').count()) > 0) {
+      capsuleAttached = true;
+      break;
+    }
+    await delay(900);
+  }
+  assert.equal(capsuleAttached, true, 'Rapid <15s bouncing in deep_work must attach closed Shadow-DOM capsule');
   const capsuleInfo = await page.evaluate(() => {
     const host = document.querySelector('#idm-ambient-focus-host');
-    return { attr: host?.getAttribute('data-idm-capsule'), shadowRootIsNull: host?.shadowRoot === null };
+    return {
+      attr: host?.getAttribute('data-idm-capsule'),
+      mode: host?.getAttribute('data-idm-mode'),
+      shadowRootIsNull: host?.shadowRoot === null,
+    };
   });
-  assert.equal(capsuleInfo.attr, 'diet_drift', 'Dynamic Island capsule reports diet_drift attribute');
+  assert.equal(capsuleInfo.attr, 'rapid_switch', 'Dynamic Island capsule reports rapid_switch attribute');
+  assert.equal(capsuleInfo.mode, 'deep_work', 'Dynamic Island capsule records active deep_work mode');
   assert.equal(capsuleInfo.shadowRootIsNull, true, 'Dynamic Island capsule uses closed Shadow DOM');
-  pass('Phase B: closed Shadow-DOM Dynamic Island diet capsule attaches cleanly on recipe drift');
+  pass('Phase B: Bilibili content in deep_work triggers zero topic-policing nudge; rapid <15s bouncing attaches closed Shadow-DOM rapid_switch capsule');
 
   // Verify 1-click site block/restore and pocket diet mode switcher in popup
   await popup.bringToFront();

@@ -6,7 +6,7 @@ Information Diet Manager is an open-source, **local-first desktop application** 
 
 | Version / Branch | Security Updates |
 | --- | --- |
-| `main` (current preview, extension `0.5.0`) | Supported |
+| `main` (current preview, extension `0.6.0`) | Supported |
 | Older snapshots / commits | Best-effort; please upgrade to `main` |
 
 ## Loopback Threat Model & Dual-Key Isolation

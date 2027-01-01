@@ -271,8 +271,8 @@
 
 <script setup>
 import { ref, computed, onUnmounted } from 'vue'
-import { formatDwellDuration, classifyDigestionTier } from '../dashboard-data.js'
-import { resolveStarCategory } from '../cyber-charts.js'
+import { formatDwellDuration, classifyRecordDigestionTier } from '../dashboard-data.js'
+import { resolveStarCategory, isCrossTopicBridge } from '../cyber-charts.js'
 import { useMarkdownExport } from '../composables/useMarkdownExport.js'
 import { copyTextToClipboard, localIsoDate } from '../composables/useErrorFormatting.js'
 
@@ -286,6 +286,7 @@ const props = defineProps({
   analysis: { type: Object, required: true },
   metabolism: { type: Object, default: null },
   recordsItems: { type: Array, default: () => [] },
+  categoryMap: { type: Object, default: null },
   topicBreakdown: { type: Array, default: () => [] },
   activeCategory: { type: String, default: 'global' },
   activeTopicLabel: { type: String, default: '' },
@@ -437,6 +438,19 @@ const scopedStars = computed(() => {
   return validNodes.filter(s => resolveStarCategory(s) === props.activeCategory)
 })
 
+const resolvedCategoryMap = computed(() => {
+  if (props.categoryMap instanceof Map) return props.categoryMap
+  const nodes = props.metabolism?.constellation?.nodes
+  if (!Array.isArray(nodes) || !nodes.length) return null
+  const map = new Map()
+  for (const s of nodes) {
+    if (s && typeof s === 'object' && s.id !== null && s.id !== undefined) {
+      map.set(String(s.id), resolveStarCategory(s))
+    }
+  }
+  return map
+})
+
 // Aligns 1:1 with RecordsDrawer digestionTier when global so opened drawer tab count matches;
 // scopes cleanly to constellation category stars when a specific topic is selected.
 const digestionStats = computed(() => {
@@ -451,15 +465,8 @@ const digestionStats = computed(() => {
       if (!item || typeof item !== 'object') continue
       const rawMs = Number(item?.attention?.total_dwell_ms)
       const ms = Number.isFinite(rawMs) && rawMs > 0 ? rawMs : 0
-      const rawScroll = item?.attention?.max_scroll_pct
-      const sc = typeof rawScroll === 'number' && Number.isFinite(rawScroll) ? rawScroll : null
       totalMs += ms
-      const tier = classifyDigestionTier({
-        url: item?.url || '',
-        dwellMs: ms,
-        scrollPct: sc,
-        digestionOverride: item?.curation?.digestion_override || null,
-      })
+      const tier = classifyRecordDigestionTier(item, { categoryMap: resolvedCategoryMap.value })
       if (tier === 'deep') {
         deepCount++
       } else if (tier === 'continue') {
@@ -503,6 +510,11 @@ const digestionStats = computed(() => {
     }
   }
 
+  const recordById = new Map(
+    props.recordsItems
+      .filter(it => it && typeof it === 'object' && it.id !== null && it.id !== undefined)
+      .map(it => [String(it.id), it])
+  )
   let deepCount = 0
   let continueCount = 0
   let totalMs = 0
@@ -511,10 +523,12 @@ const digestionStats = computed(() => {
   for (const s of scopedStars.value) {
     const rawMs = Number(s?.dwell_ms)
     const ms = Number.isFinite(rawMs) && rawMs > 0 ? rawMs : 0
-    const rawScroll = s?.scroll_pct
-    const sc = typeof rawScroll === 'number' && Number.isFinite(rawScroll) ? rawScroll : null
     totalMs += ms
-    const tier = classifyDigestionTier({ url: s?.url || '', dwellMs: ms, scrollPct: sc })
+    const rec = s?.id !== null && s?.id !== undefined ? recordById.get(String(s.id)) : null
+    const mergedStar = rec
+      ? { ...s, curation: rec.curation, nutrition: rec.nutrition }
+      : s
+    const tier = classifyRecordDigestionTier(mergedStar)
     if (tier === 'deep') {
       deepCount++
     } else if (tier === 'continue') {
@@ -600,6 +614,7 @@ const topBridgePairText = computed(() => {
   const catById = new Map(nodes.map(s => [s.id, resolveStarCategory(s)]))
   const pairCounts = new Map()
   for (const e of edges) {
+    if (!isCrossTopicBridge(e, catById)) continue
     const ca = catById.get(e.source)
     const cb = catById.get(e.target)
     if (!ca || !cb || ca === cb) continue
@@ -1019,7 +1034,7 @@ function exportShareCardPng() {
   border-radius: var(--radius-xl);
   position: relative;
 }
-:global(.spatial-shell.light-mode) .diet-receipt {
+:global(.spatial-shell.light-mode .diet-receipt) {
   background: var(--surface-card, #ffffff);
   box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
 }
@@ -1063,7 +1078,7 @@ function exportShareCardPng() {
 .archetype-badge.tone-emerald {
   color: #6bc4a0;
 }
-:global(.spatial-shell.light-mode) .archetype-badge.tone-emerald {
+:global(.spatial-shell.light-mode .diet-receipt .archetype-badge.tone-emerald) {
   color: #177352;
 }
 .archetype-badge.tone-cyan {
@@ -1072,7 +1087,7 @@ function exportShareCardPng() {
 .archetype-badge.tone-amber {
   color: #d4a66a;
 }
-:global(.spatial-shell.light-mode) .archetype-badge.tone-amber {
+:global(.spatial-shell.light-mode .diet-receipt .archetype-badge.tone-amber) {
   color: #8f6324;
 }
 .archetype-badge::after {
@@ -1134,8 +1149,8 @@ function exportShareCardPng() {
 .receipt-tool-btn.done {
   color: #6bc4a0;
 }
-:global(.spatial-shell.light-mode) .receipt-tool-btn.done,
-:global(.spatial-shell.light-mode) .receipt-tool-btn.done:hover {
+:global(.spatial-shell.light-mode .diet-receipt .receipt-tool-btn.done),
+:global(.spatial-shell.light-mode .diet-receipt .receipt-tool-btn.done:hover) {
   color: #177352;
 }
 
@@ -1164,7 +1179,7 @@ function exportShareCardPng() {
   border-left: 1px solid rgba(255, 255, 255, 0.05);
   border-radius: 0;
 }
-:global(.spatial-shell.light-mode) .receipt-stub + .receipt-stub {
+:global(.spatial-shell.light-mode .diet-receipt .receipt-stub + .receipt-stub) {
   border-left-color: rgba(15, 23, 42, 0.055);
 }
 .receipt-stub:first-child {
@@ -1180,7 +1195,7 @@ function exportShareCardPng() {
 .interactive-stub:hover {
   background: rgba(255, 255, 255, 0.028);
 }
-:global(.spatial-shell.light-mode) .interactive-stub:hover {
+:global(.spatial-shell.light-mode .diet-receipt .interactive-stub:hover) {
   background: rgba(15, 23, 42, 0.025);
 }
 .receipt-stub:disabled {
@@ -1359,9 +1374,9 @@ function exportShareCardPng() {
 
 @media (forced-colors: active) {
   .diet-receipt {
-    background: Canvas;
-    color: CanvasText;
-    border-color: ButtonBorder;
+    background: Canvas !important;
+    color: CanvasText !important;
+    border-color: ButtonBorder !important;
   }
   .seed-cap {
     background: Canvas;
@@ -1387,7 +1402,7 @@ function exportShareCardPng() {
     padding-top: 12px;
     margin-top: 6px;
   }
-  :global(.spatial-shell.light-mode) .receipt-stub:nth-child(n + 3) {
+  :global(.spatial-shell.light-mode .diet-receipt .receipt-stub:nth-child(n + 3)) {
     border-top-color: rgba(15, 23, 42, 0.055);
   }
 }
@@ -1415,7 +1430,7 @@ function exportShareCardPng() {
     border-left: none;
     border-top: 1px solid rgba(255, 255, 255, 0.05);
   }
-  :global(.spatial-shell.light-mode) .receipt-stub + .receipt-stub {
+  :global(.spatial-shell.light-mode .diet-receipt .receipt-stub + .receipt-stub) {
     border-top-color: rgba(15, 23, 42, 0.055);
   }
   .receipt-stub {

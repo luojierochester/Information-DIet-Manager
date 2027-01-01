@@ -4,7 +4,7 @@ const reasons = {
   invalid_token: '密钥格式不正确，请复制完整的采集密钥', not_paired: '请先配对本机采集密钥，现有队列仍保留',
   http_401: '采集密钥无效，请重新配对；记录仍保留', http_403: '权限或来源被拒绝，请检查采集密钥和本地服务配置',
   disabled: '采集与同步已暂停', filtered: '页面被净菜规则或域名名单跳过', queue_full: '队列已满，新增记录被拒收',
-  invalid_record: '记录格式不合格', invalid_url: '页面地址不合格', invalid_ack: '服务响应不符合入库确认契约，记录仍保留',
+  invalid_record: '记录格式不合格', invalid_url: '页面地址不合格', invalid_ack: '本机服务返回异常，记录已安全保留',
   invalid_settings: '配置不合格，请检查数值和域名', invalid_endpoint: '仅允许本机 HTTP/HTTPS 地址，路径须为 /collect',
   invalid_storage: '本地队列格式异常，未覆盖已有数据', storage_error: '本地存储或扩展操作失败，请重试',
   storage_quota_exceeded: '扩展本地存储空间已满，请先「立即同步」或「清空队列」后重试',
@@ -15,16 +15,16 @@ const reasons = {
 };
 const MODE_HINTS = {
   sync: '跟随本地工作台联动',
-  balanced: '均衡膳食 · 兼顾长篇细嚼与多元风味涉猎',
-  deep_work: '原切深读 · 细嚼慢咽长篇好内容，少吃短促碎片零食',
-  exploration: '风味漫游 · 拓宽跨界口味，跳出单一算法投喂',
-  detox: '低钠清淡 · 收敛高频秒关连刷与强争议情绪过载',
+  balanced: '均衡 · 日常节奏，4 次快切或连刷 5 分钟轻提醒',
+  deep_work: '深读 · 保护专注，3 次快切或连刷 3 分钟轻提醒',
+  exploration: '漫游 · 宽松涉猎，6 次快切或连刷 6 分钟轻提醒',
+  detox: '清淡 · 减少刷流，3 次快切或连刷 2 分钟轻提醒',
 };
 const SERVER_MODE_LABELS = {
-  balanced: '均衡膳食',
-  deep_work: '原切深读',
-  exploration: '风味漫游',
-  detox: '低钠清淡',
+  balanced: '均衡',
+  deep_work: '深读',
+  exploration: '漫游',
+  detox: '清淡',
 };
 const ALL_WEB_ORIGINS = ['http://*/*', 'https://*/*'];
 function explain(reason) {
@@ -411,7 +411,7 @@ function renderPermissionUI() {
     } else if (permissionState.activeTabGranted) {
       noteEl.textContent = '当前网站已授权，点击右上角「开启」即可记录，或扩展至所有网页。';
     } else {
-      noteEl.textContent = '仅在你允许的网站记录阅读时长与文章摘要，绝不拦截网页，数据仅留本机回环。';
+      noteEl.textContent = '仅在你允许的网站记录阅读时长与文章摘要，绝不拦截网页，数据只留在你的电脑本地。';
     }
   }
   const summaryEl = $('permScopeSummary');
@@ -462,7 +462,7 @@ function renderActiveSiteCard() {
     setTextWithTitle(
       hostEl,
       activeTabInfo.isLoopback
-        ? `${activeTabInfo.host}（本机回环）`
+        ? `${activeTabInfo.host}（本机地址）`
         : activeTabInfo.isPrivate
           ? `${activeTabInfo.host}（内网隔离）`
           : '浏览器系统页 / 新标签页',
@@ -730,7 +730,7 @@ $('grantCurrentSiteBtn')?.addEventListener('click', () => {
 });
 
 $('grantAllSitesBtn')?.addEventListener('click', () => handleOriginGrantClick(ALL_WEB_ORIGINS, {
-  successMessage: '已授权所有 HTTP(S) 网页并开启记录，数据仅保存在本机回环。',
+  successMessage: '已授权所有 HTTP(S) 网页并开启记录，数据只留在你的电脑本地。',
 }));
 
 $('grantSiteBtn')?.addEventListener('click', () => {

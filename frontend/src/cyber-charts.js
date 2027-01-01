@@ -62,6 +62,14 @@ export function resolveStarCategory(star) {
   return rawCh && Object.hasOwn(CHANNEL_TO_CATEGORY, rawCh) ? CHANNEL_TO_CATEGORY[rawCh] : 'other'
 }
 
+export function isCrossTopicBridge(edge, catById) {
+  if (!edge || typeof edge !== 'object') return false
+  if (typeof edge.cross_topic === 'boolean') return edge.cross_topic
+  const catA = catById?.get(edge.source)
+  const catB = catById?.get(edge.target)
+  return Boolean(catA && catB && catA !== catB)
+}
+
 const percentage = value => typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 100 ? value : null
 const colorFor = (key, settings) => Object.hasOwn(COLORS, key) ? COLORS[key] : settings.themeColor
 const emptySeries = () => ({ dates: [], repeat: [], positive: [], neutral: [], negative: [] })
@@ -395,12 +403,12 @@ function buildConstellationSeries(constellation, category, settings, ui, labels,
     : 1
   const preserveAspect = (scaledSpanX === 0 || scaledSpanY === 0) ? undefined : 'contain'
 
-  const hasCrossTopicEdge = (constellation.edges || []).some(
-    edge => starCatMap.get(edge.source) !== starCatMap.get(edge.target)
-  )
+  const edgesList = constellation.edges || []
+  const hasExplicitCrossTopic = edgesList.some(edge => typeof edge.cross_topic === 'boolean')
+  const hasCrossTopicEdge = edgesList.some(edge => isCrossTopicBridge(edge, starCatMap))
   const isCrossBridge = edge => (
-    hasCrossTopicEdge
-      ? starCatMap.get(edge.source) !== starCatMap.get(edge.target)
+    (hasExplicitCrossTopic || hasCrossTopicEdge)
+      ? isCrossTopicBridge(edge, starCatMap)
       : Boolean(edge.bridge)
   )
 

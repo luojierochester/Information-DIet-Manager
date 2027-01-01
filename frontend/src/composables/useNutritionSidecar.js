@@ -1,6 +1,80 @@
 // Optional Sidecar AI Nutritionist composable: configuration, unsaved-draft preservation,
-// Ollama probing, API key clearing, batch enrichment, and per-item nutrition cards.
+// Ollama probing, live loopback connection test, API key clearing, batch enrichment, and per-item cards.
 import { ref, reactive, watch } from 'vue'
+
+const OLLAMA_EMBED_MODEL_RE = /(?:^|[:/_-])(?:embed|bge-|mxbai-embed|nomic-embed|snowflake-arctic-embed|all-minilm)/i
+
+/**
+ * Return true when an Ollama tag looks like an embedding-only model (cannot answer /api/chat).
+ *
+ * @param {string} modelTag
+ * @returns {boolean}
+ */
+export function isOllamaEmbeddingModel(modelTag) {
+  if (typeof modelTag !== 'string') return false
+  const clean = modelTag.trim().toLowerCase()
+  if (!clean) return false
+  return clean.includes('embed') || OLLAMA_EMBED_MODEL_RE.test(clean)
+}
+
+/**
+ * Separate chat-capable Ollama tags from embedding-only tags and order the recommended tag first.
+ *
+ * @param {Array<string>} models
+ * @param {string | null} [recommendedModel=null]
+ */
+export function partitionOllamaModels(models, recommendedModel = null) {
+  const list = Array.isArray(models)
+    ? [...new Set(models.filter(m => typeof m === 'string' && m.trim().length > 0).map(m => m.trim()))]
+    : []
+  const chatModels = []
+  const embeddingModels = []
+  for (const tag of list) {
+    if (isOllamaEmbeddingModel(tag)) embeddingModels.push(tag)
+    else chatModels.push(tag)
+  }
+  const rec = typeof recommendedModel === 'string' && recommendedModel.trim() ? recommendedModel.trim() : null
+  if (rec && chatModels.includes(rec)) {
+    chatModels.splice(chatModels.indexOf(rec), 1)
+    chatModels.unshift(rec)
+  }
+  return { chatModels, embeddingModels, recommended: rec && chatModels.includes(rec) ? rec : (chatModels[0] || null) }
+}
+
+/**
+ * Format a Contract B `POST /nutrition/ollama/test` response into plain-language UI text.
+ *
+ * @param {Record<string, any> | null} result
+ * @param {Record<string, any>} t
+ */
+export function formatOllamaTestResultMessage(result, t) {
+  if (!result || typeof result !== 'object') return ''
+  if (result.errorText) return result.errorText
+  const modelName = result.model || ''
+  switch (result.statusCode) {
+    case 'ready': {
+      const ms = typeof result.latencyMs === 'number' && Number.isFinite(result.latencyMs) && result.latencyMs >= 0
+        ? Math.round(result.latencyMs)
+        : null
+      if (ms !== null && t.llmOllamaTestReady) {
+        return t.llmOllamaTestReady.replace('{model}', modelName || 'Ollama').replace('{ms}', String(ms))
+      }
+      return (t.llmOllamaTestReadyNoMs || t.llmOllamaTestReady || 'Ready').replace('{model}', modelName || 'Ollama').replace('{ms}', '—')
+    }
+    case 'ollama_unreachable':
+      return t.llmOllamaTestUnreachable || t.llmOllamaOffline
+    case 'no_models_installed':
+      return t.llmOllamaTestNoModels || t.llmOllamaNoModels
+    case 'model_not_installed':
+      return (t.llmOllamaTestNotInstalled || t.llmOllamaNoModels).replace('{model}', modelName || '—')
+    case 'inference_timeout':
+      return t.llmOllamaTestTimeout || t.errorOffline
+    case 'invalid_model_output':
+      return t.llmOllamaTestInvalidOutput || t.llmOllamaTestFailed
+    default:
+      return t.llmOllamaTestFailed || t.failedOperation
+  }
+}
 
 /**
  * Manage AI Nutritionist sidecar configuration and per-item / batch analysis requests.
@@ -50,14 +124,35 @@ export function useNutritionSidecar({
   )
 
   const nutritionSaving = ref(false)
+  const nutritionProbing = ref(false)
+  const nutritionTesting = ref(false)
   const nutritionBatchLoading = ref(false)
   const nutritionMessage = ref('')
   const nutritionIsError = ref(false)
+  const ollamaTestResult = ref(null)
   const drawerNutritionLoadingId = ref(null)
   const drawerNutritionLoadingMap = reactive({})
+  let probeController = null
+
+  watch(
+    () => [nutritionDraft.provider, nutritionDraft.baseUrl, nutritionDraft.model],
+    () => {
+      if (!syncingNutritionDraft) {
+        ollamaTestResult.value = null
+      }
+    }
+  )
+
+  function abortPendingProbe() {
+    probeController?.abort()
+    probeController = null
+  }
 
   function clearNutritionTransientLoading() {
+    abortPendingProbe()
     nutritionSaving.value = false
+    nutritionProbing.value = false
+    nutritionTesting.value = false
     nutritionBatchLoading.value = false
     for (const k of Object.keys(drawerNutritionLoadingMap)) delete drawerNutritionLoadingMap[k]
     drawerNutritionLoadingId.value = null
@@ -68,6 +163,7 @@ export function useNutritionSidecar({
     nutritionConfig.value = null
     nutritionMessage.value = ''
     nutritionIsError.value = false
+    ollamaTestResult.value = null
     syncingNutritionDraft = true
     try {
       nutritionDraft.provider = 'disabled'
@@ -98,19 +194,28 @@ export function useNutritionSidecar({
     }
   }
 
-  async function loadNutritionConfig(probe = false, { surfaceErrors = false, preserveDraft = false } = {}) {
+  async function loadNutritionConfig(
+    probe = false,
+    { surfaceErrors = false, preserveDraft = false, ollamaEndpoint = null, signal = undefined } = {}
+  ) {
     const api = getApi()
-    if (isDisposed() || !connected.value || !api) return
+    if (isDisposed() || !connected.value || !api) return false
     const epoch = getEpoch()
     try {
-      const { data } = await api.get('/nutrition/config', { params: probe ? { probe_ollama: true } : undefined })
-      if (!isDisposed() && epoch === getEpoch()) {
+      const params = probe ? { probe_ollama: true } : undefined
+      if (probe && typeof ollamaEndpoint === 'string' && ollamaEndpoint.trim()) {
+        params.ollama_endpoint = ollamaEndpoint.trim()
+      }
+      const { data } = await api.get('/nutrition/config', { params, signal })
+      if (!isDisposed() && epoch === getEpoch() && !signal?.aborted) {
         if (preserveDraft) {
           if (data && typeof data === 'object') nutritionConfig.value = data
         } else {
           syncNutritionDraftFromConfig(data, { forceDraft: false })
         }
+        return true
       }
+      return false
     } catch (error) {
       if (!isDisposed() && epoch === getEpoch() && error.message === 'HTTP_401') {
         onUnauthorized()
@@ -118,29 +223,116 @@ export function useNutritionSidecar({
         nutritionIsError.value = true
         nutritionMessage.value = formatError(error)
       }
+      return false
     }
   }
 
-  async function probeOllamaModels() {
+  async function probeOllamaModels({ silent = false } = {}) {
     const api = getApi()
     if (isDisposed() || !connected.value || !api || nutritionSaving.value) return
-    nutritionSaving.value = true
-    nutritionMessage.value = ''
-    nutritionIsError.value = false
+    abortPendingProbe()
+    const controller = new AbortController()
+    probeController = controller
+    nutritionProbing.value = true
+    if (!silent) {
+      nutritionMessage.value = ''
+      nutritionIsError.value = false
+    }
     const epoch = getEpoch()
     try {
-      await loadNutritionConfig(true, { surfaceErrors: true, preserveDraft: true })
-      if (!isDisposed() && epoch === getEpoch() && nutritionConfig.value?.ollama_models?.length && !nutritionDraft.model.trim()) {
-        nutritionDraft.model = nutritionConfig.value.ollama_models[0]
+      const endpoint = nutritionDraft.baseUrl.trim() || undefined
+      const ok = await loadNutritionConfig(true, {
+        surfaceErrors: !silent,
+        preserveDraft: true,
+        ollamaEndpoint: endpoint,
+        signal: controller.signal,
+      })
+      if (ok && !isDisposed() && epoch === getEpoch() && probeController === controller && nutritionConfig.value) {
+        const { chatModels, recommended } = partitionOllamaModels(
+          nutritionConfig.value.ollama_models || [],
+          nutritionConfig.value.recommended_ollama_model || null
+        )
+        const currentModel = nutritionDraft.model.trim()
+        if (recommended && (!currentModel || (currentModel === 'qwen2.5:3b' && !chatModels.includes(currentModel)))) {
+          syncingNutritionDraft = true
+          try {
+            nutritionDraft.model = recommended
+          } finally {
+            syncingNutritionDraft = false
+          }
+        }
       }
     } finally {
-      if (!isDisposed() && epoch === getEpoch()) nutritionSaving.value = false
+      if (probeController === controller) {
+        probeController = null
+        if (!isDisposed() && epoch === getEpoch()) nutritionProbing.value = false
+      }
+    }
+  }
+
+  async function testOllamaConnection() {
+    const api = getApi()
+    if (isDisposed() || !connected.value || !api || maintenance.value || nutritionSaving.value || nutritionTesting.value) return null
+    abortPendingProbe()
+    nutritionProbing.value = false
+    nutritionTesting.value = true
+    ollamaTestResult.value = null
+    const epoch = getEpoch()
+    try {
+      const payload = {}
+      const trimmedUrl = nutritionDraft.baseUrl.trim()
+      const trimmedModel = nutritionDraft.model.trim()
+      if (trimmedUrl) payload.base_url = trimmedUrl
+      if (trimmedModel) payload.model = trimmedModel
+      const { data } = await api.post('/nutrition/ollama/test', payload, { timeoutMs: 15000 })
+      if (!isDisposed() && epoch === getEpoch()) {
+        const normalized = {
+          ok: Boolean(data?.ok),
+          statusCode: typeof data?.status_code === 'string' ? data.status_code : 'inference_failed',
+          reachable: Boolean(data?.reachable),
+          endpoint: typeof data?.endpoint === 'string' ? data.endpoint : trimmedUrl,
+          model: typeof data?.model === 'string' ? data.model : (trimmedModel || null),
+          modelInstalled: Boolean(data?.model_installed),
+          installedModels: Array.isArray(data?.installed_models) ? data.installed_models : [],
+          recommendedModel: typeof data?.recommended_model === 'string' ? data.recommended_model : null,
+          latencyMs: typeof data?.latency_ms === 'number' && Number.isFinite(data.latency_ms) ? Math.round(data.latency_ms) : null,
+        }
+        ollamaTestResult.value = normalized
+        // Sync live discovery status into config readout without altering saved provider or persisting config
+        if (nutritionConfig.value && typeof nutritionConfig.value === 'object') {
+          nutritionConfig.value = {
+            ...nutritionConfig.value,
+            ollama_detected: normalized.reachable,
+            ollama_models: normalized.installedModels,
+            recommended_ollama_model: normalized.recommendedModel,
+          }
+        }
+        return normalized
+      }
+      return null
+    } catch (error) {
+      if (!isDisposed() && epoch === getEpoch()) {
+        if (error.message === 'HTTP_401') {
+          onUnauthorized()
+        } else if (error.name !== 'AbortError') {
+          ollamaTestResult.value = {
+            ok: false,
+            statusCode: 'request_error',
+            errorText: formatError(error),
+          }
+        }
+      }
+      return null
+    } finally {
+      if (!isDisposed() && epoch === getEpoch()) nutritionTesting.value = false
     }
   }
 
   async function saveNutritionConfig() {
     const api = getApi()
     if (isDisposed() || !connected.value || !api || maintenance.value || nutritionSaving.value) return
+    abortPendingProbe()
+    nutritionProbing.value = false
     nutritionSaving.value = true
     nutritionMessage.value = ''
     nutritionIsError.value = false
@@ -321,15 +513,19 @@ export function useNutritionSidecar({
     nutritionDraft,
     nutritionDraftDirty,
     nutritionSaving,
+    nutritionProbing,
+    nutritionTesting,
     nutritionBatchLoading,
     nutritionMessage,
     nutritionIsError,
+    ollamaTestResult,
     drawerNutritionLoadingId,
     drawerNutritionLoadingMap,
     clearNutritionTransientLoading,
     resetNutritionState,
     loadNutritionConfig,
     probeOllamaModels,
+    testOllamaConnection,
     saveNutritionConfig,
     clearNutritionApiKey,
     runBatchNutrition,

@@ -71,6 +71,30 @@
             </div>
             <span v-if="ring.score === null" class="readout-desc">{{ ring.emptyHint }}</span>
           </div>
+
+          <!-- 4th Unique Dimension: Revisit (archive-derived companion axis, separated from 3 dial rings) -->
+          <div
+            v-if="hasCompassContext"
+            class="ring-readout-row ring-revisit-companion"
+            data-testid="compass-axis-revisit"
+            :title="t.compassAxisRevisitHint"
+          >
+            <div class="readout-title-line">
+              <span class="readout-pip ring-tone-revisit"></span>
+              <span class="readout-name">{{ t.compassAxisRevisit }}</span>
+              <strong class="readout-score" :class="{ 'is-unmeasured': !revisitAxis.measured }">
+                {{ revisitAxis.measured ? `${revisitAxis.score}%` : '—' }}
+              </strong>
+            </div>
+            <div class="ring-micro-bar" aria-hidden="true">
+              <div
+                v-if="revisitAxis.measured"
+                class="ring-micro-fill ring-tone-revisit"
+                :style="{ width: `${revisitAxis.score}%` }"
+              ></div>
+            </div>
+            <span v-if="!revisitAxis.measured" class="readout-desc">{{ t.compassRevisitEmptyHint }}</span>
+          </div>
         </div>
       </div>
 
@@ -134,7 +158,7 @@
       </div>
     </div>
 
-    <!-- Compact 4-Axis Reading Balance Compass (shown when metabolism or records exist) -->
+    <!-- Quiet 1-Line Qualitative Reading Balance Verdict (zero duplicate metrics) -->
     <ReadingBalanceCompass
       v-if="hasCompassContext"
       :metabolism="metabolism"
@@ -240,6 +264,7 @@ import { ref, computed, nextTick } from 'vue'
 import { DIET_MODES } from '../i18n/messages.js'
 import { formatDwellDuration } from '../dashboard-data.js'
 import { safeExternalHttpUrl } from '../composables/useErrorFormatting.js'
+import { computeReadingBalance } from '../composables/useReadingSignature.js'
 import ReadingBalanceCompass from './ReadingBalanceCompass.vue'
 
 const props = defineProps({
@@ -253,6 +278,11 @@ const props = defineProps({
 
 const hasCompassContext = computed(() => (
   Boolean(props.metabolism) || (Array.isArray(props.recordsItems) && props.recordsItems.length > 0)
+))
+
+const readingBalance = computed(() => computeReadingBalance(props.metabolism, props.recordsItems))
+const revisitAxis = computed(() => (
+  readingBalance.value.axes.find(a => a.id === 'revisit') || { id: 'revisit', score: null, measured: false }
 ))
 
 const emit = defineEmits(['select-diet-mode', 'inspect-item'])
@@ -463,16 +493,18 @@ const serendipity = computed(() => (
   --ring-deep: #5b9bd5;
   --ring-calm: #3fa882;
   --ring-entropy: #8e86c9;
+  --ring-revisit: #c99b59;
   display: flex;
   flex-direction: column;
-  gap: 24px;
+  gap: 20px;
   padding-top: 22px;
   border-top: 1px solid var(--hairline);
 }
-:global(.spatial-shell.light-mode) .metabolism-observatory {
+:global(.spatial-shell.light-mode .metabolism-observatory) {
   --ring-deep: #2f78be;
   --ring-calm: #1f8762;
   --ring-entropy: #6a5eb8;
+  --ring-revisit: #925b10;
 }
 
 .observatory-split {
@@ -504,7 +536,7 @@ const serendipity = computed(() => (
 .ring-track {
   stroke: rgba(255, 255, 255, 0.06);
 }
-:global(.spatial-shell.light-mode) .ring-track {
+:global(.spatial-shell.light-mode .metabolism-observatory .ring-track) {
   stroke: rgba(15, 23, 42, 0.06);
 }
 .ring-progress {
@@ -519,6 +551,8 @@ const serendipity = computed(() => (
 .ring-micro-fill.ring-tone-calm { background-color: var(--ring-calm); }
 .readout-pip.ring-tone-entropy,
 .ring-micro-fill.ring-tone-entropy { background-color: var(--ring-entropy); }
+.readout-pip.ring-tone-revisit,
+.ring-micro-fill.ring-tone-revisit { background-color: var(--ring-revisit); }
 
 .dial-center-readout {
   position: absolute;
@@ -550,14 +584,23 @@ const serendipity = computed(() => (
   flex: 1;
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 13px;
   min-width: 0;
 }
 .ring-readout-row {
   display: flex;
   flex-direction: column;
-  gap: 7px;
+  gap: 6px;
   cursor: help;
+}
+.ring-revisit-companion {
+  margin-top: 2px;
+  padding-top: 12px;
+  border-top: 1px solid var(--hairline);
+}
+.readout-score.is-unmeasured {
+  color: var(--text-tertiary);
+  font-weight: 450;
 }
 .readout-title-line {
   display: flex;
@@ -590,13 +633,13 @@ const serendipity = computed(() => (
 .ring-delta-inline.delta-up {
   color: #6bc4a0;
 }
-:global(.spatial-shell.light-mode) .ring-delta-inline.delta-up {
+:global(.spatial-shell.light-mode .metabolism-observatory .ring-delta-inline.delta-up) {
   color: #2f7d60;
 }
 .ring-delta-inline.delta-down {
   color: #d4a66a;
 }
-:global(.spatial-shell.light-mode) .ring-delta-inline.delta-down {
+:global(.spatial-shell.light-mode .metabolism-observatory .ring-delta-inline.delta-down) {
   color: #8f6324;
 }
 .ring-micro-bar {
@@ -606,7 +649,7 @@ const serendipity = computed(() => (
   background: rgba(255, 255, 255, 0.06);
   overflow: hidden;
 }
-:global(.spatial-shell.light-mode) .ring-micro-bar {
+:global(.spatial-shell.light-mode .metabolism-observatory .ring-micro-bar) {
   background: rgba(15, 23, 42, 0.06);
 }
 .ring-micro-fill {
@@ -713,13 +756,13 @@ const serendipity = computed(() => (
   overflow: hidden;
   transition: height 0.5s var(--spring-out), background-color 0.16s ease;
 }
-:global(.spatial-shell.light-mode) .eq-fill {
+:global(.spatial-shell.light-mode .metabolism-observatory .eq-fill) {
   background: rgba(15, 23, 42, 0.16);
 }
 .eq-fill.is-idle {
   background: rgba(148, 163, 184, 0.14);
 }
-:global(.spatial-shell.light-mode) .eq-fill.is-idle {
+:global(.spatial-shell.light-mode .metabolism-observatory .eq-fill.is-idle) {
   background: rgba(15, 23, 42, 0.08);
 }
 .eq-fill.is-missing {
@@ -727,14 +770,14 @@ const serendipity = computed(() => (
   border: 1px dashed rgba(148, 163, 184, 0.34);
   box-sizing: border-box;
 }
-:global(.spatial-shell.light-mode) .eq-fill.is-missing {
+:global(.spatial-shell.light-mode .metabolism-observatory .eq-fill.is-missing) {
   background: transparent;
   border: 1px dashed rgba(15, 23, 42, 0.34);
 }
 .eq-col.is-hovered .eq-fill {
   background: rgba(203, 213, 225, 0.55);
 }
-:global(.spatial-shell.light-mode) .eq-col.is-hovered .eq-fill {
+:global(.spatial-shell.light-mode .metabolism-observatory .eq-col.is-hovered .eq-fill) {
   background: rgba(15, 23, 42, 0.32);
 }
 .eq-jade-core {
@@ -770,7 +813,7 @@ const serendipity = computed(() => (
   background: rgba(255, 255, 255, 0.045);
   flex-wrap: wrap;
 }
-:global(.spatial-shell.light-mode) .mode-pills {
+:global(.spatial-shell.light-mode .metabolism-observatory .mode-pills) {
   background: rgba(15, 23, 42, 0.045);
 }
 .mode-pill {
@@ -795,7 +838,7 @@ const serendipity = computed(() => (
   color: var(--text-primary);
   font-weight: 560;
 }
-:global(.spatial-shell.light-mode) .mode-pill.active {
+:global(.spatial-shell.light-mode .metabolism-observatory .mode-pill.active) {
   background: #ffffff;
   box-shadow: 0 1px 2px rgba(15, 23, 42, 0.08);
 }
@@ -886,7 +929,7 @@ const serendipity = computed(() => (
 .gem-match.is-starred-gem {
   color: #d6c39c;
 }
-:global(.spatial-shell.light-mode) .gem-match.is-starred-gem {
+:global(.spatial-shell.light-mode .metabolism-observatory .gem-match.is-starred-gem) {
   color: #7c6840;
 }
 .gem-host {
@@ -946,8 +989,8 @@ const serendipity = computed(() => (
   }
   .mode-pill.active {
     forced-color-adjust: none;
-    background: SelectedItem;
-    color: SelectedItemText;
+    background: SelectedItem !important;
+    color: SelectedItemText !important;
   }
   .ring-micro-fill {
     forced-color-adjust: none;

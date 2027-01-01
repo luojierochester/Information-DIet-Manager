@@ -8,7 +8,7 @@
   let visibleSince = null, accumulatedDwellMs = 0, maxScrollPct = null;
   let lastFlushedDwellMs = 0, lastFlushedScrollPct = null, lastFlushedAt = -Infinity;
   let feedUrl = '', feedStartedAt = 0, feedVisibleSince = null, feedDwellMs = 0;
-  let feedScrollBursts = 0, feedLastBurstY = 0, feedLastFlushedDwellMs = 0, feedLastFlushedAt = -Infinity, feedNudged = false;
+  let feedScrollBursts = 0, feedLastBurstY = 0, feedLastFlushedDwellMs = 0, feedLastFlushedAt = -Infinity, feedNudged = false, feedNudgeChecking = false;
   let busy = false, pending = false, timer = null, firstScheduled = null;
   let lastAttempt = -Infinity, retryDelay = 5000, retryUntil = -Infinity;
   const MAX_DWELL_TICK_MS = 60000;
@@ -409,7 +409,8 @@
     const host = document.createElement('div');
     if (!host || typeof host.attachShadow !== 'function') return;
     host.id = 'idm-ambient-focus-host';
-    host.setAttribute('data-idm-capsule', nudge.kind || 'nudge');
+    const safeKind = nudge.kind === 'feed_snacking' || nudge.kind === 'rapid_switch' ? nudge.kind : 'rhythm';
+    host.setAttribute('data-idm-capsule', safeKind);
     let shadow;
     try {
       shadow = host.attachShadow({ mode: 'closed' });
@@ -418,19 +419,25 @@
     }
     if (!shadow) return;
     const modeNames = {
-      deep_work: '原切深读食谱',
-      detox: '低钠清淡食谱',
-      exploration: '风味漫游食谱',
-      balanced: '均衡膳食食谱',
+      deep_work: '深读',
+      detox: '清淡',
+      exploration: '漫游',
+      balanced: '均衡',
     };
-    const modeLabel = typeof nudge.mode === 'string' && Object.hasOwn(modeNames, nudge.mode)
-      ? modeNames[nudge.mode] : '原切深读食谱';
-    const copyText = nudge.kind === 'feed_snacking'
-      ? `瀑布流零嘴提醒 · 已在信息流连续刷动 ${nudge.minutes || 3} 分钟，想换道耐嚼长文吗？`
-      : nudge.kind === 'diet_drift'
-        ? `饮食节律提醒 · 当前为「${modeLabel}」，留意短促碎片零食摄入`
-        : `细嚼慢咽提醒 · 近 10 分钟连续快刷 ${nudge.count || 4} 页，不妨放慢节奏`;
-    const orbColor = nudge.kind === 'diet_drift' ? '#38bdf8' : (nudge.kind === 'feed_snacking' ? '#a78bfa' : '#fbbf24');
+    const safeMode = typeof nudge.mode === 'string' && Object.hasOwn(modeNames, nudge.mode)
+      ? nudge.mode : '';
+    const modeLabel = safeMode ? modeNames[safeMode] : '均衡';
+    if (safeMode) host.setAttribute('data-idm-mode', safeMode);
+    const minutes = Number.isFinite(Number(nudge.minutes)) && Number(nudge.minutes) >= 1
+      ? Math.round(Number(nudge.minutes)) : 3;
+    const count = Number.isFinite(Number(nudge.count)) && Number(nudge.count) >= 1
+      ? Math.trunc(Number(nudge.count)) : 3;
+    const copyText = safeKind === 'feed_snacking'
+      ? `已在信息流刷了 ${minutes} 分钟，要不要换篇想读的长文？`
+      : safeKind === 'rapid_switch'
+        ? `近 10 分钟快速切过 ${count} 页，慢下来挑一篇细读吧`
+        : `当前「${modeLabel}」节律，慢下来挑一篇细读吧`;
+    const orbColor = safeKind === 'feed_snacking' ? '#a78bfa' : (safeKind === 'rapid_switch' ? '#fbbf24' : '#38bdf8');
     const cssText = [
       ':host { all: initial; position: fixed; top: 16px; right: 16px; z-index: 2147483646; pointer-events: none; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei UI", "Noto Sans CJK SC", "Source Han Sans SC", system-ui, sans-serif; }',
       '.island { pointer-events: auto; display: inline-flex; align-items: center; gap: 10px; max-width: min(440px, calc(100vw - 32px)); padding: 9px 14px; border-radius: 999px; background: rgba(10, 15, 28, 0.86); backdrop-filter: blur(24px) saturate(180%); -webkit-backdrop-filter: blur(24px) saturate(180%); border: 1px solid rgba(255, 255, 255, 0.18); box-shadow: inset 0 1px 0.5px rgba(255, 255, 255, 0.22), 0 14px 36px -8px rgba(0, 0, 0, 0.55); color: #f8fafc; font-size: 12.5px; line-height: 1.35; animation: island-in 0.42s cubic-bezier(0.22, 1, 0.36, 1) both; }',
@@ -620,24 +627,29 @@
         },
       });
     }
-    if (!resetSession && !forcePause && !feedNudged && supportsShadowDom && dwell >= 180000 && currentBursts >= 8) {
-      const res = await message({
-        type: 'CHECK_AMBIENT_NUDGE',
-        payload: {
-          channel: inferChannel(currentFeedUrl),
-          feedMode: true,
-          activeDwellMs: dwell,
-          scrollBursts: currentBursts,
-        },
-      });
-      if (!tornDown && cleanUrl(location.href) === currentFeedUrl && document.visibilityState === 'visible' && res?.ok && res.show) {
-        feedNudged = true;
-        renderAmbientCapsule(res);
+    if (!resetSession && !forcePause && !feedNudged && !feedNudgeChecking && supportsShadowDom && dwell >= 60000 && currentBursts >= 3) {
+      feedNudgeChecking = true;
+      try {
+        const res = await message({
+          type: 'CHECK_AMBIENT_NUDGE',
+          payload: {
+            channel: inferChannel(currentFeedUrl),
+            feedMode: true,
+            activeDwellMs: dwell,
+            scrollBursts: currentBursts,
+          },
+        });
+        if (!tornDown && feedStartedAt === currentFeedStart && cleanUrl(location.href) === currentFeedUrl && document.visibilityState === 'visible' && res?.ok && res.show) {
+          feedNudged = true;
+          renderAmbientCapsule(res);
+        }
+      } finally {
+        feedNudgeChecking = false;
       }
     }
     if (resetSession) {
       feedUrl = ''; feedStartedAt = 0; feedVisibleSince = null; feedDwellMs = 0;
-      feedScrollBursts = 0; feedLastBurstY = 0; feedLastFlushedDwellMs = 0; feedLastFlushedAt = -Infinity; feedNudged = false;
+      feedScrollBursts = 0; feedLastBurstY = 0; feedLastFlushedDwellMs = 0; feedLastFlushedAt = -Infinity; feedNudged = false; feedNudgeChecking = false;
     }
   }
   function schedule(delay = 1200, force = false) {
@@ -744,6 +756,7 @@
         feedLastFlushedDwellMs = 0;
         feedLastFlushedAt = nowMono;
         feedNudged = false;
+        feedNudgeChecking = false;
         retryDelay = 5000;
         return;
       }

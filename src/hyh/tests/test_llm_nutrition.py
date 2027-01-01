@@ -1,7 +1,7 @@
 """Contract, SSRF security, secret masking, and sidecar lifecycle tests for AI Nutritionist."""
 from __future__ import annotations
 
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 import json
 from pathlib import Path
 import threading
@@ -1155,3 +1155,538 @@ def test_load_raw_llm_config_requires_strict_bool_true_for_allow_remote_api(
     loaded_ok = llm_nutrition.load_raw_llm_config(db_file)
     assert loaded_ok["allow_remote_api"] is True
     assert loaded_ok["provider"] == "openai_compatible"
+
+
+def test_nutrition_config_ollama_probe_endpoint_and_embedding_model_filtering(isolated_client):
+    from src.hyh import llm_nutrition
+
+    client, _ = isolated_client
+    admin_headers = {"Authorization": f"Bearer {ADMIN_KEY}"}
+
+    # Pure helper priority & embedding model exclusion checks
+    assert llm_nutrition.is_ollama_embedding_model("nomic-embed-text:latest") is True
+    assert llm_nutrition.is_ollama_embedding_model("bge-m3:latest") is True
+    assert llm_nutrition.is_ollama_embedding_model("mxbai-embed-large:latest") is True
+    assert llm_nutrition.is_ollama_embedding_model("snowflake-arctic-embed:335m") is True
+    assert llm_nutrition.is_ollama_embedding_model("all-minilm:l6-v2") is True
+    assert llm_nutrition.is_ollama_embedding_model("qwen2.5:3b") is False
+    assert llm_nutrition.is_ollama_embedding_model("qwen3:4b") is False
+
+    assert llm_nutrition.select_recommended_ollama_model(
+        ["nomic-embed-text:latest", "bge-m3:latest", "gemma3:4b", "qwen3:4b", "qwen2.5:3b"]
+    ) == "qwen2.5:3b"
+    assert llm_nutrition.select_recommended_ollama_model(
+        ["nomic-embed-text:latest", "bge-m3:latest", "qwen3:4b", "gemma3:4b"]
+    ) == "qwen3:4b"
+    assert llm_nutrition.select_recommended_ollama_model(
+        ["nomic-embed-text:latest", "llama3.2:3b"]
+    ) == "llama3.2:3b"
+    assert llm_nutrition.select_recommended_ollama_model(
+        ["nomic-embed-text:latest", "bge-m3:latest", "mxbai-embed-large", "all-minilm:l6-v2"]
+    ) is None
+
+    # Local stub advertising embedding models first + a chat model
+    class MixedModelsHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            return
+
+        def do_GET(self):
+            if self.path == "/api/tags":
+                payload = {
+                    "models": [
+                        {"name": "nomic-embed-text:latest"},
+                        {"name": "bge-m3:latest"},
+                        {"name": "qwen3:4b"},
+                        {"name": "gemma3:1b"},
+                    ]
+                }
+                body = json.dumps(payload).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+    server = HTTPServer(("127.0.0.1", 0), MixedModelsHandler)
+    stub_url = f"http://127.0.0.1:{server.server_address[1]}"
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        # Without probe_ollama=true, probe fields are None and no network call occurs
+        base_cfg = client.get("/nutrition/config", headers=admin_headers)
+        assert base_cfg.status_code == 200
+        assert base_cfg.json()["provider"] == "disabled"
+        assert base_cfg.json()["recommended_ollama_model"] is None
+        assert base_cfg.json()["ollama_probe_endpoint"] is None
+
+        # Probe custom loopback endpoint without persisting config (provider remains disabled)
+        probed = client.get(
+            "/nutrition/config",
+            params={"probe_ollama": "true", "ollama_endpoint": stub_url},
+            headers=admin_headers,
+        )
+        assert probed.status_code == 200
+        data = probed.json()
+        assert data["provider"] == "disabled"
+        assert data["enabled"] is False
+        assert data["ollama_detected"] is True
+        assert data["ollama_probe_endpoint"] == stub_url
+        assert data["recommended_ollama_model"] == "qwen3:4b"
+        assert data["ollama_models"] == [
+            "nomic-embed-text:latest",
+            "bge-m3:latest",
+            "qwen3:4b",
+            "gemma3:1b",
+        ]
+
+        # Non-loopback / SSRF ollama_endpoint returns 400 without echoing input or modifying config
+        for bad_ep in (
+            "http://169.254.169.254:11434",
+            "https://evil.example.com:11434",
+            "http://user:pass@127.0.0.1:11434",
+            "http://127.0.0.1:11434?x=1",
+        ):
+            bad_res = client.get(
+                "/nutrition/config",
+                params={"probe_ollama": "true", "ollama_endpoint": bad_ep},
+                headers=admin_headers,
+            )
+            assert bad_res.status_code == 400
+            assert bad_ep not in bad_res.text
+
+        # Config was never mutated
+        after = client.get("/nutrition/config", headers=admin_headers).json()
+        assert after["provider"] == "disabled"
+        assert after["base_url"] == llm_nutrition.DEFAULT_OLLAMA_URL
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def test_ollama_live_test_endpoint_auth_ssrf_secret_isolation_and_fallback(
+    isolated_client, monkeypatch: pytest.MonkeyPatch
+):
+    import socket
+    from src.hyh import llm_nutrition
+
+    client, _ = isolated_client
+    admin_headers = {"Authorization": f"Bearer {ADMIN_KEY}"}
+    collector_headers = {"Authorization": f"Bearer {COLLECTOR_KEY}"}
+    confirm_headers = {**admin_headers, "X-IDM-Confirm": "update-llm-config"}
+
+    # 1. Auth & schema/body boundaries
+    assert client.post("/nutrition/ollama/test", json={}).status_code == 401
+    assert client.post("/nutrition/ollama/test", headers=collector_headers, json={}).status_code == 403
+    assert client.post("/nutrition/ollama/test", headers=admin_headers, json={"extra_field": 1}).status_code == 422
+    # Body > 2 KiB rejected with 413
+    oversize = client.post(
+        "/nutrition/ollama/test",
+        headers=admin_headers,
+        content=json.dumps({"model": "a" * 2200}),
+    )
+    assert oversize.status_code == 413
+
+    # 2. SSRF & DNS rebinding blocked BEFORE socket creation (HTTP + direct socket guard)
+    for bad_url in (
+        "http://169.254.169.254:11434",
+        "https://api.deepseek.com/v1",
+        "http://10.0.0.5:11434",
+        "http://0x7f000001:11434",
+        "http://user:pass@127.0.0.1:11434",
+    ):
+        res = client.post("/nutrition/ollama/test", headers=admin_headers, json={"base_url": bad_url})
+        assert res.status_code == 400
+    for bad_model in ("   ", "bad\nmodel", "bad\rmodel"):
+        res = client.post(
+            "/nutrition/ollama/test",
+            headers=admin_headers,
+            json={"base_url": "http://127.0.0.1:11434", "model": bad_model},
+        )
+        assert res.status_code == 400
+
+    socket_calls = []
+
+    def fail_socket(*args, **kwargs):
+        socket_calls.append((args, kwargs))
+        raise AssertionError("SSRF guard must block before socket creation")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(socket, "socket", fail_socket)
+        for bad_url in (
+            "http://169.254.169.254:11434",
+            "https://api.deepseek.com/v1",
+            "http://10.0.0.5:11434",
+            "http://0x7f000001:11434",
+            "http://user:pass@127.0.0.1:11434",
+        ):
+            with pytest.raises(llm_nutrition.NutritionConfigError):
+                llm_nutrition.test_local_ollama_connection(isolated_client[1], base_url=bad_url)
+        with pytest.raises(llm_nutrition.NutritionConfigError):
+            llm_nutrition.test_local_ollama_connection(
+                isolated_client[1],
+                base_url="http://localhost:11434",
+                resolver=lambda _h, port, **_k: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", port))],
+            )
+        assert socket_calls == []
+
+    # 3. Configure a BYOK secret key first -> verify /nutrition/ollama/test NEVER reads/forwards it or overwrites config
+    secret_byok = "sk-synthetic_byok_never_forward_9999"
+    assert client.post(
+        "/nutrition/config",
+        headers=confirm_headers,
+        json={
+            "provider": "openai_compatible",
+            "base_url": "https://api.deepseek.com/v1",
+            "model": "deepseek-chat",
+            "allow_remote_api": True,
+            "api_key": secret_byok,
+        },
+    ).status_code == 200
+
+    # 4. Full happy path + think:false + JSON Schema + older-Ollama HTTP 400 fallback
+    seen_chat_bodies = []
+    seen_auth_headers = []
+    mode_state = {"behavior": "ready"}
+
+    class DynamicOllamaHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            return
+
+        def do_GET(self):
+            if self.path != "/api/tags":
+                self.send_response(404)
+                self.end_headers()
+                return
+            if mode_state["behavior"] == "no_models":
+                payload = {"models": []}
+            else:
+                payload = {
+                    "models": [
+                        {"name": "nomic-embed-text:latest"},
+                        {"name": "qwen3:4b"},
+                    ]
+                }
+            body = json.dumps(payload).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            raw_req = self.rfile.read(length)
+            seen_auth_headers.append(self.headers.get("Authorization"))
+            req_json = json.loads(raw_req.decode("utf-8"))
+            seen_chat_bodies.append(req_json)
+
+            beh = mode_state["behavior"]
+            if beh == "legacy_400_fallback":
+                if "think" in req_json or isinstance(req_json.get("format"), dict):
+                    self.send_response(400)
+                    self.end_headers()
+                    self.wfile.write(b'{"error":"unknown field think"}')
+                    return
+                resp_body = json.dumps({"message": {"content": '{"ok": true}'}}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(resp_body)))
+                self.end_headers()
+                self.wfile.write(resp_body)
+                return
+            if beh == "redirect":
+                self.send_response(302)
+                self.send_header("Location", "http://169.254.169.254/latest/meta-data/")
+                self.end_headers()
+                return
+            if beh == "server_500":
+                err_body = b"Traceback: C:\\Users\\AliceSecret\\ollama.exe sk-upstream-leak"
+                self.send_response(500)
+                self.send_header("Content-Length", str(len(err_body)))
+                self.end_headers()
+                self.wfile.write(err_body)
+                return
+            if beh == "oversize_chat":
+                huge = json.dumps({"message": {"content": '{"ok": true}'}, "pad": "x" * (65 * 1024)}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(huge)))
+                self.end_headers()
+                self.wfile.write(huge)
+                return
+            if beh == "bad_output":
+                resp_body = json.dumps({"message": {"content": "not valid json"}}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(resp_body)))
+                self.end_headers()
+                self.wfile.write(resp_body)
+                return
+
+            resp_body = json.dumps({"message": {"content": '{"ok": true}'}}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(resp_body)))
+            self.end_headers()
+            self.wfile.write(resp_body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), DynamicOllamaHandler)
+    stub_url = f"http://127.0.0.1:{server.server_address[1]}"
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        # Happy path: auto-selects non-embedding chat model qwen3:4b, passes think:false + JSON Schema
+        res_ok = client.post("/nutrition/ollama/test", headers=admin_headers, json={"base_url": stub_url})
+        assert res_ok.status_code == 200
+        assert secret_byok not in res_ok.text
+        data_ok = res_ok.json()
+        assert data_ok["ok"] is True
+        assert data_ok["status_code"] == "ready"
+        assert data_ok["reachable"] is True
+        assert data_ok["endpoint"] == stub_url
+        assert data_ok["model"] == "qwen3:4b"
+        assert data_ok["model_installed"] is True
+        assert data_ok["recommended_model"] == "qwen3:4b"
+        assert isinstance(data_ok["latency_ms"], int) and data_ok["latency_ms"] >= 0
+        assert data_ok["experimental"] is True
+        assert seen_auth_headers == [None]
+        assert seen_chat_bodies[-1]["think"] is False
+        assert isinstance(seen_chat_bodies[-1]["format"], dict)
+        assert seen_chat_bodies[-1]["options"]["num_predict"] == 64
+
+        # Saved BYOK config was NOT overwritten or disabled by test endpoint
+        saved_cfg = client.get("/nutrition/config", headers=admin_headers).json()
+        assert saved_cfg["provider"] == "openai_compatible"
+        assert saved_cfg["has_api_key"] is True
+
+        # Older Ollama HTTP 400 fallback retries once without think and with format="json"
+        seen_chat_bodies.clear()
+        mode_state["behavior"] = "legacy_400_fallback"
+        res_fb = client.post(
+            "/nutrition/ollama/test",
+            headers=admin_headers,
+            json={"base_url": stub_url, "model": "qwen3:4b"},
+        )
+        assert res_fb.status_code == 200
+        assert res_fb.json()["ok"] is True
+        assert res_fb.json()["status_code"] == "ready"
+        assert len(seen_chat_bodies) == 2
+        assert seen_chat_bodies[0]["think"] is False and isinstance(seen_chat_bodies[0]["format"], dict)
+        assert "think" not in seen_chat_bodies[1] and seen_chat_bodies[1]["format"] == "json"
+
+        # Model not installed
+        mode_state["behavior"] = "ready"
+        res_missing = client.post(
+            "/nutrition/ollama/test",
+            headers=admin_headers,
+            json={"base_url": stub_url, "model": "nonexistent:1b"},
+        )
+        assert res_missing.status_code == 200
+        assert res_missing.json()["ok"] is False
+        assert res_missing.json()["status_code"] == "model_not_installed"
+        assert res_missing.json()["model_installed"] is False
+        assert res_missing.json()["latency_ms"] is None
+
+        # No models installed
+        mode_state["behavior"] = "no_models"
+        res_empty = client.post("/nutrition/ollama/test", headers=admin_headers, json={"base_url": stub_url})
+        assert res_empty.status_code == 200
+        assert res_empty.json()["ok"] is False
+        assert res_empty.json()["status_code"] == "no_models_installed"
+
+        # 302 redirect fails closed
+        mode_state["behavior"] = "redirect"
+        res_redir = client.post("/nutrition/ollama/test", headers=admin_headers, json={"base_url": stub_url})
+        assert res_redir.status_code == 200
+        assert res_redir.json()["ok"] is False
+        assert res_redir.json()["status_code"] == "inference_failed"
+
+        # 500 raw upstream body never leaks
+        mode_state["behavior"] = "server_500"
+        res_500 = client.post("/nutrition/ollama/test", headers=admin_headers, json={"base_url": stub_url})
+        assert res_500.status_code == 200
+        assert res_500.json()["ok"] is False
+        assert res_500.json()["status_code"] == "inference_failed"
+        assert "AliceSecret" not in res_500.text
+        assert "sk-upstream-leak" not in res_500.text
+
+        # Oversize > 64 KiB chat response fails closed
+        mode_state["behavior"] = "oversize_chat"
+        res_huge = client.post("/nutrition/ollama/test", headers=admin_headers, json={"base_url": stub_url})
+        assert res_huge.status_code == 200
+        assert res_huge.json()["ok"] is False
+        assert res_huge.json()["status_code"] == "invalid_model_output"
+
+        # Non-JSON model output fails closed
+        mode_state["behavior"] = "bad_output"
+        res_bad = client.post("/nutrition/ollama/test", headers=admin_headers, json={"base_url": stub_url})
+        assert res_bad.status_code == 200
+        assert res_bad.json()["ok"] is False
+        assert res_bad.json()["status_code"] == "invalid_model_output"
+
+        # _default_llm_transport also sends think:false + JSON Schema and retries once on HTTP 400
+        transport_calls = []
+
+        class LegacyNutritionStub(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                return
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                req_json = json.loads(self.rfile.read(length).decode("utf-8"))
+                transport_calls.append(req_json)
+                if "think" in req_json or isinstance(req_json.get("format"), dict):
+                    self.send_response(400)
+                    self.end_headers()
+                    return
+                inner = json.dumps({
+                    "diet_quality": "whole_food",
+                    "sodium_level": 10,
+                    "category": "Learning",
+                    "refined_tags": ["离线模型"],
+                    "one_line_essence": "兼容旧版 Ollama 格式降级测试。",
+                    "digestion_tip": "运行正常。",
+                }, ensure_ascii=False)
+                body = json.dumps({"message": {"content": inner}}, ensure_ascii=False).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        legacy_srv = HTTPServer(("127.0.0.1", 0), LegacyNutritionStub)
+        legacy_thread = threading.Thread(target=legacy_srv.serve_forever, daemon=True)
+        legacy_thread.start()
+        try:
+            content = llm_nutrition._default_llm_transport(
+                {
+                    "provider": "ollama",
+                    "base_url": f"http://127.0.0.1:{legacy_srv.server_address[1]}",
+                    "model": "qwen3:4b",
+                    "allow_remote_api": False,
+                    "api_key": "",
+                },
+                "{}",
+            )
+            parsed = llm_nutrition.parse_and_validate_nutrition_json(content)
+            assert parsed["diet_quality"] == "whole_food"
+            assert len(transport_calls) == 2
+            assert transport_calls[0]["think"] is False
+            assert isinstance(transport_calls[0]["format"], dict)
+            assert "think" not in transport_calls[1] and transport_calls[1]["format"] == "json"
+        finally:
+            legacy_srv.shutdown()
+            legacy_srv.server_close()
+            legacy_thread.join(timeout=2)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+    # 5. Offline Ollama (closed port) returns 200 ollama_unreachable
+    res_off = client.post("/nutrition/ollama/test", headers=admin_headers, json={"base_url": stub_url})
+    assert res_off.status_code == 200
+    assert res_off.json()["ok"] is False
+    assert res_off.json()["status_code"] == "ollama_unreachable"
+    assert res_off.json()["reachable"] is False
+
+    # 6. Auto-selected invalid model name rejected before /api/chat
+    with monkeypatch.context() as mp:
+        mp.setattr(llm_nutrition, "probe_local_ollama", lambda *_a, **_k: (True, ["bad\nmodel"]))
+        res_auto_bad = client.post(
+            "/nutrition/ollama/test",
+            headers=admin_headers,
+            json={"base_url": "http://127.0.0.1:11434"},
+        )
+        assert res_auto_bad.status_code == 400
+
+    # 7. Timeout handling on stalling /api/chat + non-blocking operation_lock isolation
+    entered = threading.Event()
+    release = threading.Event()
+
+    class SlowChatHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            return
+
+        def do_GET(self):
+            body = json.dumps({"models": [{"name": "qwen2.5:3b"}]}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            entered.set()
+            release.wait(timeout=5.0)
+            body = json.dumps({"message": {"content": '{"ok": true}'}}).encode("utf-8")
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            except OSError:
+                return
+
+    slow_srv = ThreadingHTTPServer(("127.0.0.1", 0), SlowChatHandler)
+    slow_url = f"http://127.0.0.1:{slow_srv.server_address[1]}"
+    slow_thread = threading.Thread(target=slow_srv.serve_forever, daemon=True)
+    slow_thread.start()
+    try:
+        # Direct timeout check (clamped tight deadline)
+        res_to = llm_nutrition.test_local_ollama_connection(
+            isolated_client[1], base_url=slow_url, model="qwen2.5:3b", timeout=0.35
+        )
+        assert res_to["ok"] is False
+        assert res_to["status_code"] == "inference_timeout"
+        assert res_to["reachable"] is True
+        release.set()
+
+        # Reset for HTTP lock-isolation test: /nutrition/ollama/test MUST NOT block /health, /items, or /collect!
+        # Use fresh events so the previous timed-out server thread cannot race on the new events.
+        entered = threading.Event()
+        release = threading.Event()
+        outcome = {}
+
+        def run_test_call():
+            outcome["res"] = client.post(
+                "/nutrition/ollama/test",
+                headers=admin_headers,
+                json={"base_url": slow_url, "model": "qwen2.5:3b"},
+            )
+
+        worker = threading.Thread(target=run_test_call)
+        worker.start()
+        try:
+            assert entered.wait(timeout=5.0)
+            assert client.get("/health").status_code == 200
+            assert client.get("/items", headers=admin_headers).status_code == 200
+            assert client.post(
+                "/collect",
+                headers=collector_headers,
+                json={
+                    "url": "https://example.test/while-ollama-testing",
+                    "title": "Non-blocking Collect",
+                    "text": "Collect remains unblocked while Ollama live test runs.",
+                    "ts": 1790208090000,
+                    "source": "plugin",
+                },
+            ).status_code == 200
+        finally:
+            release.set()
+            worker.join(timeout=5.0)
+        assert not worker.is_alive()
+        assert outcome["res"].status_code == 200
+        assert outcome["res"].json()["ok"] is True
+    finally:
+        release.set()
+        slow_srv.shutdown()
+        slow_srv.server_close()
+        slow_thread.join(timeout=2)

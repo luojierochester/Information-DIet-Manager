@@ -2,7 +2,7 @@
 // 1. 4-Axis Reading Balance Compass (ReadingBalanceCompass.vue)
 // 2. Anti-Hoarding Continue Reading Shelf (ContinueReadingShelf.vue)
 // Strictly preserves missing-data semantics (null never becomes fake 0) and safe HTTP(S) URLs.
-import { safeHttpUrl, formatDwellDuration, classifyDigestionTier } from '../dashboard-data.js'
+import { safeHttpUrl, formatDwellDuration, classifyRecordDigestionTier } from '../dashboard-data.js'
 import { safeExternalHttpUrl } from './useErrorFormatting.js'
 
 export { safeExternalHttpUrl }
@@ -244,7 +244,10 @@ export function resolveContinueTarget(rawUrl, { isSample = false } = {}) {
  * @param {Array<Record<string, any>>} recordsItems
  * @param {{ maxItems?: number }} [options]
  */
-export function selectContinueReadingItems(recordsItems, { maxItems = CONTINUE_SHELF_MAX_ITEMS } = {}) {
+export function selectContinueReadingItems(
+  recordsItems,
+  { maxItems = CONTINUE_SHELF_MAX_ITEMS, categoryMap = null } = {}
+) {
   if (!Array.isArray(recordsItems) || !recordsItems.length) return []
   const cap = Math.max(0, Math.min(CONTINUE_SHELF_MAX_ITEMS, Math.floor(Number(maxItems) || CONTINUE_SHELF_MAX_ITEMS)))
   if (cap === 0) return []
@@ -262,13 +265,11 @@ export function selectContinueReadingItems(recordsItems, { maxItems = CONTINUE_S
       ?? item?.active_dwell_ms
       ?? item?.dwell_ms
     )
-    const rawOverride = item?.curation?.digestion_override ?? item?.digestion_override ?? null
-    const digestionOverride = typeof rawOverride === 'string' ? rawOverride : null
     const url = typeof item.url === 'string' ? item.url : ''
 
     if (
       scrollPct === null
-      || classifyDigestionTier({ url, dwellMs, scrollPct, digestionOverride }) !== 'continue'
+      || classifyRecordDigestionTier(item, { categoryMap }) !== 'continue'
     ) {
       continue
     }

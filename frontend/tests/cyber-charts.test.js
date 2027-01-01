@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { buildCyberChartOptions, statisticalStructure, escapeRichText } from '../src/cyber-charts.js'
+import { buildCyberChartOptions, statisticalStructure, escapeRichText, isCrossTopicBridge } from '../src/cyber-charts.js'
 import { CATEGORY_KEYS, emptyAnalysis } from '../src/dashboard-data.js'
 
 const settings = { isLightMode: false, themeColor: '#00f3ff', fontFamily: 'Test Font', lang: 'zh' }
@@ -356,4 +356,30 @@ test('R20.1 P2 #11: Entertainment center label fits without premature truncation
 
   const filteredStruct = statisticalStructure({ analysis: ready(), category: 'learning', settings, labels: injectedLabels })
   assert.equal(/\{[a-zA-Z0-9_]+\|/.test(filteredStruct.nodes[0].name), false)
+})
+
+test('Contract C: explicit edge.cross_topic boolean overrides same-category bridge=true across chart links and isCrossTopicBridge', () => {
+  const catMap = new Map([[1, 'learning'], [2, 'learning'], [3, 'news']])
+  assert.equal(isCrossTopicBridge({ source: 1, target: 2, bridge: true, cross_topic: false }, catMap), false)
+  assert.equal(isCrossTopicBridge({ source: 1, target: 3, bridge: true, cross_topic: true }, catMap), true)
+  assert.equal(isCrossTopicBridge({ source: 1, target: 3, bridge: false }, catMap), true)
+  assert.equal(isCrossTopicBridge({ source: 1, target: 2, bridge: true }, catMap), false)
+
+  const analysis = ready()
+  analysis.counts = { learning: 2, news: 1 }
+  const constellation = {
+    nodes: [
+      { id: 1, title: 'SQLite WAL', category: 'learning', x: -0.5, y: 0.2, dwell_ms: 120000 },
+      { id: 2, title: 'Simon Willison', category: 'learning', x: -0.3, y: 0.1, dwell_ms: 90000 },
+      { id: 3, title: '36kr Local LLM', category: 'news', x: 0.5, y: -0.2, dwell_ms: 85000 },
+    ],
+    edges: [
+      { source: 1, target: 2, similarity: 0.31, bridge: true, cross_topic: false },
+      { source: 2, target: 3, similarity: 0.34, bridge: true, cross_topic: true },
+    ],
+  }
+  const charts = buildCyberChartOptions({ analysis, category: 'global', settings, labels, constellation })
+  const links = charts.graph.series[0].links
+  assert.equal(links[0].lineStyle.type, 'solid', 'Same-category cross_topic=false edge renders solid even when bridge=true')
+  assert.equal(links[1].lineStyle.type, 'dashed', 'Cross-topic edge renders dashed')
 })

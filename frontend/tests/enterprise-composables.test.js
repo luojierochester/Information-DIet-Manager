@@ -500,12 +500,121 @@ test('FRX & Enterprise SFC contracts: OnboardingWelcomeCard, DietNarrativeReceip
 
   const prefs = loadSfc('../src/components/PreferencesModal.vue')
   const prefIds = walk(prefs.descriptor.template.ast).map(n => attr(n, 'data-testid')).filter(Boolean)
-  for (const id of ['density-toggle', 'model-hub-panel', 'refresh-models-status', 'diagnostics-panel', 'copy-diagnostics', 'download-diagnostics']) {
+  for (const id of [
+    'density-toggle', 'model-hub-panel', 'refresh-models-status', 'diagnostics-panel',
+    'copy-diagnostics', 'download-diagnostics', 'pref-engine-advanced', 'pref-vault-diagnostics',
+    'ollama-custom-url-toggle', 'test-ollama', 'copy-ollama-pull', 'ollama-status-card',
+  ]) {
     assert.ok(prefIds.includes(id), `PreferencesModal must own ${id}`)
   }
+  assert.ok(prefs.source.includes('summary:not([tabindex="-1"])'), 'PreferencesModal focus trap must include collapsible <summary> disclosures')
 
   const app = loadSfc('../src/App.vue')
   const appLineCount = app.source.split(/\r?\n/).length
   assert.ok(appLineCount < 1600, `App.vue should be modularized below 1,600 lines (got ${appLineCount})`)
   assert.ok(walk(app.descriptor.template.ast).some(n => n.tag === 'OnboardingWelcomeCard'), 'App.vue must mount OnboardingWelcomeCard')
+})
+
+test('useNutritionSidecar: filters embedding models, probes custom loopback endpoint without persisting, and handles live /nutrition/ollama/test status codes', async () => {
+  const {
+    useNutritionSidecar,
+    isOllamaEmbeddingModel,
+    partitionOllamaModels,
+    formatOllamaTestResultMessage,
+  } = await import('../src/composables/useNutritionSidecar.js')
+
+  assert.equal(isOllamaEmbeddingModel('nomic-embed-text:latest'), true)
+  assert.equal(isOllamaEmbeddingModel('bge-m3:latest'), true)
+  assert.equal(isOllamaEmbeddingModel('mxbai-embed-large'), true)
+  assert.equal(isOllamaEmbeddingModel('qwen2.5:3b'), false)
+  assert.equal(isOllamaEmbeddingModel('gemma3:4b'), false)
+
+  const partitioned = partitionOllamaModels(
+    ['nomic-embed-text:latest', 'gemma3:4b', 'bge-m3', 'qwen2.5:3b'],
+    'qwen2.5:3b'
+  )
+  assert.deepEqual(partitioned.chatModels, ['qwen2.5:3b', 'gemma3:4b'])
+  assert.deepEqual(partitioned.embeddingModels, ['nomic-embed-text:latest', 'bge-m3'])
+  assert.equal(partitioned.recommended, 'qwen2.5:3b')
+
+  const connected = ref(true)
+  const maintenance = ref(false)
+  const records = reactive({ items: [] })
+  const settings = reactive({ lang: 'en' })
+  const t = computed(() => MESSAGES.en)
+  const drawerActionError = ref('')
+  const calls = []
+  const mockApi = {
+    get: async (path, options) => {
+      calls.push({ method: 'GET', path, options })
+      return {
+        data: {
+          provider: 'disabled',
+          enabled: false,
+          ollama_detected: true,
+          ollama_models: ['nomic-embed-text:latest', 'qwen3:4b'],
+          recommended_ollama_model: 'qwen3:4b',
+          ollama_probe_endpoint: options?.params?.ollama_endpoint || 'http://127.0.0.1:11434',
+        },
+      }
+    },
+    post: async (path, body, options) => {
+      calls.push({ method: 'POST', path, body, options })
+      return {
+        data: {
+          ok: true,
+          status_code: 'ready',
+          reachable: true,
+          endpoint: body.base_url || 'http://127.0.0.1:11434',
+          model: body.model || 'qwen3:4b',
+          model_installed: true,
+          installed_models: ['nomic-embed-text:latest', 'qwen3:4b'],
+          recommended_model: 'qwen3:4b',
+          latency_ms: 342,
+          experimental: true,
+        },
+      }
+    },
+  }
+
+  const sidecar = useNutritionSidecar({
+    getApi: () => mockApi,
+    connected,
+    maintenance,
+    records,
+    settings,
+    t,
+    drawerActionError,
+    getEpoch: () => 1,
+    isDisposed: () => false,
+    formatError: () => 'err',
+    onUnauthorized: () => { throw new Error('Unexpected 401') },
+  })
+
+  // Default provider stays disabled; selecting draft ollama & probing never saves/enables
+  assert.equal(sidecar.nutritionDraft.provider, 'disabled')
+  sidecar.nutritionDraft.provider = 'ollama'
+  sidecar.nutritionDraft.baseUrl = 'http://127.0.0.1:19999'
+  await sidecar.probeOllamaModels()
+  assert.equal(calls[0].method, 'GET')
+  assert.equal(calls[0].options.params.probe_ollama, true)
+  assert.equal(calls[0].options.params.ollama_endpoint, 'http://127.0.0.1:19999')
+  assert.equal(sidecar.nutritionConfig.value.provider, 'disabled', 'Probe must never silently enable Ollama')
+  assert.equal(sidecar.nutritionDraft.model, 'qwen3:4b', 'Auto-selects recommended chat model over default placeholder')
+
+  // Live test calls POST /nutrition/ollama/test with 15s timeout and never mutates saved config
+  const testRes = await sidecar.testOllamaConnection()
+  assert.equal(calls[1].method, 'POST')
+  assert.equal(calls[1].path, '/nutrition/ollama/test')
+  assert.equal(calls[1].options.timeoutMs, 15000)
+  assert.equal(testRes.ok, true)
+  assert.equal(testRes.latencyMs, 342)
+  assert.ok(formatOllamaTestResultMessage(testRes, MESSAGES.en).includes('342 ms'))
+  assert.ok(formatOllamaTestResultMessage({ ok: false, statusCode: 'inference_timeout' }, MESSAGES.zh).includes('超时'))
+  assert.ok(formatOllamaTestResultMessage({ ok: false, statusCode: 'model_not_installed', model: 'foo:1b' }, MESSAGES.en).includes('foo:1b'))
+
+  // Editing draft model clears stale test result cleanly
+  sidecar.nutritionDraft.model = 'gemma3:4b'
+  await new Promise(resolve => setTimeout(resolve, 0))
+  assert.equal(sidecar.ollamaTestResult.value, null)
 })

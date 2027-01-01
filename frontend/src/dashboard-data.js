@@ -476,10 +476,16 @@ export function cognitiveMetabolismSnapshot(payload) {
         && validNodeIds.has(edge.source) && validNodeIds.has(edge.target)
         && typeof edge.similarity === 'number' && Number.isFinite(edge.similarity)
       ))
-      .map(edge => ({
-        ...edge,
-        bridge: Boolean(edge.bridge),
-      }))
+      .map(edge => {
+        const cleanedEdge = {
+          ...edge,
+          bridge: Boolean(edge.bridge),
+        }
+        if (typeof edge.cross_topic === 'boolean') {
+          cleanedEdge.cross_topic = edge.cross_topic
+        }
+        return cleanedEdge
+      })
     : []
   const cleanSerendipity = Array.isArray(payload.serendipity)
     ? payload.serendipity
@@ -517,6 +523,7 @@ export function cognitiveMetabolismSnapshot(payload) {
       nodeCount: cleanNodes.length,
       edgeCount: cleanEdges.length,
       crossDomainBridges: nonNegFinite(payload.constellation.cross_domain_bridges),
+      crossTopicBridges: nonNegFinite(payload.constellation.cross_topic_bridges),
       nodes: cleanNodes,
       edges: cleanEdges,
     },
@@ -583,8 +590,105 @@ export function isMediaConsumptionUrl(rawUrl) {
   return false
 }
 
-export function classifyDigestionTier({ url = '', dwellMs = 0, scrollPct = null, digestionOverride = null } = {}) {
-  if (digestionOverride === 'deep') return 'deep'
+const SHOPPING_DOMAINS = [
+  'jd.com', '3.cn', 'taobao.com', 'tmall.com', '1688.com', 'pinduoduo.com', 'yangkeduo.com',
+  'suning.com', 'vip.com', 'dewu.com', 'goofish.com', 'dangdang.com', 'kaola.com',
+  'amazon.com', 'amazon.cn', 'amazon.co.jp', 'amazon.co.uk', 'amazon.de', 'amazon.fr',
+  'amazon.ca', 'amazon.in', 'amazon.com.au', 'ebay.com', 'ebay.co.uk', 'ebay.de',
+  'shopee.com', 'shopee.sg', 'shopee.tw', 'aliexpress.com', 'walmart.com', 'bestbuy.com',
+  'target.com', 'etsy.com', 'ikea.com', 'meituan.com', 'ele.me', 'ctrip.com', 'fliggy.com',
+  'booking.com', 'airbnb.com',
+]
+
+const UTILITY_APP_HOSTS = [
+  'mail.google.com', 'calendar.google.com', 'drive.google.com', 'maps.google.com',
+  'translate.google.com', 'translate.google.cn', 'fanyi.baidu.com', 'fanyi.youdao.com',
+  'deepl.com', 'pan.baidu.com', 'alipan.com', 'aliyundrive.com', 'dropbox.com',
+  'onedrive.live.com', 'outlook.live.com', 'outlook.office.com', 'mail.qq.com',
+  'mail.163.com', 'mail.126.com', 'amap.com', 'map.baidu.com', 'maps.apple.com',
+  'speedtest.net', 'fast.com', 'figma.com', 'excalidraw.com', 'canva.com',
+  'console.aws.amazon.com', 'portal.azure.com', 'console.cloud.google.com',
+  'dash.cloudflare.com',
+]
+
+const DOCS_SUBDOMAIN_RE = /^(?:docs|developer|developers|learn|blog|wiki)\./
+const SHOPPING_SUBDOMAIN_RE = /^(?:shop|store|mall|cart|checkout)\./
+const CHECKOUT_PATH_RE = /(?:^|\/)(?:cart|checkout|basket|order[-_]?confirm|payment)(?:\/|$)/i
+
+const CONTINUE_EXCLUDED_CATEGORIES = new Set(['shopping', 'tools'])
+const EXPLICIT_READING_CATEGORIES = new Set([
+  'learning', 'edu', 'entertainment', 'ent', 'news', 'social', 'soc',
+])
+
+function hostMatchesDomain(host, domain) {
+  return host === domain || host.endsWith('.' + domain)
+}
+
+export function isNonReadingUtilityUrl(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl) return false
+  try {
+    const parsed = new URL(rawUrl)
+    if (!['http:', 'https:'].includes(parsed.protocol)) return false
+    const host = parsed.hostname.toLowerCase().replace(/\.$/, '').replace(/^www\./, '')
+    if (!host) return false
+    for (const utilHost of UTILITY_APP_HOSTS) {
+      if (hostMatchesDomain(host, utilHost)) return true
+    }
+    if (DOCS_SUBDOMAIN_RE.test(host) || host === 'aws.amazon.com') return false
+    if (SHOPPING_SUBDOMAIN_RE.test(host)) return true
+    for (const shopDomain of SHOPPING_DOMAINS) {
+      if (hostMatchesDomain(host, shopDomain)) return true
+    }
+    const pathname = (parsed.pathname || '/').toLowerCase()
+    if (CHECKOUT_PATH_RE.test(pathname)) return true
+  } catch {
+    return false
+  }
+  return false
+}
+
+export function isExcludedFromContinueReading({
+  url = '',
+  channel = null,
+  category = null,
+  customCategory = null,
+  nutritionCategory = null,
+  starred = false,
+} = {}) {
+  if (starred) return false
+  const norm = v => (typeof v === 'string' ? v.trim().toLowerCase() : '')
+
+  // Priority 0: explicit human curation always wins over heuristics & URL fallback
+  const custom = norm(customCategory)
+  if (custom) {
+    return CONTINUE_EXCLUDED_CATEGORIES.has(custom)
+  }
+
+  // Priority 1-3: resolved category -> AI nutrition category -> capture channel
+  for (const candidate of [norm(category), norm(nutritionCategory), norm(channel)]) {
+    if (!candidate) continue
+    if (CONTINUE_EXCLUDED_CATEGORIES.has(candidate)) return true
+    if (EXPLICIT_READING_CATEGORIES.has(candidate)) return false
+  }
+
+  // Priority 4: deterministic non-reading e-commerce / utility web-app URL fallback
+  return isNonReadingUtilityUrl(url)
+}
+
+export function classifyDigestionTier({
+  url = '',
+  dwellMs = 0,
+  scrollPct = null,
+  digestionOverride = null,
+  category = null,
+  channel = null,
+  customCategory = null,
+  nutritionCategory = null,
+  starred = false,
+} = {}) {
+  if (digestionOverride === 'deep' || (typeof digestionOverride === 'number' && Number.isFinite(digestionOverride) && digestionOverride >= 90)) {
+    return 'deep'
+  }
   if (digestionOverride === 'dismissed') return 'steady'
   const hasDwell = typeof dwellMs === 'number' && Number.isFinite(dwellMs) && dwellMs > 0
   if (!hasDwell) return 'unmeasured'
@@ -597,6 +701,47 @@ export function classifyDigestionTier({ url = '', dwellMs = 0, scrollPct = null,
   }
   if (sc !== null && ((ms >= 120_000 && sc >= 70) || (ms >= 300_000 && sc >= 45))) return 'deep'
   if (ms < 20_000 && (sc === null || sc < 40)) return 'skim'
-  if (sc !== null && ms >= 30_000 && sc >= 15 && sc < 70) return 'continue'
+  if (sc !== null && ms >= 30_000 && sc >= 15 && sc < 70) {
+    if (isExcludedFromContinueReading({ url, channel, category, customCategory, nutritionCategory, starred })) {
+      return 'steady'
+    }
+    return 'continue'
+  }
   return 'steady'
+}
+
+export function classifyRecordDigestionTier(item, { categoryMap = null } = {}) {
+  if (!item || typeof item !== 'object' || Array.isArray(item)) return 'unmeasured'
+  const rawMs = item?.attention?.total_dwell_ms
+    ?? item?.attention?.active_dwell_ms
+    ?? item?.active_dwell_ms
+    ?? item?.dwell_ms
+  const dwellMs = typeof rawMs === 'number' && Number.isFinite(rawMs) && rawMs > 0 ? rawMs : 0
+  const scrollCandidates = [
+    item?.attention?.max_scroll_pct,
+    item?.max_scroll_pct,
+    item?.scroll_pct,
+  ]
+  let scrollPct = null
+  for (const val of scrollCandidates) {
+    if (typeof val === 'number' && Number.isFinite(val) && val >= 0 && val <= 100) {
+      scrollPct = val
+      break
+    }
+  }
+  const rawOverride = item?.curation?.digestion_override ?? item?.digestion_override ?? null
+  const mappedCategory = categoryMap && item?.id !== null && item?.id !== undefined
+    ? (categoryMap.get(String(item.id)) ?? categoryMap.get(Number(item.id)) ?? null)
+    : null
+  return classifyDigestionTier({
+    url: typeof item.url === 'string' ? item.url : '',
+    dwellMs,
+    scrollPct,
+    digestionOverride: rawOverride,
+    category: item?.category ?? mappedCategory,
+    channel: item?.channel ?? null,
+    customCategory: item?.curation?.custom_category ?? item?.custom_category ?? null,
+    nutritionCategory: item?.nutrition?.category ?? null,
+    starred: Boolean(item?.curation?.starred || item?.starred),
+  })
 }

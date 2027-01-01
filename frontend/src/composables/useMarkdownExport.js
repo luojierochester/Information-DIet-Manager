@@ -2,7 +2,7 @@
 // Enforces bullet-proof double-quoted YAML frontmatter escaping and strict null-gap honesty
 // (missing measurements become YAML null or omitted / Markdown N/A — never fabricated zeros).
 import { ref, onUnmounted, getCurrentInstance } from 'vue'
-import { formatDwellDuration, safeHttpUrl, classifyDigestionTier } from '../dashboard-data.js'
+import { formatDwellDuration, safeHttpUrl, classifyRecordDigestionTier } from '../dashboard-data.js'
 import { triggerBrowserDownload, copyTextToClipboard, localIsoDate } from './useErrorFormatting.js'
 
 /**
@@ -214,18 +214,12 @@ export function buildDietMarkdownDigest({
 
   // 2. Clean, Natural Markdown Body
   const validItems = Array.isArray(recordsItems) ? recordsItems.filter(it => it && typeof it === 'object') : []
-  const deepReads = validItems.filter(it => classifyDigestionTier({
-    url: it.url || '',
-    dwellMs: Number(it?.attention?.total_dwell_ms || 0),
-    scrollPct: typeof it?.attention?.max_scroll_pct === 'number' ? it.attention.max_scroll_pct : null,
-    digestionOverride: it?.curation?.digestion_override || null,
-  }) === 'deep').slice(0, 6)
-  const continueReads = validItems.filter(it => classifyDigestionTier({
-    url: it.url || '',
-    dwellMs: Number(it?.attention?.total_dwell_ms || 0),
-    scrollPct: typeof it?.attention?.max_scroll_pct === 'number' ? it.attention.max_scroll_pct : null,
-    digestionOverride: it?.curation?.digestion_override || null,
-  }) === 'continue').slice(0, 4)
+  const constellationNodes = Array.isArray(metabolism?.constellation?.nodes) ? metabolism.constellation.nodes : []
+  const categoryMap = constellationNodes.length
+    ? new Map(constellationNodes.filter(s => s && s.id != null && s.category).map(s => [String(s.id), s.category]))
+    : null
+  const deepReads = validItems.filter(it => classifyRecordDigestionTier(it, { categoryMap }) === 'deep').slice(0, 6)
+  const continueReads = validItems.filter(it => classifyRecordDigestionTier(it, { categoryMap }) === 'continue').slice(0, 4)
 
   const body = []
   if (isZh) {

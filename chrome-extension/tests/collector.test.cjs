@@ -292,50 +292,100 @@ test('requestPairing and pollPairing execute PKCE S256 handshake and store colle
   assert.equal((await f.collector.settings()).apiToken, issuedToken);
   assert.equal(f.collector.pairingStatus().pending, false);
 });
-test('evaluateNudge detects rapid shallow switching and diet mode drift, and snoozeNudge silences it', async () => {
-  let pulseMode = 'balanced', pulseRestricted = [];
+test('evaluateNudge uses mode-aware rhythm thresholds without topic policing, and snoozeNudge silences it', async () => {
+  let pulseMode = 'balanced', pulseTargets = {
+    restricted_channels: [],
+    rapid_switch_threshold: 4,
+    feed_snack_budget_minutes: 5,
+    feed_scroll_burst_limit: 12,
+    sodium_sensitivity: 'standard',
+  };
   const f = await active({
     fetchImpl: async url => {
       if (url.endsWith('/diet/pulse')) {
-        return response({ mode: pulseMode, updated_at: 1, targets: { restricted_channels: pulseRestricted } });
+        return response({ mode: pulseMode, updated_at: 1, targets: pulseTargets });
       }
       return response({ recorded: 1, matched: true });
     },
   });
   assert.equal((await f.collector.evaluateNudge({ channel: 'edu' })).show, false);
 
-  // 4 shallow bounces (< 15s) trigger rapid_switch nudge
-  for (let i = 1; i <= 4; i++) {
+  // Deep reading visits (>= 15s) and opening ent/soc/news pages NEVER trigger a topic-policing nudge
+  await f.collector.recordVisit({ url: 'https://www.bilibili.com/video/BV1science', visitedAt: 900, activeDwellMs: 45000 });
+  await f.collector.recordVisit({ url: 'https://movie.douban.com/review/12345/', visitedAt: 901, activeDwellMs: 60000 });
+  for (const ch of ['ent', 'soc', 'news', 'edu']) {
+    assert.equal((await f.collector.evaluateNudge({ channel: ch })).show, false);
+  }
+
+  // 3 shallow bounces (< 15s) stay silent in balanced (threshold = 4); 4th triggers rapid_switch
+  for (let i = 1; i <= 3; i++) {
     await f.collector.recordVisit({ url: `https://example.test/short-${i}`, visitedAt: 1000 + i, activeDwellMs: 5000 });
   }
+  assert.equal((await f.collector.evaluateNudge({ channel: 'edu' })).show, false);
+  await f.collector.recordVisit({ url: 'https://example.test/short-4', visitedAt: 1004, activeDwellMs: 5000 });
   const rapid = await f.collector.evaluateNudge({ channel: 'edu' });
   assert.equal(rapid.show, true);
   assert.equal(rapid.kind, 'rapid_switch');
+  assert.equal(rapid.mode, 'balanced');
   assert.equal(rapid.count, 4);
+  assert.equal(rapid.threshold, 4);
 
   // Snooze silences nudges for 25 minutes
-  f.collector.snoozeNudge(25);
+  await f.collector.snoozeNudge(25);
   assert.equal((await f.collector.evaluateNudge({ channel: 'edu' })).show, false);
 
-  // Advance past snooze + 10m window; switch backend diet pulse to deep_work restricting 'ent'
+  // Advance past snooze + 10m window; switch backend pulse to deep_work (even with legacy restricted_channels!)
   f.advance(26 * 60000);
   pulseMode = 'deep_work';
-  pulseRestricted = ['ent', 'soc'];
-  const drift = await f.collector.evaluateNudge({ channel: 'ent' });
-  assert.equal(drift.show, true);
-  assert.equal(drift.kind, 'diet_drift');
-  assert.equal(drift.mode, 'deep_work');
+  pulseTargets = {
+    restricted_channels: ['ent', 'soc'],
+    rapid_switch_threshold: 3,
+    feed_snack_budget_minutes: 3,
+    feed_scroll_burst_limit: 8,
+    sodium_sensitivity: 'standard',
+  };
+  // Opening Bilibili/YouTube (ent), Douban/Zhihu (soc), or news in deep_work MUST NOT trigger diet_drift!
+  for (const ch of ['ent', 'soc', 'news']) {
+    const calmRes = await f.collector.evaluateNudge({ channel: ch });
+    assert.equal(calmRes.show, false, `deep_work must never topic-police channel=${ch}`);
+  }
+  // 3 shallow bounces trigger rapid_switch in deep_work (tighter than balanced's 4)
+  for (let i = 1; i <= 2; i++) {
+    await f.collector.recordVisit({ url: `https://example.test/dw-${i}`, visitedAt: 2000 + i, activeDwellMs: 4000 });
+  }
+  assert.equal((await f.collector.evaluateNudge({ channel: 'ent' })).show, false);
+  await f.collector.recordVisit({ url: 'https://example.test/dw-3', visitedAt: 2003, activeDwellMs: 4000 });
+  const dwRapid = await f.collector.evaluateNudge({ channel: 'ent' });
+  assert.equal(dwRapid.show, true);
+  assert.equal(dwRapid.kind, 'rapid_switch');
+  assert.equal(dwRapid.mode, 'deep_work');
+  assert.equal(dwRapid.count, 3);
+  assert.equal(dwRapid.threshold, 3);
 
-  // Local pocket diet mode overrides server pulse without requiring admin endpoint access
-  pulseMode = 'balanced';
-  pulseRestricted = [];
-  f.advance(30000);
+  // Local pocket diet mode overrides server pulse without requiring admin endpoint access:
+  // exploration (threshold = 6) stays quiet on 3 shallow visits, triggers at 6; detox never topic-polices news/ent/soc
+  await f.collector.updateSettings({ localDietMode: 'exploration' });
+  assert.equal((await f.collector.status()).activeDietMode, 'exploration');
+  assert.equal((await f.collector.evaluateNudge({ channel: 'soc' })).show, false);
+  for (let i = 4; i <= 5; i++) {
+    await f.collector.recordVisit({ url: `https://example.test/exp-${i}`, visitedAt: 2000 + i, activeDwellMs: 4000 });
+  }
+  assert.equal((await f.collector.evaluateNudge({ channel: 'soc' })).show, false);
+  await f.collector.recordVisit({ url: 'https://example.test/exp-6', visitedAt: 2006, activeDwellMs: 4000 });
+  const expRapid = await f.collector.evaluateNudge({ channel: 'soc' });
+  assert.equal(expRapid.show, true);
+  assert.equal(expRapid.kind, 'rapid_switch');
+  assert.equal(expRapid.mode, 'exploration');
+  assert.equal(expRapid.count, 6);
+  assert.equal(expRapid.threshold, 6);
+
+  // Advance past 10m window; detox must NEVER topic-police ent/soc/news on open
+  f.advance(11 * 60000);
   await f.collector.updateSettings({ localDietMode: 'detox' });
   assert.equal((await f.collector.status()).activeDietMode, 'detox');
-  const localDrift = await f.collector.evaluateNudge({ channel: 'news' });
-  assert.equal(localDrift.show, true);
-  assert.equal(localDrift.kind, 'diet_drift');
-  assert.equal(localDrift.mode, 'detox');
+  for (const ch of ['ent', 'soc', 'news']) {
+    assert.equal((await f.collector.evaluateNudge({ channel: ch })).show, false, `detox must never topic-police channel=${ch}`);
+  }
 });
 
 test('smartFilter skips search result pages, auth/checkout utility paths, and bare portal feeds while preserving real content URLs', () => {
@@ -1139,4 +1189,163 @@ test('R20.1 P1 #6 & P2 #9: telemetryAuthBlocked status, flush empty/reason gatin
   assert.equal(qRes.reason, 'storage_quota_exceeded');
   assert.equal(qRes.inserted, 1, 'already-acknowledged inserted count must be preserved when final stats write hits quota');
   assert.equal(qRes.queueSize, 0);
+});
+
+test('v0.6.1 Contract A: mode-aware feed_snacking budgets, defensive /diet/pulse clamping, and sessionStorage persistence', async () => {
+  const storage = memory();
+  const sessionStorage = memory();
+  let pulsePayload = {
+    mode: 'detox',
+    updated_at: 100,
+    targets: {
+      restricted_channels: [],
+      rapid_switch_threshold: 3,
+      feed_snack_budget_minutes: 2,
+      feed_scroll_burst_limit: 6,
+      sodium_sensitivity: 'strict',
+    },
+  };
+  const f = fixture({
+    storage,
+    sessionStorage,
+    fetchImpl: async url => {
+      if (String(url).endsWith('/diet/pulse')) return response(pulsePayload);
+      return response({ recorded: 1 });
+    },
+  });
+  await f.collector.initialize();
+  await f.collector.updateSettings({ enabled: true, apiToken: 'f'.repeat(43) });
+
+  // 1) All 4 local mode feed_snacking budgets match locked Contract A thresholds
+  const modeCases = [
+    ['detox', 2, 6],
+    ['deep_work', 3, 8],
+    ['balanced', 5, 12],
+    ['exploration', 6, 14],
+  ];
+  for (const [mode, budgetMin, burstLimit] of modeCases) {
+    await f.collector.updateSettings({ localDietMode: mode });
+    // Just below dwell budget -> silent
+    assert.equal((await f.collector.evaluateNudge({
+      channel: 'soc', feedMode: true, activeDwellMs: budgetMin * 60000 - 1, scrollBursts: burstLimit,
+    })).show, false, `${mode} must not fire below ${budgetMin}m`);
+    // Just below burst limit -> silent
+    assert.equal((await f.collector.evaluateNudge({
+      channel: 'soc', feedMode: true, activeDwellMs: budgetMin * 60000, scrollBursts: burstLimit - 1,
+    })).show, false, `${mode} must not fire below ${burstLimit} bursts`);
+    // At exact budget -> triggers feed_snacking
+    const hit = await f.collector.evaluateNudge({
+      channel: 'soc', feedMode: true, activeDwellMs: budgetMin * 60000, scrollBursts: burstLimit,
+    });
+    assert.equal(hit.show, true, `${mode} must fire at ${budgetMin}m and ${burstLimit} bursts`);
+    assert.equal(hit.kind, 'feed_snacking');
+    assert.equal(hit.mode, mode);
+    assert.equal(hit.minutes, budgetMin);
+    assert.equal(hit.budgetMinutes, budgetMin);
+    assert.equal(hit.burstLimit, burstLimit);
+  }
+
+  // 2) Defensive clamping on out-of-range / malformed /diet/pulse targets & prototype-polluted mode rejection
+  const fProto = await active({
+    fetchImpl: async () => response({
+      mode: 'toString',
+      updated_at: 200,
+      targets: { rapid_switch_threshold: 1, feed_snack_budget_minutes: 0, feed_scroll_burst_limit: 1 },
+    }),
+  });
+  assert.equal((await fProto.collector.evaluateNudge({ channel: 'ent' })).show, false);
+  assert.equal((await fProto.collector.status()).serverDietMode, null, 'prototype-polluted mode must be ignored on fresh pulse');
+
+  await f.collector.updateSettings({ localDietMode: 'sync' });
+  pulsePayload = {
+    mode: 'toString',
+    updated_at: 200,
+    targets: { rapid_switch_threshold: 1, feed_snack_budget_minutes: 0, feed_scroll_burst_limit: 1 },
+  };
+  f.advance(30000);
+  assert.equal((await f.collector.evaluateNudge({ channel: 'ent' })).show, false);
+  assert.equal((await f.collector.status()).serverDietMode, 'detox', 'prototype-polluted mode must not overwrite last valid serverDietMode');
+
+  // Out-of-range integers clamp to [2,20], [1,60], [3,100]
+  pulsePayload = {
+    mode: 'detox',
+    updated_at: 300,
+    targets: {
+      rapid_switch_threshold: 0, // clamps to 2
+      feed_snack_budget_minutes: -5, // clamps to 1
+      feed_scroll_burst_limit: 1, // clamps to 3
+    },
+  };
+  f.advance(30000);
+  assert.equal((await f.collector.evaluateNudge({
+    channel: 'ent', feedMode: true, activeDwellMs: 60000, scrollBursts: 3,
+  })).show, true, 'clamped lower bounds (1m / 3 bursts) must apply safely');
+  for (let i = 1; i <= 2; i++) {
+    await f.collector.recordVisit({ url: `https://example.test/clamp-${i}`, visitedAt: 9000 + i, activeDwellMs: 3000 });
+  }
+  const clampedRapid = await f.collector.evaluateNudge({ channel: 'ent' });
+  assert.equal(clampedRapid.show, true);
+  assert.equal(clampedRapid.threshold, 2);
+
+  // Upper clamp + non-numeric fallback
+  pulsePayload = {
+    mode: 'balanced',
+    updated_at: 400,
+    targets: {
+      rapid_switch_threshold: 999, // clamps to 20
+      feed_snack_budget_minutes: 'invalid', // falls back to balanced default 5
+      feed_scroll_burst_limit: 999, // clamps to 100
+    },
+  };
+  f.advance(30000);
+  assert.equal((await f.collector.evaluateNudge({ channel: 'edu' })).show, false, 'clamped rapid_switch=20 must stay silent on 2 visits');
+  assert.equal((await f.collector.evaluateNudge({
+    channel: 'soc', feedMode: true, activeDwellMs: 5 * 60000, scrollBursts: 99,
+  })).show, false);
+  const upperHit = await f.collector.evaluateNudge({
+    channel: 'soc', feedMode: true, activeDwellMs: 5 * 60000, scrollBursts: 100,
+  });
+  assert.equal(upperHit.show, true);
+  assert.equal(upperHit.budgetMinutes, 5);
+  assert.equal(upperHit.burstLimit, 100);
+
+  // 3) Validated rhythm targets persist in sessionStorage across service worker restart
+  const restarted = fixture({
+    storage,
+    sessionStorage,
+    clock: () => 1790208090000,
+    fetchImpl: async () => { throw new Error('offline after restart'); },
+  });
+  await restarted.collector.initialize();
+  assert.equal((await restarted.collector.status()).serverDietMode, 'balanced');
+  assert.equal((await restarted.collector.evaluateNudge({
+    channel: 'soc', feedMode: true, activeDwellMs: 5 * 60000, scrollBursts: 99,
+  })).show, false, 'persisted clamped burstLimit=100 must survive worker restart');
+  assert.equal((await restarted.collector.evaluateNudge({
+    channel: 'soc', feedMode: true, activeDwellMs: 5 * 60000, scrollBursts: 100,
+  })).show, true);
+
+  // 4) Legacy sessionStorage snapshot with restrictedChannels hydrates cleanly to rhythm defaults without topic policing
+  const legacySession = memory();
+  await legacySession.set({
+    idm_session_state_v1: {
+      snoozedUntil: 0,
+      recentVisits: [],
+      cachedPulse: { mode: 'deep_work', restrictedChannels: ['ent', 'soc'], fetchedAt: 1790208000000 },
+      visitQueue: [],
+      feedQueue: [],
+    },
+  });
+  const fromLegacy = fixture({
+    storage,
+    sessionStorage: legacySession,
+    fetchImpl: async () => { throw new Error('offline'); },
+  });
+  await fromLegacy.collector.initialize();
+  assert.equal((await fromLegacy.collector.evaluateNudge({ channel: 'ent' })).show, false, 'legacy restrictedChannels must never fire topic nudges');
+  const legacyFeed = await fromLegacy.collector.evaluateNudge({
+    channel: 'soc', feedMode: true, activeDwellMs: 180000, scrollBursts: 8,
+  });
+  assert.equal(legacyFeed.show, true);
+  assert.equal(legacyFeed.mode, 'deep_work');
 });

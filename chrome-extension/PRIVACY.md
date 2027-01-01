@@ -24,7 +24,7 @@ Only after you grant website access and turn collection **ON** in the popup, and
 1. **`POST /collect`** — Sanitized page items: normalized URL (hash, username/password, and known secret/auth/email query parameters stripped), page title (max 300 chars), extracted article excerpt or media title/creator/host/synopsis (max 1,000 chars), language, inferred channel (`edu`/`ent`/`soc`/`news`/`web`), author (if present), up to **4** distilled topic tags extracted by the content script (**up to 10** accepted during queue normalization, max 40 chars each), timestamp, and extension version (`meta.pluginVersion`).
 2. **`POST /collect/visit`** — Reading digestion telemetry: normalized page URL (verified against current host permission plus the active tab URL or session-backed `tabUrlHistory` LRU — `idm_tab_url_history_v1`, max 100 tabs, last 5 normalized URLs per tab — to support post-navigation `pagehide` and tab-close flushes while blocking spoofing), visit timestamp, cumulative visible foreground dwell time (`active_dwell_ms`), and maximum scroll depth percentage (`max_scroll_pct`).
 3. **`POST /collect/feed`** — Portal feed rhythm telemetry: **origin-only** URL (e.g., `https://www.zhihu.com/` — no path or query string; source URL also verified against current host permission and `tabUrlHistory` LRU), channel, session start timestamp, foreground dwell time, and vertical scroll burst count. **No feed DOM text or posts are scraped.**
-4. **`GET /diet/pulse`** — Read-only fetch (Bearer auth) of the user's current local diet mode and restricted channel list from the companion workbench to power optional closed Shadow-DOM ambient rhythm nudges.
+4. **`GET /diet/pulse`** — Read-only fetch (Bearer auth) of the user's current local diet mode and digestion-rhythm thresholds (`restricted_channels` kept empty `[]` for legacy schema compatibility) from the companion workbench to power optional closed Shadow-DOM ambient rhythm nudges.
 5. **`POST /pair/request`** — Initiates a local PKCE S256 handshake sending `client_name` (`IDM Chrome Extension`) and SHA-256 `code_challenge`, receiving a short-lived `request_id` and human-readable `verification_code` (works over loopback `host_permissions` before any external website is granted).
 6. **`POST /pair/claim`** — Polls/claims approval using `request_id` and `code_verifier` to receive the write-only `collector_token` stored in `TRUSTED_CONTEXTS`-restricted `chrome.storage.local`.
 
@@ -72,7 +72,7 @@ Information Diet Manager（随身信息饮食表）是一款开源、本地优�
 1. **`POST /collect`（净菜摘要记录）**：脱敏 URL、标题（≤300 字）、正文摘录或视听节目真实元信息（≤1,000 字）、语言、频道分类、作者、最多提纯 **4** 个主题标签（队列规范化最多接受 **10** 个，单个 ≤40 字）、时间戳及扩展版本号。
 2. **`POST /collect/visit`（阅读消化遥测）**：脱敏 URL（经当前站点授权状态及当前标签页或会话级 `tabUrlHistory` LRU — `idm_tab_url_history_v1`，最多 100 个标签页、每标签页最近 5 条规范化 URL — 校验）、访问时间戳、前台可见停留时长与最大滚动深度百分比。
 3. **`POST /collect/feed`（瀑布流节律遥测）**：**仅包含站点 Origin**（如 `https://www.zhihu.com/`，不含路径与参数；来源 URL 同样经站点授权状态与 `tabUrlHistory` 校验）、频道、开始时间、前台停留时长及滚动脉冲次数，**绝不抓取信息流正文**。
-4. **`GET /diet/pulse`（食谱节律读取）**：只读读取本机工作台当前食谱模式与受限频道，仅用于可选的网页端轻提醒胶囊。
+4. **`GET /diet/pulse`（食谱节律读取）**：只读读取本机工作台当前食谱模式与消化节律阈值（`restricted_channels` 恒为空列表以保持旧版字段兼容），仅用于可选的网页端轻提醒胶囊。
 5. **`POST /pair/request`（配对握手发起）**：发送客户端名称与 PKCE SHA-256 `code_challenge`，返回临时 `request_id` 与校验码（依托本机回环权限，在授予任何外部网页权限前即可完成配对）。
 6. **`POST /pair/claim`（配对密钥领取）**：携带 `request_id` 与 `code_verifier` 轮询获取只写 `collector_token`，保存至 `TRUSTED_CONTEXTS` 受限的 `chrome.storage.local`。
 

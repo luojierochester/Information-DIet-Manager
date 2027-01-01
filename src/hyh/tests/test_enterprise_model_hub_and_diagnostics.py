@@ -943,3 +943,36 @@ def test_diagnostics_bundle_calls_model_hub_status_before_sqlite_begin(
         "build_diagnostics_bundle",
     ]
 
+
+def test_model_manager_probe_shares_unified_hardened_llm_nutrition_probe():
+    assert model_manager.MAX_OLLAMA_PROBE_TIMEOUT_SECONDS == llm_nutrition.MAX_OLLAMA_PROBE_TIMEOUT_SECONDS == 0.8
+    assert model_manager.MAX_OLLAMA_TAGS_BODY_BYTES == llm_nutrition.MAX_OLLAMA_TAGS_BODY_BYTES == 256 * 1024
+    assert model_manager.MAX_OLLAMA_MODELS_RETURNED == llm_nutrition.MAX_OLLAMA_MODELS_RETURNED == 64
+
+    class _LargeModelListHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            models = [{"name": f"qwen2.5:model-{i}"} for i in range(70)]
+            models.insert(1, {"name": "qwen2.5:model-0"})
+            payload = json.dumps({"models": models}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, *_args):
+            return
+
+    server, base_url, thread = _start_local_http_server(_LargeModelListHandler)
+    try:
+        ok_mm, mods_mm = model_manager.probe_ollama_tags(base_url, timeout=0.8)
+        ok_llm, mods_llm = llm_nutrition.probe_local_ollama(base_url, timeout=0.8)
+        assert ok_mm is True and ok_llm is True
+        assert mods_mm == mods_llm
+        assert len(mods_mm) == 64
+        assert len(set(mods_mm)) == 64
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+

@@ -294,6 +294,7 @@
         :analysis="displayAnalysis"
         :metabolism="displayMetabolism"
         :records-items="displayRecords.items"
+        :category-map="constellationCategoryMap"
         :topic-breakdown="topicBreakdown"
         :active-category="category"
         :active-topic-label="categoryLabel(category)"
@@ -314,6 +315,7 @@
       <ContinueReadingShelf
         :inert="drawerOpen || showSpotlight || showSettings"
         :records-items="displayRecords.items"
+        :category-map="constellationCategoryMap"
         :is-sample="isSampleView"
         :disabled="maintenance"
         :pending-ids="continuePendingIds"
@@ -321,6 +323,7 @@
         :t="t"
         @inspect-item="id => openRecords(id)"
         @mark-done="markContinueItemDone"
+        @dismiss-item="dismissContinueItem"
         @dismiss-error="continueActionError = ''"
       />
 
@@ -507,9 +510,12 @@
       :nutrition-config="nutritionConfig"
       :nutrition-draft="nutritionDraft"
       :nutrition-saving="nutritionSaving"
+      :nutrition-probing="nutritionProbing"
+      :nutrition-testing="nutritionTesting"
       :nutrition-batch-loading="nutritionBatchLoading"
       :nutrition-message="nutritionMessage"
       :nutrition-error="nutritionIsError"
+      :ollama-test-result="ollamaTestResult"
       :models-status="modelsStatus"
       :models-loading="modelsLoading"
       :models-error="modelsError"
@@ -536,6 +542,7 @@
       @save-nutrition-config="saveNutritionConfig"
       @clear-nutrition-api-key="clearNutritionApiKey"
       @probe-ollama="probeOllamaModels"
+      @test-ollama="testOllamaConnection"
       @run-batch-nutrition="runBatchNutrition"
       @select-import="selectImportFile"
       @submit-import="submitImport"
@@ -553,6 +560,7 @@
       ref="recordsDialog"
       :open="drawerOpen"
       :records="displayRecords"
+      :category-map="constellationCategoryMap"
       :is-sample="isSampleView"
       :records-loading="recordsLoading"
       :records-error="recordsError"
@@ -591,7 +599,7 @@ import ContinueReadingShelf from './components/ContinueReadingShelf.vue'
 import SpotlightModal from './components/SpotlightModal.vue'
 import PreferencesModal from './components/PreferencesModal.vue'
 import RecordsDrawer from './components/RecordsDrawer.vue'
-import { createCyberCharts } from './cyber-charts.js'
+import { createCyberCharts, resolveStarCategory } from './cyber-charts.js'
 import { createLocalApi } from './local-api.js'
 import {
   analysisSnapshot,
@@ -738,6 +746,18 @@ const displayRecords = computed(() => (isSampleView.value ? sampleRecords.value 
 const displayAnalysis = computed(() => (isSampleView.value ? sampleAnalysis.value : analysis.value))
 const displayMetabolism = computed(() => (isSampleView.value ? sampleMetabolism.value : metabolismData.value))
 
+const constellationCategoryMap = computed(() => {
+  const nodes = displayMetabolism.value?.constellation?.nodes
+  if (!Array.isArray(nodes) || !nodes.length) return null
+  const map = new Map()
+  for (const s of nodes) {
+    if (s && typeof s === 'object' && s.id !== null && s.id !== undefined) {
+      map.set(String(s.id), resolveStarCategory(s))
+    }
+  }
+  return map
+})
+
 const {
   modelsStatus,
   modelsLoading,
@@ -766,15 +786,19 @@ const {
   nutritionConfig,
   nutritionDraft,
   nutritionSaving,
+  nutritionProbing,
+  nutritionTesting,
   nutritionBatchLoading,
   nutritionMessage,
   nutritionIsError,
+  ollamaTestResult,
   drawerNutritionLoadingId,
   drawerNutritionLoadingMap,
   clearNutritionTransientLoading,
   resetNutritionState,
   loadNutritionConfig,
   probeOllamaModels,
+  testOllamaConnection,
   saveNutritionConfig,
   clearNutritionApiKey,
   runBatchNutrition,
@@ -1129,6 +1153,16 @@ function markContinueItemDone(payload) {
     return
   }
   updateItemCuration({ item_id: itemId, digestion_override: 'deep' }, { errorTarget: 'continue' })
+}
+
+function dismissContinueItem(payload) {
+  const itemId = typeof payload === 'object' ? payload?.item_id : payload
+  if (!itemId || maintenance.value) return
+  if (isSampleView.value) {
+    curateSampleItem({ item_id: itemId, digestion_override: 'dismissed' })
+    return
+  }
+  updateItemCuration({ item_id: itemId, digestion_override: 'dismissed' }, { errorTarget: 'continue' })
 }
 
 async function loadDrawerItemResonance(id) {
@@ -1491,7 +1525,7 @@ onUnmounted(() => {
   grid-template-columns: repeat(12, minmax(0, 1fr));
   gap: 24px;
 }
-:global(.spatial-shell[data-density="compact"]) .bento-grid {
+.spatial-shell[data-density="compact"] .bento-grid {
   gap: 16px;
 }
 .bento-span-5 {

@@ -33,6 +33,19 @@
         <div class="card-domain-row">
           <span class="domain-monogram" aria-hidden="true">{{ entry.monogram }}</span>
           <span class="domain-host" :title="entry.host">{{ entry.host || t.unknown }}</span>
+          <button
+            type="button"
+            class="card-dismiss-btn"
+            :disabled="disabled || isPending(entry.id)"
+            :title="t.continueDismissBtnTitle"
+            :aria-label="`${t.continueDismissBtnTitle}: ${entry.title || t.untitled}`"
+            data-testid="continue-dismiss-btn"
+            @click="$emit('dismiss-item', { item_id: entry.id, digestion_override: 'dismissed' })"
+          >
+            <svg viewBox="0 0 16 16" width="12" height="12" stroke="currentColor" stroke-width="1.8" fill="none" aria-hidden="true">
+              <path d="M4 4l8 8M12 4l-8 8"></path>
+            </svg>
+          </button>
         </div>
 
         <h3 class="card-title" :title="entry.title || t.untitled">
@@ -93,6 +106,7 @@ import {
 
 const props = defineProps({
   recordsItems: { type: Array, default: () => [] },
+  categoryMap: { type: Object, default: null },
   isSample: { type: Boolean, default: false },
   disabled: { type: Boolean, default: false },
   pendingIds: { type: [Array, Set], default: () => [] },
@@ -100,9 +114,9 @@ const props = defineProps({
   t: { type: Object, required: true },
 })
 
-const emit = defineEmits(['mark-done', 'inspect-item', 'dismiss-error'])
+const emit = defineEmits(['mark-done', 'dismiss-item', 'inspect-item', 'dismiss-error'])
 
-const shelfItems = computed(() => selectContinueReadingItems(props.recordsItems))
+const shelfItems = computed(() => selectContinueReadingItems(props.recordsItems, { categoryMap: props.categoryMap }))
 
 function isPending(id) {
   if (props.pendingIds instanceof Set) {
@@ -149,7 +163,7 @@ function onPointerMove(event) {
   gap: 16px;
 }
 
-:global(.spatial-shell[data-density="compact"]) .continue-shelf {
+:global(.spatial-shell[data-density="compact"] .continue-shelf) {
   padding: 16px 20px 18px;
   gap: 12px;
 }
@@ -270,6 +284,39 @@ function onPointerMove(event) {
   overflow: hidden;
   text-overflow: ellipsis;
   min-width: 0;
+  flex: 1 1 auto;
+}
+
+.card-dismiss-btn {
+  margin-left: auto;
+  width: 24px;
+  height: 24px;
+  min-width: 24px;
+  min-height: 24px;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-tertiary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition: background-color 0.16s ease, border-color 0.16s ease, color 0.16s ease, opacity 0.16s ease;
+}
+.card-dismiss-btn:hover:not(:disabled) {
+  background: var(--glass-bg-hover);
+  border-color: var(--hairline);
+  color: var(--text-primary);
+}
+.card-dismiss-btn:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+.card-dismiss-btn:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
 }
 
 .card-title {
@@ -300,7 +347,7 @@ function onPointerMove(event) {
   background: rgba(255, 255, 255, 0.08);
   overflow: hidden;
 }
-:global(.spatial-shell.light-mode) .progress-track {
+:global(.spatial-shell.light-mode .continue-shelf .progress-track) {
   background: rgba(17, 19, 24, 0.08);
 }
 
@@ -308,8 +355,11 @@ function onPointerMove(event) {
   display: block;
   height: 100%;
   border-radius: 999px;
-  background: var(--ink-sky);
+  background: #5b9bd5;
   transition: width 0.45s var(--spring-out);
+}
+:global(.spatial-shell.light-mode .continue-shelf .progress-fill) {
+  background: #2f78be;
 }
 
 .card-stats {
@@ -394,6 +444,7 @@ function onPointerMove(event) {
   .continue-shelf,
   .continue-card,
   .domain-monogram,
+  .card-dismiss-btn,
   .shelf-btn,
   .shelf-alert,
   .shelf-alert-dismiss {
@@ -401,7 +452,8 @@ function onPointerMove(event) {
     color: CanvasText !important;
     border: 1px solid ButtonBorder !important;
   }
-  .shelf-btn:disabled {
+  .shelf-btn:disabled,
+  .card-dismiss-btn:disabled {
     color: GrayText !important;
     border-color: GrayText !important;
   }
@@ -417,6 +469,7 @@ function onPointerMove(event) {
 
 @media (prefers-reduced-motion: reduce) {
   .continue-card,
+  .card-dismiss-btn,
   .progress-fill,
   .shelf-btn,
   .shelf-item-leave-active {

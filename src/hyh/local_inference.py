@@ -43,6 +43,9 @@ DEFAULT_CONCEPT_EMBEDDING_MODEL = "hybrid-concept-v2"
 DEFAULT_CONCEPT_EMBEDDING_DIM = 256
 CONCEPT_DIMS = 64
 LEXICAL_DIMS = DEFAULT_CONCEPT_EMBEDDING_DIM - CONCEPT_DIMS
+_CONCEPT_SUBSPACE_WEIGHT = 0.72
+_LEXICAL_SUBSPACE_WEIGHT = math.sqrt(1.0 - _CONCEPT_SUBSPACE_WEIGHT * _CONCEPT_SUBSPACE_WEIGHT)
+_CONCEPT_EMBED_MAX_CHARS = 32_000
 
 _ASCII_TOKEN_RE = re.compile(r"[a-z0-9_+#.-]{2,32}")
 _CJK_SEQ_RE = re.compile(r"[\u4e00-\u9fff]+")
@@ -52,44 +55,44 @@ logger = logging.getLogger(__name__)
 # 64 curated cross-lingual (ZH/EN) semantic concept clusters mapped into dims 0..63.
 # Spans technical engineering, humanities, cinema, culinary arts, psychology, nature, and daily life.
 _BILINGUAL_CONCEPTS: Tuple[Tuple[int, Tuple[str, ...]], ...] = (
-    (0, ("llm", "transformer", "gpt", "大模型", "语言模型", "生成式", "注意力机制", "kv cache", "rag", "agent", "智能体", "prompt", "微调", "lora")),
-    (1, ("machine learning", "deep learning", "neural", "机器学习", "深度学习", "神经网络", "梯度", "反向传播", "过拟合", "损失函数", "训练", "数据集", "embedding", "向量")),
-    (2, ("inference", "quantiz", "onnx", "tensorrt", "low-latency", "推理", "量化", "蒸馏", "算子", "吞吐", "低延迟", "端侧", "部署优化", "int8", "fp16")),
+    (0, ("llm", "transformer", "gpt", "大模型", "小模型", "语言模型", "生成式", "注意力机制", "kv cache", "rag", "agent", "智能体", "prompt", "微调", "lora", "context compression", "attention block")),
+    (1, ("machine learning", "deep learning", "neural", "机器学习", "深度学习", "神经网络", "人工智能", "梯度", "反向传播", "过拟合", "损失函数", "训练", "数据集", "embedding", "向量")),
+    (2, ("inference", "quantiz", "onnx", "tensorrt", "llama.cpp", "low-latency", "edge inference", "on-device", "pruning", "推理", "量化", "蒸馏", "剪枝", "算子", "吞吐", "低延迟", "端侧", "部署优化", "int8", "fp16")),
     (3, ("rust", "tokio", "async", "concurrency", "系统编程", "异步", "协程", "并发", "多线程", "死锁", "互斥锁", "无锁", "内存安全", "生命周期", "所有权")),
-    (4, ("kernel", "linux", "operating system", "simd", "avx", "内核", "操作系统", "调度器", "零拷贝", "内存池", "系统调用", "虚拟内存", "中断", "缓存行")),
-    (5, ("database", "sqlite", "postgres", "mysql", "fts5", "数据库", "索引", "事务", "存储引擎", "查询优化", "向量检索", "全文检索", "wal", "b-tree", "sql")),
-    (6, ("frontend", "vue", "react", "typescript", "javascript", "css", "vite", "前端", "组件", "渲染", "浏览器", "状态管理", "响应式", "echarts", "可视化")),
+    (4, ("kernel", "linux", "operating system", "windows", "win32", "macos", "simd", "avx", "内核", "操作系统", "调度器", "零拷贝", "内存池", "系统调用", "虚拟内存", "中断", "缓存行", "窗口管理", "桌面系统")),
+    (5, ("database", "sqlite", "sqlite3", "postgres", "mysql", "fts5", "write-ahead", "checkpoint", "storage engine", "数据库", "索引", "事务", "存储引擎", "查询优化", "向量检索", "全文检索", "wal", "b-tree", "sql")),
+    (6, ("frontend", "vue", "react", "typescript", "javascript", "css", "vite", "web api", "webapi", "前端", "组件", "渲染", "浏览器", "状态管理", "响应式", "echarts")),
     (7, ("backend", "fastapi", "microservice", "rest", "graphql", "grpc", "后端", "接口", "网关", "高并发", "限流", "幂等", "架构设计", "服务端")),
     (8, ("cloud", "kubernetes", "docker", "devops", "ci/cd", "云原生", "容器", "集群", "弹性伸缩", "监控", "可观测性", "日志", "流水线")),
     (9, ("security", "privacy", "encryption", "oauth", "zero-trust", "sandbox", "capability token", "exfiltration", "网络安全", "隐私", "加密", "鉴权", "密钥", "漏洞", "注入", "沙箱", "零信任", "主权")),
-    (10, ("semiconductor", "chip", "gpu", "wafer", "lithography", "euv", "半导体", "芯片", "光刻", "晶圆", "制程", "封装", "算力", "显卡", "供应链")),
-    (11, ("algorithm", "leetcode", "graph", "dynamic programming", "算法", "数据结构", "动态规划", "图论", "最短路", "二叉树", "复杂度", "哈希", "排序")),
+    (10, ("semiconductor", "chip", "chiplet", "cowos", "hybrid bonding", "foundry", "foundries", "transistor", "gpu", "wafer", "lithography", "euv", "半导体", "芯片", "光刻", "晶圆", "制程", "封装", "算力", "显卡")),
+    (11, ("algorithm", "leetcode", "graph theory", "shortest path", "dynamic programming", "算法", "数据结构", "动态规划", "图论", "最短路", "二叉树", "复杂度", "哈希", "排序")),
     (12, ("compiler", "llvm", "jvm", "garbage collection", "python", "golang", "编译器", "虚拟机", "垃圾回收", "字节码", "类型系统", "静态分析")),
-    (13, ("arxiv", "paper", "research", "experiment", "benchmark", "论文", "科研", "实验", "基准测试", "综述", "学术", "期刊", "消融实验")),
-    (14, ("biology", "genomics", "protein", "medicine", "clinical", "生物", "基因", "蛋白质", "医学", "临床", "细胞", "药物", "健康")),
-    (15, ("physics", "quantum", "mathematics", "statistics", "物理", "量子", "数学", "概率", "统计", "线性代数", "微积分", "拓扑")),
-    (16, ("finance", "economy", "stock", "interest rate", "inflation", "金融", "宏观经济", "股市", "财报", "利率", "通胀", "货币", "投资", "估值")),
+    (13, ("arxiv", "paper", "research", "ablation", "empirical study", "preprint", "benchmark", "论文", "科研", "消融实验", "对照实验", "基准测试", "综述", "学术", "期刊")),
+    (14, ("biology", "genomics", "protein", "medicine", "clinical", "physiology", "生物", "基因", "蛋白质", "医学", "临床", "细胞", "药物", "健康", "生命科学")),
+    (15, ("physics", "quantum", "optics", "infrared", "wavelength", "thermodynamics", "mathematics", "statistics", "物理", "量子", "光学", "红外", "散射", "热力学", "数学", "概率", "统计", "线性代数", "微积分", "拓扑", "科普")),
+    (16, ("finance", "economy", "macroeconomic", "monetary", "stock", "interest rate", "inflation", "supply chain", "freight", "shipping", "container", "logistics", "金融", "宏观经济", "股市", "财报", "利率", "通胀", "货币", "投资", "估值", "供应链", "海运", "集装箱", "运价", "港口")),
     (17, ("startup", "product", "saas", "business", "market", "创业", "产品经理", "商业模式", "增长", "用户留存", "市场调研", "融资")),
     (18, ("news", "breaking", "policy", "diplomacy", "reuters", "新闻", "时事", "政策", "国际", "通报", "发布会", "社论", "深度报道")),
-    (19, ("video", "bilibili", "youtube", "streaming", "film", "movie", "视频", "影视", "电影", "纪录片", "番剧", "直播", "剪辑", "弹幕", "up主")),
+    (19, ("video", "bilibili", "youtube", "streaming", "film", "films", "movie", "视频", "影视", "电影", "纪录片", "番剧", "直播", "剪辑", "弹幕", "up主")),
     (20, ("game", "gaming", "steam", "raytracing", "shader", "engine", "游戏", "独立游戏", "渲染管线", "光线追踪", "着色器", "电竞", "通关", "攻略")),
     (21, ("music", "audio", "podcast", "concert", "playlist", "音乐", "播客", "歌单", "编曲", "耳机", "声学", "乐评")),
     (22, ("social", "community", "discussion", "reddit", "zhihu", "weibo", "社交", "社区", "讨论", "知乎", "微博", "热榜", "话题", "观点", "问答")),
-    (23, ("attention", "minimalism", "focus", "pkm", "echo chamber", "注意力", "信息饮食", "信息茧房", "深度阅读", "精读", "数字极简", "知识管理", "专注", "同质化")),
+    (23, ("attention", "minimalism", "focus", "pkm", "echo chamber", "long-form reading", "deep reading", "context switching", "注意力", "信息饮食", "信息茧房", "深度阅读", "精读", "数字极简", "知识管理", "专注", "同质化", "慢消遣")),
     (24, ("shopping", "ecommerce", "discount", "review", "unboxing", "购物", "电商", "旗舰店", "优惠", "性价比", "测评", "开箱", "下单", "促销")),
-    (25, ("tools", "productivity", "email", "calendar", "notion", "extension", "工具", "效率", "邮箱", "日历", "文档", "插件", "自动化", "工作流", "快捷键")),
-    (26, ("design", "ui", "ux", "typography", "animation", "figma", "设计", "交互", "排版", "配色", "动效", "视觉", "用户体验")),
+    (25, ("tools", "productivity", "email", "calendar", "notion", "obsidian", "extension", "command palette", "workflow", "shortcut", "工具", "效率", "邮箱", "日历", "插件", "工作流", "快捷键", "分屏", "办公自动化", "笔记软件")),
+    (26, ("ui design", "ux design", "design system", "interaction design", "visual design", "product design", "spatial layout", "ui", "ux", "typography", "animation", "figma", "界面设计", "交互设计", "视觉设计", "产品设计", "设计系统", "交互", "排版", "配色", "动效", "用户体验")),
     (27, ("career", "interview", "resume", "engineering", "面试", "简历", "大厂", "校招", "社招", "职业发展", "代码审查", "重构")),
     (28, ("open source", "github", "license", "repository", "开源", "仓库", "社区贡献", "版本发布", "提交")),
-    (29, ("local-first", "offline", "edge ai", "personal data", "本地优先", "离线", "端侧智能", "个人数据", "本地运行", "零上传")),
-    (30, ("anxiety", "rumor", "clickbait", "outrage", "焦虑", "谣言", "标题党", "骂战", "愤怒", "震惊", "崩溃", "负面")),
+    (29, ("local-first", "local file", "local files", "plain file", "cloud lock-in", "data ownership", "sidecar", "offline", "edge ai", "personal data", "本地优先", "本地文件", "本地存储", "纯本地", "离线", "端侧智能", "个人数据", "本地运行", "零上传", "桌面软件")),
+    (30, ("anxiety", "rumor", "rumors", "gossip", "clickbait", "outrage", "hot take", "shocking", "angry", "焦虑", "谣言", "传闻", "八卦", "疯传", "标题党", "骂战", "吵翻", "站队", "引战", "愤怒", "震惊", "崩溃", "负面")),
     (31, ("tutorial", "guide", "documentation", "course", "handbook", "教程", "指南", "官方文档", "课程", "入门", "实战", "手册", "笔记")),
-    (32, ("cinema", "cinematography", "auteur", "montage", "screenplay", "box office", "电影美学", "长镜头", "蒙太奇", "声画", "影评", "院线", "导演", "视听语言")),
+    (32, ("cinema", "cinematography", "auteur", "montage", "screenplay", "box office", "film essay", "video essay", "soundscape", "sound design", "ambient", "imax", "framing", "miyazaki", "ghibli", "电影美学", "长镜头", "蒙太奇", "声画", "声场", "影评", "院线", "导演", "视听语言", "视觉构图", "画幅", "空间调度")),
     (33, ("literature", "novel", "poetry", "memoir", "biography", "book review", "文学", "小说", "散文", "诗歌", "书评", "传记", "叙事", "出版", "书单")),
     (34, ("coffee", "espresso", "pour-over", "roasting", "extraction", "caffeine", "matcha", "咖啡", "手冲", "浓缩", "浅烘", "萃取", "咖啡因", "茶道", "乌龙", "风味轮")),
-    (35, ("cooking", "recipe", "culinary", "fermentation", "maillard", "gastronomy", "baking", "烹饪", "食谱", "发酵", "美拉德", "美食", "厨艺", "食材", "调味", "火候")),
-    (36, ("psychology", "cognition", "neuroscience", "dopamine", "mindfulness", "behavioral", "心理学", "认知科学", "脑科学", "多巴胺", "正念", "行为科学", "情绪调节", "心流")),
-    (37, ("sleep", "circadian", "melatonin", "metabolism", "longevity", "cardiovascular", "睡眠", "昼夜节律", "生物钟", "褪黑素", "新陈代谢", "营养学", "心血管", "免疫力")),
+    (35, ("cooking", "recipe", "culinary", "fermentation", "maillard", "gastronomy", "baking", "sous-vide", "steak", "flavor", "aroma", "烹饪", "食谱", "发酵", "美拉德", "美食", "厨艺", "食材", "调味", "火候", "低温慢煮", "牛排", "焦化", "风味", "香气")),
+    (36, ("psychology", "cognition", "cognitive", "cognitive arousal", "neuroscience", "dopamine", "mindfulness", "behavioral", "心理学", "认知科学", "认知", "脑科学", "大脑", "多巴胺", "正念", "行为科学", "情绪调节", "心流")),
+    (37, ("sleep", "circadian", "melatonin", "metabolism", "longevity", "cardiovascular", "daylight", "screen cadence", "睡眠", "昼夜节律", "生物钟", "褪黑素", "新陈代谢", "营养学", "心血管", "免疫力", "作息")),
     (38, ("hiking", "trail", "mountaineering", "cycling", "marathon", "camping", "徒步", "露营", "登山", "骑行", "马拉松", "越野跑", "力量训练", "有氧", "户外装备")),
     (39, ("photography", "camera", "mirrorless", "aperture", "shutter", "color grading", "lens", "摄影", "相机", "微单", "镜头", "光圈", "快门", "调色", "构图", "胶片")),
     (40, ("architecture", "urbanism", "bauhaus", "interior", "spatial", "museum", "建筑", "城市规划", "包豪斯", "室内设计", "空间美学", "工业设计", "美术馆", "古建筑")),
@@ -97,14 +100,14 @@ _BILINGUAL_CONCEPTS: Tuple[Tuple[int, Tuple[str, ...]], ...] = (
     (42, ("philosophy", "ethics", "epistemology", "phenomenology", "stoicism", "aesthetics", "哲学", "伦理学", "认识论", "现象学", "存在主义", "斯多葛", "美学", "思辨")),
     (43, ("linguistics", "etymology", "phonetics", "grammar", "translation", "bilingual", "语言学", "词源", "语音", "语法", "翻译", "双语", "外语学习", "词汇", "语料库")),
     (44, ("ecology", "climate", "biodiversity", "renewable", "solar", "botany", "wildlife", "生态", "气候变化", "生物多样性", "新能源", "光伏", "植物学", "自然观察", "碳中和")),
-    (45, ("astronomy", "astrophysics", "telescope", "spacecraft", "orbit", "exoplanet", "天文", "天体物理", "望远镜", "航天", "火箭", "轨道", "系外行星", "宇宙学", "深空")),
+    (45, ("astronomy", "astrophysics", "telescope", "spacecraft", "orbit", "exoplanet", "nebula", "interstellar", "webb", "jwst", "天文", "天体物理", "望远镜", "航天", "火箭", "轨道", "系外行星", "宇宙学", "深空", "星云", "星际", "韦伯")),
     (46, ("symphony", "orchestra", "jazz", "vinyl", "synthesizer", "acoustics", "交响乐", "古典音乐", "爵士", "黑胶", "合成器", "声学工程", "配乐", "音色", "混音")),
     (47, ("painting", "illustration", "sculpture", "contemporary art", "curator", "gallery", "绘画", "插画", "雕塑", "当代艺术", "策展", "画廊", "书法", "版画", "艺术史")),
     (48, ("travel", "itinerary", "geography", "heritage", "expedition", "island", "旅行", "游记", "地理", "铁道", "古镇", "世界遗产", "风土", "漫步")),
     (49, ("asset allocation", "etf", "dividend", "compound interest", "portfolio", "budget", "个人理财", "资产配置", "指数基金", "定投", "复利", "债券", "记账", "现金流")),
     (50, ("copyright", "patent", "antitrust", "compliance", "regulation", "jurisprudence", "法律", "合规", "版权", "知识产权", "专利", "反垄断", "监管政策", "判例")),
     (51, ("pedagogy", "curriculum", "cognitive load", "spaced repetition", "flashcard", "教育学", "终身学习", "间隔重复", "费曼学习法", "记忆曲线", "课程设计", "读书笔记")),
-    (52, ("mechanical keyboard", "oled", "monitor", "ergonomic", "laptop", "nas", "机械键盘", "显示器", "人体工学", "笔记本", "续航", "路由器", "私有云")),
+    (52, ("mechanical keyboard", "oled", "monitor", "multi-monitor", "ergonomic", "laptop", "nas", "dpi", "4k", "ips", "机械键盘", "显示器", "多显示器", "高分屏", "双显", "色准", "护眼", "低蓝光", "人体工学", "笔记本", "续航", "路由器", "私有云")),
     (53, ("electric vehicle", "autonomous driving", "chassis", "aerodynamics", "battery pack", "新能源汽车", "电动车", "自动驾驶", "智能座舱", "底盘", "动力电池", "试驾")),
     (54, ("sociology", "demographics", "urbanization", "remote work", "burnout", "社会学", "人口结构", "城市化", "远程办公", "职业倦怠", "田野调查", "社会观察")),
     (55, ("investigative", "documentary", "fact-check", "correspondent", "longform", "深度调查", "纪实", "特稿", "非虚构", "事实核查", "人物专访", "田野纪实")),
@@ -112,10 +115,10 @@ _BILINGUAL_CONCEPTS: Tuple[Tuple[int, Tuple[str, ...]], ...] = (
     (57, ("stationery", "fountain pen", "woodworking", "ceramics", "declutter", "文具", "钢笔", "手账", "木工", "陶艺", "手作", "断舍离", "器物")),
     (58, ("feline", "canine", "veterinary", "animal behavior", "aquarium", "宠物", "猫咪", "狗狗", "动物行为", "兽医", "水族", "伴侣动物")),
     (59, ("premier league", "nba", "tennis", "badminton", "olympics", "tactics", "战术分析", "足球", "篮球", "网球", "羽毛球", "奥运会", "赛事复盘")),
-    (60, ("infographic", "cartography", "color palette", "visual encoding", "charting", "数据可视化", "信息图", "制图学", "字体排印", "色彩系统", "图表设计")),
+    (60, ("infographic", "cartography", "color palette", "visual encoding", "visual analytics", "data visualization", "charting", "scatter", "perception", "数据可视化", "可视化", "信息图", "制图学", "字体排印", "色彩系统", "图表设计", "散点")),
     (61, ("robotics", "actuator", "microcontroller", "esp32", "raspberry pi", "3d printing", "机器人", "嵌入式", "单片机", "树莓派", "无人机", "3d打印", "传感器")),
     (62, ("sommelier", "vineyard", "whisky", "craft beer", "terroir", "tasting", "风土", "精酿", "威士忌", "葡萄酒", "品鉴", "产地", "发酵风味")),
-    (63, ("information diet", "slow media", "doomscrolling", "algorithmic feed", "digital detox", "信息食谱", "慢阅读", "深层消化", "瀑布流", "信息过载", "情绪盐分", "原切全食")),
+    (63, ("information diet", "slow media", "doomscrolling", "algorithmic feed", "digital detox", "context switching", "long-form reading", "信息食谱", "信息饮食", "饮食隐喻", "慢阅读", "深层消化", "瀑布流", "信息过载", "情绪盐分", "原切全食", "算法快餐", "算法推荐")),
 )
 
 
@@ -696,6 +699,18 @@ class OnnxSequenceClassifier:
 
 _CJK_STOP_UNIGRAMS = frozenset("的了在是和与及或着被把让给向从对等个中上下来去到说要会可也就都而及于")
 _SHORT_ASCII_CONCEPT_RE = re.compile(r"^[a-z0-9/+-]{1,5}$")
+# Linear-time literal-boundary guards preventing false CJK compound collisions
+# (e.g. "轻量化" ultralight gear != model quantization; "算法快餐" != LeetCode algorithms;
+# "新能源汽车" -> EV dim 53 rather than ecology dim 44).
+_CONCEPT_PREFIX_EXCLUSIONS: Dict[Tuple[int, str], Tuple[str, ...]] = {
+    (2, "量化"): ("轻",),
+    (23, "attention"): ("self-", "multi-head ", "cross-"),
+}
+_CONCEPT_SUFFIX_EXCLUSIONS: Dict[Tuple[int, str], Tuple[str, ...]] = {
+    (11, "算法"): ("快餐", "推荐", "信息流", "瀑布流", "推送", "投喂"),
+    (23, "attention"): (" block", " head", " heads", " mechanism", " layer", " mask", " weight", " weights", " score"),
+    (44, "新能源"): ("汽车", "车"),
+}
 
 
 def _compile_concept_patterns() -> Tuple[Tuple[int, Pattern[str]], ...]:
@@ -704,6 +719,12 @@ def _compile_concept_patterns() -> Tuple[Tuple[int, Pattern[str]], ...]:
         frags = []
         for kw in keywords:
             esc = re.escape(kw)
+            prefix_excl = _CONCEPT_PREFIX_EXCLUSIONS.get((dim_idx, kw))
+            suffix_excl = _CONCEPT_SUFFIX_EXCLUSIONS.get((dim_idx, kw))
+            if prefix_excl:
+                esc = "".join(f"(?<!{re.escape(p)})" for p in prefix_excl) + esc
+            if suffix_excl:
+                esc = esc + "(?!" + "|".join(re.escape(s) for s in suffix_excl) + ")"
             if _SHORT_ASCII_CONCEPT_RE.fullmatch(kw):
                 frags.append(rf"(?<![a-z0-9]){esc}(?![a-z0-9])")
             else:
@@ -716,13 +737,13 @@ _COMPILED_CONCEPT_PATTERNS = _compile_concept_patterns()
 
 
 def compute_concept_embedding(text: str) -> List[float]:
-    """Zero-dependency 256-d Pythagorean subspace (0.60 concept + 0.80 lexical) projection."""
+    """Zero-dependency 256-d Pythagorean subspace (0.72 concept + ~0.694 lexical) projection."""
     vec = [0.0] * DEFAULT_CONCEPT_EMBEDDING_DIM
     if not text:
         return vec
-    lowered = text.lower()
+    lowered = text[:_CONCEPT_EMBED_MAX_CHARS].lower()
 
-    # 1. Cross-lingual semantic concept subspace (dims 0..63), word-boundary safe & L2-normalized
+    # 1. Cross-lingual semantic concept subspace (dims 0..63), boundary-safe & L2-normalized
     concept_vec = [0.0] * CONCEPT_DIMS
     for dim_idx, pattern in _COMPILED_CONCEPT_PATTERNS:
         matches = pattern.findall(lowered)
@@ -749,7 +770,7 @@ def compute_concept_embedding(text: str) -> List[float]:
             if ch not in _CJK_STOP_UNIGRAMS:
                 feature_counts[f"u:{ch}"] += 1
         for i in range(len(run) - 1):
-            feature_counts[f"b:{run[i : i + 2]}" ] += 3
+            feature_counts[f"b:{run[i : i + 2]}"] += 3
         for i in range(len(run) - 2):
             feature_counts[f"t:{run[i : i + 3]}"] += 2
 
@@ -768,11 +789,13 @@ def compute_concept_embedding(text: str) -> List[float]:
         lex_vec[slot] += sign * weight
     lex_norm = math.sqrt(math.fsum(v * v for v in lex_vec))
 
+    if not math.isfinite(concept_norm) or not math.isfinite(lex_norm):
+        return vec
     if concept_norm <= 1e-12 and lex_norm <= 1e-12:
         return vec
     if concept_norm > 1e-12 and lex_norm > 1e-12:
-        c_scale = 0.60 / concept_norm
-        l_scale = 0.80 / lex_norm
+        c_scale = _CONCEPT_SUBSPACE_WEIGHT / concept_norm
+        l_scale = _LEXICAL_SUBSPACE_WEIGHT / lex_norm
     elif concept_norm > 1e-12:
         c_scale, l_scale = 1.0 / concept_norm, 0.0
     else:

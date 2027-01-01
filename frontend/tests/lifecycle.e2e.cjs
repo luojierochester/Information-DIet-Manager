@@ -162,7 +162,7 @@ async function run() {
   await font.selectOption("'JetBrains Mono', 'Cascadia Code', 'Courier New', monospace");
   await until(async () => (await page.locator('.dashboard-container').evaluate(element => getComputedStyle(element).fontFamily)).includes('JetBrains Mono'), 'custom font');
   await language.selectOption('en');
-  await settingsPanel.getByRole('heading', { name: 'System UI Engine', exact: true }).waitFor();
+  await settingsPanel.getByRole('heading', { name: 'Appearance & Typography', exact: true }).waitFor();
   await language.selectOption('zh');
   await settingsPanel.getByTestId('theme-toggle').click();
   await until(async () => await page.locator('.dashboard-container.light-mode').count() === 1, 'light mode');
@@ -212,6 +212,7 @@ async function run() {
   for (const control of vaultControls) {
     assert.equal(await settingsPanel.getByTestId(control).isVisible(), true, `Vault control ${control} visible in Data Vault tab`);
   }
+  assert.equal(await settingsPanel.getByTestId('pref-vault-diagnostics').evaluate(el => el.open), false, 'Vault diagnostics disclosure starts collapsed by default');
   await hideSettings();
   assert.notEqual(await page.evaluate(() => getComputedStyle(document.body).overflow), 'hidden', 'Closing Preferences modal restores body scroll');
   for (const control of ['disconnect', ...vaultControls]) {
@@ -779,15 +780,21 @@ async function run() {
     body: JSON.stringify({ url: 'https://example.com/import-alpha', visited_at: importTs, active_dwell_ms: 150000, max_scroll_pct: 88 }),
   })).status, 200);
 
-  // Verify Cognitive Metabolism Rings and Diet Mode Dock -> /diet/pulse
+  // Verify Cognitive Metabolism Unified Hero (3 rings + unique 4th Revisit row, zero duplicates) and Diet Mode -> /diet/pulse
   await page.getByTestId('diet-mode-deep_work').click();
   await until(async () => (await page.getByTestId('ring-deep').textContent()).includes('100%'), 'Cognitive Metabolism Deep Signal ring illuminated');
+  assert.equal(await page.getByTestId('compass-axis-revisit').count(), 1, 'Unique 4th Revisit axis present in Hero');
+  assert.equal(await page.getByTestId('compass-axis-depth').count(), 0, 'Duplicate depth axis removed from Hero');
   const pulseCheck = await (await fetch(api + '/diet/pulse', { headers: { Authorization: 'Bearer ' + collector } })).json();
   assert.equal(pulseCheck.mode, 'deep_work');
   assert.equal(await page.getByTestId('mindful-breathe-btn').count(), 0);
   pass('Cognitive Metabolism 3-ring studio and Diet Mode prescription sync (/diet/pulse) succeed');
 
   await showSettings('engine');
+  const engineAdvanced = settingsPanel.getByTestId('pref-engine-advanced');
+  assert.equal(await engineAdvanced.evaluate(el => el.open), false, 'Engine Advanced & Diagnostics starts collapsed by default');
+  await engineAdvanced.locator('> summary').click();
+  assert.equal(await engineAdvanced.evaluate(el => el.open), true, 'Engine Advanced & Diagnostics expands on click');
   await page.getByTestId('run-summary').click();
   await until(async () => (await page.getByTestId('library-summary').textContent()).includes('2'), 'library summary loaded');
   await page.getByTestId('run-attention').click();
@@ -799,29 +806,39 @@ async function run() {
   await page.getByTestId('load-history').click();
   await until(async () => (await page.getByTestId('analysis-history').textContent()).includes('#'), 'analysis history loaded');
 
-  // Verify Optional Sidecar AI Nutritionist (Local Ollama) in real browser + RecordsDrawer Nutrition Facts Card
+  // Verify Optional Sidecar AI Nutritionist (1-Click Local Ollama: Detect -> Select -> Test -> Enable) + RecordsDrawer Nutrition Facts Card
   const ollamaStub = http.createServer((req, res) => {
     if (req.url === '/api/tags') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ models: [{ name: 'qwen2.5:3b' }] }));
+      res.end(JSON.stringify({ models: [{ name: 'nomic-embed-text:latest' }, { name: 'qwen2.5:3b' }] }));
       return;
     }
     if (req.url === '/api/chat') {
       let body = '';
       req.on('data', chunk => { body += chunk; });
       req.on('end', () => {
+        let parsed = null;
+        try { parsed = JSON.parse(body); } catch { /* ignore */ }
+        const isLiveTest = Boolean(
+          parsed?.format?.required?.includes?.('ok')
+          || JSON.stringify(parsed?.messages || '').includes('"ok"')
+        );
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({
           message: {
             role: 'assistant',
-            content: JSON.stringify({
-              diet_quality: 'whole_food',
-              sodium_level: 10,
-              category: 'Learning',
-              refined_tags: ['Rust异步', '并发架构'],
-              one_line_essence: '系统梳理了零拷贝与并发调度的关键权衡，论证密度高。',
-              digestion_tip: '适合留出整块时间细读消化。',
-            }),
+            content: JSON.stringify(
+              isLiveTest
+                ? { ok: true }
+                : {
+                    diet_quality: 'whole_food',
+                    sodium_level: 10,
+                    category: 'Learning',
+                    refined_tags: ['Rust异步', '并发架构'],
+                    one_line_essence: '系统梳理了零拷贝与并发调度的关键权衡，论证密度高。',
+                    digestion_tip: '适合留出整块时间细读消化。',
+                  }
+            ),
           },
         }));
       });
@@ -832,8 +849,16 @@ async function run() {
   const ollamaPort = await listen(ollamaStub);
   try {
     await page.locator('[data-testid="llm-provider-switch"] button').nth(1).click();
+    const customUrlDisclosure = settingsPanel.getByTestId('ollama-custom-url-toggle');
+    if (!(await customUrlDisclosure.evaluate(el => el.open))) {
+      await customUrlDisclosure.locator('> summary').click();
+    }
     await page.getByTestId('llm-base-url').fill(`http://127.0.0.1:${ollamaPort}`);
-    await page.getByTestId('llm-model').fill('qwen2.5:3b');
+    await page.getByTestId('probe-ollama').click();
+    await until(async () => (await page.getByTestId('ollama-status-text').textContent()).includes('1 个可用模型'), '1-click Ollama detect discovers chat model and filters embedder');
+    await page.getByTestId('llm-model').selectOption('qwen2.5:3b');
+    await page.getByTestId('test-ollama').click();
+    await until(async () => (await page.getByTestId('ollama-test-result').textContent()).includes('测试通过'), 'Live Ollama test endpoint verifies model response');
     await page.getByTestId('save-llm-config').click();
     await until(async () => (await page.getByTestId('llm-status-msg').textContent()).includes('已保存'), 'AI nutritionist local Ollama config saved');
     await page.getByTestId('batch-nutrition').click();

@@ -51,7 +51,7 @@
         <button id="grantCurrentSiteBtn" type="button" class="consent-primary" disabled>仅授权当前站点</button>
         <button id="grantAllSitesBtn" type="button" class="consent-secondary" disabled>授权所有网页</button>
       </div>
-      <p id="optInScopeNote" class="trust-note">仅在你允许的网站记录阅读时长与文章摘要，绝不拦截网页，数据仅留本机回环。</p>
+      <p id="optInScopeNote" class="trust-note">仅在你允许的网站记录阅读时长与文章摘要，绝不拦截网页，数据只留在你的电脑本地。</p>
     </section>
 
     <section id="activeSiteCard" class="zone site-zone" aria-label="当前网页食材状态" aria-live="polite">
@@ -66,7 +66,7 @@
       <div class="site-status-row">
         <span id="activeSiteBadge" class="site-badge is-muted">待识别</span>
         <span class="meta-dot" aria-hidden="true">·</span>
-        <span id="activeSiteDesc" class="site-desc">仅向本机回环同步标题、摘要与阅读深度</span>
+        <span id="activeSiteDesc" class="site-desc">仅向你的本机工作台同步标题、摘要与阅读深度</span>
       </div>
     </section>
 
@@ -80,7 +80,7 @@
         <button type="button" class="mode-pill" role="radio" aria-checked="false" tabindex="-1" data-mode="balanced" disabled>均衡</button>
         <button type="button" class="mode-pill" role="radio" aria-checked="false" tabindex="-1" data-mode="deep_work" disabled>深读</button>
         <button type="button" class="mode-pill" role="radio" aria-checked="false" tabindex="-1" data-mode="exploration" disabled>漫游</button>
-        <button type="button" class="mode-pill" role="radio" aria-checked="false" tabindex="-1" data-mode="detox" disabled>低钠</button>
+        <button type="button" class="mode-pill" role="radio" aria-checked="false" tabindex="-1" data-mode="detox" disabled>清淡</button>
       </div>
 
       <div class="pulse-strip">
@@ -148,7 +148,7 @@
         <label class="check-row" for="ambientNudge">
           <div class="check-copy">
             <span class="check-title">网页节律轻提醒</span>
-            <span class="check-sub">连续短促快刷或偏离食谱时浮现胶囊提示</span>
+            <span class="check-sub">连续快刷或久刷信息流时，在右上角轻声提醒</span>
           </div>
           <input id="ambientNudge" type="checkbox" checked disabled>
         </label>
@@ -159,13 +159,13 @@
         <div class="field-stack">
           <div>
             <div class="label-row">
-              <label for="apiToken">采集密钥（只写 collector_token）</label>
+              <label for="apiToken">采集配对密钥（仅只写权限）</label>
               <button id="disconnectBtn" type="button" class="inline-danger-btn" hidden disabled>断开配对</button>
             </div>
             <input id="apiToken" type="password" autocomplete="off" spellcheck="false" placeholder="点击上方一键配对，或粘贴采集密钥" disabled>
           </div>
           <div>
-            <label for="endpoint">本机回环接口</label>
+            <label for="endpoint">本机服务地址</label>
             <input id="endpoint" type="url" placeholder="http://127.0.0.1:8000/collect" disabled>
           </div>
           <div class="grid-2">

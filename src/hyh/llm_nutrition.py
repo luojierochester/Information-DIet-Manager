@@ -59,6 +59,69 @@ DEFAULT_OLLAMA_MODEL = "qwen2.5:3b"
 DEFAULT_OPENAI_URL = "https://api.deepseek.com/v1"
 DEFAULT_OPENAI_MODEL = "deepseek-chat"
 
+MAX_OLLAMA_PROBE_TIMEOUT_SECONDS = 0.8
+DEFAULT_OLLAMA_PROBE_TIMEOUT_SECONDS = 0.5
+MAX_OLLAMA_TAGS_BODY_BYTES = 256 * 1024
+MAX_OLLAMA_MODELS_RETURNED = 64
+MAX_OLLAMA_TEST_TIMEOUT_SECONDS = 10.0
+MAX_OLLAMA_TEST_BODY_BYTES = 64 * 1024
+MAX_LLM_RESPONSE_BYTES = 256 * 1024
+
+_OLLAMA_EMBEDDING_PREFIXES: Tuple[str, ...] = (
+    "bge-",
+    "bge:",
+    "all-minilm",
+    "mxbai-embed",
+    "nomic-embed",
+    "snowflake-arctic-embed",
+    "jina-embeddings",
+    "e5-",
+    "multilingual-e5",
+    "gte-",
+    "paraphrase-multilingual",
+)
+
+_PREFERRED_OLLAMA_CHAT_MODELS: Tuple[str, ...] = (
+    "qwen2.5:3b",
+    "qwen3:4b",
+    "gemma3:4b",
+    "qwen2.5:1.5b",
+    "qwen3:1.7b",
+    "gemma3:1b",
+    "qwen2.5:7b",
+)
+
+OLLAMA_NUTRITION_JSON_SCHEMA: Dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "diet_quality": {"type": "string", "enum": list(VALID_DIET_QUALITIES)},
+        "sodium_level": {"type": "integer", "minimum": 0, "maximum": 100},
+        "category": {"type": "string", "enum": list(VALID_CATEGORIES)},
+        "refined_tags": {
+            "type": "array",
+            "items": {"type": "string"},
+            "minItems": 1,
+            "maxItems": 4,
+        },
+        "one_line_essence": {"type": "string"},
+        "digestion_tip": {"type": "string"},
+    },
+    "required": [
+        "diet_quality",
+        "sodium_level",
+        "category",
+        "refined_tags",
+        "one_line_essence",
+        "digestion_tip",
+    ],
+}
+
+OLLAMA_TEST_JSON_SCHEMA: Dict[str, Any] = {
+    "type": "object",
+    "properties": {"ok": {"type": "boolean"}},
+    "required": ["ok"],
+}
+
 _CONFIG_LOCK = threading.RLock()
 _DB_LOCK = threading.RLock()
 _NUTRITION_CONNS: Dict[str, sqlite3.Connection] = {}
@@ -448,6 +511,104 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
         raise OSError("No verified public IP addresses available for LLM endpoint.")
 
 
+def _compute_probe_per_address_timeout(
+    pinned_addrs: Sequence[Tuple[int, str]],
+    idx: int,
+    remaining: float,
+) -> float:
+    """Split short probe deadlines proportionally so IPv6 never starves IPv4 on localhost."""
+    total = len(pinned_addrs)
+    if idx >= total - 1:
+        return remaining
+    if remaining <= 2.0:
+        return remaining / (total - idx)
+    per_addr = min(remaining, max(2.0, remaining / (total - idx)))
+    family = pinned_addrs[idx][0]
+    has_other_family = any(other_fam != family for other_fam, _ in pinned_addrs[idx + 1 :])
+    if has_other_family:
+        per_addr = min(per_addr, 5.0)
+    return per_addr
+
+
+class _ProbePinnedHTTPConnection(_PinnedHTTPConnection):
+    """Pinned loopback HTTP connection with proportional per-address timeout splitting."""
+
+    def connect(self) -> None:
+        if self._tunnel_host:
+            raise RuntimeError("HTTP tunneling is disallowed for pinned LLM connections.")
+        last_error: Optional[BaseException] = None
+        for idx, (family, ip_str) in enumerate(self._pinned_addrs):
+            remaining = self._deadline_monotonic - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Ollama probe connection exceeded wall-clock deadline.")
+            per_addr_timeout = _compute_probe_per_address_timeout(self._pinned_addrs, idx, remaining)
+            sock: Optional[socket.socket] = None
+            try:
+                sock = socket.socket(family, socket.SOCK_STREAM)
+                sock.settimeout(per_addr_timeout)
+                sock.connect((ip_str, self.port))
+                post_remaining = self._deadline_monotonic - time.monotonic()
+                if post_remaining <= 0:
+                    raise TimeoutError("Ollama probe connection exceeded wall-clock deadline.")
+                sock.settimeout(post_remaining)
+                self.sock = sock
+                sock = None
+                return
+            except OSError as exc:
+                last_error = exc
+                if sock is not None:
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+        if last_error is not None:
+            raise last_error
+        raise OSError("No verified loopback IP addresses available for Ollama probe.")
+
+
+class _ProbePinnedHTTPSConnection(_PinnedHTTPSConnection):
+    """Pinned loopback HTTPS connection with proportional per-address timeout splitting."""
+
+    def connect(self) -> None:
+        if self._tunnel_host:
+            raise RuntimeError("HTTP tunneling is disallowed for pinned LLM connections.")
+        last_error: Optional[BaseException] = None
+        for idx, (family, ip_str) in enumerate(self._pinned_addrs):
+            remaining = self._deadline_monotonic - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Ollama probe connection exceeded wall-clock deadline.")
+            per_addr_timeout = _compute_probe_per_address_timeout(self._pinned_addrs, idx, remaining)
+            sock: Optional[socket.socket] = None
+            try:
+                sock = socket.socket(family, socket.SOCK_STREAM)
+                sock.settimeout(per_addr_timeout)
+                sock.connect((ip_str, self.port))
+                post_remaining = self._deadline_monotonic - time.monotonic()
+                if post_remaining <= 0:
+                    raise TimeoutError("Ollama probe TLS handshake exceeded wall-clock deadline.")
+                sock.settimeout(post_remaining)
+                self.sock = self._context.wrap_socket(sock, server_hostname=self._sni_hostname)
+                sock = None
+                return
+            except ssl.SSLError:
+                if sock is not None:
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+                raise
+            except OSError as exc:
+                last_error = exc
+                if sock is not None:
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+        if last_error is not None:
+            raise last_error
+        raise OSError("No verified loopback IP addresses available for Ollama probe.")
+
+
 def _is_memory_db(db_path: Path | str) -> bool:
     raw = str(db_path or "").strip()
     return not raw or raw == ":memory:" or raw.startswith("file::memory:")
@@ -554,7 +715,7 @@ def validate_llm_endpoint(provider: str, base_url: str, *, allow_remote_api: boo
         return raw or DEFAULT_OLLAMA_URL
     if not raw or len(raw) > 512:
         raise NutritionConfigError("LLM endpoint URL is required and must be <= 512 chars.")
-    if re.search(r"[\s\x00-\x1f\x7f]", raw):
+    if re.search(r"[\s\x00-\x1f\x7f\ud800-\udfff]", raw):
         raise NutritionConfigError("LLM endpoint URL must not contain whitespace or control characters.")
     if "?" in raw or "#" in raw:
         raise NutritionConfigError("LLM endpoint must not embed credentials, query parameters, or fragments.")
@@ -778,12 +939,76 @@ def save_llm_config(
     return get_public_llm_config(db_path, probe_ollama=(clean_provider == "ollama"))
 
 
+def _validate_ollama_model_name(raw_model: str) -> str:
+    if not isinstance(raw_model, str):
+        raise NutritionConfigError("model name must be 1..120 printable characters.")
+    if any(
+        ord(ch) < 32
+        or ord(ch) == 127
+        or (0xD800 <= ord(ch) <= 0xDFFF)
+        or not ch.isprintable()
+        for ch in raw_model
+    ):
+        raise NutritionConfigError("model name must be 1..120 printable characters.")
+    trimmed = raw_model.strip()
+    if not trimmed or len(trimmed) > 120:
+        raise NutritionConfigError("model name must be 1..120 printable characters.")
+    return trimmed
+
+
+def is_ollama_embedding_model(model_name: str) -> bool:
+    cleaned = (model_name or "").strip().lower()
+    if not cleaned:
+        return False
+    leaf = cleaned.rsplit("/", 1)[-1]
+    if "embed" in leaf:
+        return True
+    return leaf.startswith(_OLLAMA_EMBEDDING_PREFIXES)
+
+
+def _is_ollama_model_installed(model_id: str, installed_models: Sequence[str]) -> bool:
+    target = (model_id or "").strip().lower()
+    if not target:
+        return False
+    candidates = {target}
+    if ":" not in target:
+        candidates.add(f"{target}:latest")
+    for name in installed_models:
+        if isinstance(name, str) and name.strip().lower() in candidates:
+            return True
+    return False
+
+
+def select_recommended_ollama_model(installed_models: Sequence[str]) -> Optional[str]:
+    chat_models = [
+        m
+        for m in installed_models
+        if isinstance(m, str) and m.strip() and not is_ollama_embedding_model(m)
+    ]
+    if not chat_models:
+        return None
+    by_lower = {m.strip().lower(): m for m in chat_models}
+    for preferred in _PREFERRED_OLLAMA_CHAT_MODELS:
+        if preferred in by_lower:
+            return by_lower[preferred]
+        prefix = f"{preferred}-"
+        for lower_name, orig in by_lower.items():
+            if lower_name.startswith(prefix):
+                return orig
+    return chat_models[0]
+
+
 def probe_local_ollama(
     base_url: str = DEFAULT_OLLAMA_URL,
-    timeout: float = 1.2,
+    timeout: float = DEFAULT_OLLAMA_PROBE_TIMEOUT_SECONDS,
     *,
     resolver: Optional[Callable[..., Any]] = None,
 ) -> Tuple[bool, List[str]]:
+    """Probe local loopback Ollama ``/api/tags`` with DNS-pinned loopback verification.
+
+    Strictly rejects non-loopback hosts, never follows HTTP redirects, caps timeout
+    to <= 0.8s and response body to <= 256 KiB (strict limit+1 check), and never raises.
+    """
     try:
         clean_url = validate_llm_endpoint("ollama", base_url, allow_remote_api=False)
     except NutritionConfigError:
@@ -792,62 +1017,75 @@ def probe_local_ollama(
     host = (parsed.hostname or "").strip().lower().rstrip(".")
     port = parsed.port or (443 if parsed.scheme == "https" else 80)
     path = f"{parsed.path.rstrip('/')}/api/tags"
-    deadline = time.monotonic() + max(0.05, min(float(timeout), 1.5))
+    clamped_timeout = max(0.05, min(float(timeout), MAX_OLLAMA_PROBE_TIMEOUT_SECONDS))
+    deadline = time.monotonic() + clamped_timeout
     conn: Optional[http.client.HTTPConnection] = None
     try:
-        pinned_loopback: Optional[List[Tuple[int, str]]] = None
-        if host == "localhost":
-            pinned_loopback = _resolve_and_verify_loopback_ips(host, port, resolver=resolver)
+        pinned_loopback = _resolve_and_verify_loopback_ips(host, port, resolver=resolver)
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return False, []
         if parsed.scheme == "https":
             tls_ctx = _create_tls_context()
-            if pinned_loopback is not None:
-                conn = _PinnedHTTPSConnection(
-                    host,
-                    port,
-                    pinned_addrs=pinned_loopback,
-                    deadline_monotonic=deadline,
-                    context=tls_ctx,
-                    sni_hostname=host,
-                )
-            else:
-                conn = http.client.HTTPSConnection(
-                    host, port, timeout=remaining, context=tls_ctx
-                )
-        elif pinned_loopback is not None:
-            conn = _PinnedHTTPConnection(
+            conn = _ProbePinnedHTTPSConnection(
+                host,
+                port,
+                pinned_addrs=pinned_loopback,
+                deadline_monotonic=deadline,
+                context=tls_ctx,
+                sni_hostname=host,
+            )
+        else:
+            conn = _ProbePinnedHTTPConnection(
                 host,
                 port,
                 pinned_addrs=pinned_loopback,
                 deadline_monotonic=deadline,
             )
-        else:
-            conn = http.client.HTTPConnection(host, port, timeout=remaining)
-        conn.request("GET", path, headers={"Accept": "application/json"})
+        conn.request("GET", path, headers={"Accept": "application/json", "Connection": "close"})
         if conn.sock is not None:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return False, []
             conn.sock.settimeout(remaining)
         resp = conn.getresponse()
+        # Reject all non-200 responses, explicitly including 3xx redirects.
         if resp.status != 200:
             return False, []
         resp_sock = _extract_response_socket(conn, resp)
-        raw = _read_with_deadline(resp, 131072, deadline, sock=resp_sock).decode(
-            "utf-8", errors="replace"
+        raw_bytes = _read_with_deadline(
+            resp,
+            MAX_OLLAMA_TAGS_BODY_BYTES + 1,
+            deadline,
+            sock=resp_sock,
         )
-        data = json.loads(raw, parse_constant=_reject_json_constant)
+        if len(raw_bytes) > MAX_OLLAMA_TAGS_BODY_BYTES:
+            return False, []
+        data = json.loads(
+            raw_bytes.decode("utf-8", errors="replace"),
+            parse_constant=_reject_json_constant,
+        )
         if not isinstance(data, dict):
             return False, []
         models: List[str] = []
+        seen = set()
         for entry in data.get("models") or []:
-            if isinstance(entry, dict) and isinstance(entry.get("name"), str):
-                name = _clean_text(entry["name"], 120)
-                if name:
-                    models.append(name)
-        return True, models[:30]
+            if not isinstance(entry, dict):
+                continue
+            raw_name = (
+                entry.get("name")
+                if isinstance(entry.get("name"), str)
+                else entry.get("model")
+            )
+            if not isinstance(raw_name, str):
+                continue
+            cleaned = _clean_text(raw_name, 120)
+            if cleaned and cleaned not in seen:
+                seen.add(cleaned)
+                models.append(cleaned)
+                if len(models) >= MAX_OLLAMA_MODELS_RETURNED:
+                    break
+        return True, models
     except Exception:
         return False, []
     finally:
@@ -1198,13 +1436,43 @@ def enrich_items_with_nutrition(db_path: Path, item_ids: Sequence[int]) -> Dict[
         return out
 
 
-def get_public_llm_config(db_path: Path, *, probe_ollama: bool = False) -> Dict[str, Any]:
+def get_public_llm_config(
+    db_path: Path,
+    *,
+    probe_ollama: bool = False,
+    ollama_endpoint: Optional[str] = None,
+) -> Dict[str, Any]:
     raw = load_raw_llm_config(db_path)
+    validated_override: Optional[str] = None
+    if ollama_endpoint is not None and ollama_endpoint.strip():
+        validated_override = validate_llm_endpoint(
+            "ollama", ollama_endpoint, allow_remote_api=False
+        )
+    elif ollama_endpoint is not None and any(
+        ord(ch) < 32 or ord(ch) == 127 or (0xD800 <= ord(ch) <= 0xDFFF)
+        for ch in ollama_endpoint
+    ):
+        raise NutritionConfigError(
+            "LLM endpoint URL must not contain whitespace or control characters."
+        )
+
     ollama_detected: Optional[bool] = None
     ollama_models: List[str] = []
+    recommended_ollama_model: Optional[str] = None
+    ollama_probe_endpoint: Optional[str] = None
     if probe_ollama:
-        probe_target = raw["base_url"] if raw["provider"] == "ollama" else DEFAULT_OLLAMA_URL
+        if validated_override is not None:
+            probe_target = validated_override
+        elif raw["provider"] == "ollama":
+            probe_target = validate_llm_endpoint(
+                "ollama", raw["base_url"], allow_remote_api=False
+            )
+        else:
+            probe_target = DEFAULT_OLLAMA_URL
+        ollama_probe_endpoint = probe_target
         ollama_detected, ollama_models = probe_local_ollama(probe_target)
+        if ollama_detected:
+            recommended_ollama_model = select_recommended_ollama_model(ollama_models)
     return {
         "provider": raw["provider"],
         "enabled": raw["provider"] != "disabled",
@@ -1217,6 +1485,8 @@ def get_public_llm_config(db_path: Path, *, probe_ollama: bool = False) -> Dict[
         "analyzed_count": count_analyzed_nutrition(db_path),
         "ollama_detected": ollama_detected,
         "ollama_models": ollama_models,
+        "recommended_ollama_model": recommended_ollama_model,
+        "ollama_probe_endpoint": ollama_probe_endpoint,
         "experimental": True,
     }
 
@@ -1349,6 +1619,77 @@ def _build_user_prompt(title: str, url: str, channel: Optional[str], text: Optio
     return json.dumps(payload, ensure_ascii=False)
 
 
+def _send_pinned_llm_post(
+    *,
+    scheme: str,
+    host: str,
+    port: int,
+    request_path: str,
+    headers: Dict[str, str],
+    body_bytes: bytes,
+    deadline: float,
+    max_response_bytes: int,
+    pinned_addrs: Optional[Sequence[Tuple[int, str]]],
+    use_probe_conn: bool = False,
+) -> Tuple[int, bytes]:
+    """Execute one non-redirecting HTTP(S) POST under a strict wall-clock deadline and byte cap."""
+    conn: Optional[http.client.HTTPConnection] = None
+    try:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("LLM request exceeded wall-clock deadline.")
+        http_cls = _ProbePinnedHTTPConnection if use_probe_conn else _PinnedHTTPConnection
+        https_cls = _ProbePinnedHTTPSConnection if use_probe_conn else _PinnedHTTPSConnection
+        if scheme == "https":
+            tls_ctx = _create_tls_context()
+            if pinned_addrs is not None:
+                conn = https_cls(
+                    host,
+                    port,
+                    pinned_addrs=pinned_addrs,
+                    deadline_monotonic=deadline,
+                    context=tls_ctx,
+                    sni_hostname=host,
+                )
+            else:
+                conn = http.client.HTTPSConnection(
+                    host, port, timeout=remaining, context=tls_ctx
+                )
+        elif pinned_addrs is not None:
+            conn = http_cls(
+                host,
+                port,
+                pinned_addrs=pinned_addrs,
+                deadline_monotonic=deadline,
+            )
+        else:
+            conn = http.client.HTTPConnection(host, port, timeout=remaining)
+        conn.request("POST", request_path, body=body_bytes, headers=headers)
+        if conn.sock is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("LLM request exceeded wall-clock deadline.")
+            conn.sock.settimeout(remaining)
+        resp = conn.getresponse()
+        status = int(resp.status)
+        if status < 200 or status >= 300:
+            return status, b""
+        resp_sock = _extract_response_socket(conn, resp)
+        raw_bytes = _read_with_deadline(
+            resp,
+            max_response_bytes + 1,
+            deadline,
+            sock=resp_sock,
+        )
+        return status, raw_bytes
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
 def _default_llm_transport(
     config: Dict[str, Any],
     user_prompt: str,
@@ -1360,19 +1701,36 @@ def _default_llm_transport(
     base_url = validate_llm_endpoint(provider, config["base_url"], allow_remote_api=config["allow_remote_api"])
     model = config["model"]
 
+    fallback_body_bytes: Optional[bytes] = None
     if provider == "ollama":
         endpoint = f"{base_url}/api/chat"
+        messages = [
+            {"role": "system", "content": NUTRITION_SYSTEM_PROMPT},
+            {"role": "user", "content": user_prompt},
+        ]
         req_body = {
             "model": model,
             "stream": False,
-            "format": "json",
+            "think": False,
+            "format": OLLAMA_NUTRITION_JSON_SCHEMA,
             "options": {"temperature": 0.2},
-            "messages": [
-                {"role": "system", "content": NUTRITION_SYSTEM_PROMPT},
-                {"role": "user", "content": user_prompt},
-            ],
+            "messages": messages,
         }
-        headers = {"Content-Type": "application/json", "Accept": "application/json"}
+        fallback_body_bytes = json.dumps(
+            {
+                "model": model,
+                "stream": False,
+                "format": "json",
+                "options": {"temperature": 0.2},
+                "messages": messages,
+            },
+            ensure_ascii=False,
+        ).encode("utf-8")
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "Connection": "close",
+        }
     elif provider == "openai_compatible":
         if not config.get("api_key") and not _is_loopback_hostname(urllib.parse.urlsplit(base_url).hostname or ""):
             raise NutritionConfigError("API key is required for remote OpenAI-compatible endpoints.")
@@ -1402,63 +1760,49 @@ def _default_llm_transport(
 
     use_pinned_https = provider == "openai_compatible" and not _is_loopback_hostname(host)
     pinned_addrs: Optional[List[Tuple[int, str]]] = None
-    pinned_loopback: Optional[List[Tuple[int, str]]] = None
     if use_pinned_https:
         pinned_addrs = _resolve_and_verify_remote_ips(host, port, resolver=resolver)
-    elif host == "localhost":
-        pinned_loopback = _resolve_and_verify_loopback_ips(host, port, resolver=resolver)
+    elif provider == "ollama" or host == "localhost":
+        pinned_addrs = _resolve_and_verify_loopback_ips(host, port, resolver=resolver)
 
-    conn: Optional[http.client.HTTPConnection] = None
     try:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise TimeoutError("LLM request exceeded wall-clock deadline.")
-        if use_pinned_https:
-            assert pinned_addrs is not None
-            conn = _PinnedHTTPSConnection(
-                host,
-                port,
+        status, raw_bytes = _send_pinned_llm_post(
+            scheme=parsed.scheme,
+            host=host,
+            port=port,
+            request_path=request_path,
+            headers=headers,
+            body_bytes=body_bytes,
+            deadline=deadline,
+            max_response_bytes=MAX_LLM_RESPONSE_BYTES,
+            pinned_addrs=pinned_addrs,
+            use_probe_conn=(provider == "ollama"),
+        )
+        # Older Ollama builds may reject top-level `think` or schema `format` with HTTP 400;
+        # retry ONCE within the same remaining deadline using `format: "json"` without `think`.
+        if (
+            provider == "ollama"
+            and status == 400
+            and fallback_body_bytes is not None
+            and (deadline - time.monotonic()) > 0.05
+        ):
+            status, raw_bytes = _send_pinned_llm_post(
+                scheme=parsed.scheme,
+                host=host,
+                port=port,
+                request_path=request_path,
+                headers=headers,
+                body_bytes=fallback_body_bytes,
+                deadline=deadline,
+                max_response_bytes=MAX_LLM_RESPONSE_BYTES,
                 pinned_addrs=pinned_addrs,
-                deadline_monotonic=deadline,
-                context=_create_tls_context(),
-                sni_hostname=host,
+                use_probe_conn=True,
             )
-        elif parsed.scheme == "https":
-            tls_ctx = _create_tls_context()
-            if pinned_loopback is not None:
-                conn = _PinnedHTTPSConnection(
-                    host,
-                    port,
-                    pinned_addrs=pinned_loopback,
-                    deadline_monotonic=deadline,
-                    context=tls_ctx,
-                    sni_hostname=host,
-                )
-            else:
-                conn = http.client.HTTPSConnection(
-                    host, port, timeout=remaining, context=tls_ctx
-                )
-        elif pinned_loopback is not None:
-            conn = _PinnedHTTPConnection(
-                host,
-                port,
-                pinned_addrs=pinned_loopback,
-                deadline_monotonic=deadline,
-            )
-        else:
-            conn = http.client.HTTPConnection(host, port, timeout=remaining)
-        conn.request("POST", request_path, body=body_bytes, headers=headers)
-        if conn.sock is not None:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError("LLM request exceeded wall-clock deadline.")
-            conn.sock.settimeout(remaining)
-        resp = conn.getresponse()
         # http.client never follows redirects; non-2xx (including 3xx) fails closed.
-        if resp.status < 200 or resp.status >= 300:
-            raise NutritionInferenceError(f"LLM endpoint returned HTTP {resp.status}.")
-        resp_sock = _extract_response_socket(conn, resp)
-        raw_bytes = _read_with_deadline(resp, 262144, deadline, sock=resp_sock)
+        if status < 200 or status >= 300:
+            raise NutritionInferenceError(f"LLM endpoint returned HTTP {status}.")
+        if len(raw_bytes) > MAX_LLM_RESPONSE_BYTES:
+            raise NutritionInferenceError("LLM response exceeded size limit.")
         data = json.loads(raw_bytes.decode("utf-8", errors="replace"), parse_constant=_reject_json_constant)
     except (NutritionInferenceError, NutritionConfigError):
         raise
@@ -1468,12 +1812,6 @@ def _default_llm_transport(
         raise NutritionInferenceError("Could not reach configured LLM endpoint; check service status.") from None
     except Exception:
         raise NutritionInferenceError("LLM request failed or timed out.") from None
-    finally:
-        if conn is not None:
-            try:
-                conn.close()
-            except Exception:
-                pass
 
     if provider == "ollama":
         msg = data.get("message") if isinstance(data, dict) else None
@@ -1491,6 +1829,267 @@ def _default_llm_transport(
     if not isinstance(content, str):
         raise NutritionInferenceError("LLM response choice contained no text content.")
     return content
+
+
+def _parse_ollama_test_content(raw_content: str) -> bool:
+    if not isinstance(raw_content, str) or not raw_content.strip():
+        return False
+    cleaned = _THINK_BLOCK_RE.sub("", raw_content).strip()
+    cleaned = _CODE_FENCE_RE.sub("", cleaned).strip()
+    try:
+        parsed = json.loads(cleaned, parse_constant=_reject_json_constant)
+    except Exception:
+        try:
+            pos = cleaned.find("{")
+            if pos < 0:
+                return False
+            parsed, _ = json.JSONDecoder(parse_constant=_reject_json_constant).raw_decode(cleaned, pos)
+        except Exception:
+            return False
+    return isinstance(parsed, dict) and parsed.get("ok") is True
+
+
+def test_local_ollama_connection(
+    db_path: Path,
+    *,
+    base_url: Optional[str] = None,
+    model: Optional[str] = None,
+    timeout: float = MAX_OLLAMA_TEST_TIMEOUT_SECONDS,
+    resolver: Optional[Callable[..., Any]] = None,
+) -> Dict[str, Any]:
+    """Run a non-persisting, loopback-only live Ollama readiness & JSON generation test.
+
+    Security invariants:
+    - Strictly enforces ``provider="ollama"`` with ``allow_remote_api=False`` (loopback only).
+    - Resolves and pins loopback IPs ONCE across ``/api/tags`` and ``/api/chat`` (zero TOCTOU).
+    - Never reads or forwards any stored BYOK ``api_key`` and never mutates saved config.
+    - Blocks redirects, enforces strict ``limit+1`` byte caps (256 KiB tags / 64 KiB chat) and
+      <= 10.0s total wall-clock deadline, and returns fixed enum status codes only.
+    """
+    raw_cfg = load_raw_llm_config(db_path)
+
+    if base_url is not None and any(
+        ord(ch) < 32 or ord(ch) == 127 or (0xD800 <= ord(ch) <= 0xDFFF)
+        for ch in base_url
+    ):
+        raise NutritionConfigError(
+            "LLM endpoint URL must not contain whitespace or control characters."
+        )
+    if base_url is not None and base_url.strip():
+        candidate_url = base_url.strip()
+    elif raw_cfg["provider"] == "ollama" and _is_loopback_hostname(
+        urllib.parse.urlsplit(raw_cfg["base_url"]).hostname or ""
+    ):
+        candidate_url = raw_cfg["base_url"]
+    else:
+        candidate_url = DEFAULT_OLLAMA_URL
+
+    safe_endpoint = validate_llm_endpoint("ollama", candidate_url, allow_remote_api=False)
+
+    explicit_model: Optional[str] = None
+    if model is not None:
+        if model == "":
+            explicit_model = None
+        else:
+            explicit_model = _validate_ollama_model_name(model)
+
+    parsed = urllib.parse.urlsplit(safe_endpoint)
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    chat_path = f"{parsed.path.rstrip('/')}/api/chat"
+
+    # Pin verified loopback IPs once before any socket activity; poisoned DNS fails closed (400).
+    try:
+        pinned_loopback = _resolve_and_verify_loopback_ips(host, port, resolver=resolver)
+    except NutritionInferenceError:
+        return {
+            "ok": False,
+            "status_code": "ollama_unreachable",
+            "reachable": False,
+            "endpoint": safe_endpoint,
+            "model": explicit_model or (raw_cfg["model"] if raw_cfg["provider"] == "ollama" else None),
+            "model_installed": False,
+            "installed_models": [],
+            "recommended_model": None,
+            "latency_ms": None,
+            "experimental": True,
+        }
+
+    def _pinned_resolver(_h: str, req_port: int, **_kwargs: Any) -> List[Tuple[int, int, int, str, Tuple[str, int]]]:
+        return [
+            (fam, socket.SOCK_STREAM, 6, "", (ip_str, req_port))
+            for fam, ip_str in pinned_loopback
+        ]
+
+    clamped_total = max(0.2, min(float(timeout), MAX_OLLAMA_TEST_TIMEOUT_SECONDS))
+    deadline = time.monotonic() + clamped_total
+    probe_budget = min(MAX_OLLAMA_PROBE_TIMEOUT_SECONDS, max(0.05, deadline - time.monotonic()))
+    reachable, installed_models = probe_local_ollama(
+        safe_endpoint,
+        timeout=probe_budget,
+        resolver=_pinned_resolver,
+    )
+    recommended_model = select_recommended_ollama_model(installed_models) if reachable else None
+
+    if explicit_model is not None:
+        resolved_model: Optional[str] = explicit_model
+    elif (
+        raw_cfg["provider"] == "ollama"
+        and raw_cfg["model"]
+        and _is_ollama_model_installed(raw_cfg["model"], installed_models)
+    ):
+        resolved_model = raw_cfg["model"]
+    elif recommended_model is not None:
+        resolved_model = recommended_model
+    elif installed_models:
+        resolved_model = installed_models[0]
+    else:
+        resolved_model = raw_cfg["model"] if raw_cfg["provider"] == "ollama" else None
+
+    if not reachable:
+        return {
+            "ok": False,
+            "status_code": "ollama_unreachable",
+            "reachable": False,
+            "endpoint": safe_endpoint,
+            "model": resolved_model,
+            "model_installed": False,
+            "installed_models": [],
+            "recommended_model": None,
+            "latency_ms": None,
+            "experimental": True,
+        }
+
+    if not installed_models:
+        return {
+            "ok": False,
+            "status_code": "no_models_installed",
+            "reachable": True,
+            "endpoint": safe_endpoint,
+            "model": resolved_model,
+            "model_installed": False,
+            "installed_models": [],
+            "recommended_model": None,
+            "latency_ms": None,
+            "experimental": True,
+        }
+
+    if not resolved_model or not _is_ollama_model_installed(resolved_model, installed_models):
+        return {
+            "ok": False,
+            "status_code": "model_not_installed",
+            "reachable": True,
+            "endpoint": safe_endpoint,
+            "model": resolved_model,
+            "model_installed": False,
+            "installed_models": installed_models,
+            "recommended_model": recommended_model,
+            "latency_ms": None,
+            "experimental": True,
+        }
+
+    # Validate auto-selected model names strictly before making the live /api/chat call.
+    resolved_model = _validate_ollama_model_name(resolved_model)
+
+    test_messages = [
+        {"role": "system", "content": 'Respond ONLY with valid JSON: {"ok": true}'},
+        {"role": "user", "content": "ping"},
+    ]
+    primary_bytes = json.dumps(
+        {
+            "model": resolved_model,
+            "stream": False,
+            "think": False,
+            "format": OLLAMA_TEST_JSON_SCHEMA,
+            "options": {"temperature": 0, "num_predict": 64},
+            "messages": test_messages,
+        },
+        ensure_ascii=False,
+    ).encode("utf-8")
+    fallback_bytes = json.dumps(
+        {
+            "model": resolved_model,
+            "stream": False,
+            "format": "json",
+            "options": {"temperature": 0, "num_predict": 64},
+            "messages": test_messages,
+        },
+        ensure_ascii=False,
+    ).encode("utf-8")
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "Connection": "close",
+    }
+
+    chat_started = time.monotonic()
+
+    def _finish(ok: bool, status_code: str) -> Dict[str, Any]:
+        return {
+            "ok": ok,
+            "status_code": status_code,
+            "reachable": True,
+            "endpoint": safe_endpoint,
+            "model": resolved_model,
+            "model_installed": True,
+            "installed_models": installed_models,
+            "recommended_model": recommended_model,
+            "latency_ms": max(0, int((time.monotonic() - chat_started) * 1000)),
+            "experimental": True,
+        }
+
+    try:
+        status, raw_bytes = _send_pinned_llm_post(
+            scheme=parsed.scheme,
+            host=host,
+            port=port,
+            request_path=chat_path,
+            headers=headers,
+            body_bytes=primary_bytes,
+            deadline=deadline,
+            max_response_bytes=MAX_OLLAMA_TEST_BODY_BYTES,
+            pinned_addrs=pinned_loopback,
+            use_probe_conn=True,
+        )
+        if status == 400 and (deadline - time.monotonic()) > 0.05:
+            status, raw_bytes = _send_pinned_llm_post(
+                scheme=parsed.scheme,
+                host=host,
+                port=port,
+                request_path=chat_path,
+                headers=headers,
+                body_bytes=fallback_bytes,
+                deadline=deadline,
+                max_response_bytes=MAX_OLLAMA_TEST_BODY_BYTES,
+                pinned_addrs=pinned_loopback,
+                use_probe_conn=True,
+            )
+    except TimeoutError:
+        return _finish(False, "inference_timeout")
+    except OSError:
+        return _finish(False, "inference_failed")
+    except Exception:
+        return _finish(False, "inference_failed")
+
+    if status < 200 or status >= 300:
+        return _finish(False, "inference_failed")
+    if len(raw_bytes) > MAX_OLLAMA_TEST_BODY_BYTES:
+        return _finish(False, "invalid_model_output")
+
+    try:
+        data = json.loads(
+            raw_bytes.decode("utf-8", errors="replace"),
+            parse_constant=_reject_json_constant,
+        )
+    except Exception:
+        return _finish(False, "invalid_model_output")
+
+    msg = data.get("message") if isinstance(data, dict) else None
+    content = msg.get("content") if isinstance(msg, dict) else None
+    if not isinstance(content, str) or not _parse_ollama_test_content(content):
+        return _finish(False, "invalid_model_output")
+
+    return _finish(True, "ready")
 
 
 _ACTIVE_TRANSPORT: Callable[[Dict[str, Any], str], str] = _default_llm_transport

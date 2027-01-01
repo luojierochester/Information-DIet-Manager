@@ -42,6 +42,7 @@ BODY_LIMITS = {
     "/desktop/exchange": 1024,
     "/diet/mode": 1024,
     "/nutrition/config": 4 * 1024,
+    "/nutrition/ollama/test": 2 * 1024,
     "/nutrition/analyze_batch": 2 * 1024,
     "/collect/feed": 2 * 1024,
     "/curation/item": 4 * 1024,
@@ -770,6 +771,7 @@ class LocalAccessMiddleware:
                 gates = [state.analysis_lock]
             elif (scope.get("idm_role") == "pairing_handshake"
                   or scope["path"] == "/nutrition/analyze_batch"
+                  or scope["path"] == "/nutrition/ollama/test"
                   or _NUTRITION_ANALYZE_ITEM_RE.fullmatch(scope["path"])):
                 # Pairing uses its own in-memory lock; nutrition routes acquire
                 # state.nutrition_lock themselves so slow outbound LLM calls never

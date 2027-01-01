@@ -1,7 +1,7 @@
 // Derived analytics view-model composable for the Quiet Tech Observatory dashboard.
 // Preserves strict missing-data semantics (never invents metrics or hides null gaps).
 import { computed } from 'vue'
-import { resolveStarCategory, TOPIC_COLORS } from '../cyber-charts.js'
+import { resolveStarCategory, isCrossTopicBridge, TOPIC_COLORS } from '../cyber-charts.js'
 import { parseTimezoneOffsetMinutes } from '../dashboard-data.js'
 
 /**
@@ -118,12 +118,7 @@ export function useAnalyticsViewModel({
     const nodes = c?.nodes || []
     const edges = c?.edges || []
     const catById = new Map(nodes.map(s => [s.id, resolveStarCategory(s)]))
-    const uniqueCats = new Set(catById.values())
-    const isCross = e => (
-      uniqueCats.size > 1
-        ? catById.get(e.source) !== catById.get(e.target)
-        : Boolean(e.bridge)
-    )
+    const isCross = e => isCrossTopicBridge(e, catById)
     if (category.value === 'global') {
       return edges.filter(isCross).length
     }
