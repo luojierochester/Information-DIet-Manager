@@ -118,7 +118,7 @@ export function statisticalStructure({ analysis, category = 'global', settings, 
     for (const [key, count] of counts) {
       const color = colorFor(key, settings), size = Math.min(Math.max(count * 2, 15), 50)
       const id = `category:${key}`
-      nodes.push({ id, name: escapeRichText(labels.categoryName(key)), value: count, symbolSize: size, itemStyle: { color, shadowBlur: 0 } })
+      nodes.push({ id, categoryKey: key, name: escapeRichText(labels.categoryName(key)), value: count, symbolSize: size, itemStyle: { color, shadowBlur: 0 } })
       links.push({ source: 'sample-root', target: id, lineStyle: { width: size / 10 } })
     }
   } else {
@@ -257,7 +257,7 @@ function truncateEditorialLabel(rawInput) {
   const raw = String(rawInput || '').trim()
   if (!raw) return ''
   const cjkCount = (raw.match(/[\u3040-\u30ff\u3400-\u9fff]/g) || []).length
-  const maxLen = cjkCount >= raw.length * 0.3 ? 16 : 18
+  const maxLen = cjkCount >= raw.length * 0.3 ? 14 : 18
   if (raw.length <= maxLen) return raw
 
   const minCut = Math.max(4, Math.floor(maxLen * 0.45))
@@ -282,9 +282,136 @@ function truncateEditorialLabel(rawInput) {
   return `${sliced || raw.slice(0, maxLen)}…`
 }
 
-function selectClusterLandmarks(stars, edges, cap = 6) {
-  if (!Array.isArray(stars) || stars.length <= cap) {
-    return new Set((stars || []).map(s => s.id))
+function estimateLabelWidthPx(star) {
+  const label = truncateEditorialLabel(star?.title || stripWww(star?.domain || '') || `#${star?.id ?? ''}`)
+  let px = 16
+  for (const ch of label) {
+    px += /[\u3000-\u9fff\uff00-\uffef]/.test(ch) ? 12.2 : 7.0
+  }
+  return Math.max(56, Math.min(216, px))
+}
+
+function computeConstellationGeometry(graphAspect) {
+  const plotW = 480
+  const plotH = 244
+  const gutterX = 64
+  const safeAspect = Number.isFinite(graphAspect) && graphAspect > 0.05 ? graphAspect : 1.0
+  let renderedW = plotW
+  let renderedH = plotH
+  let extraX = 0
+  if (safeAspect < plotW / plotH) {
+    renderedH = plotH
+    renderedW = Math.max(130, renderedH * safeAspect)
+    extraX = Math.max(0, (plotW - renderedW) / 2)
+  } else {
+    renderedW = plotW
+    renderedH = Math.max(84, renderedW / safeAspect)
+    extraX = 0
+  }
+  return {
+    renderedW,
+    renderedH,
+    gutterX,
+    extraX,
+    nodeRX: Math.max(0.045, 13 / renderedW),
+    nodeRY: Math.max(0.045, 13 / renderedH),
+    padX: Math.max(0.042, 18 / renderedW),
+    padY: Math.max(0.042, 18 / renderedH),
+    boxH: Math.max(0.11, Math.min(0.24, 24 / renderedH)),
+  }
+}
+
+function labelBoxForDirection(nx, ny, dir, labelPx, geom) {
+  const boxW = Math.max(0.32, Math.min(0.95, labelPx / geom.renderedW))
+  const { boxH, padX, padY } = geom
+  if (dir === 'right') return { x0: nx + padX, x1: nx + padX + boxW, y0: ny - boxH / 2, y1: ny + boxH / 2 }
+  if (dir === 'left') return { x0: nx - padX - boxW, x1: nx - padX, y0: ny - boxH / 2, y1: ny + boxH / 2 }
+  if (dir === 'top') return { x0: nx - boxW / 2, x1: nx + boxW / 2, y0: ny - padY - boxH, y1: ny - padY }
+  return { x0: nx - boxW / 2, x1: nx + boxW / 2, y0: ny + padY, y1: ny + padY + boxH }
+}
+
+function boxesOverlap(a, b, margin = 0.02) {
+  if (!a || !b) return false
+  return !(a.x1 + margin < b.x0 || b.x1 + margin < a.x0 || a.y1 + margin < b.y0 || b.y1 + margin < a.y0)
+}
+
+function chooseClearLabelPlacement(star, normById, allNormPoints, centroid, geom, takenBoxes = []) {
+  const starId = star?.id
+  const pt = normById.get(starId)
+  if (!pt) return { position: 'right', hits: 0, nodeHits: 0, box: null }
+  const { nx, ny } = pt
+  const labelPx = estimateLabelWidthPx(star)
+  const availLeftPx = geom.gutterX + geom.extraX + nx * geom.renderedW - 14
+  const availRightPx = geom.gutterX + geom.extraX + (1 - nx) * geom.renderedW - 14
+  const allowLeft = availLeftPx >= labelPx * 0.85
+  const allowRight = availRightPx >= labelPx * 0.85
+  const allowTop = ny >= 0.16 && availLeftPx >= labelPx * 0.45 && availRightPx >= labelPx * 0.45
+  const allowBottom = ny <= 0.84 && availLeftPx >= labelPx * 0.45 && availRightPx >= labelPx * 0.45
+
+  let prefOrder
+  if (nx <= 0.24 && !allowLeft) {
+    prefOrder = ['right', 'top', 'bottom', 'left']
+  } else if (nx >= 0.62 && !allowRight) {
+    prefOrder = ['left', 'top', 'bottom', 'right']
+  } else if (nx >= 0.62) {
+    prefOrder = ['left', 'top', 'bottom', 'right']
+  } else {
+    const dx = nx - centroid.x
+    const dy = ny - centroid.y
+    const horiz = dx <= 0 ? ['left', 'right'] : ['right', 'left']
+    const vert = dy <= 0 ? ['top', 'bottom'] : ['bottom', 'top']
+    prefOrder = Math.abs(dx) >= Math.abs(dy) ? [...horiz, ...vert] : [...vert, ...horiz]
+  }
+  const allowed = { right: allowRight, left: allowLeft, top: allowTop, bottom: allowBottom }
+  const candidates = []
+  for (let rank = 0; rank < prefOrder.length; rank++) {
+    const dir = prefOrder[rank]
+    if (!allowed[dir]) continue
+    const box = labelBoxForDirection(nx, ny, dir, labelPx, geom)
+    let nodeHits = 0
+    for (const other of allNormPoints) {
+      if (other.id === starId) continue
+      if (
+        other.nx >= box.x0 - geom.nodeRX
+        && other.nx <= box.x1 + geom.nodeRX
+        && other.ny >= box.y0 - geom.nodeRY
+        && other.ny <= box.y1 + geom.nodeRY
+      ) {
+        nodeHits++
+      }
+    }
+    let boxHits = 0
+    for (const taken of takenBoxes) {
+      if (boxesOverlap(box, taken)) boxHits++
+    }
+    candidates.push({ position: dir, hits: nodeHits + boxHits * 2, nodeHits, boxHits, rank, box })
+  }
+  if (!candidates.length) {
+    const fallbackPos = availLeftPx > availRightPx ? 'left' : 'right'
+    return { position: fallbackPos, hits: 0, nodeHits: 0, box: labelBoxForDirection(nx, ny, fallbackPos, labelPx, geom) }
+  }
+  candidates.sort((a, b) => a.hits - b.hits || a.rank - b.rank)
+  return candidates[0]
+}
+
+function selectClusterLandmarks(stars, edges, cap = 6, normById = null, allNormPoints = null, centroid = null, geom = null) {
+  const labelPosById = new Map()
+  if (!Array.isArray(stars) || !stars.length) {
+    return { ids: new Set(), labelPosById }
+  }
+  const points = allNormPoints || []
+  const center = centroid || { x: 0.5, y: 0.5 }
+  const boxGeom = geom || computeConstellationGeometry(1.0)
+  if (stars.length <= cap) {
+    const takenBoxes = []
+    for (const s of stars) {
+      if (normById) {
+        const placement = chooseClearLabelPlacement(s, normById, points, center, boxGeom, takenBoxes)
+        labelPosById.set(s.id, placement.position)
+        if (placement.box) takenBoxes.push(placement.box)
+      }
+    }
+    return { ids: new Set(stars.map(s => s.id)), labelPosById }
   }
   const degree = new Map()
   for (const e of (edges || [])) {
@@ -292,37 +419,67 @@ function selectClusterLandmarks(stars, edges, cap = 6) {
     degree.set(e.target, (degree.get(e.target) || 0) + 1)
   }
   const scored = stars
-    .map(s => ({
-      star: s,
-      cat: resolveStarCategory(s),
-      score: Math.log1p(finiteDwellMs(s.dwell_ms) / 10000) * 1.6 + (degree.get(s.id) || 0) * 2.0,
-    }))
-    .sort((a, b) => b.score - a.score)
+    .map(s => {
+      const pt = normById?.get(s.id) || { nx: Number(s.x || 0), ny: Number(s.y || 0) }
+      let localNeighbors = 0
+      for (const other of points) {
+        if (other.id !== s.id && Math.hypot(pt.nx - other.nx, pt.ny - other.ny) < 0.15) {
+          localNeighbors++
+        }
+      }
+      const periphery = Math.hypot(pt.nx - center.x, pt.ny - center.y)
+      const initialPlacement = normById
+        ? chooseClearLabelPlacement(s, normById, points, center, boxGeom)
+        : { position: 'right', hits: 0, nodeHits: 0, box: null }
+      return {
+        star: s,
+        pt,
+        cat: resolveStarCategory(s),
+        initialNodeHits: initialPlacement.nodeHits,
+        score: Math.log1p(finiteDwellMs(s.dwell_ms) / 10000) * 1.35
+          + (degree.get(s.id) || 0) * 1.15
+          + periphery * 2.4
+          - localNeighbors * 0.55,
+      }
+    })
+    .sort((a, b) => (a.initialNodeHits === 0 ? 0 : 1) - (b.initialNodeHits === 0 ? 0 : 1) || b.score - a.score)
 
   const picked = []
   const pickedIds = new Set()
   const seenCats = new Set()
+  const takenBoxes = []
+
+  // Pass 1: Strictly prefer zero-collision perimeter landmarks with spatial breathing room
   for (const item of scored) {
     if (picked.length >= cap) break
-    const sx = Number(item.star.x || 0)
-    const sy = Number(item.star.y || 0)
-    const minDist = seenCats.has(item.cat) ? 0.42 : 0.28
-    const farEnough = picked.every(p => Math.hypot(sx - Number(p.x || 0), sy - Number(p.y || 0)) >= minDist)
-    if (farEnough) {
-      picked.push(item.star)
-      pickedIds.add(item.star.id)
-      seenCats.add(item.cat)
-    }
+    const minDist = seenCats.has(item.cat) ? 0.34 : 0.25
+    const farEnough = picked.every(p => Math.hypot(item.pt.nx - p.pt.nx, item.pt.ny - p.pt.ny) >= minDist)
+    if (!farEnough) continue
+    const placement = normById
+      ? chooseClearLabelPlacement(item.star, normById, points, center, boxGeom, takenBoxes)
+      : { position: 'right', hits: 0, nodeHits: 0, box: null }
+    if (placement.hits > 0) continue
+    picked.push(item)
+    pickedIds.add(item.star.id)
+    seenCats.add(item.cat)
+    labelPosById.set(item.star.id, placement.position)
+    if (placement.box) takenBoxes.push(placement.box)
   }
+
+  // Pass 2: If fewer than minLandmarks had zero collisions, accept lowest-collision remaining landmarks
   const minLandmarks = Math.min(3, scored.length, cap)
   for (const item of scored) {
     if (picked.length >= minLandmarks) break
-    if (!pickedIds.has(item.star.id)) {
-      picked.push(item.star)
-      pickedIds.add(item.star.id)
-    }
+    if (pickedIds.has(item.star.id)) continue
+    const placement = normById
+      ? chooseClearLabelPlacement(item.star, normById, points, center, boxGeom, takenBoxes)
+      : { position: 'right', hits: 0, nodeHits: 0, box: null }
+    picked.push(item)
+    pickedIds.add(item.star.id)
+    labelPosById.set(item.star.id, placement.position)
+    if (placement.box) takenBoxes.push(placement.box)
   }
-  return pickedIds
+  return { ids: pickedIds, labelPosById }
 }
 
 function parseCssColorLuminance(colorStr) {
@@ -357,29 +514,86 @@ function detectForcedColorsPalette() {
   }
 }
 
+function quantileSorted(sorted, q) {
+  if (!sorted.length) return 0
+  const pos = (sorted.length - 1) * q
+  const lo = Math.floor(pos)
+  const hi = Math.ceil(pos)
+  if (lo === hi) return sorted[lo]
+  return sorted[lo] + (sorted[hi] - sorted[lo]) * (pos - lo)
+}
+
+function buildRobustAxisCompressor(values) {
+  if (!Array.isArray(values) || values.length < 5) return v => v
+  const sorted = [...values].sort((a, b) => a - b)
+  const med = quantileSorted(sorted, 0.5)
+  const q1 = quantileSorted(sorted, 0.25)
+  const q3 = quantileSorted(sorted, 0.75)
+  const iqr = q3 - q1
+  if (!(iqr > 1e-6)) return v => v
+  const limit = 1.55 * iqr
+  const tailScale = 0.58 * iqr
+  const compress = v => {
+    const d = v - med
+    const absD = Math.abs(d)
+    if (absD <= limit) return v
+    const excess = absD - limit
+    return med + Math.sign(d) * (limit + tailScale * Math.tanh(excess / tailScale))
+  }
+  if (sorted.length < 6) return compress
+  const compLo = compress(sorted[0])
+  const compHi = compress(sorted[sorted.length - 1])
+  const compSpan = compHi - compLo
+  if (!(compSpan > 1e-6)) return compress
+  return v => {
+    const c = compress(v)
+    let lo = 0
+    let hi = sorted.length - 1
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1
+      if (sorted[mid] < v) lo = mid + 1
+      else hi = mid
+    }
+    const rankCoord = compLo + (lo / Math.max(1, sorted.length - 1)) * compSpan
+    return c * 0.84 + rankCoord * 0.16
+  }
+}
+
 function buildConstellationSeries(constellation, category, settings, ui, labels, bridgeOnly = false) {
   const isFiltered = category !== 'global'
   const starCatMap = new Map()
   const matchedIds = new Set()
+  const rawXs = []
+  const rawYs = []
+  for (const star of constellation.nodes) {
+    const sx = Number(star.x || 0)
+    const sy = Number(star.y || 0)
+    if (Number.isFinite(sx)) rawXs.push(sx)
+    if (Number.isFinite(sy)) rawYs.push(sy)
+    const c = resolveStarCategory(star)
+    starCatMap.set(star.id, c)
+    if (!isFiltered || c === category) {
+      matchedIds.add(star.id)
+    }
+  }
+  const compressX = buildRobustAxisCompressor(rawXs)
+  const compressY = buildRobustAxisCompressor(rawYs)
+  const coordById = new Map()
   let minX = Infinity
   let maxX = -Infinity
   let minY = Infinity
   let maxY = -Infinity
   for (const star of constellation.nodes) {
-    const sx = Number(star.x || 0)
-    if (Number.isFinite(sx)) {
-      if (sx < minX) minX = sx
-      if (sx > maxX) maxX = sx
+    const cx = compressX(Number(star.x || 0))
+    const cy = compressY(Number(star.y || 0))
+    coordById.set(star.id, { x: cx, y: cy })
+    if (Number.isFinite(cx)) {
+      if (cx < minX) minX = cx
+      if (cx > maxX) maxX = cx
     }
-    const sy = Number(star.y || 0)
-    if (Number.isFinite(sy)) {
-      if (sy < minY) minY = sy
-      if (sy > maxY) maxY = sy
-    }
-    const c = resolveStarCategory(star)
-    starCatMap.set(star.id, c)
-    if (!isFiltered || c === category) {
-      matchedIds.add(star.id)
+    if (Number.isFinite(cy)) {
+      if (cy < minY) minY = cy
+      if (cy > maxY) maxY = cy
     }
   }
   const spanX = Number.isFinite(minX) && Number.isFinite(maxX) ? maxX - minX : 0
@@ -427,11 +641,49 @@ function buildConstellationSeries(constellation, category, settings, ui, labels,
     }
   }
 
-  const landmarkIds = selectClusterLandmarks(constellation.nodes, constellation.edges, 4)
+  const normById = new Map()
+  const allNormPoints = []
+  const normXs = []
+  const normYs = []
+  for (const star of constellation.nodes) {
+    const c = coordById.get(star.id) || { x: Number(star.x || 0), y: Number(star.y || 0) }
+    const nx = spanX > 1e-6 ? (c.x - minX) / spanX : 0.5
+    const ny = spanY > 1e-6 ? (c.y - minY) / spanY : 0.5
+    const entry = { id: star.id, nx, ny }
+    normById.set(star.id, entry)
+    allNormPoints.push(entry)
+    normXs.push(nx)
+    normYs.push(ny)
+  }
+  normXs.sort((a, b) => a - b)
+  normYs.sort((a, b) => a - b)
+  const clusterCentroid = {
+    x: quantileSorted(normXs, 0.5),
+    y: quantileSorted(normYs, 0.5),
+  }
+
+  const graphAspect = (scaledSpanX > 0 && scaledSpanY > 0)
+    ? (scaledSpanX * expandX) / (scaledSpanY * expandY)
+    : 1.0
+  const labelGeom = computeConstellationGeometry(graphAspect)
+
+  const globalSelection = selectClusterLandmarks(constellation.nodes, constellation.edges, 4, normById, allNormPoints, clusterCentroid, labelGeom)
   const matchedStars = constellation.nodes.filter(star => matchedIds.has(star.id))
   const bridgeStars = constellation.nodes.filter(star => activeBridgeEndpointIds.has(star.id))
-  const matchedLandmarkIds = isFiltered ? selectClusterLandmarks(matchedStars, constellation.edges, 4) : landmarkIds
-  const bridgeLandmarkIds = bridgeOnly ? selectClusterLandmarks(bridgeStars, constellation.edges, 4) : landmarkIds
+  const matchedSelection = isFiltered
+    ? selectClusterLandmarks(matchedStars, constellation.edges, 4, normById, allNormPoints, clusterCentroid, labelGeom)
+    : globalSelection
+  const bridgeSelection = bridgeOnly
+    ? selectClusterLandmarks(bridgeStars, constellation.edges, 4, normById, allNormPoints, clusterCentroid, labelGeom)
+    : globalSelection
+  const landmarkIds = globalSelection.ids
+  const matchedLandmarkIds = matchedSelection.ids
+  const bridgeLandmarkIds = bridgeSelection.ids
+  const activeLabelPosById = (bridgeOnly && activeBridgeEndpointIds.size > 0)
+    ? bridgeSelection.labelPosById
+    : isFiltered
+      ? matchedSelection.labelPosById
+      : globalSelection.labelPosById
   const smallGraph = constellation.nodes.length <= 4
 
   const cardSurface = ui.forced ? ui.forced.canvas : (settings.isLightMode ? '#ffffff' : '#121316')
@@ -496,11 +748,14 @@ function buildConstellationSeries(constellation, category, settings, ui, labels,
       showLabel = smallGraph || isLandmark
     }
 
-    const normX = spanX > 1e-6 ? (Number(star.x || 0) - minX) / spanX : 0.5
-    const labelPos = normX >= 0.62 ? 'left' : 'right'
+    const compressed = coordById.get(star.id) || { x: Number(star.x || 0), y: Number(star.y || 0) }
+    const normPt = normById.get(star.id)
+    const normX = normPt ? normPt.nx : 0.5
+    const labelPos = activeLabelPosById.get(star.id)
+      || (normX >= 0.62 ? 'left' : (normX <= 0.24 ? 'right' : (normX < clusterCentroid.x ? 'left' : 'right')))
 
-    const rawPxX = Number(star.x || 0) * 134
-    const rawPxY = Number(star.y || 0) * 104
+    const rawPxX = compressed.x * 134
+    const rawPxY = compressed.y * 104
     const nodeX = expandX === 1 ? rawPxX : midX + (rawPxX - midX) * expandX
     const nodeY = expandY === 1 ? rawPxY : midY + (rawPxY - midY) * expandY
 
@@ -528,18 +783,18 @@ function buildConstellationSeries(constellation, category, settings, ui, labels,
       label: {
         show: showLabel,
         position: labelPos,
-        distance: 7,
+        distance: 10,
         formatter: params => escapeRichText(truncateEditorialLabel(params.data?.name || '')),
-        color: ui.forced ? ui.forced.canvasText : (settings.isLightMode ? '#1e2430' : '#e5e7eb'),
-        fontSize: 11,
+        color: ui.forced ? ui.forced.canvasText : (settings.isLightMode ? '#1e2430' : '#eaecf0'),
+        fontSize: 12,
         fontWeight: (isFiltered || isLandmark || bridgeOnly) ? '500' : '400',
         fontFamily: ui.fontFamily,
-        backgroundColor: 'transparent',
-        borderColor: 'transparent',
-        borderWidth: 0,
-        textBorderColor: ui.forced ? ui.forced.canvas : (settings.isLightMode ? 'rgba(255,255,255,0.92)' : 'rgba(18,19,22,0.92)'),
-        textBorderWidth: ui.forced ? 3 : 2.5,
-        padding: [1, 2],
+        backgroundColor: ui.forced ? ui.forced.canvas : (settings.isLightMode ? 'rgba(255,255,255,0.88)' : 'rgba(18,19,22,0.86)'),
+        borderColor: ui.forced ? ui.forced.buttonBorder : (settings.isLightMode ? 'rgba(17,19,24,0.08)' : 'rgba(255,255,255,0.08)'),
+        borderWidth: ui.forced ? 1 : 0.75,
+        borderRadius: 4,
+        textBorderWidth: 0,
+        padding: [2, 5],
       },
     }
   })
@@ -644,7 +899,7 @@ function buildConstellationSeries(constellation, category, settings, ui, labels,
     right: '11%',
     top: '10%',
     bottom: '10%',
-    roam: true,
+    roam: 'move',
     draggable: false,
     data: nodes,
     links,
@@ -697,7 +952,7 @@ function polarStandbyGraphics(text, ui, isLightMode) {
       left: 'center',
       top: 'center',
       z: 3,
-      style: { text, fill: ui.text, fontFamily: ui.fontFamily, fontSize: 12.5, fontWeight: '500', opacity: 0.42 },
+      style: { text, fill: ui.text, fontFamily: ui.fontFamily, fontSize: 13, fontWeight: '500', opacity: 0.62 },
     },
     {
       type: 'circle',
@@ -731,7 +986,7 @@ function horizonStandbyGraphics(text, ui, isLightMode, containerWidth = null) {
       left: 'center',
       top: 'center',
       z: 3,
-      style: { text, fill: ui.text, fontFamily: ui.fontFamily, fontSize: 12.5, fontWeight: '500', opacity: 0.42 },
+      style: { text, fill: ui.text, fontFamily: ui.fontFamily, fontSize: 13, fontWeight: '500', opacity: 0.62 },
     },
     {
       type: 'line',
@@ -775,10 +1030,10 @@ export function buildCyberChartOptions(
     renderMode: 'richText',
     confine: true,
     backgroundColor: ui.tooltip,
-    textStyle: { color: forced ? forced.canvasText : (settings.isLightMode ? '#111318' : '#f3f4f6'), fontFamily: ui.fontFamily, fontSize: 12 },
+    textStyle: { color: forced ? forced.canvasText : (settings.isLightMode ? '#111318' : '#f3f4f6'), fontFamily: ui.fontFamily, fontSize: 13 },
     borderColor: ui.tooltipBorder,
     borderWidth: forced ? 1.5 : 1,
-    padding: [8, 12],
+    padding: [10, 14],
   })
 
   const noMetric = analysis?.status === 'ready' ? labels.missingMetric : labels.noData
@@ -842,7 +1097,7 @@ export function buildCyberChartOptions(
       pieGraphics.push({
         type: 'group',
         left: 'center',
-        top: '37%',
+        top: '35%',
         silent: true,
         children: [
           {
@@ -853,21 +1108,21 @@ export function buildCyberChartOptions(
               text: String(totalPie),
               fill: forced ? forced.canvasText : (settings.isLightMode ? '#111318' : '#f3f4f6'),
               fontFamily: ui.fontFamily,
-              fontSize: 26,
+              fontSize: 28,
               fontWeight: '600',
             },
           },
           {
             type: 'text',
             left: 'center',
-            top: 29,
+            top: 32,
             style: {
               text: escapeRichText(labels.pieCenterSamples || ''),
-              fill: forced ? forced.canvasText : (settings.isLightMode ? '#6b7280' : '#8b909a'),
+              fill: forced ? forced.canvasText : (settings.isLightMode ? '#59606b' : '#9ca3af'),
               fontFamily: ui.fontFamily,
-              fontSize: 10.5,
-              fontWeight: '400',
-              width: 96,
+              fontSize: 12,
+              fontWeight: '500',
+              width: 98,
               overflow: 'truncate',
               ellipsis: '…',
             },
@@ -883,7 +1138,7 @@ export function buildCyberChartOptions(
       pieGraphics.push({
         type: 'group',
         left: 'center',
-        top: '34%',
+        top: '32%',
         cursor: 'pointer',
         onclick: () => onSelect('global'),
         children: [
@@ -895,25 +1150,25 @@ export function buildCyberChartOptions(
               text: pctText,
               fill: activeHue,
               fontFamily: ui.fontFamily,
-              fontSize: 21,
+              fontSize: 22,
               fontWeight: '700',
             },
           },
           {
             type: 'text',
             left: 'center',
-            top: 25,
+            top: 26,
             style: {
               text: `${centerCategory}\n${centerReturn}`,
               textAlign: 'center',
-              lineHeight: 14,
-              width: 92,
+              lineHeight: 16,
+              width: 98,
               overflow: 'truncate',
               ellipsis: '…',
-              fill: forced ? forced.canvasText : (settings.isLightMode ? '#334155' : '#cbd5e1'),
+              fill: forced ? forced.canvasText : (settings.isLightMode ? '#334155' : '#d1d5db'),
               fontFamily: ui.fontFamily,
-              fontSize: 10,
-              fontWeight: '600',
+              fontSize: 12,
+              fontWeight: '500',
             },
           },
         ],
@@ -994,9 +1249,9 @@ export function buildCyberChartOptions(
         layout: 'force',
         data: structure.nodes,
         links: structure.links,
-        roam: true,
+        roam: 'move',
         draggable: true,
-        label: { fontFamily: ui.fontFamily, color: ui.text, fontSize: 11.5 },
+        label: { fontFamily: ui.fontFamily, color: ui.text, fontSize: 12 },
         force: { repulsion: 200, edgeLength: 60 },
         lineStyle: { color: settings.isLightMode ? 'rgba(0,0,0,0.1)' : 'rgba(255,255,255,0.2)', curveness: 0.3 },
       }] : [],
@@ -1019,7 +1274,7 @@ export function buildCyberChartOptions(
       axisLabel: {
         color: ui.text,
         fontFamily: ui.fontFamily,
-        fontSize: 11,
+        fontSize: 12,
         formatter: formatShortDate,
       },
     },
@@ -1030,7 +1285,7 @@ export function buildCyberChartOptions(
       max: yMax,
       interval: yMax === 50 ? 10 : (yMax === 80 ? 20 : 25),
       splitLine: { lineStyle: { color: ui.line, type: 'solid', width: 1 } },
-      axisLabel: { color: ui.text, fontFamily: ui.fontFamily, fontSize: 11, formatter: '{value}%' },
+      axisLabel: { color: ui.text, fontFamily: ui.fontFamily, fontSize: 12, formatter: '{value}%' },
     },
   })
   const validRepeats = data.repeat.filter(value => value !== null)
@@ -1041,13 +1296,13 @@ export function buildCyberChartOptions(
     ? String(labels.echoAlertLine)
       .replace(/连刷/, '')
       .replace(/\s*[（(][^）)]*[）)]\s*/g, '')
-      .trim() || '35% 警戒'
-    : '35% 警戒'
+      .trim() || '35% 参考线'
+    : '35% 参考线'
   const surfaceBorder = forced ? forced.canvasText : (settings.isLightMode ? '#ffffff' : '#121316')
   const repetition = {
     textStyle,
     tooltip: tooltip('axis'),
-    grid: { left: '10%', right: '8%', bottom: '16%', top: '15%' },
+    grid: { left: 12, right: 16, bottom: 20, top: 34, containLabel: true },
     ...axes(hasRepeat, repeatCeiling),
     graphic: hasRepeat ? [] : horizonStandbyGraphics(noMetric, ui, settings.isLightMode, chartWidths?.repetition),
     series: hasRepeat ? [{
@@ -1057,6 +1312,7 @@ export function buildCyberChartOptions(
       smooth: true,
       smoothMonotone: 'x',
       connectNulls: false,
+      clip: false,
       showSymbol: true,
       showAllSymbol: true,
       symbolSize: 6,
@@ -1084,22 +1340,22 @@ export function buildCyberChartOptions(
           {
             yAxis: 35,
             lineStyle: {
-              color: forced ? forced.canvasText : (effectiveLight ? '#9c7838' : '#c2a068'),
+              color: forced ? forced.canvasText : (effectiveLight ? '#8a6220' : '#d4a66a'),
               type: 'dashed',
               width: forced ? 1.5 : 1,
-              opacity: forced ? 0.9 : (effectiveLight ? 0.42 : 0.50),
+              opacity: forced ? 0.9 : (effectiveLight ? 0.56 : 0.62),
             },
             label: {
               show: true,
               position: 'insideEndTop',
               formatter: alertText,
-              color: forced ? forced.canvasText : (effectiveLight ? '#8a6b32' : '#c2a068'),
+              color: forced ? forced.canvasText : (effectiveLight ? '#7a5418' : '#d8b077'),
               backgroundColor: forced ? forced.canvas : 'transparent',
               borderColor: forced ? forced.canvasText : 'transparent',
               borderWidth: forced ? 1.5 : 0,
               borderRadius: forced ? 4 : 0,
               padding: forced ? [2, 6] : [0, 2],
-              fontSize: 10,
+              fontSize: 12,
               fontFamily: ui.fontFamily,
               fontWeight: '500',
             },
@@ -1112,8 +1368,8 @@ export function buildCyberChartOptions(
   const isBarSentiment = sentimentMode === 'bar'
   const posColor = effectiveLight ? '#1e8762' : '#3fb68b'
   const negColor = effectiveLight ? '#c04545' : '#d96868'
-  const neutralHue = forced ? (forced.isLightCanvas ? '#cbd5e1' : '#64748b') : (settings.isLightMode ? 'rgba(17, 19, 24, 0.07)' : 'rgba(255, 255, 255, 0.08)')
-  const neutralLineHue = forced ? forced.canvasText : (settings.isLightMode ? 'rgba(17, 19, 24, 0.22)' : 'rgba(255, 255, 255, 0.22)')
+  const neutralHue = forced ? (forced.isLightCanvas ? '#cbd5e1' : '#64748b') : (settings.isLightMode ? 'rgba(17, 19, 24, 0.18)' : 'rgba(255, 255, 255, 0.16)')
+  const neutralLineHue = forced ? forced.canvasText : (settings.isLightMode ? 'rgba(17, 19, 24, 0.34)' : 'rgba(255, 255, 255, 0.32)')
 
   const sentimentSeries = !hasSentiment
     ? []
@@ -1154,6 +1410,7 @@ export function buildCyberChartOptions(
           smooth: true,
           smoothMonotone: 'x',
           connectNulls: false,
+          clip: false,
           data: data.positive,
           itemStyle: { color: posColor },
           lineStyle: { width: 1.75, color: posColor },
@@ -1173,6 +1430,7 @@ export function buildCyberChartOptions(
           smooth: true,
           smoothMonotone: 'x',
           connectNulls: false,
+          clip: false,
           data: data.neutral,
           itemStyle: { color: neutralLineHue },
           lineStyle: { width: 1.25, type: 'dashed', color: neutralLineHue },
@@ -1186,6 +1444,7 @@ export function buildCyberChartOptions(
           smooth: true,
           smoothMonotone: 'x',
           connectNulls: false,
+          clip: false,
           data: data.negative,
           itemStyle: { color: negColor },
           lineStyle: { width: 1.75, color: negColor },
@@ -1206,13 +1465,14 @@ export function buildCyberChartOptions(
     tooltip: tooltip('axis'),
     legend: {
       show: hasSentiment,
-      top: '0%',
-      itemWidth: 9,
-      itemHeight: 9,
-      textStyle: { color: ui.text, fontFamily: ui.fontFamily, fontSize: 11.5 },
+      top: 0,
+      itemGap: 18,
+      itemWidth: 10,
+      itemHeight: 10,
+      textStyle: { color: ui.text, fontFamily: ui.fontFamily, fontSize: 12.5 },
       icon: 'circle',
     },
-    grid: { left: '10%', right: '5%', bottom: '16%', top: '20%' },
+    grid: { left: 12, right: 16, bottom: 20, top: 36, containLabel: true },
     ...axes(hasSentiment, 100, isBarSentiment ? true : ['8%', '8%']),
     graphic: hasSentiment ? [] : horizonStandbyGraphics(noMetric, ui, settings.isLightMode, chartWidths?.sentiment),
     series: sentimentSeries,
@@ -1244,11 +1504,20 @@ export function createCyberCharts(elements, onSelect = () => {}, onStarClick = n
     if (!disposed && (category === 'global' || selectableCategories.has(category))) onSelect(category)
   }
   charts.pie.on('click', event => {
-    if (event.componentType === 'series' && event.data?.id) select(event.data.id)
+    if (event.componentType === 'series' && event.data?.id) {
+      const activeCat = lastState?.category || 'global'
+      select(event.data.id === activeCat ? 'global' : event.data.id)
+    }
   })
   charts.graph.on('click', event => {
-    if (!disposed && event.dataType === 'node' && event.data?.itemId && typeof onStarClick === 'function') {
+    if (disposed || event.dataType !== 'node') return
+    if (event.data?.itemId && typeof onStarClick === 'function') {
       onStarClick(event.data.itemId)
+    } else if (event.data?.categoryKey) {
+      const activeCat = lastState?.category || 'global'
+      select(event.data.categoryKey === activeCat ? 'global' : event.data.categoryKey)
+    } else if (event.data?.id === 'category-root') {
+      select('global')
     }
   })
   function renderInternal(state) {

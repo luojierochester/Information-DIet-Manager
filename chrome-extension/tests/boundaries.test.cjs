@@ -966,11 +966,11 @@ test('popup openStudioBtn enforces strict loopback origins and detectActiveTab i
     'http://127.0.0.1:9100/',
   ]);
 
-  // Verify window.open fallback also refuses untrusted endpoint
+  // Verify window.open fallback also refuses untrusted endpoint and passes noopener,noreferrer
   useTabsCreate = false;
   elements.get('endpoint').value = 'https://attacker.test/collect';
   await clickStudio();
-  assert.deepEqual(openedUrls, [{ url: 'http://127.0.0.1:9100/', target: '_blank', features: 'noopener' }]);
+  assert.deepEqual(openedUrls, [{ url: 'http://127.0.0.1:9100/', target: '_blank', features: 'noopener,noreferrer' }]);
 });
 
 test('privacy.html and PRIVACY.md stay aligned on storage areas, keys, LRU, smartFilter fallback, tag limits, and CLEAR_QUEUE', () => {
@@ -1507,7 +1507,8 @@ test('P2: Dynamic Island capsule uses Object.hasOwn, live-region isolation, aria
 
   // 1) A11y structure, Object.hasOwn('toString'), hover & focus timer pause, Escape dismiss
   const host1 = await runCapsule();
-  assert.ok(cssText.includes('min-height: 24px'), 'button min-height must be >= 24px');
+  const minBtnHeight = Number((cssText.match(/min-height:\s*(\d+)px/) || [])[1] || 0);
+  assert.ok(minBtnHeight >= 28, `button min-height must be >= 28px, got ${minBtnHeight}px`);
   const island1 = capturedShadow.children.find(c => c.className === 'island');
   assert.equal(island1.attrs.role, undefined, 'role="status" must not wrap interactive buttons');
   assert.equal(island1.attrs['aria-live'], undefined, 'aria-live must not wrap interactive buttons');
@@ -2340,7 +2341,7 @@ test('R20.1 P1 #3, #6 & P2 #8: popup allows 127.com, guards isPrivate on toggleS
   assert.equal(elements.get('toggleSiteBlockBtn').hidden, false);
 
   // 2) telemetryAuthBlocked surfaces actionable guidance in #queueState
-  assert.equal(elements.get('queueState').textContent, '采集凭证已被工作台拒绝，请重新配对或点击「重试异常」');
+  assert.equal(elements.get('queueState').textContent, '采集密钥已被工作台拒绝，请重新配对或点击「重试异常」');
 
   // 3) FLUSH_NOW with !res.ok && res.reason shows reasons[res.reason], not "本次入库 0 篇... 待同步 0 条"
   await elements.get('flushBtn').listeners.click();
@@ -3379,4 +3380,463 @@ test('v0.6.1 Contract A: content.js feed pre-gate allows detox 2m/6-burst capsul
   const msgEl = island.children.find(c => c.className === 'msg');
   assert.equal(msgEl.textContent, '已在信息流刷了 2 分钟，要不要换篇想读的长文？');
   assert.equal(msgEl.textContent.includes('提醒 ·'), false);
+});
+
+test('R23 Apple-Craft typography floor (>=12px), 404px popup framing, sticky #result, and copy invariants', () => {
+  const popupCss = source('popup.css');
+  const popupHtml = source('popup.html');
+  const privacyHtml = source('privacy.html');
+  const contentJs = source('content.js');
+
+  // 1) Zero font-size declarations below 12px across popup.css, privacy.html, and content.js capsule
+  for (const [name, text] of [['popup.css', popupCss], ['privacy.html', privacyHtml], ['content.js', contentJs]]) {
+    for (const match of text.matchAll(/font-size:\s*([0-9.]+)px/g)) {
+      const px = Number(match[1]);
+      assert.ok(px >= 12, `${name} must enforce >=12px hard floor, found ${px}px`);
+    }
+  }
+  assert.ok(popupCss.includes('width: 404px;'), 'popup.css must widen body cleanly to 404px');
+  assert.ok(popupCss.includes('overflow-x: hidden;'), 'popup.css must prevent horizontal scrollbar overflow');
+  assert.ok(popupCss.includes('scrollbar-gutter: stable;'), 'popup.css must stabilize scrollbar gutter');
+  assert.ok(/\.result\s*\{[^}]*position:\s*sticky;/s.test(popupCss), 'popup.css must pin #result as sticky bottom bar');
+
+  // 2) #result sits after </details> inside .wrap; #openStudioBtn starts disabled until settings load
+  assert.ok(
+    popupHtml.indexOf('</details>') < popupHtml.indexOf('id="result"'),
+    'popup.html must place sticky #result after </details> so settings actions show visible feedback',
+  );
+  assert.match(popupHtml, /id="openStudioBtn"[^>]*disabled/, 'openStudioBtn must start disabled until settingsLoaded');
+  assert.equal(popupHtml.includes('一键握手'), false, 'popup.html must prune handshake jargon');
+  assert.equal(popupHtml.includes('撤销此站授权'), false, 'popup.html must tighten 撤销此站授权 -> 撤销授权');
+  assert.ok(popupHtml.includes('>撤销授权<'), 'popup.html must label site revoke cleanly as 撤销授权');
+});
+
+test('R23 popup reliability: GET_SETTINGS recovery, checkbox revert, pairing UX, radiogroup keys, CLEAR_GRANT_INTENT, and error guards', async () => {
+  const elements = new Map();
+  const modeButtons = [];
+  const makeEl = (id, extra = {}) => {
+    const classes = new Set();
+    const el = {
+      id, value: '', textContent: '', hidden: false, disabled: false, checked: false,
+      className: '', placeholder: '', open: false, attrs: {}, listeners: {}, dataset: {}, tabIndex: 0,
+      focused: false,
+      focus() { doc.activeElement = this; this.focused = true; },
+      click() { return this.listeners.click?.(); },
+      classList: {
+        toggle(cls, force) {
+          if (force === undefined) { if (classes.has(cls)) classes.delete(cls); else classes.add(cls); }
+          else if (force) classes.add(cls);
+          else classes.delete(cls);
+        },
+        contains(cls) { return classes.has(cls); },
+      },
+      setAttribute(k, v) { this.attrs[k] = v; },
+      removeAttribute(k) { delete this.attrs[k]; },
+      addEventListener(ev, fn) { this.listeners[ev] = fn; },
+      ...extra,
+    };
+    if (id) elements.set(id, el);
+    return el;
+  };
+  for (const id of [
+    'openStudioBtn', 'toggleBtn', 'toggleSiteBlockBtn', 'grantCurrentSiteBtn', 'grantAllSitesBtn',
+    'grantSiteBtn', 'revokeSiteBtn', 'managePermsBtn', 'revokeAllPermsBtn', 'optInScopeNote',
+    'permScopeSummary', 'smartFilter', 'ambientNudge', 'saveBtn', 'disconnectBtn', 'pairBtn',
+    'flushBtn', 'retryBtn', 'clearBtn', 'dietModeBar', 'endpoint', 'apiToken',
+    'flushIntervalMinutes', 'minTextLength', 'blockedDomains', 'result', 'pairHint',
+    'activeSiteHost', 'activeSiteBadge', 'activeSiteDesc', 'optInBanner', 'statusOrb', 'pairBadge',
+    'ackCount', 'queueSize', 'blockedCount', 'lastError', 'queueState', 'dietModeHint', 'settingsDetails',
+  ]) makeEl(id);
+  elements.get('pairBtn').textContent = '配对本机工作台';
+  elements.get('saveBtn').textContent = '保存配置';
+  elements.get('flushBtn').textContent = '立即同步';
+  elements.get('retryBtn').textContent = '重试异常';
+  elements.get('clearBtn').textContent = '清空队列';
+  for (const [mode, label] of [['sync', '跟随'], ['balanced', '均衡'], ['deep_work', '深读'], ['exploration', '漫游'], ['detox', '清淡']]) {
+    modeButtons.push(makeEl('', { textContent: label, dataset: { mode } }));
+  }
+
+  let settingsFails = true;
+  let settingsCalls = 0;
+  let updateShouldFail = false;
+  let updateCalls = [];
+  let clearGrantCalls = 0;
+  let pairingPending = false;
+  let pairingCode = '444-555';
+  let releasePairReq = null;
+  let tabsCreateShouldFail = false;
+  let intervalFn = null;
+  let current = { ...core.DEFAULT_SETTINGS, enabled: true, hasApiToken: false, smartFilter: true, ambientNudge: true, localDietMode: 'sync' };
+
+  const doc = {
+    activeElement: null,
+    getElementById: id => elements.get(id) || null,
+    querySelectorAll: sel => (sel === '#dietModeBar .mode-pill' ? modeButtons : []),
+  };
+  const chrome = {
+    runtime: {
+      id: 'ext-r23', lastError: null,
+      sendMessage(msg, cb) {
+        if (msg.type === 'GET_SETTINGS') {
+          settingsCalls++;
+          if (settingsFails) cb({ ok: false, reason: 'storage_error' });
+          else cb({ ok: true, settings: { ...current } });
+        } else if (msg.type === 'GET_STATUS') {
+          cb({
+            ok: true, enabled: current.enabled, paired: current.hasApiToken, queueSize: 0,
+            visitQueueSize: 0, feedQueueSize: 0, blockedCount: 0, syncing: false,
+            stats: { acknowledged: 0, lastError: null },
+            localDietMode: current.localDietMode, serverDietMode: 'balanced',
+          });
+        } else if (msg.type === 'UPDATE_SETTINGS') {
+          updateCalls.push(msg.payload);
+          if (updateShouldFail) { cb({ ok: false, reason: 'storage_quota_exceeded' }); return; }
+          if (msg.payload.endpoint && !msg.payload.endpoint.endsWith('/collect')) {
+            cb({ ok: false, reason: 'invalid_endpoint' }); return;
+          }
+          current = { ...current, ...msg.payload };
+          cb({ ok: true, settings: { ...current } });
+        } else if (msg.type === 'CLEAR_GRANT_INTENT') {
+          clearGrantCalls++;
+          cb({ ok: true });
+        } else if (msg.type === 'REQUEST_PAIRING') {
+          releasePairReq = () => {
+            pairingPending = true;
+            cb({ ok: true, status: 'pending', verificationCode: pairingCode });
+          };
+        } else if (msg.type === 'PAIRING_STATUS') {
+          cb({ ok: true, pending: pairingPending, verificationCode: pairingPending ? pairingCode : null });
+        } else if (msg.type === 'POLL_PAIRING') {
+          cb({ ok: true, status: 'pending', verificationCode: pairingCode });
+        } else if (msg.type === 'FLUSH_NOW') {
+          cb({ ok: true, attempted: 0, inserted: 0, duplicates: 0, failed: 0, queueSize: 0, empty: true });
+        } else if (msg.type === 'CLEAR_QUEUE') {
+          cb({ ok: true, removed: 0, removedTelemetry: 3 });
+        } else {
+          cb({ ok: true });
+        }
+      },
+    },
+    permissions: {
+      getAll(cb) { cb({ origins: [] }); },
+      request(_opts, cb) { cb(false); },
+    },
+    tabs: {
+      query: async () => [{ id: 12, url: 'https://reading.example/article' }],
+      getCurrent: async () => null,
+      create: async () => {
+        if (tabsCreateShouldFail) throw new Error('tab create failed');
+      },
+    },
+  };
+
+  vm.runInNewContext(source('popup.js'), {
+    chrome, window: { addEventListener() {}, open() {} }, document: doc,
+    IDMCollector: core, URL, structuredClone, Date,
+    setTimeout: () => 1, clearTimeout() {},
+    setInterval: fn => { intervalFn = fn; return 1; }, clearInterval() {},
+  });
+  await tick(); await tick(); await tick();
+
+  // 1) Initial GET_SETTINGS failure keeps controls disabled, then 2s poll auto-recovers
+  assert.equal(elements.get('openStudioBtn').disabled, true, 'openStudioBtn must stay disabled when initial GET_SETTINGS fails');
+  assert.equal(elements.get('saveBtn').disabled, true);
+  settingsFails = false;
+  intervalFn();
+  await tick(); await tick(); await tick(); await tick();
+  assert.ok(settingsCalls >= 2, 'poll tick must retry GET_SETTINGS when !settingsLoaded');
+  assert.equal(elements.get('openStudioBtn').disabled, false, 'controls must unfreeze once GET_SETTINGS recovers');
+  assert.equal(elements.get('saveBtn').disabled, false);
+
+  // 2) chrome.tabs.create rejection surfaces friendly error instead of unhandled rejection
+  tabsCreateShouldFail = true;
+  await elements.get('openStudioBtn').listeners.click();
+  assert.ok(elements.get('result').textContent.includes('无法打开本地工作台'));
+  await elements.get('managePermsBtn').listeners.click();
+  assert.ok(elements.get('result').textContent.includes('无法打开扩展管理页'));
+  tabsCreateShouldFail = false;
+
+  // 3) Checkbox reverts visual .checked when UPDATE_SETTINGS fails
+  updateShouldFail = true;
+  elements.get('smartFilter').checked = false;
+  await elements.get('smartFilter').listeners.change();
+  assert.equal(elements.get('smartFilter').checked, true, 'smartFilter checkbox must revert on UPDATE_SETTINGS failure');
+  elements.get('ambientNudge').checked = false;
+  await elements.get('ambientNudge').listeners.change();
+  assert.equal(elements.get('ambientNudge').checked, true, 'ambientNudge checkbox must revert on UPDATE_SETTINGS failure');
+  updateShouldFail = false;
+
+  // 4) Clicking already-active mode pill is a no-op; ArrowDown moves to next pill
+  const beforeModeUpdates = updateCalls.length;
+  await modeButtons[0].listeners.click(); // already 'sync'
+  assert.equal(updateCalls.length, beforeModeUpdates, 'clicking already-active mode pill must not send UPDATE_SETTINGS');
+  doc.activeElement = modeButtons[0];
+  elements.get('dietModeBar').listeners.keydown({ key: 'ArrowDown', preventDefault() {} });
+  await tick(); await tick(); await tick();
+  assert.equal(current.localDietMode, 'balanced', 'ArrowDown must advance radiogroup to balanced');
+
+  // 5) Permission Deny sends CLEAR_GRANT_INTENT
+  const denyPromise = elements.get('grantCurrentSiteBtn').listeners.click();
+  await denyPromise;
+  assert.equal(clearGrantCalls, 1, 'denying origin permission must clear pending grant intent');
+
+  // 6) Pairing UX: loading label during REQUEST_PAIRING, manual collapse preserved on poll, invalid save keeps pairing alive, expiry clears #pairHint
+  const pairClick = elements.get('pairBtn').listeners.click();
+  await tick();
+  assert.equal(elements.get('pairBtn').textContent, '正在发起配对…');
+  releasePairReq();
+  await pairClick;
+  assert.equal(elements.get('pairBtn').textContent, '配对本机工作台');
+  assert.ok(elements.get('pairHint').textContent.includes('444-555'));
+
+  // Manual collapse of settingsDetails must NOT be overridden on next 2s poll tick
+  elements.get('settingsDetails').open = false;
+  intervalFn();
+  await tick(); await tick(); await tick();
+  assert.equal(elements.get('settingsDetails').open, false, 'manual collapse must not be forced open on every poll');
+
+  // Invalid endpoint save must NOT invalidate active pairing poll
+  elements.get('endpoint').value = 'http://127.0.0.1:8000/bad';
+  await elements.get('saveBtn').listeners.click();
+  assert.ok(elements.get('pairHint').textContent.includes('444-555'), 'invalid save must not clear active pairing hint');
+
+  // When pairing expires, poll clears #pairHint and surfaces expiry message
+  pairingPending = false;
+  intervalFn();
+  await tick(); await tick(); await tick();
+  assert.equal(elements.get('pairHint').textContent, '', 'expired pairing must clear stale verification code');
+  assert.ok(elements.get('result').textContent.includes('过期'));
+
+  // 7) Calm empty flush copy & telemetry-only clear count copy
+  await elements.get('flushBtn').listeners.click();
+  assert.equal(elements.get('result').textContent, '暂无待同步记录。');
+  elements.get('clearBtn').listeners.click();
+  await elements.get('clearBtn').listeners.click();
+  assert.equal(elements.get('result').textContent, '已清空 3 条待同步节律记录。');
+});
+
+test('R23 worker: CLEAR_GRANT_INTENT, onRemoved intent clear, onAdded quota/epoch guards, error?.code safety, and GET_STATUS pulse sync', async () => {
+  let onAddedCb, onRemovedCb, onMsgCb;
+  let pulseFetches = 0;
+  let failStorageSet = false;
+  let currentGranted = [];
+  const registered = new Map();
+  const injectedTabs = [];
+  const stored = {
+    [core.STATE_KEY]: {
+      version: 1,
+      settings: { ...core.DEFAULT_SETTINGS, enabled: false, apiToken: 'a'.repeat(43), ambientNudge: false, localDietMode: 'sync' },
+      queue: [],
+      stats: { accepted: 0, acknowledged: 0, existingPages: 0, rejectedFull: 0, rejectedInvalid: 0, lastSuccessAt: null, lastError: null },
+    },
+  };
+  const sessionStored = {};
+  const chrome = {
+    runtime: {
+      id: 'ext-r23-w',
+      getURL: name => `chrome-extension://ext-r23-w/${name}`,
+      getManifest: () => ({ version: '0.6.0' }),
+      onMessage: { addListener: fn => { onMsgCb = fn; } },
+      onInstalled: { addListener() {} },
+      onStartup: { addListener() {} },
+    },
+    alarms: { get: async () => null, create: async () => {}, clear: async () => true, onAlarm: { addListener() {} } },
+    storage: {
+      local: {
+        setAccessLevel: async () => {},
+        get: async keys => Object.fromEntries((Array.isArray(keys) ? keys : [keys]).filter(k => k in stored).map(k => [k, structuredClone(stored[k])])),
+        set: async patch => {
+          if (failStorageSet) throw Object.assign(new Error('QUOTA_BYTES quota exceeded'), { name: 'QuotaExceededError' });
+          Object.assign(stored, structuredClone(patch));
+        },
+        remove: async keys => { for (const k of keys) delete stored[k]; },
+      },
+      session: {
+        setAccessLevel: async () => {},
+        get: async keys => Object.fromEntries((Array.isArray(keys) ? keys : [keys]).filter(k => k in sessionStored).map(k => [k, structuredClone(sessionStored[k])])),
+        set: async patch => { Object.assign(sessionStored, structuredClone(patch)); },
+        remove: async keys => { for (const k of keys) delete sessionStored[k]; },
+      },
+    },
+    permissions: {
+      getAll: async () => ({ origins: [...currentGranted] }),
+      onAdded: { addListener: fn => { onAddedCb = fn; } },
+      onRemoved: { addListener: fn => { onRemovedCb = fn; } },
+    },
+    scripting: {
+      getRegisteredContentScripts: async () => [...registered.values()],
+      registerContentScripts: async specs => { for (const s of specs) registered.set(s.id, structuredClone(s)); },
+      updateContentScripts: async specs => { for (const s of specs) registered.set(s.id, structuredClone(s)); },
+      unregisterContentScripts: async ({ ids }) => { for (const id of ids) registered.delete(id); },
+      executeScript: async ({ target }) => { injectedTabs.push(target.tabId); return []; },
+    },
+    tabs: {
+      get: async id => ({ id, url: 'https://reading.example/doc', incognito: false }),
+      query: async () => [],
+      sendMessage: async () => {},
+      onUpdated: { addListener() {} },
+      onRemoved: { addListener() {} },
+    },
+  };
+  const fetchImpl = async url => {
+    if (String(url).endsWith('/diet/pulse')) {
+      pulseFetches++;
+      return {
+        ok: true, status: 200,
+        text: async () => JSON.stringify({ mode: 'deep_work', targets: { rapid_switch_threshold: 3 } }),
+      };
+    }
+    return { ok: true, status: 200, text: async () => '{}' };
+  };
+  vm.runInNewContext(source('background.js'), {
+    chrome, fetch: fetchImpl, importScripts() {}, IDMCollector: core, URL, structuredClone, Date,
+    AbortController, TextEncoder, TextDecoder, setTimeout, clearTimeout,
+  });
+  const popup = { id: 'ext-r23-w', url: 'chrome-extension://ext-r23-w/popup.html' };
+  const send = (message, sender = popup) => new Promise(resolve => onMsgCb(message, sender, resolve));
+  await tick(); await tick();
+
+  // 1) GET_STATUS triggers non-blocking refreshPulse even when ambientNudge=false & paused
+  await send({ type: 'GET_STATUS' });
+  await tick(); await tick(); await tick();
+  assert.equal(pulseFetches, 1, 'GET_STATUS must trigger background /diet/pulse refresh for paired sync users');
+  const st2 = await send({ type: 'GET_STATUS' });
+  assert.equal(st2.serverDietMode, 'deep_work', 'subsequent GET_STATUS must reflect synced serverDietMode');
+  assert.equal(pulseFetches, 1, '25s TTL must prevent hammering /diet/pulse on consecutive GET_STATUS polls');
+
+  // 2) CLEAR_GRANT_INTENT prevents external permissions.onAdded from auto-enabling or injecting
+  await send({ type: 'PREPARE_GRANT_INTENT', payload: { origins: ['https://reading.example/*'], tabId: 42, enableIfPaused: true } });
+  await send({ type: 'CLEAR_GRANT_INTENT' });
+  currentGranted = ['https://reading.example/*'];
+  onAddedCb({ origins: ['https://reading.example/*'] });
+  await tick(); await tick(); await tick();
+  assert.equal((await send({ type: 'GET_STATUS' })).enabled, false, 'cleared grant intent must not auto-enable collection');
+  assert.deepEqual(injectedTabs, [], 'cleared grant intent must not inject tab');
+
+  // 3) permissions.onRemoved also clears any pending grant intent
+  await send({ type: 'PREPARE_GRANT_INTENT', payload: { origins: ['https://reading.example/*'], tabId: 42, enableIfPaused: true } });
+  currentGranted = [];
+  onRemovedCb({ origins: ['https://reading.example/*'] });
+  await tick(); await tick(); await tick();
+  assert.equal(sessionStored.idm_pending_grant_intent_v1, undefined, 'permissions.onRemoved must clear pending grant intent');
+
+  // 4) handlePermissionsAdded still syncs dynamic content scripts even if updateSettings({ enabled: true }) hits quota error
+  await send({ type: 'PREPARE_GRANT_INTENT', payload: { origins: ['https://reading.example/*'], tabId: 42, enableIfPaused: true } });
+  currentGranted = ['https://reading.example/*'];
+  failStorageSet = true;
+  onAddedCb({ origins: ['https://reading.example/*'] });
+  await tick(); await tick(); await tick(); await tick();
+  failStorageSet = false;
+  assert.deepEqual(structuredClone(registered.get('idm-collector-content')?.matches), ['https://reading.example/*'], 'dynamic content script must still register when auto-enable storage write fails');
+
+  // 5) Non-Error rejection in storage.get must not crash on error?.code
+  const origGet = chrome.storage.local.get;
+  chrome.storage.local.get = async () => { throw null; };
+  const errRes = await send({ type: 'GET_SETTINGS' });
+  chrome.storage.local.get = origGet;
+  assert.deepEqual(structuredClone(errRes), { ok: false, reason: 'storage_error' }, 'null rejection must safely resolve storage_error via error?.code');
+});
+
+test('R23 content.js: SPA navigation clears stale ambient capsule, teardown cancels retry timer, and MutationObserver disconnects while settled', async () => {
+  let now = 700000, nextId = 0, intervalFn = null, onMsgCb = null, runtimeAlive = true;
+  let observeCalls = 0, disconnectCalls = 0, releaseCanCollect = null;
+  const timers = new Map(), winListeners = {};
+  const location = { href: 'https://example.test/article-1' };
+  const docEl = { lang: 'zh-CN', children: [], appendChild(c) { this.children.push(c); } };
+  const makeEl = tag => ({
+    tagName: tag.toUpperCase(), id: '', className: '', textContent: '', attrs: {}, children: [], listeners: {},
+    removed: false,
+    setAttribute(k, v) { this.attrs[k] = v; },
+    appendChild(c) { this.children.push(c); return c; },
+    addEventListener(ev, fn) { this.listeners[ev] = fn; },
+    contains() { return false; },
+    remove() { this.removed = true; },
+    attachShadow() { return { children: [], appendChild(c) { this.children.push(c); return c; } }; },
+  });
+  const document = {
+    visibilityState: 'visible', title: 'Deep Article One', documentElement: docEl,
+    hasFocus: () => true,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    cloneNode: () => ({ querySelectorAll: () => [], querySelector: () => ({ textContent: 'Detailed reading content '.repeat(12) }) }),
+    createElement: makeEl,
+    addEventListener() {}, removeEventListener() {},
+  };
+  const chrome = {
+    runtime: {
+      get id() { return runtimeAlive ? 'ext-r23-c' : undefined; },
+      onMessage: { addListener: fn => { onMsgCb = fn; }, removeListener() {} },
+      sendMessage: (msg, cb) => {
+        if (msg.type === 'CAN_COLLECT') {
+          if (releaseCanCollect === 'hold') {
+            releaseCanCollect = () => cb(null);
+            return;
+          }
+          cb({ ok: true, enabled: true, allowed: true, feedMode: false, minTextLength: 40 });
+        } else if (msg.type === 'INGEST_ITEM') {
+          cb({ ok: true, reason: 'queued' });
+        } else if (msg.type === 'CHECK_AMBIENT_NUDGE') {
+          cb({ ok: true, show: true, kind: 'rapid_switch', mode: 'balanced', count: 4 });
+        } else cb({ ok: true });
+      },
+    },
+  };
+  class Clock extends Date { static now() { return now; } }
+  vm.runInNewContext(source('content.js'), {
+    chrome, location, document, navigator: { language: 'zh-CN' }, Date: Clock,
+    performance: { now: () => now }, URL, HTMLElement: function FakeHTMLElement() {},
+    window: { innerHeight: 800, scrollY: 0, addEventListener: (ev, fn) => { winListeners[ev] = fn; }, removeEventListener() {} },
+    MutationObserver: class {
+      observe() { observeCalls++; }
+      disconnect() { disconnectCalls++; }
+    },
+    setTimeout: (fn, delay) => { const id = ++nextId; timers.set(id, { fn, due: now + delay }); return id; },
+    clearTimeout: id => timers.delete(id),
+    setInterval: fn => { intervalFn = fn; return 1; },
+    clearInterval() {},
+  });
+
+  // Initial mount observes DOM; once article-1 is acknowledged, observer disconnects and capsule mounts
+  assert.equal(observeCalls, 1);
+  now += 301;
+  for (const [id, t] of [...timers]) if (t.due <= now) { timers.delete(id); t.fn(); }
+  await tick(); await tick(); await tick();
+  assert.equal(disconnectCalls, 1, 'idle MutationObserver must disconnect once URL is settled');
+  assert.equal(docEl.children.length, 1);
+  const firstCapsule = docEl.children[0];
+  assert.equal(firstCapsule.removed, false);
+
+  // SPA pushState navigation detected by pollIntervalId removes stale capsule AND re-observes DOM
+  location.href = 'https://example.test/article-2';
+  now += 1000;
+  intervalFn();
+  await tick();
+  assert.equal(firstCapsule.removed, true, 'SPA pushState navigation must immediately remove stale ambient capsule');
+  assert.equal(observeCalls, 2, 'SPA URL change must re-attach MutationObserver');
+
+  // Settle article-2, then verify popstate also removes stale capsule
+  now += 301;
+  for (const [id, t] of [...timers]) if (t.due <= now) { timers.delete(id); t.fn(); }
+  await tick(); await tick(); await tick();
+  const secondCapsule = docEl.children[1];
+  assert.equal(secondCapsule.removed, false);
+  assert.equal(disconnectCalls, 2);
+
+  location.href = 'https://example.test/article-3';
+  releaseCanCollect = 'hold';
+  winListeners.popstate();
+  await tick();
+  assert.equal(secondCapsule.removed, true, 'SPA popstate navigation must remove stale ambient capsule');
+  assert.equal(observeCalls, 3);
+
+  // Teardown mid-flight during capture() must NOT schedule a retry timer in finally
+  now += 301;
+  for (const [id, t] of [...timers]) if (t.due <= now) { timers.delete(id); t.fn(); }
+  await tick();
+  timers.clear();
+  runtimeAlive = false;
+  onMsgCb({ type: 'COLLECTION_SETTINGS_CHANGED' }); // triggers teardown() while capture() is in-flight
+  releaseCanCollect();
+  await tick(); await tick();
+  assert.equal(timers.size, 0, 'capture() finally must not schedule retry timer after teardown()');
 });

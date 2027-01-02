@@ -26,9 +26,6 @@ from .llm_nutrition import (
     MAX_OLLAMA_PROBE_TIMEOUT_SECONDS,
     MAX_OLLAMA_TAGS_BODY_BYTES,
     NutritionConfigError,
-    _ProbePinnedHTTPConnection,
-    _ProbePinnedHTTPSConnection,
-    _compute_probe_per_address_timeout,
     _is_ollama_model_installed,
     _reject_json_constant,
     load_raw_llm_config,
@@ -40,9 +37,7 @@ from .local_inference import (
     _is_hf_default_label_map,
     _parse_id2label_dict,
 )
-from .security import open_private_file_nofollow
-
-_FILE_ATTRIBUTE_REPARSE_POINT = 0x00000400
+from .security import is_symlink_or_reparse_point, open_private_file_nofollow
 
 ONNX_TASKS: Tuple[Tuple[str, str], ...] = (
     ("classifier", "IDM_CLASSIFIER_MODEL_PATH"),
@@ -123,29 +118,7 @@ def is_onnxruntime_available() -> bool:
 
 def _is_symlink_or_junction(path: Path) -> bool:
     """Detect POSIX/Windows symlinks, junctions, and reparse points without following them."""
-    try:
-        if path.is_symlink():
-            return True
-    except OSError:
-        return True
-    isjunction = getattr(os.path, "isjunction", None)
-    if callable(isjunction):
-        try:
-            if isjunction(path):
-                return True
-        except OSError:
-            return True
-    try:
-        st = os.lstat(path)
-    except FileNotFoundError:
-        return False
-    except OSError:
-        return True
-    if stat.S_ISLNK(st.st_mode):
-        return True
-    if os.name == "nt" and bool(getattr(st, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT):
-        return True
-    return False
+    return is_symlink_or_reparse_point(path)
 
 
 def _safe_lstat_regular_file(path: Path) -> Optional[os.stat_result]:

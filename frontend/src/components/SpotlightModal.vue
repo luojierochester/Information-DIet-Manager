@@ -31,7 +31,6 @@
           aria-modal="true"
           :aria-label="t.spotlightTitle"
           tabindex="-1"
-          @scroll.passive="updateBottomFade"
           @keydown="onDialogKeydown"
           @keydown.esc="onEscapeKey"
           @keydown.enter="onSectionEnterKey"
@@ -125,6 +124,7 @@
                 type="button"
                 class="scope-tab"
                 :class="{ active: filterDraft.mode === modeId }"
+                :aria-pressed="filterDraft.mode === modeId"
                 :disabled="!connected || maintenance || recordsLoading"
                 @click="$emit('update-mode', modeId)"
               >
@@ -151,8 +151,14 @@
             </label>
           </div>
 
-          <!-- Layer 3: Full-Width Focused Vertical Results List with Domain Monograms & Match Highlighting -->
-          <div class="curtain-columns-area">
+          <!-- Layer 3: Scrollable Full-Width Focused Vertical Results List -->
+          <div class="curtain-scroll-shell">
+          <div
+            ref="resultsScrollRef"
+            class="curtain-columns-area"
+            data-testid="spotlight-scroll-area"
+            @scroll.passive="updateBottomFade"
+          >
             <p v-if="searchError" class="curtain-error-note" role="alert" data-testid="spotlight-search-error">{{ searchError }}</p>
             <p v-if="similarError" class="curtain-error-note" role="alert" data-testid="spotlight-similar-error">{{ similarError }}</p>
             <p v-if="!connected" class="curtain-quiet-status">{{ t.spotlightDisconnectedNote }}</p>
@@ -296,6 +302,9 @@
                     target="_blank"
                     rel="noopener noreferrer"
                     class="arrow-row-link"
+                    :class="{ 'is-key-selected': activeRowIndex === similarStartIndex + idx }"
+                    :data-key-selected="activeRowIndex === similarStartIndex + idx ? 'true' : null"
+                    @mouseenter="activeRowIndex = similarStartIndex + idx"
                   >
                     <span class="row-monogram" :style="monogramStyle(sim.url)" aria-hidden="true">{{ monogramChar(sim.url, sim.title) }}</span>
                     <span class="arrow-row-title">{{ sim.title || t.untitled }}</span>
@@ -309,6 +318,9 @@
                     v-else-if="sim.id !== null && sim.id !== undefined"
                     type="button"
                     class="arrow-row-btn"
+                    :class="{ 'is-key-selected': activeRowIndex === similarStartIndex + idx }"
+                    :data-key-selected="activeRowIndex === similarStartIndex + idx ? 'true' : null"
+                    @mouseenter="activeRowIndex = similarStartIndex + idx"
                     @click="$emit('inspect-item', sim.id)"
                   >
                     <span class="row-monogram" :style="monogramStyle(sim.url)" aria-hidden="true">{{ monogramChar(sim.url, sim.title) }}</span>
@@ -319,7 +331,12 @@
                     </span>
                     <kbd class="idm-kbd row-enter-key" aria-hidden="true">↵</kbd>
                   </button>
-                  <div v-else class="arrow-row-link is-static">
+                  <div
+                    v-else
+                    class="arrow-row-link is-static"
+                    :class="{ 'is-key-selected': activeRowIndex === similarStartIndex + idx }"
+                    :data-key-selected="activeRowIndex === similarStartIndex + idx ? 'true' : null"
+                  >
                     <span class="row-monogram" :style="monogramStyle(sim.url)" aria-hidden="true">{{ monogramChar(sim.url, sim.title) }}</span>
                     <span class="arrow-row-title">{{ sim.title || t.untitled }}</span>
                     <span class="arrow-row-meta">
@@ -330,8 +347,10 @@
               </ul>
             </div>
           </div>
+          <div class="curtain-bottom-fade" :class="{ 'is-visible': hasOverflowBelow }" aria-hidden="true"></div>
+          </div>
 
-          <!-- Layer 4: Minimal Ghost Utility Footer with Physical Keycaps -->
+          <!-- Layer 4: Pinned Minimal Ghost Utility Footer with Physical Keycaps -->
           <footer class="curtain-utility-bar">
             <div v-if="connected && items.length" class="curtain-similar-bar">
               <label class="ghost-select-chip">
@@ -343,7 +362,7 @@
                   :disabled="maintenance"
                   data-testid="spotlight-record-select"
                 >
-                  <option value="">{{ t.chooseRecord }}</option>
+                  <option value="">{{ t.spotlightSelectPlaceholder }}</option>
                   <option v-for="item in items" :key="item.id" :value="String(item.id)">
                     #{{ item.id }} {{ item.title || t.untitled }}
                   </option>
@@ -359,7 +378,7 @@
                 :disabled="maintenance || !selectedRecordId || similarLoading"
                 data-testid="find-similar"
               >
-                <span>{{ similarLoading ? t.loading : t.findSimilarBtn }}</span>
+                <span>{{ similarLoading ? t.loading : t.spotlightFindSimilarShort }}</span>
               </button>
             </div>
             <div class="curtain-footer-keys">
@@ -381,8 +400,6 @@
             </div>
           </footer>
         </div>
-
-        <div class="curtain-bottom-fade" :class="{ 'is-visible': hasOverflowBelow }" aria-hidden="true"></div>
         </section>
       </div>
     </div>
@@ -427,12 +444,13 @@ const emit = defineEmits([
 
 const queryInputRef = ref(null)
 const dialogRef = ref(null)
+const resultsScrollRef = ref(null)
 const activeRowIndex = ref(-1)
 const hasOverflowBelow = ref(false)
 let overflowObserver = null
 
 function updateBottomFade() {
-  const el = dialogRef.value
+  const el = resultsScrollRef.value
   if (!el) {
     hasOverflowBelow.value = false
     return
@@ -452,10 +470,15 @@ onUnmounted(() => {
 })
 
 const recentPreviewItems = computed(() => (props.items || []).slice(0, 5))
-const navigableItems = computed(() => {
+const primaryNavigableItems = computed(() => {
   if (props.rankedData) return props.rankedData.items || []
   if (props.connected) return recentPreviewItems.value
   return []
+})
+const similarStartIndex = computed(() => primaryNavigableItems.value.length)
+const navigableItems = computed(() => {
+  const simItems = props.connected && Array.isArray(props.similarData?.items) ? props.similarData.items : []
+  return [...primaryNavigableItems.value, ...simItems]
 })
 
 function onEscapeKey(event) {
@@ -669,11 +692,12 @@ watch(
       else dialogRef.value?.focus()
       updateBottomFade()
       teardownOverflowObserver()
-      if (typeof ResizeObserver === 'function' && dialogRef.value) {
+      if (typeof ResizeObserver === 'function' && resultsScrollRef.value) {
         overflowObserver = new ResizeObserver(updateBottomFade)
-        overflowObserver.observe(dialogRef.value)
-        const stage = dialogRef.value.querySelector('.curtain-stage')
-        if (stage) overflowObserver.observe(stage)
+        overflowObserver.observe(resultsScrollRef.value)
+        for (const child of resultsScrollRef.value.children) {
+          overflowObserver.observe(child)
+        }
       }
     } else {
       hasOverflowBelow.value = false
@@ -734,8 +758,8 @@ watch(
   position: relative;
   display: flex;
   flex-direction: column;
-  width: min(640px, 100%);
-  max-height: 74dvh;
+  width: min(680px, 100%);
+  max-height: 76dvh;
   overflow: hidden;
   box-sizing: border-box;
   border: 1px solid rgba(255, 255, 255, 0.13);
@@ -781,6 +805,10 @@ watch(
     border-radius: 24px;
     corner-shape: squircle;
   }
+  .curtain-glass-bg,
+  .curtain-grain-layer {
+    corner-shape: inherit;
+  }
 }
 
 @supports (backdrop-filter: url(#idm-liquid-lens)) {
@@ -795,12 +823,10 @@ watch(
   flex: 1 1 auto;
   min-height: 0;
   width: 100%;
-  max-height: 74dvh;
-  overflow-y: auto;
-  overscroll-behavior: contain;
-  scrollbar-gutter: stable;
-  scrollbar-width: thin;
-  scrollbar-color: color-mix(in srgb, var(--curtain-muted) 45%, transparent) transparent;
+  max-height: 76dvh;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
   background: transparent;
   border: 0;
   border-radius: inherit;
@@ -819,41 +845,32 @@ watch(
   mix-blend-mode: overlay;
 }
 
-.apple-search-curtain::-webkit-scrollbar {
-  width: 7px;
-}
-.apple-search-curtain::-webkit-scrollbar-track {
-  background: transparent;
-  margin: 10px 0;
-}
-.apple-search-curtain::-webkit-scrollbar-thumb {
-  background: color-mix(in srgb, var(--curtain-muted) 42%, transparent);
-  border-radius: 999px;
-  border: 2px solid transparent;
-  background-clip: padding-box;
-}
-.apple-search-curtain::-webkit-scrollbar-thumb:hover {
-  background: color-mix(in srgb, var(--curtain-secondary) 65%, transparent);
-  border: 2px solid transparent;
-  background-clip: padding-box;
-}
-
 .curtain-stage {
   position: relative;
   z-index: 1;
+  flex: 1 1 auto;
+  min-height: 0;
   width: 100%;
   box-sizing: border-box;
   display: flex;
   flex-direction: column;
+  overflow: hidden;
 }
 
-/* Layer 1: Calm Command Input */
+/* Layer 1: Pinned Calm Command Input */
 .curtain-input-row {
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   gap: 12px;
   padding: 16px 16px 14px 18px;
   border-bottom: 1px solid var(--curtain-hairline);
+  transition: border-color 0.18s ease, box-shadow 0.18s ease;
+}
+
+.curtain-input-row:focus-within {
+  border-bottom-color: color-mix(in srgb, var(--focus-ring) 55%, var(--curtain-hairline));
+  box-shadow: inset 0 -1px 0 color-mix(in srgb, var(--focus-ring) 32%, transparent);
 }
 
 .curtain-magnifier {
@@ -863,8 +880,8 @@ watch(
 }
 
 .curtain-loading-ring {
-  width: 16px;
-  height: 16px;
+  width: 17px;
+  height: 17px;
   border-radius: 50%;
   border: 1.8px solid var(--curtain-hairline);
   border-top-color: var(--accent-ink);
@@ -886,13 +903,20 @@ watch(
   background: transparent;
   color: var(--curtain-ink);
   font: inherit;
-  font-size: 1.06rem;
-  font-weight: 460;
+  font-size: 1.125rem;
+  font-weight: 480;
   letter-spacing: -0.012em;
   line-height: 1.35;
   padding: 2px 0;
   outline: none;
+  box-shadow: none;
   caret-color: var(--primary-color);
+}
+
+.curtain-display-input:focus,
+.curtain-display-input:focus-visible {
+  outline: none;
+  box-shadow: none;
 }
 
 .curtain-display-input::placeholder {
@@ -923,8 +947,8 @@ watch(
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 24px;
-  height: 24px;
+  width: 26px;
+  height: 26px;
   border-radius: 999px;
   border: none;
   background: transparent;
@@ -943,8 +967,8 @@ watch(
 }
 
 .curtain-esc-keycap {
-  height: 22px;
-  padding: 0 6.5px;
+  height: 24px;
+  padding: 0 7px;
   cursor: pointer;
   transition: color 0.15s ease, border-color 0.15s ease, background-color 0.15s ease;
 }
@@ -957,10 +981,11 @@ watch(
   border-color: rgba(17, 19, 24, 0.22);
 }
 
-/* Layer 2: Precision Optical Segmented Bar + Quiet Source Dropdown */
+/* Layer 2: Pinned Precision Optical Segmented Bar + Quiet Source Dropdown */
 .curtain-scope-strip {
+  flex-shrink: 0;
   position: relative;
-  padding: 9px 16px;
+  padding: 10px 16px;
   display: flex;
   flex-wrap: nowrap;
   align-items: center;
@@ -1000,9 +1025,9 @@ watch(
   background: transparent;
   color: var(--curtain-secondary);
   font: inherit;
-  font-size: 0.76rem;
-  font-weight: 480;
-  padding: 4px 22px 4px 9px;
+  font-size: var(--type-secondary);
+  font-weight: 500;
+  padding: 5px 24px 5px 10px;
   border-radius: 7px;
   cursor: pointer;
   transition: background-color 0.16s ease, color 0.16s ease, border-color 0.16s ease;
@@ -1022,7 +1047,7 @@ watch(
 }
 .scope-source-caret {
   position: absolute;
-  right: 6px;
+  right: 7px;
   pointer-events: none;
   color: var(--curtain-muted);
 }
@@ -1040,14 +1065,14 @@ watch(
 
 .scope-tab {
   position: relative;
-  padding: 4px 10px;
+  padding: 5px 11px;
   border-radius: 6px;
   border: none;
   background: transparent;
-  color: var(--curtain-muted);
+  color: var(--curtain-secondary);
   font: inherit;
-  font-size: 0.75rem;
-  font-weight: 480;
+  font-size: var(--type-secondary);
+  font-weight: 500;
   white-space: nowrap;
   cursor: pointer;
   transition: color 0.16s ease, background-color 0.16s ease, box-shadow 0.16s ease;
@@ -1059,7 +1084,7 @@ watch(
 
 .scope-tab.active {
   color: var(--curtain-ink);
-  font-weight: 560;
+  font-weight: 580;
   background: var(--curtain-thumb-bg);
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.24), inset 0 1px 0 rgba(255, 255, 255, 0.14);
 }
@@ -1071,23 +1096,57 @@ watch(
   cursor: default;
 }
 
-/* Layer 3: Full-Width Focused Vertical List */
+/* Layer 3: Scrollable Results Viewport */
+.curtain-scroll-shell {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
 .curtain-columns-area {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--curtain-muted) 45%, transparent) transparent;
   padding: 12px 12px 14px;
   display: flex;
   flex-direction: column;
   gap: 16px;
 }
+.curtain-columns-area::-webkit-scrollbar {
+  width: 7px;
+}
+.curtain-columns-area::-webkit-scrollbar-track {
+  background: transparent;
+  margin: 8px 0;
+}
+.curtain-columns-area::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--curtain-muted) 42%, transparent);
+  border-radius: 999px;
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+.curtain-columns-area::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in srgb, var(--curtain-secondary) 65%, transparent);
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
 
 .curtain-quiet-status {
   margin: 4px 6px;
-  font-size: 0.82rem;
+  font-size: var(--type-control);
   color: var(--curtain-muted);
   line-height: 1.55;
 }
 .curtain-error-note {
   margin: 0 6px;
-  font-size: 0.82rem;
+  font-size: var(--type-control);
   color: var(--ink-rose);
   line-height: 1.5;
 }
@@ -1106,9 +1165,9 @@ watch(
 .curtain-eyebrow {
   margin: 0 0 2px;
   padding: 0 8px;
-  font-size: 0.7rem;
-  font-weight: 560;
-  letter-spacing: 0.03em;
+  font-size: var(--type-caption);
+  font-weight: 580;
+  letter-spacing: 0.025em;
   color: var(--curtain-muted);
 }
 
@@ -1140,17 +1199,17 @@ watch(
 .arrow-row-btn,
 .arrow-row-link {
   width: 100%;
-  min-height: 42px;
+  min-height: 44px;
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 7px 10px;
+  padding: 8px 10px;
   border-radius: 9px;
   border: 1px solid transparent;
   background: transparent;
   color: var(--curtain-ink);
   font: inherit;
-  font-size: 0.86rem;
+  font-size: var(--type-body);
   font-weight: 500;
   text-align: left;
   text-decoration: none;
@@ -1167,13 +1226,13 @@ watch(
 }
 
 .row-monogram {
-  width: 24px;
-  height: 24px;
+  width: 26px;
+  height: 26px;
   border-radius: 7px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  font-size: 0.72rem;
+  font-size: var(--type-caption);
   font-weight: 600;
   line-height: 1;
   flex-shrink: 0;
@@ -1219,7 +1278,7 @@ watch(
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  font-size: 0.73rem;
+  font-size: var(--type-secondary);
   font-weight: 450;
   color: var(--curtain-muted);
   white-space: nowrap;
@@ -1227,31 +1286,32 @@ watch(
 }
 
 .meta-badge {
-  padding: 2px 6px;
+  padding: 2px 7px;
   border-radius: 5px;
-  font-size: 0.69rem;
-  font-weight: 520;
+  font-size: var(--type-caption);
+  font-weight: 540;
   color: var(--curtain-secondary);
   background: var(--curtain-hover-bg);
 }
 .meta-badge.is-top {
   color: var(--ink-emerald);
-  background: rgba(63, 182, 139, 0.12);
+  background: rgba(63, 182, 139, 0.14);
 }
 
 .curtain-empty-note {
-  font-size: 0.82rem;
+  font-size: var(--type-control);
   color: var(--curtain-muted);
   padding: 6px 10px;
 }
 
-/* Layer 4: Minimal Ghost Utility Footer with Physical Keycaps */
+/* Layer 4: Pinned Minimal Ghost Utility Footer with Physical Keycaps */
 .curtain-utility-bar {
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 9px 14px;
+  padding: 10px 14px;
   border-top: 1px solid var(--curtain-hairline);
   background: color-mix(in srgb, var(--curtain-track-bg) 72%, transparent);
 }
@@ -1285,8 +1345,8 @@ watch(
   background: transparent;
   color: var(--curtain-secondary);
   font: inherit;
-  font-size: 0.74rem;
-  font-weight: 480;
+  font-size: var(--type-caption);
+  font-weight: 500;
   text-overflow: ellipsis;
   overflow: hidden;
   white-space: nowrap;
@@ -1320,8 +1380,8 @@ watch(
 .footer-key-hint {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  font-size: 0.72rem;
+  gap: 5px;
+  font-size: var(--type-caption);
   color: var(--curtain-muted);
   user-select: none;
 }
@@ -1330,14 +1390,14 @@ watch(
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 3px 6px 3px 9px;
+  padding: 4px 7px 4px 10px;
   border-radius: 7px;
   border: 1px solid transparent;
   background: transparent;
   color: var(--curtain-secondary);
   font: inherit;
-  font-size: 0.74rem;
-  font-weight: 520;
+  font-size: var(--type-secondary);
+  font-weight: 540;
   cursor: pointer;
   white-space: nowrap;
   transition: color 0.15s ease, background-color 0.15s ease, border-color 0.15s ease;
@@ -1366,14 +1426,14 @@ watch(
 }
 
 .curtain-inline-action {
-  padding: 4px 8px;
+  padding: 4px 9px;
   border-radius: 7px;
   border: none;
   background: transparent;
   color: var(--curtain-secondary);
   font: inherit;
-  font-size: 0.74rem;
-  font-weight: 500;
+  font-size: var(--type-caption);
+  font-weight: 520;
   cursor: pointer;
   white-space: nowrap;
   transition: color 0.15s ease, background-color 0.15s ease;
@@ -1390,12 +1450,11 @@ watch(
 }
 
 .curtain-bottom-fade {
-  position: sticky;
+  position: absolute;
   bottom: 0;
   left: 0;
-  right: 0;
-  height: 28px;
-  margin-top: -28px;
+  right: 7px;
+  height: 26px;
   pointer-events: none;
   background: linear-gradient(to bottom, transparent, var(--curtain-bg));
   opacity: 0;
@@ -1502,6 +1561,11 @@ watch(
   .arrow-row-btn.is-key-selected .match-hl {
     background: transparent !important;
     outline: 1px solid SelectedItemText;
+  }
+  .curtain-input-row:focus-within {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+    box-shadow: none;
   }
   .match-hl {
     outline: 1px solid Highlight;

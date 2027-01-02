@@ -50,6 +50,7 @@ export function useVaultAndEngine({
 }) {
   const restoreFile = ref(null)
   const importFile = ref(null)
+  const activeMaintenanceOp = ref('')
   const exportOptions = reactive({ view: 'analysis', fmt: 'csv' })
   const backupOptions = reactive({ scope: 'all', restoreMode: 'replace' })
 
@@ -93,6 +94,7 @@ export function useVaultAndEngine({
   function clearFilesOnDisconnect() {
     restoreFile.value = null
     importFile.value = null
+    activeMaintenanceOp.value = ''
     maintenanceMessage.value = ''
   }
 
@@ -113,9 +115,10 @@ export function useVaultAndEngine({
     maintenanceMessage.value = file && !importFile.value ? t.value.largeImport : ''
   }
 
-  async function dataAction(task, successMessage, { clearView = true } = {}) {
+  async function dataAction(task, successMessage, { clearView = true, op = '' } = {}) {
     if (isDisposed() || !connected.value || maintenance.value) return
     maintenance.value = true
+    activeMaintenanceOp.value = op
     maintenanceMessage.value = ''
     if (clearView) resetData({ preserveFilters: true })
     const epoch = getEpoch()
@@ -129,15 +132,16 @@ export function useVaultAndEngine({
         if (error.message === 'HTTP_401') {
           onUnauthorized()
         } else {
-          maintenanceMessage.value = t.value.failedOperation
+          maintenanceMessage.value = formatError(error)
         }
       }
     } finally {
-      if (!isDisposed() && epoch === getEpoch()) {
+      if (!isDisposed()) {
         maintenance.value = false
-        if (connected.value && clearView) {
-          await afterMutationRefresh(epoch)
-        }
+        activeMaintenanceOp.value = ''
+      }
+      if (!isDisposed() && epoch === getEpoch() && connected.value && clearView) {
+        await afterMutationRefresh(epoch)
       }
     }
   }
@@ -151,7 +155,7 @@ export function useVaultAndEngine({
         : undefined
       const { data } = await api.get('/data/backup', { params, responseType: 'blob' })
       triggerBrowserDownload(data, 'idm-pages-backup.json')
-    }, t.value.backupDone, { clearView: false })
+    }, t.value.backupDone, { clearView: false, op: 'backup' })
   }
 
   async function submitImport() {
@@ -168,7 +172,7 @@ export function useVaultAndEngine({
           .replace('{inserted}', ack.inserted)
           .replace('{duplicates}', ack.duplicates)
           .replace('{failed}', ack.failed)
-      }, '')
+      }, '', { op: 'import' })
     } finally {
       importFile.value = null
     }
@@ -188,7 +192,7 @@ export function useVaultAndEngine({
           : { view, fmt }
       const { data } = await api.get(path, { params, responseType: 'blob' })
       triggerBrowserDownload(data, `idm-export-${view}.${fmt}`)
-    }, t.value.exportDone, { clearView: false })
+    }, t.value.exportDone, { clearView: false, op: 'export' })
   }
 
   async function restoreBackup() {
@@ -200,7 +204,8 @@ export function useVaultAndEngine({
       if (!isMerge) {
         await dataAction(
           () => api.post('/data/restore', file, { headers: { 'X-IDM-Confirm': 'replace-records' }, timeoutMs: 120000 }),
-          t.value.restoreDone
+          t.value.restoreDone,
+          { op: 'restore' }
         )
         return
       }
@@ -213,7 +218,7 @@ export function useVaultAndEngine({
         return t.value.restoreMergeDone
           .replace('{restored}', Number(data?.restored ?? 0))
           .replace('{duplicates}', Number(data?.duplicates ?? 0))
-      }, '')
+      }, '', { op: 'restore' })
     } finally {
       restoreFile.value = null
     }
@@ -222,7 +227,11 @@ export function useVaultAndEngine({
   async function deleteAll() {
     const api = getApi()
     if (window.confirm(t.value.confirmDelete)) {
-      await dataAction(() => api.delete('/data', { headers: { 'X-IDM-Confirm': 'delete-all' } }), t.value.deleteDone)
+      await dataAction(
+        () => api.delete('/data', { headers: { 'X-IDM-Confirm': 'delete-all' } }),
+        t.value.deleteDone,
+        { op: 'delete-all' }
+      )
     }
   }
 
@@ -230,7 +239,11 @@ export function useVaultAndEngine({
     const api = getApi()
     if (!records.items.some(item => String(item.id) === String(id))) return
     if (window.confirm(t.value.confirmRecord)) {
-      await dataAction(() => api.delete('/items/' + id, { headers: { 'X-IDM-Confirm': 'delete-record' } }), t.value.deleteDone)
+      await dataAction(
+        () => api.delete('/items/' + encodeURIComponent(id), { headers: { 'X-IDM-Confirm': 'delete-record' } }),
+        t.value.deleteDone,
+        { op: 'delete-record' }
+      )
     }
   }
 
@@ -318,7 +331,7 @@ export function useVaultAndEngine({
         .replace('{reindexed}', ack.reindexed)
         .replace('{model}', ack.model)
         .replace('{dim}', ack.dim)
-    }, '', { clearView: false })
+    }, '', { clearView: false, op: 'reindex' })
   }
 
   async function loadPendingPairings({ preserveMessage = false, force = false } = {}) {
@@ -378,6 +391,7 @@ export function useVaultAndEngine({
   return {
     restoreFile,
     importFile,
+    activeMaintenanceOp,
     exportOptions,
     backupOptions,
     summaryData,

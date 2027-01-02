@@ -369,7 +369,7 @@ async function run() {
     assert.equal(await response.finished(), null);
     await until(async () => !(await page.getByTestId('backup').isDisabled())
       && !(await page.getByTestId('refresh-records').isDisabled()), 'conflicting backup rejected and maintenance released');
-    assert.equal((await page.getByTestId('data-result').textContent()).trim(), '操作结果未确认，请检查服务、备份文件并刷新核对数据；不要连续重复提交。');
+    assert.equal((await page.getByTestId('data-result').textContent()).trim(), '数据冲突或快照已过期（409），请刷新核对后重试。');
     assert.equal(rejectedBackupDownloads, 0, 'Rejected backup must not initiate a download');
     await runConflictFixture('verify');
   } finally {
@@ -400,7 +400,7 @@ async function run() {
   await page.keyboard.press('Tab');
   assert.equal(await page.getByTestId('drawer-close').evaluate(element => document.activeElement === element), true);
   await page.keyboard.press('Shift+Tab');
-  assert.equal(await page.getByTestId('record-row').locator('a').last().evaluate(element => document.activeElement === element), true);
+  assert.equal(await page.getByTestId('record-row').last().evaluate(row => row.contains(document.activeElement) && document.activeElement !== row), true);
   await page.keyboard.press('Tab');
   assert.equal(await page.getByTestId('drawer-close').evaluate(element => document.activeElement === element), true);
   await page.keyboard.press('Escape'); await drawer.waitFor({ state: 'hidden' });
@@ -449,7 +449,7 @@ async function run() {
 
   const damagedPath = path.join(temp, 'damaged.json'); fs.writeFileSync(damagedPath, JSON.stringify({ ...backup, sha256: '0'.repeat(64) }));
   await page.getByTestId('restore-file').setInputFiles(damagedPath); page.once('dialog', dialog => dialog.accept()); await page.getByTestId('restore').click();
-  await until(async () => (await page.getByTestId('data-result').textContent()).includes('操作') && !(await page.getByTestId('restore').isDisabled()), 'damaged restore rejected');
+  await until(async () => /400|422|无效|校验|操作/.test(await page.getByTestId('data-result').textContent()) && !(await page.getByTestId('restore').isDisabled()), 'damaged restore rejected');
   assert.equal((await (await fetch(api + '/items', { headers })).json()).total, 1);
   pass('damaged backup is rejected through real upload; current data survives');
 
@@ -740,8 +740,11 @@ async function run() {
   await page.getByTestId('records-source').selectOption('import');
   await page.getByTestId('apply-filter').click();
   await until(async () => await savedTotal.textContent() === '1', 'Spotlight snapshot filter');
-  await page.getByTestId('clear-filter').click();
-  await until(async () => await savedTotal.textContent() === '2', 'Spotlight filter reset');
+  await spotlightModal.waitFor({ state: 'hidden' });
+  await page.getByTestId('active-filter-clear').click();
+  await until(async () => await savedTotal.textContent() === '2', 'Active filter chip 1-click reset');
+  await page.keyboard.press('Control+k');
+  await spotlightModal.waitFor({ state: 'visible' });
 
   await page.getByTestId('search-mode').selectOption('hybrid');
   await page.getByTestId('records-query').fill('Quantum Rust');

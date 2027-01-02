@@ -58,20 +58,28 @@ export function formatRequestError(error, t) {
  *
  * @param {Blob} blob
  * @param {string} filename
+ * @returns {boolean} True when the browser download anchor was invoked cleanly.
  */
 export function triggerBrowserDownload(blob, filename) {
-  if (typeof document === 'undefined' || typeof URL === 'undefined' || !URL.createObjectURL) return
-  const url = URL.createObjectURL(blob)
-  const link = document.createElement('a')
-  link.href = url
-  link.download = filename
-  link.style.display = 'none'
-  document.body.appendChild(link)
+  if (typeof document === 'undefined' || typeof URL === 'undefined' || !URL.createObjectURL) return false
+  let url = ''
   try {
-    link.click()
+    url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = filename
+    link.style.display = 'none'
+    document.body.appendChild(link)
+    try {
+      link.click()
+    } finally {
+      link.remove()
+    }
+    return true
+  } catch {
+    return false
   } finally {
-    link.remove()
-    setTimeout(() => URL.revokeObjectURL(url), 10000)
+    if (url) setTimeout(() => URL.revokeObjectURL(url), 10000)
   }
 }
 

@@ -143,8 +143,17 @@
                 <strong data-testid="saved-total">{{ displayRecords.total ?? '—' }}</strong>
                 <span>{{ hasActiveFilters ? t.filteredPages : (lang === 'zh' ? '篇' : 'pages') }}</span>
               </span>
-              <span v-if="hasActiveFilters" class="active-filter-inline" data-testid="active-filter-strip">
-                {{ t.activeFilterBadge }}: {{ activeFilterSummary }}
+              <span v-if="hasActiveFilters" class="active-filter-chip" data-testid="active-filter-strip">
+                <span>{{ t.activeFilterBadge }}: {{ activeFilterSummary }}</span>
+                <button
+                  type="button"
+                  class="active-filter-clear-btn"
+                  data-testid="active-filter-clear"
+                  :aria-label="t.clearActiveFilterBtn"
+                  :title="t.clearActiveFilterBtn"
+                  :disabled="maintenance || recordsLoading"
+                  @click="clearRecordFilters"
+                >×</button>
               </span>
               <button
                 v-if="connected && !isSampleView && analysis.status === 'ready' && snapshotNewCount > 0"
@@ -215,7 +224,10 @@
         </div>
 
         <p v-if="recordsError" class="inline-error" role="alert">{{ t.recordsError }}</p>
-        <p v-if="syncStatusError" class="inline-error" role="alert" data-testid="sync-status-error">{{ syncStatusError }}</p>
+        <div v-if="syncStatusError" class="inline-error inline-error-row" role="alert" data-testid="sync-status-error">
+          <span>{{ syncStatusError }}</span>
+          <button type="button" class="inline-error-dismiss" :aria-label="t.close" @click="syncStatusError = ''">×</button>
+        </div>
 
         <!-- Single accessible status node -->
         <p
@@ -317,6 +329,7 @@
         :records-items="displayRecords.items"
         :category-map="constellationCategoryMap"
         :is-sample="isSampleView"
+        :is-light-mode="settings.isLightMode"
         :disabled="maintenance"
         :pending-ids="continuePendingIds"
         :action-error="continueActionError"
@@ -329,7 +342,7 @@
 
       <!-- Asymmetric 12-Column Analytics Grid -->
       <main class="bento-grid dashboard-grid" :inert="drawerOpen || showSpotlight || showSettings" :aria-label="t.charts">
-        <article class="bento-card tech-card spotlight-card interactive-card bento-span-5" @mousemove="onCardPointerMove">
+        <article class="bento-card tech-card spotlight-card bento-span-5" @mousemove="onCardPointerMove">
           <div class="bento-card-head card-header">
             <h2 :title="t.categoriesHint">{{ t.categories }}</h2>
             <button
@@ -414,11 +427,12 @@
           <div class="bento-card-head card-header">
             <h2 :title="t.sentimentHint">{{ category === 'global' ? t.sentiment : `${categoryLabel(category)} · ${t.sentiment}` }}</h2>
             <div class="card-head-tools">
-              <div v-if="hasSentimentSeries" class="mini-seg-switch" role="group" data-testid="sentiment-mode-switch">
+              <div v-if="hasSentimentSeries" class="mini-seg-switch" role="group" :aria-label="t.sentiment" data-testid="sentiment-mode-switch">
                 <button
                   type="button"
                   class="mini-seg-btn"
                   :class="{ active: sentimentViewMode === 'bar' }"
+                  :aria-pressed="sentimentViewMode === 'bar'"
                   @click="sentimentViewMode = 'bar'"
                 >
                   {{ t.sentModeBar }}
@@ -427,6 +441,7 @@
                   type="button"
                   class="mini-seg-btn"
                   :class="{ active: sentimentViewMode === 'line' }"
+                  :aria-pressed="sentimentViewMode === 'line'"
                   @click="sentimentViewMode = 'line'"
                 >
                   {{ t.sentModeLine }}
@@ -489,8 +504,10 @@
       :pairings-loading="pairingsLoading"
       :resolving-pairing-id="resolvingPairingId"
       :maintenance="maintenance"
+      :active-maintenance-op="activeMaintenanceOp"
       :maintenance-message="maintenanceMessage"
       :analysis-loading="analysis.status === 'loading'"
+      :analysis-ready="displayAnalysis.status === 'ready'"
       :analysis-options="analysisOptions"
       :export-options="exportOptions"
       :backup-options="backupOptions"
@@ -553,6 +570,8 @@
       @restore="restoreBackup"
       @delete-record="deleteRecord"
       @delete-all="deleteAll"
+      @window-days-changed="onWindowDaysChanged"
+      @clear-maintenance-message="onClearMaintenanceMessage"
     />
 
     <!-- Right-Side Reading Trace Drawer -->
@@ -562,6 +581,7 @@
       :records="displayRecords"
       :category-map="constellationCategoryMap"
       :is-sample="isSampleView"
+      :maintenance="maintenance"
       :records-loading="recordsLoading"
       :records-error="recordsError"
       :action-error="drawerActionError"
@@ -572,6 +592,9 @@
       :initial-lens="requestedDrawerLens"
       :resonance-map="drawerResonanceMap"
       :resonance-loading-id="drawerResonanceLoadingId"
+      :resonance-loading-ids="drawerResonanceLoadingMap"
+      :curating-ids="drawerCuratingMap"
+      :curate-saved-id="drawerCurateSavedId"
       :nutrition-enabled="connected && Boolean(nutritionConfig?.enabled)"
       :nutrition-loading-id="drawerNutritionLoadingId"
       :nutrition-loading-ids="drawerNutritionLoadingMap"
@@ -606,7 +629,6 @@ import {
   emptyAnalysis,
   recordsPage,
   mergeRecordsPage,
-  similarItemsList,
 } from './dashboard-data.js'
 import { formatRequestError } from './composables/useErrorFormatting.js'
 import { usePreferences } from './composables/usePreferences.js'
@@ -617,6 +639,7 @@ import { useNutritionSidecar } from './composables/useNutritionSidecar.js'
 import { useSpotlightState } from './composables/useSpotlightState.js'
 import { useVaultAndEngine } from './composables/useVaultAndEngine.js'
 import { useMetabolism } from './composables/useMetabolism.js'
+import { useDrawerResonance } from './composables/useDrawerResonance.js'
 
 const {
   settings,
@@ -675,11 +698,13 @@ const connectionStatusLabel = computed(() => {
   return connected.value ? t.value.connected : t.value.disconnected
 })
 
-const drawerResonanceMap = reactive({})
-const drawerResonanceLoadingId = ref(null)
+const drawerCuratingMap = reactive({})
+const drawerCurateSavedId = ref(null)
 const drawerActionError = ref('')
 const continuePendingIds = ref([])
 const continueActionError = ref('')
+let curateSavedTimer = null
+let resizeRafId = 0
 
 let dataGeneration = 0
 const emptyRecords = () => ({ items: [], total: null, page: 0, pageSize: 50, hasMore: false, nextCursor: null, snapshotAt: null })
@@ -818,6 +843,7 @@ const {
 })
 
 const {
+  activeMaintenanceOp,
   restoreFile,
   importFile,
   exportOptions,
@@ -934,6 +960,7 @@ const {
   showSpotlight,
   sourceLabel,
   fetchRecords,
+  onCloseSpotlight: closeSpotlight,
   getEpoch: () => dataGeneration,
   isDisposed: () => disposed,
   formatError,
@@ -954,18 +981,43 @@ async function probeHealth() {
   }
 }
 
+const {
+  drawerResonanceMap,
+  drawerResonanceLoadingId,
+  drawerResonanceLoadingMap,
+  clearDrawerResonance,
+  loadDrawerItemResonance,
+} = useDrawerResonance({
+  getApi: () => api,
+  connected,
+  maintenance,
+  isSampleView,
+  sampleMetabolism,
+  sampleRecords,
+  getEpoch: () => dataGeneration,
+  isDisposed: () => disposed,
+  onUnauthorized: handleUnauthorized,
+})
+
 function openConnectPreferences() {
   activePrefTab.value = 'connection'
   showSettings.value = true
 }
-
-function clearDrawerResonance() {
-  for (const k of Object.keys(drawerResonanceMap)) delete drawerResonanceMap[k]
-  drawerResonanceLoadingId.value = null
+function clearDrawerCurateSaved() {
+  clearTimeout(curateSavedTimer); curateSavedTimer = null; drawerCurateSavedId.value = null
 }
+function markDrawerCurateSaved(itemId) {
+  clearTimeout(curateSavedTimer)
+  drawerCurateSavedId.value = itemId
+  curateSavedTimer = setTimeout(() => { if (!disposed) drawerCurateSavedId.value = null }, 1600)
+}
+const onWindowDaysChanged = () => { if (!disposed && connected.value && !maintenance.value) refreshMetabolism() }
+const onClearMaintenanceMessage = () => { if (!maintenance.value) maintenanceMessage.value = '' }
+const openConnectPreferencesFromSample = () => { exitSamplePreviewAndReset(); openConnectPreferences() }
+async function closeSettings() { showSettings.value = false; await nextTick(); settingsButton.value?.focus() }
+async function closeSpotlight() { showSpotlight.value = false; await nextTick(); spotlightButton.value?.focus() }
 
-function enterSamplePreviewClean() {
-  dataGeneration++
+function resetSampleViewUi() {
   category.value = 'global'
   constellationBridgeOnly.value = false
   clearSpotlightTransient()
@@ -973,38 +1025,14 @@ function enterSamplePreviewClean() {
   drawerActionError.value = ''
   continuePendingIds.value = []
   continueActionError.value = ''
-  enterSamplePreview()
 }
-
+function enterSamplePreviewClean() { dataGeneration++; resetSampleViewUi(); enterSamplePreview() }
 function exitSamplePreviewAndReset() {
   exitSamplePreview()
-  category.value = 'global'
-  constellationBridgeOnly.value = false
   drawerOpen.value = false
   showSpotlight.value = false
-  clearSpotlightTransient()
+  resetSampleViewUi()
   resetSpotlightFilters()
-  clearDrawerResonance()
-  drawerActionError.value = ''
-  continuePendingIds.value = []
-  continueActionError.value = ''
-}
-
-function openConnectPreferencesFromSample() {
-  exitSamplePreviewAndReset()
-  openConnectPreferences()
-}
-
-async function closeSettings() {
-  showSettings.value = false
-  await nextTick()
-  settingsButton.value?.focus()
-}
-
-async function closeSpotlight() {
-  showSpotlight.value = false
-  await nextTick()
-  spotlightButton.value?.focus()
 }
 
 function onCardPointerMove(event) {
@@ -1022,6 +1050,8 @@ function clearSecondaryCaches() {
   resetDiagnosticsAndModels()
   resetMetabolismState()
   curationSeqByItem.clear()
+  for (const k of Object.keys(drawerCuratingMap)) delete drawerCuratingMap[k]
+  clearDrawerCurateSaved()
   clearDrawerResonance()
   drawerActionError.value = ''
   continuePendingIds.value = []
@@ -1101,6 +1131,7 @@ async function updateItemCuration(patch, { errorTarget = 'drawer' } = {}) {
   if (disposed || maintenance.value || !patch?.item_id) return
   if (isSampleView.value) {
     curateSampleItem(patch)
+    if (errorTarget !== 'continue') markDrawerCurateSaved(patch.item_id)
     return
   }
   if (!connected.value || !api) return
@@ -1111,6 +1142,7 @@ async function updateItemCuration(patch, { errorTarget = 'drawer' } = {}) {
     continuePendingIds.value = [...continuePendingIds.value, itemKey]
   } else {
     drawerActionError.value = ''
+    drawerCuratingMap[itemKey] = true
   }
   const epoch = dataGeneration
   const seq = (curationSeqByItem.get(itemKey) || 0) + 1
@@ -1126,6 +1158,7 @@ async function updateItemCuration(patch, { errorTarget = 'drawer' } = {}) {
         const rankedTarget = rankedData.value.items.find(it => Number(it.id) === Number(patch.item_id))
         if (rankedTarget) rankedTarget.curation = data.curation
       }
+      if (errorTarget !== 'continue') markDrawerCurateSaved(patch.item_id)
       if (patch.custom_category !== undefined || patch.clear_custom_category || patch.starred !== undefined) {
         refreshMetabolism()
       }
@@ -1139,66 +1172,28 @@ async function updateItemCuration(patch, { errorTarget = 'drawer' } = {}) {
       }
     }
   } finally {
-    if (errorTarget === 'continue' && !disposed && epoch === dataGeneration && curationSeqByItem.get(itemKey) === seq) {
-      continuePendingIds.value = continuePendingIds.value.filter(id => id !== itemKey)
-    }
-  }
-}
-
-function markContinueItemDone(payload) {
-  const itemId = typeof payload === 'object' ? payload?.item_id : payload
-  if (!itemId || maintenance.value) return
-  if (isSampleView.value) {
-    markSampleItemDone(itemId)
-    return
-  }
-  updateItemCuration({ item_id: itemId, digestion_override: 'deep' }, { errorTarget: 'continue' })
-}
-
-function dismissContinueItem(payload) {
-  const itemId = typeof payload === 'object' ? payload?.item_id : payload
-  if (!itemId || maintenance.value) return
-  if (isSampleView.value) {
-    curateSampleItem({ item_id: itemId, digestion_override: 'dismissed' })
-    return
-  }
-  updateItemCuration({ item_id: itemId, digestion_override: 'dismissed' }, { errorTarget: 'continue' })
-}
-
-async function loadDrawerItemResonance(id) {
-  if (disposed || maintenance.value || !id) return
-  if (isSampleView.value) {
-    const edges = sampleMetabolism.value?.constellation?.edges || []
-    const byId = new Map((sampleRecords.value?.items || []).map(it => [Number(it.id), it]))
-    const related = []
-    for (const edge of edges) {
-      const otherId = Number(edge.source) === Number(id) ? Number(edge.target) : Number(edge.target) === Number(id) ? Number(edge.source) : null
-      if (otherId && byId.has(otherId)) {
-        related.push({ ...byId.get(otherId), similarity_score: edge.similarity })
+    if (!disposed && epoch === dataGeneration && curationSeqByItem.get(itemKey) === seq) {
+      if (errorTarget === 'continue') {
+        continuePendingIds.value = continuePendingIds.value.filter(id => id !== itemKey)
+      } else {
+        delete drawerCuratingMap[itemKey]
       }
     }
-    drawerResonanceMap[id] = { status: 'ready', items: related.slice(0, 3) }
-    return
-  }
-  if (!connected.value || !api) return
-  const existing = drawerResonanceMap[id]
-  if (existing && (existing.status === 'loading' || existing.status === 'ready')) return
-  drawerResonanceMap[id] = { status: 'loading', items: [] }
-  drawerResonanceLoadingId.value = id
-  const epoch = dataGeneration
-  try {
-    const { data } = await api.get(`/items/${encodeURIComponent(id)}/similar`, { params: { limit: 3 } })
-    if (!disposed && epoch === dataGeneration) {
-      drawerResonanceMap[id] = { status: 'ready', items: similarItemsList(data).items || [] }
-    }
-  } catch (error) {
-    if (disposed || epoch !== dataGeneration) return
-    if (error.message === 'HTTP_401') handleUnauthorized()
-    else drawerResonanceMap[id] = { status: 'error', items: [] }
-  } finally {
-    if (!disposed && epoch === dataGeneration && drawerResonanceLoadingId.value === id) drawerResonanceLoadingId.value = null
   }
 }
+
+function applyContinueOverride(payload, override) {
+  const itemId = typeof payload === 'object' ? payload?.item_id : payload
+  if (!itemId || maintenance.value) return
+  if (isSampleView.value) {
+    if (override === 'deep') markSampleItemDone(itemId)
+    else curateSampleItem({ item_id: itemId, digestion_override: override })
+    return
+  }
+  updateItemCuration({ item_id: itemId, digestion_override: override }, { errorTarget: 'continue' })
+}
+const markContinueItemDone = payload => applyContinueOverride(payload, 'deep')
+const dismissContinueItem = payload => applyContinueOverride(payload, 'dismissed')
 
 function buildItemsParams(append) {
   const params = { pagination: 'cursor', page_size: 50, include_attention: true, include_nutrition: true, include_curation: true }
@@ -1332,12 +1327,6 @@ watch(anyOverlayOpen, open => {
   }
 })
 
-watch([showSettings, activePrefTab, connected], ([isOpen, tab, isConn]) => {
-  if (isOpen && tab === 'engine' && isConn && !modelsStatus.value && !modelsLoading.value && !modelsError.value) {
-    loadModelsStatus()
-  }
-})
-
 async function openRecords(focusItemId = null, lens = 'all') {
   if (!isInteractiveWorkspace.value || maintenance.value) return
   highlightedRecordId.value = focusItemId
@@ -1432,12 +1421,27 @@ function updateCharts() {
 }
 
 watch(
-  [displayAnalysis, category, settings, displayMetabolism, constellationBridgeOnly, sentimentViewMode],
-  () => nextTick(updateCharts),
-  { deep: true }
+  [
+    displayAnalysis,
+    category,
+    () => settings.isLightMode,
+    () => settings.themeColor,
+    () => settings.fontFamily,
+    lang,
+    () => displayMetabolism.value?.constellation,
+    constellationBridgeOnly,
+    sentimentViewMode,
+  ],
+  () => nextTick(updateCharts)
 )
 
-const resize = () => charts?.resize()
+const resize = () => {
+  if (resizeRafId) return
+  resizeRafId = requestAnimationFrame(() => {
+    resizeRafId = 0
+    if (!disposed) charts?.resize()
+  })
+}
 const onScroll = () => { isScrolled.value = window.scrollY > 8 }
 let forcedColorsQuery = null
 const onForcedColorsChange = () => nextTick(updateCharts)
@@ -1484,7 +1488,12 @@ onMounted(() => {
           loadNutritionConfig()
           if (runtimeDemoSandbox) runAnalysis()
         })
-        .catch(() => { if (!disposed) probeHealth() })
+        .catch(() => {
+          if (!disposed) {
+            connectionMessage.value = t.value.bootstrapFailedMsg
+            probeHealth()
+          }
+        })
         .finally(() => { if (!disposed) pairing.value = false })
     } else {
       probeHealth()
@@ -1500,6 +1509,11 @@ onMounted(() => {
 
 onUnmounted(() => {
   disposed = true
+  clearDrawerCurateSaved()
+  if (resizeRafId) {
+    cancelAnimationFrame(resizeRafId)
+    resizeRafId = 0
+  }
   restoreBodyScroll?.()
   restoreBodyScroll = undefined
   api?.disconnect()
@@ -1523,10 +1537,10 @@ onUnmounted(() => {
 .bento-grid {
   display: grid;
   grid-template-columns: repeat(12, minmax(0, 1fr));
-  gap: 24px;
+  gap: 18px;
 }
 .spatial-shell[data-density="compact"] .bento-grid {
-  gap: 16px;
+  gap: 14px;
 }
 .bento-span-5 {
   grid-column: span 5;

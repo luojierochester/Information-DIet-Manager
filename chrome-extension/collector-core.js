@@ -242,6 +242,77 @@ globalThis.IDMCollector = (() => {
     }
     return false;
   }
+  function toOriginMatchPattern(rawUrl) {
+    if (typeof rawUrl !== 'string') return null;
+    try {
+      const parsed = new URL(rawUrl);
+      if (!['http:', 'https:'].includes(parsed.protocol)) return null;
+      const host = parsed.hostname.toLowerCase().replace(/\.$/, '');
+      if (!host) return null;
+      return `${parsed.protocol}//${host}/*`;
+    } catch {
+      return null;
+    }
+  }
+  function urlMatchesOriginPattern(rawUrl, pattern) {
+    if (typeof rawUrl !== 'string' || typeof pattern !== 'string') return false;
+    try {
+      const parsed = new URL(rawUrl);
+      if (!['http:', 'https:'].includes(parsed.protocol)) return false;
+      const scheme = parsed.protocol.slice(0, -1).toLowerCase();
+      const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+      if (!host) return false;
+      const lowerPat = pattern.toLowerCase();
+      if (lowerPat === '<all_urls>' || lowerPat === '*://*/*') return true;
+      if (lowerPat === 'http://*/*') return scheme === 'http';
+      if (lowerPat === 'https://*/*') return scheme === 'https';
+      const m = pattern.match(/^(https?):\/\/(\*\.[^/\s:*@]+|\[[^\]]+\]|[^/\s:*@]+)\/\*$/i);
+      if (!m) return false;
+      if (m[1].toLowerCase() !== scheme) return false;
+      const patHost = m[2].toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+      if (patHost.startsWith('*.')) {
+        const base = patHost.slice(2);
+        return Boolean(base) && (host === base || host.endsWith('.' + base));
+      }
+      return host === patHost;
+    } catch {
+      return false;
+    }
+  }
+  function sanitizeGrantedMatches(origins = []) {
+    const unique = new Set();
+    for (const origin of origins || []) {
+      if (typeof origin !== 'string') continue;
+      const lower = origin.toLowerCase();
+      if (lower === '*://*/*' || lower === '<all_urls>') {
+        unique.add('http://*/*');
+        unique.add('https://*/*');
+        continue;
+      }
+      if (lower === 'http://*/*' || lower === 'https://*/*') {
+        unique.add(lower);
+        continue;
+      }
+      const m = origin.match(/^(https?):\/\/(\*\.[^/\s:*@]+|\[[^\]]+\]|[^/\s:*@]+)\/\*$/i);
+      if (!m) continue;
+      const scheme = m[1].toLowerCase();
+      const rawHost = m[2];
+      const isWildcardSub = rawHost.startsWith('*.');
+      const hostPart = isWildcardSub ? rawHost.slice(2) : rawHost;
+      try {
+        const parsed = new URL(`${scheme}://${hostPart}/`);
+        if (parsed.port || parsed.username || parsed.password) continue;
+        const isBracketedV6 = parsed.hostname.startsWith('[') && parsed.hostname.endsWith(']');
+        const bareHost = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+        if (!bareHost || bareHost.startsWith('.') || bareHost.includes('..')) continue;
+        if (isWildcardSub && isBracketedV6) continue;
+        if (isBlockedHost(bareHost)) continue;
+        const canonicalHost = isWildcardSub ? `*.${bareHost}` : (isBracketedV6 ? `[${bareHost}]` : bareHost);
+        unique.add(`${scheme}://${canonicalHost}/*`);
+      } catch { /* ignore invalid origin */ }
+    }
+    return [...unique].sort();
+  }
   function allowedUrl(value, settings) {
     try {
       const url = new URL(normalizeUrl(value));
@@ -324,9 +395,11 @@ globalThis.IDMCollector = (() => {
     let serial = Promise.resolve(), flight = null, flightGeneration = -1, flightForce = false, pendingForceFlush = null, pendingForceGeneration = -1, generation = 0, controller = null;
     let pendingPairing = null, pairingEpoch = 0, pairingPollFlight = null;
     let recentVisits = [], snoozedUntil = 0, cachedPulse = { mode: null, rhythm: null, fetchedAt: 0 };
+    let pulseFlight = null, pulseFlightGeneration = -1, lastPulseAttemptAt = 0;
     let visitQueue = [], feedQueue = [];
     let telemetryBackoff = { attempts: 0, nextAttemptAt: 0, authBlocked: false, lastError: null };
-    let sessionHydrated = false, sessionHydratePromise = null, sessionMutatedSnooze = false, sessionMutatedPulse = false, sessionMutatedBackoff = false;
+    let sessionHydrated = false, sessionHydratePromise = null, sessionWriteChain = Promise.resolve();
+    let sessionMutatedSnooze = false, sessionMutatedPulse = false, sessionMutatedBackoff = false;
     function isQuotaError(error) {
       if (error?.name === 'QuotaExceededError') return true;
       const msg = String(error?.message || error || '');
@@ -365,13 +438,16 @@ globalThis.IDMCollector = (() => {
         telemetryBackoff.lastError = reason;
       }
     }
-    async function persistSessionState() {
-      if (!sessionStorage?.set) return;
-      try {
-        await sessionStorage.set({
-          [SESSION_STATE_KEY]: clone({ snoozedUntil, recentVisits, cachedPulse, visitQueue, feedQueue, telemetryBackoff }),
-        });
-      } catch { /* session storage unavailable or restricted */ }
+    function persistSessionState() {
+      if (!sessionStorage?.set) return Promise.resolve();
+      const snapshot = clone({ snoozedUntil, recentVisits, cachedPulse, visitQueue, feedQueue, telemetryBackoff });
+      const next = sessionWriteChain.catch(() => {}).then(async () => {
+        try {
+          await sessionStorage.set({ [SESSION_STATE_KEY]: snapshot });
+        } catch { /* session storage unavailable or restricted */ }
+      });
+      sessionWriteChain = next;
+      return next;
     }
     function hydrateSessionState() {
       if (sessionHydrated) return Promise.resolve();
@@ -564,18 +640,26 @@ globalThis.IDMCollector = (() => {
         const state = await load();
         const next = validateSettings(patch, state.settings);
         const endpointOrTokenChanged = next.apiToken !== state.settings.apiToken || next.endpoint !== state.settings.endpoint;
+        const reEnabledOrResynced = (!state.settings.enabled && next.enabled)
+          || (state.settings.localDietMode !== 'sync' && next.localDietMode === 'sync');
         let clearEpoch = pairingEpoch;
         if (endpointOrTokenChanged) {
           await hydrateSessionState();
           clearEpoch = ++pairingEpoch;
           pendingPairing = null;
           cachedPulse = { mode: null, rhythm: null, fetchedAt: 0 };
+          lastPulseAttemptAt = 0;
           sessionMutatedPulse = true;
           resetTelemetryBackoff();
           for (const entry of state.queue) if (['http_401', 'http_403'].includes(entry.blocked)) {
             entry.blocked = null; entry.error = null; entry.nextAttemptAt = 0;
           }
           if (['http_401', 'http_403'].includes(state.stats.lastError)) state.stats.lastError = null;
+        } else if (reEnabledOrResynced) {
+          await hydrateSessionState();
+          cachedPulse = { ...cachedPulse, fetchedAt: 0 };
+          lastPulseAttemptAt = 0;
+          sessionMutatedPulse = true;
         }
         cancel(); state.settings = next;
         if (['invalid_settings', 'migrated_settings_reset'].includes(state.stats.lastError)) state.stats.lastError = null;
@@ -585,6 +669,8 @@ globalThis.IDMCollector = (() => {
           if (pairingEpoch === clearEpoch) {
             await persistPendingPairing(null);
           }
+        } else if (reEnabledOrResynced) {
+          await persistSessionState();
         }
         return clone(next);
       });
@@ -615,15 +701,17 @@ globalThis.IDMCollector = (() => {
         state.stats.lastError = null;
         return { ok: true, removed };
       });
+      const removedTelemetry = visitQueue.length + feedQueue.length;
       visitQueue = [];
       feedQueue = [];
       resetTelemetryBackoff();
       await persistSessionState();
-      return result;
+      return { ...result, removedTelemetry };
     }
     async function retryBlocked() {
       await hydrateSessionState();
       const result = await mutate(state => { cancel(); for (const item of state.queue) { item.blocked = null; item.nextAttemptAt = 0; } return { ok: true }; });
+      lastPulseAttemptAt = 0;
       resetTelemetryBackoff();
       await persistSessionState();
       return result;
@@ -742,7 +830,7 @@ globalThis.IDMCollector = (() => {
       await hydrateSessionState();
       const startedAt = clock(), epoch = generation, attempted = new Set();
       const result = { ok: true, inserted: 0, duplicates: 0, failed: 0, attempted: 0, cancelled: false };
-      let markedFlushAt = false, articleHalted = false;
+      let markedFlushAt = false, articleHalted = false, authHaltedReason = null;
       while (result.attempted < batchLimit && clock() - startedAt < batchBudgetMs) {
         const candidate = await exclusive(async () => {
           const state = await load();
@@ -753,6 +841,16 @@ globalThis.IDMCollector = (() => {
             if (hasAnyWork) { state.stats.lastFlushAt = startedAt; persist = true; }
           }
           if (epoch !== generation || !state.settings.enabled || !state.settings.apiToken) {
+            if (persist) {
+              try { await storageSet({ [STATE_KEY]: state }); }
+              catch (err) { if (err?.code !== 'storage_quota_exceeded') throw err; }
+            }
+            return null;
+          }
+          const queueAuthBlocker = state.queue.find(item => isAuthError(item.blocked));
+          if (queueAuthBlocker || telemetryBackoff.authBlocked) {
+            authHaltedReason = queueAuthBlocker?.blocked || telemetryBackoff.lastError || 'http_401';
+            articleHalted = true;
             if (persist) {
               try { await storageSet({ [STATE_KEY]: state }); }
               catch (err) { if (err?.code !== 'storage_quota_exceeded') throw err; }
@@ -830,7 +928,14 @@ globalThis.IDMCollector = (() => {
           return null;
         });
         // A connection outage, auth failure, timeout, or invalid acknowledgement should not hammer the entire queue.
-        if (error === 'network_error' || error === 'http_429' || error === 'http_401' || error === 'http_403'
+        if (error === 'http_401' || error === 'http_403') {
+          authHaltedReason = error;
+          recordTelemetryFailure(error);
+          await persistSessionState();
+          articleHalted = true;
+          break;
+        }
+        if (error === 'network_error' || error === 'http_429'
           || error === 'http_408' || error === 'invalid_ack' || (error && /^http_5\d\d$/.test(error))) {
           articleHalted = true;
           break;
@@ -853,10 +958,12 @@ globalThis.IDMCollector = (() => {
           state.stats.lastError = telemetryOutcome.error;
         }
         const telemetryBlocked = Boolean(telemetryOutcome.authBlocked && (visitQueue.length > 0 || feedQueue.length > 0));
-        result.ok = result.failed === 0 && !result.cancelled && result.blocked === 0 && !telemetryBlocked
+        const authBlocked = Boolean(authHaltedReason && (state.queue.length > 0 || telemetryBlocked));
+        result.ok = result.failed === 0 && !result.cancelled && result.blocked === 0 && !telemetryBlocked && !authBlocked
           && state.settings.enabled && Boolean(state.settings.apiToken);
         if (!state.settings.enabled) result.reason = 'disabled';
         else if (!state.settings.apiToken) result.reason = 'not_paired';
+        else if (authHaltedReason && result.attempted === 0) result.reason = authHaltedReason;
         else if (telemetryBlocked && result.attempted === 0) result.reason = telemetryOutcome.error || telemetryBackoff.lastError || 'http_401';
         if (result.attempted === 0 && telemetryOutcome.attempted === 0
           && state.queue.length === 0 && visitQueue.length === 0 && feedQueue.length === 0) {
@@ -1189,6 +1296,73 @@ globalThis.IDMCollector = (() => {
       pairingPollFlight = pollPairingOnce().finally(() => { pairingPollFlight = null; });
       return pairingPollFlight;
     }
+    async function refreshPulse({ force = false, timeoutMs = 1500 } = {}) {
+      await hydrateSessionState();
+      const state = await exclusive(load);
+      const now = clock();
+      if (!state.settings.apiToken || telemetryBackoff.authBlocked) {
+        return clone(cachedPulse);
+      }
+      const lastCheck = Math.max(cachedPulse.fetchedAt || 0, lastPulseAttemptAt || 0);
+      if (!force && lastCheck > 0 && now - lastCheck <= 25000) {
+        return clone(cachedPulse);
+      }
+      if (pulseFlight && pulseFlightGeneration === generation) {
+        return pulseFlight;
+      }
+      let baseOrigin;
+      try {
+        baseOrigin = new URL(endpoint(state.settings.endpoint)).origin;
+      } catch {
+        return clone(cachedPulse);
+      }
+      const myGen = generation;
+      const token = state.settings.apiToken;
+      lastPulseAttemptAt = now;
+      let currentFlight;
+      currentFlight = (async () => {
+        const ac = new AbortController();
+        const t = setTimeout(() => ac.abort(), Math.min(timeoutMs, requestTimeoutMs));
+        try {
+          const res = await fetchImpl(baseOrigin + '/diet/pulse', {
+            method: 'GET',
+            headers: { 'Authorization': 'Bearer ' + token },
+            redirect: 'error',
+            credentials: 'omit',
+            signal: ac.signal,
+          });
+          if (myGen !== generation) return clone(cachedPulse);
+          if (res.ok) {
+            const txt = await readBoundedText(res, MAX_RESPONSE_BYTES).catch(() => null);
+            let pulse = null;
+            if (txt !== null) {
+              try { pulse = JSON.parse(txt); } catch { pulse = null; }
+            }
+            if (pulse && typeof pulse.mode === 'string' && Object.hasOwn(LOCAL_MODE_RHYTHM, pulse.mode)) {
+              cachedPulse = {
+                mode: pulse.mode,
+                rhythm: parsePulseTargets(pulse.targets, pulse.mode),
+                fetchedAt: clock(),
+              };
+              sessionMutatedPulse = true;
+              await persistSessionState();
+            }
+          }
+        } catch { /* Offline or unreachable local service: skip diet pulse silently */ }
+        finally {
+          clearTimeout(t);
+        }
+        return clone(cachedPulse);
+      })().finally(() => {
+        if (pulseFlight === currentFlight) {
+          pulseFlight = null;
+          pulseFlightGeneration = -1;
+        }
+      });
+      pulseFlight = currentFlight;
+      pulseFlightGeneration = myGen;
+      return currentFlight;
+    }
     async function evaluateNudge(raw) {
       await hydrateSessionState();
       const state = await exclusive(load);
@@ -1196,39 +1370,8 @@ globalThis.IDMCollector = (() => {
       if (!state.settings.enabled || !state.settings.ambientNudge || now < snoozedUntil) {
         return { ok: true, show: false };
       }
-      if (state.settings.apiToken && now - cachedPulse.fetchedAt > 25000) {
-        try {
-          const baseOrigin = new URL(state.settings.endpoint).origin;
-          const ac = new AbortController();
-          const t = setTimeout(() => ac.abort(), Math.min(2500, requestTimeoutMs));
-          try {
-            const res = await fetchImpl(baseOrigin + '/diet/pulse', {
-              method: 'GET',
-              headers: { 'Authorization': 'Bearer ' + state.settings.apiToken },
-              redirect: 'error',
-              credentials: 'omit',
-              signal: ac.signal,
-            });
-            if (res.ok) {
-              const txt = await readBoundedText(res, MAX_RESPONSE_BYTES).catch(() => null);
-              let pulse = null;
-              if (txt !== null) {
-                try { pulse = JSON.parse(txt); } catch { pulse = null; }
-              }
-              if (pulse && typeof pulse.mode === 'string' && Object.hasOwn(LOCAL_MODE_RHYTHM, pulse.mode)) {
-                cachedPulse = {
-                  mode: pulse.mode,
-                  rhythm: parsePulseTargets(pulse.targets, pulse.mode),
-                  fetchedAt: now,
-                };
-                sessionMutatedPulse = true;
-                await persistSessionState();
-              }
-            }
-          } finally {
-            clearTimeout(t);
-          }
-        } catch { /* Offline or unreachable local service: skip diet pulse silently */ }
+      if (state.settings.apiToken) {
+        await refreshPulse({ timeoutMs: 2500 });
       }
       const localMode = state.settings.localDietMode || 'sync';
       const effectiveMode = localMode !== 'sync' ? localMode : (cachedPulse.mode || 'balanced');
@@ -1282,9 +1425,13 @@ globalThis.IDMCollector = (() => {
     return {
       initialize: async () => { await exclusive(load); await hydratePendingPairing(); await hydrateSessionState(); },
       settings, updateSettings, enqueue, clear, retryBlocked, status, flush, recordVisit, recordFeedSession,
-      pairingStatus, requestPairing, pollPairing, evaluateNudge, snoozeNudge,
+      pairingStatus, requestPairing, pollPairing, refreshPulse, evaluateNudge, snoozeNudge,
     };
   }
-  return { STATE_KEY, DEFAULT_SETTINGS, LOCAL_MODE_RHYTHM, normalizeUrl, normalizeItem, validateSettings, isLoopbackHost, isBlockedHost, allowedUrl, isNoiseUrl, isPortalFeedUrl, isFeedTrackingAllowed, acknowledgement, createCollector };
+  return {
+    STATE_KEY, DEFAULT_SETTINGS, LOCAL_MODE_RHYTHM, normalizeUrl, normalizeItem, validateSettings,
+    isLoopbackHost, isBlockedHost, toOriginMatchPattern, urlMatchesOriginPattern, sanitizeGrantedMatches,
+    allowedUrl, isNoiseUrl, isPortalFeedUrl, isFeedTrackingAllowed, acknowledgement, createCollector,
+  };
 })();
 if (typeof module !== 'undefined' && module.exports) module.exports = globalThis.IDMCollector;

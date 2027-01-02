@@ -5,6 +5,16 @@
       <div class="chronograph-cluster">
         <div class="dial-stage">
           <svg viewBox="0 0 212 212" class="chronograph-svg" role="img" :aria-label="t.ringsTitle">
+            <!-- Whisper-thin outer optical calibration tick ring (subtle observatory precision, zero glow) -->
+            <circle
+              cx="106"
+              cy="106"
+              r="98"
+              fill="none"
+              class="dial-tick-ring"
+              stroke-width="1"
+              stroke-dasharray="1 7"
+            />
             <!-- Matte Concentric Metabolism Rings (zero glow, zero bezel clutter) -->
             <g transform="rotate(-90 106 106)">
               <template v-for="ring in ringSpecs" :key="ring.id">
@@ -72,7 +82,7 @@
             <span v-if="ring.score === null" class="readout-desc">{{ ring.emptyHint }}</span>
           </div>
 
-          <!-- 4th Unique Dimension: Revisit (archive-derived companion axis, separated from 3 dial rings) -->
+          <!-- 4th Unique Dimension: Revisit (archive-derived companion axis, visually distinct from 3 dial rings) -->
           <div
             v-if="hasCompassContext"
             class="ring-readout-row ring-revisit-companion"
@@ -80,7 +90,7 @@
             :title="t.compassAxisRevisitHint"
           >
             <div class="readout-title-line">
-              <span class="readout-pip ring-tone-revisit"></span>
+              <span class="readout-revisit-glyph" aria-hidden="true">↺</span>
               <span class="readout-name">{{ t.compassAxisRevisit }}</span>
               <strong class="readout-score" :class="{ 'is-unmeasured': !revisitAxis.measured }">
                 {{ revisitAxis.measured ? `${revisitAxis.score}%` : '—' }}
@@ -98,10 +108,17 @@
         </div>
       </div>
 
-      <!-- Right: Calm 24h Reading Rhythm (matte bars, hairline baseline) -->
+      <!-- Right: Calm 24h Reading Rhythm (matte bars, hairline baseline, 2-dot legend, roving tabindex) -->
       <div class="circadian-equalizer" data-testid="circadian-spectrum">
         <div class="equalizer-head">
-          <h3 class="equalizer-title">{{ lang === 'zh' ? '24h 阅读节律' : '24h rhythm' }}</h3>
+          <div class="equalizer-title-group">
+            <h3 class="equalizer-title">{{ lang === 'zh' ? '24h 阅读节律' : '24h rhythm' }}</h3>
+            <span v-if="hasCircadianHours" class="rhythm-legend" aria-hidden="true">
+              <span class="rhythm-legend-item"><span class="rhythm-dot is-deep"></span>{{ t.rhythmLegendDeep }}</span>
+              <span class="rhythm-legend-sep">·</span>
+              <span class="rhythm-legend-item"><span class="rhythm-dot is-reg"></span>{{ t.rhythmLegendRegular }}</span>
+            </span>
+          </div>
           <div class="equalizer-readout-line">
             <template v-if="hoveredHour">
               <span class="rhythm-inline-readout is-scrubbing">{{ hoveredHour.tooltip }}</span>
@@ -119,18 +136,26 @@
           </div>
         </div>
 
-        <div v-if="hasCircadianHours" class="equalizer-bars" role="list" @mouseleave="hoveredHourIndex = null">
+        <div
+          v-if="hasCircadianHours"
+          ref="eqBarsRef"
+          class="equalizer-bars"
+          role="list"
+          @mouseleave="hoveredHourIndex = null"
+          @keydown="onEqualizerKeydown"
+        >
           <div
             v-for="slot in normalizedHours"
             :key="slot.hour"
             role="listitem"
-            tabindex="0"
+            :tabindex="slot.hour === focusedHourIndex ? 0 : -1"
+            :data-eq-hour="slot.hour"
             class="eq-col"
             :class="{ 'is-hovered': hoveredHourIndex === slot.hour }"
             :aria-label="slot.tooltip"
             :title="slot.tooltip"
             @mouseenter="hoveredHourIndex = slot.hour"
-            @focus="hoveredHourIndex = slot.hour"
+            @focus="focusedHourIndex = slot.hour; hoveredHourIndex = slot.hour"
             @blur="hoveredHourIndex = null"
           >
             <div class="eq-track">
@@ -163,7 +188,6 @@
       v-if="hasCompassContext"
       :metabolism="metabolism"
       :records-items="recordsItems"
-      :lang="lang"
       :t="t"
     />
 
@@ -190,11 +214,10 @@
       <span class="mode-summary-copy">{{ currentModeDesc }}</span>
     </div>
 
-    <!-- Serendipity Resonance Strip (single-item horizontal editorial layout, auto-fit grid) -->
+    <!-- Serendipity Resonance Strip (single-item horizontal editorial layout, hairline column dividers) -->
     <div v-if="serendipity && serendipity.length" class="serendipity-strip" data-testid="serendipity-ribbon">
       <div class="serendipity-title-row">
         <span class="serendipity-heading">{{ t.serendipityTitle }}</span>
-        <span class="serendipity-note">{{ t.serendipitySub }}</span>
       </div>
       <div class="gems-row" :class="{ 'is-single': serendipity.length === 1 }">
         <article
@@ -222,8 +245,9 @@
             </div>
             <div class="gem-side-meta">
               <span v-if="gem.domain" class="gem-host">{{ gem.domain }}</span>
-              <span v-if="hasSimilarity(gem) || gem.starred" class="gem-match" :class="{ 'is-starred-gem': Boolean(gem.starred) }">
-                {{ gem.starred ? '★ ' : '' }}{{ hasSimilarity(gem) ? `${t.starResonance} ${gem.similarity_pct}%` : t.starResonance }}
+              <span v-if="gem.starred" class="gem-star-badge" :title="t.lensStarred" aria-label="Starred">★</span>
+              <span v-if="hasSimilarity(gem)" class="gem-match">
+                {{ t.starResonance }} {{ gem.similarity_pct }}%
               </span>
               <button type="button" class="gem-trace-action" @click="$emit('inspect-item', gem.id)">
                 {{ t.locateInTrace }}
@@ -232,10 +256,13 @@
           </template>
           <template v-else>
             <div class="gem-meta-top">
-              <span v-if="hasSimilarity(gem) || gem.starred" class="gem-match" :class="{ 'is-starred-gem': Boolean(gem.starred) }">
-                {{ gem.starred ? '★ ' : '' }}{{ hasSimilarity(gem) ? `${t.starResonance} ${gem.similarity_pct}%` : t.starResonance }}
+              <span v-if="hasSimilarity(gem)" class="gem-match">
+                {{ t.starResonance }} {{ gem.similarity_pct }}%
               </span>
-              <span v-if="gem.domain" class="gem-host">{{ gem.domain }}</span>
+              <span class="gem-host-cluster">
+                <span v-if="gem.domain" class="gem-host">{{ gem.domain }}</span>
+                <span v-if="gem.starred" class="gem-star-badge" :title="t.lensStarred" aria-label="Starred">★</span>
+              </span>
             </div>
             <a
               v-if="safeUrl(gem.url)"
@@ -288,6 +315,27 @@ const revisitAxis = computed(() => (
 const emit = defineEmits(['select-diet-mode', 'inspect-item'])
 
 const hoveredHourIndex = ref(null)
+const focusedHourIndex = ref(0)
+const eqBarsRef = ref(null)
+
+function onEqualizerKeydown(event) {
+  const keys = ['ArrowLeft', 'ArrowRight', 'Home', 'End']
+  if (!keys.includes(event.key) || !normalizedHours.value.length) return
+  event.preventDefault()
+  const maxIdx = normalizedHours.value.length - 1
+  let nextIdx = focusedHourIndex.value
+  if (event.key === 'Home') nextIdx = 0
+  else if (event.key === 'End') nextIdx = maxIdx
+  else if (event.key === 'ArrowRight') nextIdx = (focusedHourIndex.value + 1) % (maxIdx + 1)
+  else nextIdx = (focusedHourIndex.value - 1 + (maxIdx + 1)) % (maxIdx + 1)
+  const nextSlot = normalizedHours.value[nextIdx]
+  if (!nextSlot) return
+  focusedHourIndex.value = nextSlot.hour
+  hoveredHourIndex.value = nextSlot.hour
+  nextTick(() => {
+    eqBarsRef.value?.querySelector?.(`[data-eq-hour="${nextSlot.hour}"]`)?.focus()
+  })
+}
 
 const dietModes = DIET_MODES
 const safeUrl = url => safeExternalHttpUrl(url, { isSample: props.isSample })
@@ -379,7 +427,7 @@ const ringSpecs = computed(() => {
       ...d,
       score,
       delta: validDelta,
-      deltaText: validDelta !== null ? signedStr : '',
+      deltaText: validDelta !== null ? `${signedStr}pp` : '',
       deltaTitle: validDelta !== null ? (props.t.deltaVsPrev || '{val}pp').replace('{val}', signedStr) : '',
       detailTitle: `${d.label} · ${d.sub} (${goalText})${validDelta !== null ? ` · ${(props.t.deltaVsPrev || '{val}pp').replace('{val}', signedStr)}` : ''}`,
       target,
@@ -533,6 +581,11 @@ const serendipity = computed(() => (
   display: block;
 }
 
+.dial-tick-ring {
+  stroke: var(--text-primary);
+  opacity: 0.14;
+}
+
 .ring-track {
   stroke: rgba(255, 255, 255, 0.06);
 }
@@ -566,8 +619,8 @@ const serendipity = computed(() => (
   cursor: help;
 }
 .dial-index-num {
-  font-size: 3rem;
-  font-weight: 500;
+  font-size: var(--type-hero-num);
+  font-weight: 600;
   font-variant-numeric: tabular-nums;
   letter-spacing: -0.04em;
   line-height: 1;
@@ -575,8 +628,8 @@ const serendipity = computed(() => (
 }
 .dial-index-label {
   margin-top: 6px;
-  font-size: 0.72rem;
-  font-weight: 450;
+  font-size: var(--type-caption);
+  font-weight: 500;
   color: var(--text-tertiary);
 }
 
@@ -584,7 +637,7 @@ const serendipity = computed(() => (
   flex: 1;
   display: flex;
   flex-direction: column;
-  gap: 13px;
+  gap: 11px;
   min-width: 0;
 }
 .ring-readout-row {
@@ -595,7 +648,7 @@ const serendipity = computed(() => (
 }
 .ring-revisit-companion {
   margin-top: 2px;
-  padding-top: 12px;
+  padding-top: 11px;
   border-top: 1px solid var(--hairline);
 }
 .readout-score.is-unmeasured {
@@ -608,33 +661,45 @@ const serendipity = computed(() => (
   gap: 8px;
 }
 .readout-pip {
-  width: 6.5px;
-  height: 6.5px;
+  width: 7px;
+  height: 7px;
   border-radius: 50%;
   flex-shrink: 0;
 }
+.readout-revisit-glyph {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  margin-left: -3px;
+  font-size: var(--type-caption);
+  font-weight: 600;
+  line-height: 1;
+  color: var(--ring-revisit);
+  flex-shrink: 0;
+}
 .readout-name {
-  font-size: 0.84rem;
+  font-size: var(--type-control);
   font-weight: 520;
   color: var(--text-secondary);
 }
 .readout-score {
   margin-left: auto;
-  font-size: 0.96rem;
-  font-weight: 560;
+  font-size: var(--type-card-head);
+  font-weight: 600;
   font-variant-numeric: tabular-nums;
   color: var(--text-primary);
 }
 .ring-delta-inline {
-  font-size: 0.76rem;
-  font-weight: 500;
+  font-size: var(--type-caption);
+  font-weight: 520;
   font-variant-numeric: tabular-nums;
 }
 .ring-delta-inline.delta-up {
   color: #6bc4a0;
 }
 :global(.spatial-shell.light-mode .metabolism-observatory .ring-delta-inline.delta-up) {
-  color: #2f7d60;
+  color: #177352;
 }
 .ring-delta-inline.delta-down {
   color: #d4a66a;
@@ -644,13 +709,13 @@ const serendipity = computed(() => (
 }
 .ring-micro-bar {
   width: 100%;
-  height: 3px;
+  height: 4px;
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.06);
+  background: rgba(255, 255, 255, 0.07);
   overflow: hidden;
 }
 :global(.spatial-shell.light-mode .metabolism-observatory .ring-micro-bar) {
-  background: rgba(15, 23, 42, 0.06);
+  background: rgba(15, 23, 42, 0.07);
 }
 .ring-micro-fill {
   height: 100%;
@@ -658,7 +723,7 @@ const serendipity = computed(() => (
   transition: width 0.75s var(--spring-out);
 }
 .readout-desc {
-  font-size: 0.72rem;
+  font-size: var(--type-caption);
   color: var(--text-tertiary);
 }
 
@@ -666,7 +731,7 @@ const serendipity = computed(() => (
 .circadian-equalizer {
   display: flex;
   flex-direction: column;
-  gap: 18px;
+  gap: 16px;
   padding-left: 32px;
   border-left: 1px solid var(--hairline);
 }
@@ -674,14 +739,50 @@ const serendipity = computed(() => (
   display: flex;
   align-items: baseline;
   justify-content: space-between;
-  gap: 12px;
+  gap: 10px 14px;
+  flex-wrap: wrap;
+}
+.equalizer-title-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
   flex-wrap: wrap;
 }
 .equalizer-title {
   margin: 0;
-  font-size: 0.88rem;
-  font-weight: 560;
+  font-size: 0.9375rem;
+  font-weight: 600;
   color: var(--text-primary);
+}
+.rhythm-legend {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--type-caption);
+  font-weight: 500;
+  color: var(--text-tertiary);
+}
+.rhythm-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.rhythm-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+}
+.rhythm-dot.is-deep {
+  background: var(--ring-calm);
+}
+.rhythm-dot.is-reg {
+  background: rgba(148, 163, 184, 0.52);
+}
+:global(.spatial-shell.light-mode .metabolism-observatory .rhythm-dot.is-reg) {
+  background: rgba(15, 23, 42, 0.28);
+}
+.rhythm-legend-sep {
+  opacity: 0.5;
 }
 .equalizer-readout-line {
   display: inline-flex;
@@ -689,8 +790,8 @@ const serendipity = computed(() => (
   gap: 6px;
 }
 .rhythm-inline-readout {
-  font-size: 0.78rem;
-  font-weight: 450;
+  font-size: var(--type-secondary);
+  font-weight: 500;
   font-variant-numeric: tabular-nums;
   color: var(--text-tertiary);
   white-space: nowrap;
@@ -707,18 +808,18 @@ const serendipity = computed(() => (
 .equalizer-bars {
   display: grid;
   grid-template-columns: repeat(24, minmax(0, 1fr));
-  gap: 5px;
-  height: 112px;
+  gap: 4px;
+  height: 118px;
   align-items: end;
 }
 .equalizer-empty {
-  height: 112px;
+  height: 118px;
   display: flex;
   align-items: center;
   justify-content: center;
   border-radius: 10px;
   border: 1px dashed var(--hairline);
-  font-size: 0.78rem;
+  font-size: var(--type-secondary);
   color: var(--text-tertiary);
 }
 .eq-col {
@@ -727,12 +828,18 @@ const serendipity = computed(() => (
   flex-direction: column;
   align-items: center;
   gap: 8px;
+  padding: 2px 1px 0;
+  border-radius: 6px;
   cursor: pointer;
+  transition: background-color 0.14s ease;
+}
+.eq-col.is-hovered {
+  background: var(--glass-bg-hover);
 }
 .eq-col:focus-visible {
   outline: 2px solid var(--focus-ring);
   outline-offset: 2px;
-  border-radius: 4px;
+  border-radius: 5px;
 }
 .eq-track {
   flex: 1;
@@ -750,35 +857,35 @@ const serendipity = computed(() => (
 .eq-fill {
   width: 100%;
   border-radius: 3px;
-  background: rgba(148, 163, 184, 0.34);
+  background: rgba(148, 163, 184, 0.38);
   display: flex;
   align-items: flex-end;
   overflow: hidden;
   transition: height 0.5s var(--spring-out), background-color 0.16s ease;
 }
 :global(.spatial-shell.light-mode .metabolism-observatory .eq-fill) {
-  background: rgba(15, 23, 42, 0.16);
+  background: rgba(15, 23, 42, 0.2);
 }
 .eq-fill.is-idle {
-  background: rgba(148, 163, 184, 0.14);
+  background: rgba(148, 163, 184, 0.16);
 }
 :global(.spatial-shell.light-mode .metabolism-observatory .eq-fill.is-idle) {
-  background: rgba(15, 23, 42, 0.08);
+  background: rgba(15, 23, 42, 0.1);
 }
 .eq-fill.is-missing {
   background: transparent;
-  border: 1px dashed rgba(148, 163, 184, 0.34);
+  border: 1px dashed rgba(148, 163, 184, 0.38);
   box-sizing: border-box;
 }
 :global(.spatial-shell.light-mode .metabolism-observatory .eq-fill.is-missing) {
   background: transparent;
-  border: 1px dashed rgba(15, 23, 42, 0.34);
+  border: 1px dashed rgba(15, 23, 42, 0.36);
 }
 .eq-col.is-hovered .eq-fill {
-  background: rgba(203, 213, 225, 0.55);
+  background: rgba(203, 213, 225, 0.62);
 }
 :global(.spatial-shell.light-mode .metabolism-observatory .eq-col.is-hovered .eq-fill) {
-  background: rgba(15, 23, 42, 0.32);
+  background: rgba(15, 23, 42, 0.38);
 }
 .eq-jade-core {
   width: 100%;
@@ -787,8 +894,9 @@ const serendipity = computed(() => (
 }
 .eq-hour-label,
 .eq-hour-spacer {
-  height: 14px;
-  font-size: 0.7rem;
+  height: 16px;
+  font-size: var(--type-caption);
+  font-weight: 500;
   font-variant-numeric: tabular-nums;
   color: var(--text-tertiary);
 }
@@ -798,9 +906,9 @@ const serendipity = computed(() => (
   display: flex;
   align-items: center;
   justify-content: flex-start;
-  gap: 18px;
+  gap: 16px;
   flex-wrap: wrap;
-  padding-top: 16px;
+  padding-top: 14px;
   border-top: 1px solid var(--hairline);
 }
 .mode-pills {
@@ -809,7 +917,7 @@ const serendipity = computed(() => (
   gap: 2px;
   padding: 3px;
   border-radius: 999px;
-  border: none;
+  border: 1px solid var(--hairline);
   background: rgba(255, 255, 255, 0.045);
   flex-wrap: wrap;
 }
@@ -819,13 +927,13 @@ const serendipity = computed(() => (
 .mode-pill {
   display: inline-flex;
   align-items: center;
-  padding: 5px 14px;
+  padding: 5px 15px;
   border-radius: 999px;
   border: none;
   background: transparent;
   color: var(--text-secondary);
   font: inherit;
-  font-size: 0.79rem;
+  font-size: var(--type-control);
   font-weight: 500;
   cursor: pointer;
   transition: color 0.18s ease, background-color 0.18s ease;
@@ -834,9 +942,9 @@ const serendipity = computed(() => (
   color: var(--text-primary);
 }
 .mode-pill.active {
-  background: rgba(255, 255, 255, 0.11);
+  background: rgba(255, 255, 255, 0.12);
   color: var(--text-primary);
-  font-weight: 560;
+  font-weight: 580;
 }
 :global(.spatial-shell.light-mode .metabolism-observatory .mode-pill.active) {
   background: #ffffff;
@@ -844,13 +952,13 @@ const serendipity = computed(() => (
 }
 
 .mode-summary-copy {
-  font-size: 0.78rem;
+  font-size: var(--type-secondary);
   color: var(--text-tertiary);
 }
 
 /* Serendipity Strip */
 .serendipity-strip {
-  padding-top: 16px;
+  padding-top: 14px;
   border-top: 1px solid var(--hairline);
   display: flex;
   flex-direction: column;
@@ -863,34 +971,38 @@ const serendipity = computed(() => (
   flex-wrap: wrap;
 }
 .serendipity-heading {
-  font-size: 0.82rem;
-  font-weight: 560;
+  font-size: var(--type-control);
+  font-weight: 600;
   color: var(--text-secondary);
-}
-.serendipity-note {
-  font-size: 0.74rem;
-  color: var(--text-tertiary);
 }
 .gems-row {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
-  gap: 12px 24px;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 12px 0;
 }
 .gem-item {
-  padding: 10px 0;
+  padding: 8px 18px 8px 0;
   border: none;
   background: transparent;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 7px;
   min-width: 0;
   transition: opacity 0.16s ease;
 }
+.gems-row:not(.is-single) .gem-item + .gem-item {
+  border-left: 1px solid var(--hairline);
+  padding-left: 18px;
+}
+.gems-row:not(.is-single) .gem-item:last-child {
+  padding-right: 0;
+}
 .gem-item.is-horizontal {
+  padding: 6px 0;
   flex-direction: row;
   align-items: center;
   justify-content: space-between;
-  gap: 20px;
+  gap: 18px;
   flex-wrap: wrap;
 }
 .gem-primary-col {
@@ -902,7 +1014,8 @@ const serendipity = computed(() => (
   flex-wrap: wrap;
 }
 .gem-inline-stats {
-  font-size: 0.73rem;
+  font-size: var(--type-caption);
+  font-weight: 500;
   font-variant-numeric: tabular-nums;
   color: var(--text-tertiary);
   white-space: nowrap;
@@ -910,7 +1023,7 @@ const serendipity = computed(() => (
 .gem-side-meta {
   display: inline-flex;
   align-items: center;
-  gap: 14px;
+  gap: 12px;
   flex-shrink: 0;
 }
 .gem-meta-top {
@@ -919,31 +1032,40 @@ const serendipity = computed(() => (
   justify-content: space-between;
   gap: 8px;
 }
+.gem-host-cluster {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+.gem-star-badge {
+  font-size: var(--type-caption);
+  line-height: 1;
+  color: #d4a66a;
+  flex-shrink: 0;
+}
+:global(.spatial-shell.light-mode .metabolism-observatory .gem-star-badge) {
+  color: #8f6324;
+}
 .gem-match {
-  font-size: 0.74rem;
-  font-weight: 500;
+  font-size: var(--type-caption);
+  font-weight: 520;
   font-variant-numeric: tabular-nums;
-  color: var(--text-tertiary);
+  color: var(--text-secondary);
   white-space: nowrap;
 }
-.gem-match.is-starred-gem {
-  color: #d6c39c;
-}
-:global(.spatial-shell.light-mode .metabolism-observatory .gem-match.is-starred-gem) {
-  color: #7c6840;
-}
 .gem-host {
-  font-size: 0.74rem;
+  font-size: var(--type-caption);
   color: var(--text-tertiary);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .gem-link {
-  font-size: 0.87rem;
+  font-size: var(--type-body);
   font-weight: 520;
   color: var(--text-primary);
-  line-height: 1.42;
+  line-height: 1.46;
   cursor: pointer;
 }
 .gem-link-btn {
@@ -951,7 +1073,7 @@ const serendipity = computed(() => (
   background: transparent;
   padding: 0;
   font: inherit;
-  font-size: 0.87rem;
+  font-size: var(--type-body);
   font-weight: 520;
   text-align: left;
 }
@@ -963,7 +1085,8 @@ const serendipity = computed(() => (
   display: flex;
   align-items: center;
   gap: 8px;
-  font-size: 0.73rem;
+  font-size: var(--type-caption);
+  font-weight: 500;
   color: var(--text-tertiary);
 }
 .gem-trace-action {
@@ -972,8 +1095,8 @@ const serendipity = computed(() => (
   background: transparent;
   color: var(--text-secondary);
   font: inherit;
-  font-size: 0.76rem;
-  font-weight: 500;
+  font-size: var(--type-secondary);
+  font-weight: 520;
   cursor: pointer;
   padding: 0;
   white-space: nowrap;
@@ -1055,6 +1178,14 @@ const serendipity = computed(() => (
     justify-content: center;
     white-space: nowrap;
     padding: 6px 10px;
+  }
+  .gem-item {
+    padding: 10px 0;
+  }
+  .gems-row:not(.is-single) .gem-item + .gem-item {
+    border-left: none;
+    border-top: 1px solid var(--hairline);
+    padding-left: 0;
   }
   .gem-item.is-horizontal {
     flex-direction: column;

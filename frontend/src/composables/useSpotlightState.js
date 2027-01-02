@@ -45,6 +45,7 @@ export function useSpotlightState({
   isDisposed,
   formatError,
   onUnauthorized,
+  onCloseSpotlight = null,
 }) {
   const filterDraft = reactive({ q: '', source: '', mode: 'snapshot' })
   const activeFilters = reactive({ q: '', source: '' })
@@ -249,6 +250,10 @@ export function useSpotlightState({
     const result = await fetchRecords(false, false, { force: true })
     if (result && !result.ok && result.error && result.error.name !== 'AbortError' && result.error.message !== 'HTTP_401') {
       rankedError.value = formatError(result.error)
+      return
+    }
+    if (!isDisposed() && showSpotlight.value && typeof onCloseSpotlight === 'function') {
+      onCloseSpotlight()
     }
   }
 

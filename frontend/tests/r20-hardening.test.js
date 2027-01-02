@@ -79,13 +79,15 @@ test('B2: App + composables pass explicit extended timeouts for long local opera
   assert.equal(restoreMatches.length, 2, 'Both replace and merge /data/restore calls must set timeoutMs: 120000')
 })
 
-test('B4: RecordsDrawer action buttons stay in Tab order while gallery stays clean and focus trap checks computed styles', () => {
+test('B4: RecordsDrawer action buttons stay always interactive in static footer without overlap and focus trap checks computed styles', () => {
   const drawer = readText('../src/components/RecordsDrawer.vue')
   const rowSecondaryBlock = /\.row-action-secondary\s*\{[^}]*\}/.exec(drawer)
   assert.ok(rowSecondaryBlock, '.row-action-secondary CSS rule must exist')
   assert.equal(rowSecondaryBlock[0].includes('visibility: hidden'), false, '.row-action-secondary must not use visibility: hidden')
-  assert.ok(rowSecondaryBlock[0].includes('pointer-events: none'), 'Unfocused .row-action-secondary must not capture stray mouse clicks')
-  assert.ok(drawer.includes('.row-action-secondary:focus-visible'), ':focus-visible must restore action button visibility and pointer events')
+  assert.equal(rowSecondaryBlock[0].includes('pointer-events: none'), false, '.row-action-secondary must stay clickable without hover-gating')
+  assert.ok(rowSecondaryBlock[0].includes('pointer-events: auto'), '.row-action-secondary must keep pointer-events: auto')
+  assert.ok(drawer.includes('card-footer-actions'), 'Drawer cards must place action controls in a dedicated static footer')
+  assert.ok(drawer.includes('.row-action-secondary:focus-visible'), ':focus-visible must highlight action buttons cleanly')
   assert.equal(
     drawer.includes('.row-action-secondary:not(.is-starred) {\n    display: none;'),
     false,
@@ -214,7 +216,7 @@ test('C2-C7: Unmeasured spectrum exclusion, surrogate-safe monogram, 1-char CJK 
   // C6
   assert.ok(appAll.includes('function localIsoDate(') && appAll.includes('function legacyCopyText('))
   assert.ok(receipt.includes('copyTextToClipboard') && receipt.includes('localIsoDate'))
-  assert.ok(receipt.includes('!copied) return'))
+  assert.ok(receipt.includes('if (!copied)'))
 
   // C7
   assert.ok(studio.includes('const hoveredHourIndex = ref(null)'))
@@ -230,14 +232,14 @@ test('R20.1 P1 #4, P2 #10, #11, #13: gallery active button guard, nutritionLoadi
   const spotlight = readText('../src/components/SpotlightModal.vue')
   const charts = readText('../src/cyber-charts.js')
 
-  // P1 #4: Gallery resting rule overrides .row-action-secondary.active while hover/focus-within/focus-visible restore interaction
+  // P1 #4 (Round 23 P0 #2): Static bottom footer keeps gallery & timeline actions clickable without hover-gating or overlap
   assert.ok(
-    drawer.includes('.spatial-timeline.gallery-grid .timeline-card:not(:hover):not(:focus-within) .meta-right .row-action-secondary:not(.is-starred)'),
-    'Gallery resting cards must hide non-starred .active buttons and disable pointer-events'
+    drawer.includes('.card-footer-actions') && drawer.includes('pointer-events: auto'),
+    'Drawer card footer actions must remain static and clickable without overlap'
   )
   assert.ok(
-    drawer.includes('.spatial-timeline.gallery-grid .meta-right .row-action-secondary:focus-visible'),
-    'Gallery focus-visible must restore action buttons cleanly'
+    drawer.includes('.row-action-secondary:focus-visible'),
+    'Action buttons must preserve clear focus-visible affordance'
   )
   assert.ok(drawer.includes('String(props.nutritionLoadingId) === String(id)'))
 

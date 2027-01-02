@@ -47,7 +47,7 @@ export function loadUiPrefs(storage = typeof localStorage !== 'undefined' ? loca
   const defaults = {
     lang: 'zh',
     isLightMode: false,
-    themeColor: '#38bdf8',
+    themeColor: '#6c8bb8',
     fontFamily: DEFAULT_FONT,
     density: 'comfortable',
     ambientMotion: true,

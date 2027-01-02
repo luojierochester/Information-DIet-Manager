@@ -223,7 +223,7 @@ test('usePreferences: sanitizes storage values, toggles theme with safe View Tra
   const loaded = loadUiPrefs(mockStorage)
   assert.equal(loaded.lang, 'en')
   assert.equal(loaded.isLightMode, true)
-  assert.equal(loaded.themeColor, '#38bdf8')
+  assert.equal(loaded.themeColor, '#6c8bb8')
   assert.equal(loaded.density, 'comfortable')
   assert.equal(loaded.ambientMotion, false)
   assert.equal(loaded.dietMode, 'balanced')
@@ -617,4 +617,125 @@ test('useNutritionSidecar: filters embedding models, probes custom loopback endp
   sidecar.nutritionDraft.model = 'gemma3:4b'
   await new Promise(resolve => setTimeout(resolve, 0))
   assert.equal(sidecar.ollamaTestResult.value, null)
+})
+
+test('Round 23 P0 reliability: useVaultAndEngine maintenance unlock & formatError, useSpotlightState snapshot auto-close, useMarkdownExport failed download guard', async () => {
+  const { useVaultAndEngine } = await import('../src/composables/useVaultAndEngine.js')
+  const { formatRequestError } = await import('../src/composables/useErrorFormatting.js')
+  const { useMarkdownExport } = await import('../src/composables/useMarkdownExport.js')
+
+  // 1. useVaultAndEngine: epoch change during in-flight action must ALWAYS unlock maintenance & activeMaintenanceOp;
+  // HTTP 409 error formats via formatError; deleteRecord URL-encodes id.
+  let epoch = 1
+  const connected = ref(true)
+  const maintenance = ref(false)
+  const maintenanceMessage = ref('')
+  const connectionMessage = ref('')
+  const records = reactive({ items: [{ id: '42/bad?x=1' }] })
+  const analysisOptions = reactive({ days: 7, timezone: 'utc', cacheMode: 'force' })
+  const t = computed(() => MESSAGES.zh)
+  const apiCalls = []
+  let resolveSlowReindex
+  const mockApi = {
+    post: async (path, body, opts) => {
+      apiCalls.push({ method: 'POST', path, body, opts })
+      if (path === '/embeddings/reindex') {
+        await new Promise(r => { resolveSlowReindex = r })
+        return { data: { reindexed: 1, model: 'm', dim: 256 } }
+      }
+      return { data: {} }
+    },
+    get: async path => {
+      apiCalls.push({ method: 'GET', path })
+      const err = new Error('HTTP_409')
+      err.status = 409
+      throw err
+    },
+    delete: async path => {
+      apiCalls.push({ method: 'DELETE', path })
+      return { data: { deleted: true } }
+    },
+  }
+  const hadWindow = Object.hasOwn(globalThis, 'window')
+  const origWindow = globalThis.window
+  globalThis.window = { confirm: () => true }
+  try {
+    const vault = useVaultAndEngine({
+      getApi: () => mockApi,
+      connected,
+      maintenance,
+      maintenanceMessage,
+      connectionMessage,
+      records,
+      analysisOptions,
+      t,
+      getEpoch: () => epoch,
+      isDisposed: () => false,
+      formatError: err => formatRequestError(err, t.value),
+      onUnauthorized: () => { throw new Error('Unexpected 401') },
+      resetData: () => {},
+      afterMutationRefresh: async () => {},
+    })
+
+    const reindexPromise = vault.reindexEmbeddings()
+    assert.equal(maintenance.value, true)
+    assert.equal(vault.activeMaintenanceOp.value, 'reindex')
+    // Simulate epoch change mid-flight (e.g. disconnect/reset)
+    epoch = 2
+    resolveSlowReindex()
+    await reindexPromise
+    assert.equal(maintenance.value, false, 'maintenance lock MUST release even if epoch changed mid-flight')
+    assert.equal(vault.activeMaintenanceOp.value, '', 'activeMaintenanceOp MUST clear in finally')
+
+    // HTTP 409 backup failure surfaces specific formatError(error) instead of generic failedOperation
+    await vault.downloadBackup()
+    assert.equal(maintenance.value, false)
+    assert.equal(maintenanceMessage.value, MESSAGES.zh.errorHttp409)
+
+    // deleteRecord encodes special characters in id
+    await vault.deleteRecord('42/bad?x=1')
+    assert.equal(apiCalls.at(-1).path, '/items/42%2Fbad%3Fx%3D1')
+  } finally {
+    if (hadWindow) globalThis.window = origWindow
+    else delete globalThis.window
+  }
+
+  // 2. useSpotlightState: snapshot applyRecordFilters closes Spotlight on success, stays open on failure
+  let closedCount = 0
+  let fetchOk = true
+  const spot = useSpotlightState({
+    getApi: () => mockApi,
+    connected: ref(true),
+    samplePreviewActive: ref(false),
+    sampleRecords: ref({ items: [] }),
+    maintenance: ref(false),
+    showSpotlight: ref(true),
+    sourceLabel: () => 'plugin',
+    fetchRecords: async () => ({ ok: fetchOk, error: fetchOk ? null : new Error('fail') }),
+    onCloseSpotlight: () => { closedCount++ },
+    getEpoch: () => 1,
+    isDisposed: () => false,
+    formatError: () => 'err',
+    onUnauthorized: () => {},
+  })
+  spot.filterDraft.mode = 'snapshot'
+  spot.filterDraft.q = 'rust'
+  await spot.applyRecordFilters()
+  assert.equal(closedCount, 1, 'Successful snapshot apply must close Spotlight cleanly')
+  fetchOk = false
+  await spot.applyRecordFilters()
+  assert.equal(closedCount, 1, 'Failed snapshot apply must keep Spotlight open')
+
+  // 3. useMarkdownExport: failed download does not fake justExportedMd=true and flags exportMdFailed
+  const mdExport = useMarkdownExport({
+    dietMode: () => 'balanced',
+    metabolism: () => ({ rings: {}, constellation: { nodes: [{ id: 1, category: 'learning' }], edges: [] } }),
+    recordsItems: () => [],
+    windowDays: () => 7,
+    lang: () => 'en',
+  })
+  const ok = mdExport.downloadMarkdownDigest()
+  assert.equal(ok, false, 'Download without DOM document must return false')
+  assert.equal(mdExport.justExportedMd.value, false, 'Failed download must never show fake exported confirmation')
+  assert.equal(mdExport.exportMdFailed.value, true, 'Failed download must surface exportMdFailed state')
 })

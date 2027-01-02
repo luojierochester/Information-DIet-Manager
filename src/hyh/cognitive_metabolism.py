@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import glob
 import json
+import logging
 import math
 import os
 import secrets
@@ -20,7 +21,12 @@ from typing import Any
 from urllib.parse import urlparse
 
 from .local_analysis_pipeline import classify_items_categories
-from .security import fsync_directory, protect_private_files
+from .security import (
+    fsync_directory,
+    is_symlink_or_reparse_point,
+    open_private_file_nofollow,
+    protect_private_files,
+)
 from .taste_curation import (
     _CATEGORY_INPUT_MAP,
     _read_current_database_id,
@@ -85,6 +91,8 @@ VALID_DIET_MODES: dict[str, dict[str, Any]] = {
 
 _MODE_LOCK = threading.Lock()
 _MEMORY_MODES: dict[str, tuple[str, int, str | None]] = {}
+_MAX_DIET_MODE_BYTES = 8192
+logger = logging.getLogger(__name__)
 
 
 def _is_memory_db(db_path: str | Path) -> bool:
@@ -142,9 +150,26 @@ def get_active_diet_mode(
         if expected_db_id is None and sidecar is not None:
             expected_db_id = _read_current_database_id(db_path)
         if sidecar is not None:
-            if sidecar.is_file():
+            if os.path.lexists(sidecar):
+                if is_symlink_or_reparse_point(sidecar):
+                    _MEMORY_MODES.pop(key, None)
+                    raise RuntimeError("Diet mode sidecar path must not be a symbolic link.")
                 try:
-                    payload = json.loads(sidecar.read_text(encoding="utf-8"))
+                    fd = open_private_file_nofollow(
+                        sidecar, os.O_RDONLY | getattr(os, "O_BINARY", 0)
+                    )
+                    try:
+                        stream = os.fdopen(fd, "rb")
+                    except BaseException:
+                        os.close(fd)
+                        raise
+                    with stream:
+                        if os.fstat(stream.fileno()).st_size > _MAX_DIET_MODE_BYTES:
+                            raise ValueError("diet_mode sidecar exceeds size limit")
+                        raw_bytes = stream.read(_MAX_DIET_MODE_BYTES + 1)
+                    if len(raw_bytes) > _MAX_DIET_MODE_BYTES:
+                        raise ValueError("diet_mode sidecar exceeds size limit")
+                    payload = json.loads(raw_bytes.decode("utf-8"))
                     if not isinstance(payload, dict):
                         raise ValueError("diet_mode sidecar must be a JSON object")
                     raw_mode = payload.get("mode")
@@ -175,6 +200,9 @@ def get_active_diet_mode(
                             pass
                         return _format_diet_mode("balanced", 0)
                     _MEMORY_MODES[key] = (raw_mode, raw_updated_at, stored_db_id)
+                except RuntimeError:
+                    _MEMORY_MODES.pop(key, None)
+                    raise
                 except (OSError, UnicodeDecodeError, ValueError, TypeError):
                     _MEMORY_MODES.pop(key, None)
                     return _format_diet_mode("balanced", 0)
@@ -238,11 +266,13 @@ def set_active_diet_mode(
                 raise FileNotFoundError(
                     f"Cannot persist diet mode; database directory does not exist: {sidecar.parent}"
                 )
+            if os.path.lexists(sidecar) and is_symlink_or_reparse_point(sidecar):
+                raise RuntimeError("Diet mode sidecar path must not be a symbolic link.")
             tmp = sidecar.with_name(f"{sidecar.name}.{secrets.token_hex(6)}.tmp")
             created = False
             replaced = False
             try:
-                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                fd = open_private_file_nofollow(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                 created = True
                 try:
                     stream = os.fdopen(fd, "w", encoding="utf-8")
@@ -256,6 +286,8 @@ def set_active_diet_mode(
                 # Harden permissions on the temp file before atomic swap so lax
                 # pre-existing sidecars and retry-after-failure always end private.
                 protect_private_files([tmp])
+                if os.path.lexists(sidecar) and is_symlink_or_reparse_point(sidecar):
+                    raise RuntimeError("Diet mode sidecar path must not be a symbolic link.")
                 os.replace(tmp, sidecar)
                 replaced = True
                 fsync_directory(sidecar.parent)
@@ -396,7 +428,7 @@ def compute_cognitive_metabolism(
     """Compute real 3-ring metabolism, 24h circadian spectrum, 256-d constellation & serendipity."""
     current_ms = int(now_ms if now_ms is not None else time.time() * 1000)
     clamped_days = max(1, min(365, int(days)))
-    cutoff_ms = current_ms - clamped_days * 86_400_000
+    cutoff_ms = max(0, current_ms - clamped_days * 86_400_000)
     offset_ms = int(tz_offset_minutes) * 60_000
 
     current_db_id = _read_db_id_from_conn(conn)
@@ -473,7 +505,7 @@ def compute_cognitive_metabolism(
     rapid_switch_pct = round(rapid_raw, 1) if rapid_raw is not None else None
     focus_calm_pct = round(calm_raw, 1) if calm_raw is not None else None
 
-    prev_from_ms = cutoff_ms - clamped_days * 86_400_000
+    prev_from_ms = max(0, cutoff_ms - clamped_days * 86_400_000)
     prev_to_ms = cutoff_ms - 1
     _, prev_measured, prev_dwell, prev_deep_dwell, _, prev_shallow = _query_visit_window(prev_from_ms, prev_to_ms)
     prev_feed = summarize_feed_snacking(db_path, from_ts=prev_from_ms, to_ts=prev_to_ms, tz_offset_minutes=tz_offset_minutes)
@@ -671,6 +703,7 @@ def compute_cognitive_metabolism(
             total_ch = sum(channel_counts.values())
             if total_ch > 0 and len(channel_counts) > 1:
                 shannon = -sum((c / total_ch) * math.log(c / total_ch) for c in channel_counts.values() if c > 0)
+                # Normalize against ln(5) so balancing 5+ categories saturates diversity at 100%.
                 norm_shannon = min(1.0, shannon / math.log(5.0))
             else:
                 norm_shannon = 0.0
@@ -700,7 +733,18 @@ def compute_cognitive_metabolism(
         return selected
 
     if len(galaxy_items) >= 3 and target_dim:
-        galaxy_categories = classify_items_categories(galaxy_items, db_path=db_path)
+        try:
+            galaxy_categories = classify_items_categories(
+                galaxy_items,
+                db_path=db_path,
+                fallback_on_onnx_error=True,
+            )
+        except (RuntimeError, OSError, ValueError) as exc:
+            logger.warning(
+                "Constellation classification failed (%s); falling back to canonical channel",
+                type(exc).__name__,
+            )
+            galaxy_categories = [it["canonical_channel"] for it in galaxy_items]
         for it, cat_key in zip(galaxy_items, galaxy_categories):
             it["category"] = cat_key
         coords = _project_pca_2d([it["vec"] for it in galaxy_items])

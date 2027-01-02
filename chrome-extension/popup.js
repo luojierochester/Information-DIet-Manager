@@ -10,15 +10,15 @@ const reasons = {
   storage_quota_exceeded: '扩展本地存储空间已满，请先「立即同步」或「清空队列」后重试',
   unauthorized: '此页面无权执行该操作', network_error: '连接失败或超时，记录保留并等待重试',
   migrated_settings_reset: '旧配置部分无效，已暂停并恢复默认值；请检查配置再开启',
-  pairing_rejected: '本机已拒绝本次配对请求', pairing_expired: '配对请求已过期，请重新点击一键配对',
+  pairing_rejected: '本机已拒绝本次配对请求', pairing_expired: '配对请求已过期，请重新点击配对',
   pairing_superseded: '已发起新的配对或连接配置变更，旧配对请求已失效',
 };
 const MODE_HINTS = {
-  sync: '跟随本地工作台联动',
-  balanced: '均衡 · 日常节奏，4 次快切或连刷 5 分钟轻提醒',
-  deep_work: '深读 · 保护专注，3 次快切或连刷 3 分钟轻提醒',
-  exploration: '漫游 · 宽松涉猎，6 次快切或连刷 6 分钟轻提醒',
-  detox: '清淡 · 减少刷流，3 次快切或连刷 2 分钟轻提醒',
+  sync: '跟随本地工作台',
+  balanced: '均衡 · 4次快切或5分刷流提醒',
+  deep_work: '深读 · 3次快切或3分刷流提醒',
+  exploration: '漫游 · 6次快切或6分刷流提醒',
+  detox: '清淡 · 3次快切或2分刷流提醒',
 };
 const SERVER_MODE_LABELS = {
   balanced: '均衡',
@@ -40,92 +40,9 @@ function request(type, payload) {
   });
 }
 
-function toOriginMatchPattern(rawUrl) {
-  if (typeof rawUrl !== 'string') return null;
-  try {
-    const parsed = new URL(rawUrl);
-    if (!['http:', 'https:'].includes(parsed.protocol)) return null;
-    const host = parsed.hostname.toLowerCase().replace(/\.$/, '');
-    if (!host) return null;
-    return `${parsed.protocol}//${host}/*`;
-  } catch {
-    return null;
-  }
-}
-
-function urlMatchesOriginPattern(rawUrl, pattern) {
-  if (typeof rawUrl !== 'string' || typeof pattern !== 'string') return false;
-  try {
-    const parsed = new URL(rawUrl);
-    if (!['http:', 'https:'].includes(parsed.protocol)) return false;
-    const scheme = parsed.protocol.slice(0, -1).toLowerCase();
-    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
-    if (!host) return false;
-    const lowerPat = pattern.toLowerCase();
-    if (lowerPat === '<all_urls>' || lowerPat === '*://*/*') return true;
-    if (lowerPat === 'http://*/*') return scheme === 'http';
-    if (lowerPat === 'https://*/*') return scheme === 'https';
-    const m = pattern.match(/^(https?):\/\/(\*\.[^/\s:*@]+|\[[^\]]+\]|[^/\s:*@]+)\/\*$/i);
-    if (!m) return false;
-    if (m[1].toLowerCase() !== scheme) return false;
-    const patHost = m[2].toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
-    if (patHost.startsWith('*.')) {
-      const base = patHost.slice(2);
-      return Boolean(base) && (host === base || host.endsWith('.' + base));
-    }
-    return host === patHost;
-  } catch {
-    return false;
-  }
-}
-
-function isBlockedHostName(rawHost) {
-  if (typeof rawHost !== 'string') return true;
-  const host = rawHost.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
-  if (!host) return true;
-  if (typeof IDMCollector.isLoopbackHost === 'function' && IDMCollector.isLoopbackHost(host)) return true;
-  if (typeof IDMCollector.isBlockedHost === 'function' && IDMCollector.isBlockedHost(host)) return true;
-  return ['localhost', '0.0.0.0', '::1', '::'].includes(host)
-    || host.endsWith('.localhost')
-    || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host)
-    || /^::ffff:7f[0-9a-f]{2}:/i.test(host)
-    || /^::ffff:0:/i.test(host);
-}
-
-function sanitizeGrantedOrigins(origins = []) {
-  const unique = new Set();
-  for (const origin of origins || []) {
-    if (typeof origin !== 'string') continue;
-    const lower = origin.toLowerCase();
-    if (lower === '*://*/*' || lower === '<all_urls>') {
-      unique.add('http://*/*');
-      unique.add('https://*/*');
-      continue;
-    }
-    if (lower === 'http://*/*' || lower === 'https://*/*') {
-      unique.add(lower);
-      continue;
-    }
-    const m = origin.match(/^(https?):\/\/(\*\.[^/\s:*@]+|\[[^\]]+\]|[^/\s:*@]+)\/\*$/i);
-    if (!m) continue;
-    const scheme = m[1].toLowerCase();
-    const rawHost = m[2];
-    const isWildcardSub = rawHost.startsWith('*.');
-    const hostPart = isWildcardSub ? rawHost.slice(2) : rawHost;
-    try {
-      const parsed = new URL(`${scheme}://${hostPart}/`);
-      if (parsed.port || parsed.username || parsed.password) continue;
-      const isBracketedV6 = parsed.hostname.startsWith('[') && parsed.hostname.endsWith(']');
-      const bareHost = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
-      if (!bareHost || bareHost.startsWith('.') || bareHost.includes('..')) continue;
-      if (isWildcardSub && isBracketedV6) continue;
-      if (isBlockedHostName(bareHost)) continue;
-      const canonicalHost = isWildcardSub ? `*.${bareHost}` : (isBracketedV6 ? `[${bareHost}]` : bareHost);
-      unique.add(`${scheme}://${canonicalHost}/*`);
-    } catch { /* ignore invalid origin */ }
-  }
-  return [...unique].sort();
-}
+const toOriginMatchPattern = IDMCollector.toOriginMatchPattern;
+const urlMatchesOriginPattern = IDMCollector.urlMatchesOriginPattern;
+const sanitizeGrantedOrigins = IDMCollector.sanitizeGrantedMatches;
 
 function requestOriginsGesture(origins) {
   if (typeof chrome.permissions?.request !== 'function' || !Array.isArray(origins) || origins.length === 0) {
@@ -173,9 +90,12 @@ function removeOrigins(origins) {
 
 let enabled = false;
 let settingsLoaded = false;
+let settingsLoadInFlight = null;
 let hasApiToken = false;
 let lastServerDietMode = null;
 let pairingPollBusy = false;
+let pairingWasPending = false;
+let autoOpenedPending = false;
 let pairingEpoch = 0;
 let refreshInFlight = null;
 let refreshPending = false;
@@ -264,7 +184,7 @@ function updateButtons() {
   const busySettings = operations.has('settings');
   const readySettings = settingsLoaded && !busySettings;
   for (const id of [
-    'toggleBtn', 'pairBtn', 'smartFilter', 'ambientNudge', 'toggleSiteBlockBtn', 'disconnectBtn', 'saveBtn',
+    'openStudioBtn', 'toggleBtn', 'pairBtn', 'smartFilter', 'ambientNudge', 'toggleSiteBlockBtn', 'disconnectBtn', 'saveBtn',
     'apiToken', 'endpoint', 'flushIntervalMinutes', 'minTextLength', 'blockedDomains',
     'grantSiteBtn', 'revokeSiteBtn', 'managePermsBtn', 'revokeAllPermsBtn',
   ]) {
@@ -411,7 +331,7 @@ function renderPermissionUI() {
     } else if (permissionState.activeTabGranted) {
       noteEl.textContent = '当前网站已授权，点击右上角「开启」即可记录，或扩展至所有网页。';
     } else {
-      noteEl.textContent = '仅在你允许的网站记录阅读时长与文章摘要，绝不拦截网页，数据只留在你的电脑本地。';
+      noteEl.textContent = '按需授权，不拦截网页，全部数据仅留本机。';
     }
   }
   const summaryEl = $('permScopeSummary');
@@ -496,7 +416,7 @@ function renderActiveSiteCard() {
     if (grantBtn) grantBtn.hidden = false;
     badgeEl.className = 'site-badge is-muted';
     badgeEl.textContent = '尚未授权此站';
-    setTextWithTitle(descEl, '仅在你允许的网站记录阅读时长与文章摘要，点击右侧即可按需开启');
+    setTextWithTitle(descEl, '点击右侧「授权此站」即可按需记录');
     return;
   }
 
@@ -511,7 +431,7 @@ function renderActiveSiteCard() {
     if (typeof IDMCollector.isPortalFeedUrl === 'function' && IDMCollector.isPortalFeedUrl(activeTabInfo.url)) {
       badgeEl.className = 'site-badge is-noise';
       badgeEl.textContent = '瀑布流仅计节律';
-      setTextWithTitle(descEl, '仅记录停留节律，不抓取刷流正文入归档');
+      setTextWithTitle(descEl, '仅记录停留节律，不抓取刷流正文');
       return;
     }
     badgeEl.className = 'site-badge is-noise';
@@ -523,13 +443,13 @@ function renderActiveSiteCard() {
   if (!enabled) {
     badgeEl.className = 'site-badge is-muted';
     badgeEl.textContent = '当前已暂停';
-    setTextWithTitle(descEl, '点击右上角「开启」后正常收录本页食材');
+    setTextWithTitle(descEl, '点击右上角「开启」后恢复收录');
     return;
   }
 
   badgeEl.className = 'site-badge is-recording';
   badgeEl.textContent = '● 正常收录食材';
-  setTextWithTitle(descEl, '自动提纯标题、摘要、标签与阅读深度');
+  setTextWithTitle(descEl, '记录标题、摘要与阅读深度');
 }
 
 function renderDietModeBar(localMode, serverMode) {
@@ -557,7 +477,7 @@ function renderTokenState() {
   if (tokenInput) {
     tokenInput.placeholder = hasApiToken
       ? '已配对（留空保持不变）'
-      : '点击上方一键配对，或粘贴采集密钥';
+      : '点击上方配对，或粘贴采集密钥';
   }
   if ($('disconnectBtn')) {
     $('disconnectBtn').hidden = !hasApiToken;
@@ -565,7 +485,28 @@ function renderTokenState() {
   }
 }
 
+function ensureSettingsLoaded() {
+  if (settingsLoaded) return Promise.resolve(true);
+  if (settingsLoadInFlight) return settingsLoadInFlight;
+  settingsLoadInFlight = (async () => {
+    const response = await request('GET_SETTINGS');
+    if (!response.ok) throw new Error(explain(response.reason));
+    settingsLoaded = true;
+    populate(response.settings);
+    updateButtons();
+    return true;
+  })().finally(() => { settingsLoadInFlight = null; });
+  return settingsLoadInFlight;
+}
+
 async function doRefresh() {
+  if (!settingsLoaded && !settingsLoadInFlight) {
+    void ensureSettingsLoaded().then(() => {
+      renderPermissionUI();
+      renderActiveSiteCard();
+      updateButtons();
+    }).catch(() => {});
+  }
   const [status] = await Promise.all([request('GET_STATUS'), detectActiveTab()]);
   if (!status.ok) throw new Error(explain(status.reason));
   await detectPermissionState();
@@ -584,7 +525,7 @@ async function doRefresh() {
   toggle.classList.toggle('is-active', enabled);
 
   const pairBadge = $('pairBadge');
-  pairBadge.textContent = status.paired ? '● 已连接本机' : '待配对（本地暂存）';
+  pairBadge.textContent = status.paired ? '● 已连接本机' : '待配对';
   pairBadge.classList.toggle('is-paired', Boolean(status.paired));
   renderTokenState();
 
@@ -599,10 +540,10 @@ async function doRefresh() {
   $('queueState').textContent = !enabled
     ? (status.queueSize > 0 ? `已暂停采集；队列中保留 ${status.queueSize} 条待同步。` : '')
     : !granted ? '尚未授予任何网页访问权限；请在上方授权当前站点或所有网页。'
-    : !status.paired ? '待配对（本地暂存）：已采集记录暂存在扩展本地队列中。'
+    : !status.paired ? '待配对：记录暂存在本地队列中。'
     : status.syncing ? '正在与本机工作台同步入库…'
-    : status.telemetryAuthBlocked ? '采集凭证已被工作台拒绝，请重新配对或点击「重试异常」'
-    : status.queueSize === 0 ? (telemetryPending > 0 ? `另有 ${telemetryPending} 条节律遥测等待下次同步。` : '')
+    : status.telemetryAuthBlocked ? '采集密钥已被工作台拒绝，请重新配对或点击「重试异常」'
+    : status.queueSize === 0 ? (telemetryPending > 0 ? `另有 ${telemetryPending} 条阅读节律等待同步。` : '')
     : status.blockedCount === status.queueSize ? '存在异常记录，请检查本机服务后点击「重试异常」。'
     : status.nextRetryAt > Date.now() ? `下次自动重试：${formatTime(status.nextRetryAt)}`
     : '';
@@ -685,6 +626,7 @@ function handleOriginGrantClick(origins, { successMessage, enableIfPaused = true
   return action(async () => {
     const granted = await grantPromise;
     if (!granted) {
+      await request('CLEAR_GRANT_INTENT').catch(() => {});
       $('result').textContent = '未授予网站访问权限，当前不会读取任何网页。随时想开启时，再点击授权即可。';
       return;
     }
@@ -715,10 +657,15 @@ function resolveStudioOrigin(...candidates) {
 }
 
 $('openStudioBtn').addEventListener('click', async () => {
+  if (!settingsLoaded) return;
   resetAllConfirms(null, { clearResult: true });
   const studioOrigin = resolveStudioOrigin($('endpoint').value, currentSettings.endpoint);
-  if (chrome.tabs?.create) await chrome.tabs.create({ url: studioOrigin });
-  else window.open(studioOrigin, '_blank', 'noopener');
+  try {
+    if (chrome.tabs?.create) await chrome.tabs.create({ url: studioOrigin });
+    else window.open(studioOrigin, '_blank', 'noopener,noreferrer');
+  } catch {
+    $('result').textContent = '无法打开本地工作台标签页，请手动访问 ' + studioOrigin;
+  }
 });
 
 $('grantCurrentSiteBtn')?.addEventListener('click', () => {
@@ -760,7 +707,11 @@ $('managePermsBtn')?.addEventListener('click', async () => {
   resetAllConfirms(null, { clearResult: true });
   const extId = chrome.runtime?.id;
   if (!extId || !chrome.tabs?.create) return;
-  await chrome.tabs.create({ url: `chrome://extensions/?id=${extId}` });
+  try {
+    await chrome.tabs.create({ url: `chrome://extensions/?id=${extId}` });
+  } catch {
+    $('result').textContent = '无法打开扩展管理页，请在浏览器地址栏访问 chrome://extensions/';
+  }
 });
 
 $('revokeAllPermsBtn')?.addEventListener('click', () => {
@@ -828,22 +779,28 @@ $('toggleSiteBlockBtn').addEventListener('click', () => {
 
 const dietModeButtons = [...document.querySelectorAll('#dietModeBar .mode-pill')];
 for (const btn of dietModeButtons) {
-  btn.addEventListener('click', () => action(async () => {
+  btn.addEventListener('click', () => {
     const mode = btn.dataset.mode || 'sync';
-    await update({ localDietMode: mode });
-    $('result').textContent = mode === 'sync'
-      ? '已切换为跟随本地工作台食谱。'
-      : `随身食谱已切换为「${btn.textContent}」。`;
-  }));
+    if (mode === (currentSettings.localDietMode || 'sync')) return;
+    const shouldRestoreFocus = document.activeElement === btn;
+    return action(async () => {
+      await update({ localDietMode: mode });
+      $('result').textContent = mode === 'sync'
+        ? '已切换为跟随本地工作台食谱。'
+        : `随身食谱已切换为「${btn.textContent}」。`;
+    }).then(() => {
+      if (shouldRestoreFocus && !btn.disabled) btn.focus?.();
+    });
+  });
 }
 
 $('dietModeBar').addEventListener('keydown', event => {
-  const keys = ['ArrowLeft', 'ArrowRight', 'Home', 'End'];
+  const keys = ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'];
   if (!keys.includes(event.key) || !dietModeButtons.length) return;
   const currentIdx = Math.max(0, dietModeButtons.indexOf(document.activeElement));
   let nextIdx = currentIdx;
-  if (event.key === 'ArrowRight') nextIdx = (currentIdx + 1) % dietModeButtons.length;
-  else if (event.key === 'ArrowLeft') nextIdx = (currentIdx - 1 + dietModeButtons.length) % dietModeButtons.length;
+  if (event.key === 'ArrowRight' || event.key === 'ArrowDown') nextIdx = (currentIdx + 1) % dietModeButtons.length;
+  else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') nextIdx = (currentIdx - 1 + dietModeButtons.length) % dietModeButtons.length;
   else if (event.key === 'Home') nextIdx = 0;
   else if (event.key === 'End') nextIdx = dietModeButtons.length - 1;
   event.preventDefault();
@@ -855,22 +812,32 @@ $('dietModeBar').addEventListener('keydown', event => {
 
 $('smartFilter').addEventListener('change', () => action(async () => {
   const on = Boolean($('smartFilter').checked);
-  await update({ smartFilter: on });
+  try {
+    await update({ smartFilter: on });
+  } catch (err) {
+    $('smartFilter').checked = currentSettings.smartFilter !== false;
+    throw err;
+  }
   $('result').textContent = on ? '已开启净菜过滤（自动跳过搜索页与纯首页）。' : '已关闭净菜过滤。';
 }));
 
 $('ambientNudge').addEventListener('change', () => action(async () => {
   const on = Boolean($('ambientNudge').checked);
-  await update({ ambientNudge: on });
-  $('result').textContent = on ? '已开启网页端饮食节律轻提醒。' : '已关闭网页端饮食节律轻提醒。';
+  try {
+    await update({ ambientNudge: on });
+  } catch (err) {
+    $('ambientNudge').checked = currentSettings.ambientNudge !== false;
+    throw err;
+  }
+  $('result').textContent = on ? '已开启网页节律轻提醒。' : '已关闭网页节律轻提醒。';
 }));
 
 $('saveBtn').addEventListener('click', () => action(async () => {
+  const btn = $('saveBtn');
+  const prevLabel = btn.textContent;
+  const prevEndpoint = currentSettings.endpoint;
   const nextEndpoint = $('endpoint').value.trim();
   const tokenInput = $('apiToken').value.trim();
-  if (nextEndpoint !== currentSettings.endpoint || Boolean(tokenInput)) {
-    pairingEpoch++;
-  }
   const patch = {
     endpoint: nextEndpoint,
     flushIntervalMinutes: Number($('flushIntervalMinutes').value),
@@ -880,8 +847,19 @@ $('saveBtn').addEventListener('click', () => action(async () => {
     blockedDomains: $('blockedDomains').value.split(/\r?\n/).map(value => value.trim()).filter(Boolean),
   };
   if (tokenInput) patch.apiToken = tokenInput;
-  await update(patch);
-  $('result').textContent = '配置已保存。';
+  btn.textContent = '保存中…';
+  try {
+    await update(patch);
+    if (nextEndpoint !== prevEndpoint || Boolean(tokenInput)) {
+      pairingEpoch++;
+      pairingWasPending = false;
+      autoOpenedPending = false;
+      $('pairHint').textContent = '';
+    }
+    $('result').textContent = '配置已保存。';
+  } finally {
+    btn.textContent = prevLabel;
+  }
 }));
 
 $('disconnectBtn').addEventListener('click', () => {
@@ -894,6 +872,8 @@ $('disconnectBtn').addEventListener('click', () => {
   if (!confirmed) return;
   return action(async () => {
     pairingEpoch++;
+    pairingWasPending = false;
+    autoOpenedPending = false;
     await update({ apiToken: '' });
     $('pairHint').textContent = '';
     $('result').textContent = '已断开本机配对，采集密钥已清除；待同步队列保留。';
@@ -908,11 +888,21 @@ $('disconnectBtn').addEventListener('keydown', event => {
 });
 
 $('pairBtn').addEventListener('click', () => action(async () => {
-  pairingEpoch++;
-  const res = await request('REQUEST_PAIRING', { endpoint: $('endpoint').value.trim() });
-  if (!res.ok) throw new Error(explain(res.reason));
-  $('pairHint').textContent = '请在网页工作台点击允许配对 · 校验码：' + res.verificationCode;
-  $('result').textContent = '配对请求已发出（校验码 ' + res.verificationCode + '），等待本机确认…';
+  const btn = $('pairBtn');
+  const prevLabel = btn.textContent;
+  btn.textContent = '正在发起配对…';
+  $('result').textContent = '正在向本机工作台发起配对…';
+  try {
+    pairingEpoch++;
+    const res = await request('REQUEST_PAIRING', { endpoint: $('endpoint').value.trim() });
+    if (!res.ok) throw new Error(explain(res.reason));
+    pairingWasPending = true;
+    autoOpenedPending = true;
+    $('pairHint').textContent = '请在网页工作台点击允许配对 · 校验码：' + res.verificationCode;
+    $('result').textContent = '配对请求已发出（校验码 ' + res.verificationCode + '），等待本机确认…';
+  } finally {
+    btn.textContent = prevLabel;
+  }
 }));
 
 async function checkPendingPairing() {
@@ -921,19 +911,36 @@ async function checkPendingPairing() {
   const epoch = pairingEpoch;
   try {
     const st = await request('PAIRING_STATUS').catch(() => null);
-    if (epoch !== pairingEpoch || !st?.ok || !st.pending) return;
-    if ($('settingsDetails')) $('settingsDetails').open = true;
+    if (epoch !== pairingEpoch || !st?.ok) return;
+    if (!st.pending) {
+      if (pairingWasPending) {
+        pairingWasPending = false;
+        autoOpenedPending = false;
+        $('pairHint').textContent = '';
+        if (!hasApiToken) $('result').textContent = explain('pairing_expired');
+      }
+      return;
+    }
+    pairingWasPending = true;
+    if (!autoOpenedPending && $('settingsDetails')) {
+      $('settingsDetails').open = true;
+      autoOpenedPending = true;
+    }
     $('pairHint').textContent = '等待本机确认配对 · 校验码：' + st.verificationCode;
     const claim = await request('POLL_PAIRING').catch(() => null);
     if (epoch !== pairingEpoch || !claim) return;
     if (claim.ok && claim.status === 'approved') {
+      pairingWasPending = false;
+      autoOpenedPending = false;
       settingsLoaded = true;
       populate(claim.settings);
       updateButtons();
-      $('pairHint').textContent = '已完成本机一键握手配对！';
-      $('result').textContent = '配对成功，采集密钥已自动写入受限存储。';
+      $('pairHint').textContent = '已完成本机配对';
+      $('result').textContent = '配对成功，采集密钥已安全保存。';
       await refresh({ force: true });
     } else if (!claim.ok && !['network_error', 'http_408', 'http_429'].includes(claim.reason) && !/^http_5\d\d$/.test(claim.reason || '')) {
+      pairingWasPending = false;
+      autoOpenedPending = false;
       $('pairHint').textContent = '';
       $('result').textContent = explain(claim.reason);
     }
@@ -942,15 +949,26 @@ async function checkPendingPairing() {
   }
 }
 
-for (const [id, type] of [['flushBtn', 'FLUSH_NOW'], ['retryBtn', 'RETRY_BLOCKED']]) {
+for (const [id, type, busyLabel] of [['flushBtn', 'FLUSH_NOW', '同步中…'], ['retryBtn', 'RETRY_BLOCKED', '重试中…']]) {
   $(id).addEventListener('click', () => action(async () => {
+    const btn = $(id);
+    const prevLabel = btn.textContent;
+    btn.textContent = busyLabel;
     $('result').textContent = '正在等待服务确认…';
-    const response = await request(type);
-    if (!response.ok && response.reason) { $('result').textContent = explain(response.reason); return; }
-    if (!Number.isInteger(response.attempted)) throw new Error(explain(response.reason));
-    $('result').textContent = response.cancelled
-      ? '同步已中断，请查看当前待同步队列。'
-      : `本次入库 ${response.inserted} 篇，已存在 ${response.duplicates} 篇，失败 ${response.failed} 篇；待同步 ${response.queueSize} 条。`;
+    try {
+      const response = await request(type);
+      if (!response.ok && response.reason) { $('result').textContent = explain(response.reason); return; }
+      if (!Number.isInteger(response.attempted)) throw new Error(explain(response.reason));
+      $('result').textContent = response.cancelled
+        ? '同步已中断，请查看当前待同步队列。'
+        : response.empty
+          ? '暂无待同步记录。'
+          : (response.attempted === 0 && response.failed === 0 && response.queueSize === 0)
+            ? '阅读节律已同步完成。'
+            : `本次入库 ${response.inserted} 篇，已存在 ${response.duplicates} 篇，失败 ${response.failed} 篇；待同步 ${response.queueSize} 条。`;
+    } finally {
+      btn.textContent = prevLabel;
+    }
   }, 'sync'));
 }
 
@@ -965,7 +983,13 @@ $('clearBtn').addEventListener('click', () => {
   return action(async () => {
     const response = await request('CLEAR_QUEUE');
     if (!response.ok) throw new Error(explain(response.reason));
-    $('result').textContent = '已清空 ' + response.removed + ' 条待同步记录。';
+    const removed = Number.isInteger(response.removed) ? response.removed : 0;
+    const removedTelemetry = Number.isInteger(response.removedTelemetry) ? response.removedTelemetry : 0;
+    $('result').textContent = removed > 0 && removedTelemetry > 0
+      ? `已清空 ${removed} 条待同步记录及 ${removedTelemetry} 条节律记录。`
+      : removed === 0 && removedTelemetry > 0
+        ? `已清空 ${removedTelemetry} 条待同步节律记录。`
+        : '已清空 ' + removed + ' 条待同步记录。';
   }, 'clear');
 });
 $('clearBtn').addEventListener('keydown', event => {
@@ -977,14 +1001,13 @@ $('clearBtn').addEventListener('keydown', event => {
 });
 
 (async () => {
+  updateButtons();
   checkPendingPairing().catch(() => {});
   try {
-    const response = await request('GET_SETTINGS');
-    if (!response.ok) throw new Error(explain(response.reason));
-    settingsLoaded = true;
-    populate(response.settings);
+    await ensureSettingsLoaded();
     await refresh();
   } catch (error) {
+    updateButtons();
     $('result').textContent = error.message;
   }
 })();

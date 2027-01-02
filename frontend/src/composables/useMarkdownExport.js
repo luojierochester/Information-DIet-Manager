@@ -3,7 +3,8 @@
 // (missing measurements become YAML null or omitted / Markdown N/A — never fabricated zeros).
 import { ref, onUnmounted, getCurrentInstance } from 'vue'
 import { formatDwellDuration, safeHttpUrl, classifyRecordDigestionTier } from '../dashboard-data.js'
-import { triggerBrowserDownload, copyTextToClipboard, localIsoDate } from './useErrorFormatting.js'
+import { resolveStarCategory } from '../cyber-charts.js'
+import { triggerBrowserDownload, localIsoDate } from './useErrorFormatting.js'
 
 /**
  * Safely escape and wrap an arbitrary string as a YAML 1.2 double-quoted scalar.
@@ -216,7 +217,7 @@ export function buildDietMarkdownDigest({
   const validItems = Array.isArray(recordsItems) ? recordsItems.filter(it => it && typeof it === 'object') : []
   const constellationNodes = Array.isArray(metabolism?.constellation?.nodes) ? metabolism.constellation.nodes : []
   const categoryMap = constellationNodes.length
-    ? new Map(constellationNodes.filter(s => s && s.id != null && s.category).map(s => [String(s.id), s.category]))
+    ? new Map(constellationNodes.filter(s => s && s.id != null).map(s => [String(s.id), resolveStarCategory(s)]))
     : null
   const deepReads = validItems.filter(it => classifyRecordDigestionTier(it, { categoryMap }) === 'deep').slice(0, 6)
   const continueReads = validItems.filter(it => classifyRecordDigestionTier(it, { categoryMap }) === 'continue').slice(0, 4)
@@ -400,58 +401,55 @@ export function buildDietMarkdownDigest({
 }
 
 /**
- * Vue composable wrapping Daily Information Diet Markdown download & clipboard copy.
+ * Vue composable wrapping Daily Information Diet Markdown download.
  */
 export function useMarkdownExport() {
   const justExportedMd = ref(false)
-  const justCopiedMd = ref(false)
+  const exportMdFailed = ref(false)
   let exportTimer = null
-  let copyTimer = null
   let unmounted = false
-  let copySeq = 0
 
   if (getCurrentInstance()) {
     onUnmounted(() => {
       unmounted = true
-      copySeq++
       clearTimeout(exportTimer)
-      clearTimeout(copyTimer)
     })
+  }
+
+  function clearExportMdError() {
+    exportMdFailed.value = false
   }
 
   function downloadMarkdownDigest(payload, filename) {
     const markdown = buildDietMarkdownDigest(payload)
     const resolvedName = filename || `information-diet-digest-${payload?.date || localIsoDate()}.md`
-    const blob = new Blob([markdown], { type: 'text/markdown;charset=utf-8' })
-    triggerBrowserDownload(blob, resolvedName)
-    if (unmounted) return markdown
+    let ok = false
+    try {
+      const blob = new Blob([markdown], { type: 'text/markdown;charset=utf-8' })
+      ok = triggerBrowserDownload(blob, resolvedName)
+    } catch {
+      ok = false
+    }
+    if (unmounted) return ok
+    if (!ok) {
+      justExportedMd.value = false
+      exportMdFailed.value = true
+      return false
+    }
+    exportMdFailed.value = false
     justExportedMd.value = true
     clearTimeout(exportTimer)
     exportTimer = setTimeout(() => {
       if (!unmounted) justExportedMd.value = false
-    }, 1800)
-    return markdown
-  }
-
-  async function copyMarkdownDigest(payload) {
-    if (unmounted) return false
-    const seq = ++copySeq
-    const markdown = buildDietMarkdownDigest(payload)
-    const copied = await copyTextToClipboard(markdown)
-    if (unmounted || seq !== copySeq || !copied) return false
-    justCopiedMd.value = true
-    clearTimeout(copyTimer)
-    copyTimer = setTimeout(() => {
-      if (!unmounted && seq === copySeq) justCopiedMd.value = false
     }, 1800)
     return true
   }
 
   return {
     justExportedMd,
-    justCopiedMd,
+    exportMdFailed,
+    clearExportMdError,
     buildDietMarkdownDigest,
     downloadMarkdownDigest,
-    copyMarkdownDigest,
   }
 }

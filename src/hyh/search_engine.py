@@ -22,7 +22,12 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 from .ingestion_parsers import EMBEDDING_DIM, EMBEDDING_MODEL, _embedding_input_text, _hashed_chargram_embedding
 from .local_inference import active_embedding_spec, embed_texts
-from .security import open_private_file_nofollow, protect_private_directory, protect_private_files
+from .security import (
+    is_symlink_or_reparse_point,
+    open_private_file_nofollow,
+    protect_private_directory,
+    protect_private_files,
+)
 
 try:
     import numpy as _np  # type: ignore
@@ -105,7 +110,7 @@ def _is_corrupt_sqlite_error(exc: sqlite3.Error) -> bool:
 def _reject_sidecar_symlinks(path: Path) -> None:
     for suffix in ("", "-wal", "-shm", "-journal"):
         candidate = Path(f"{path}{suffix}")
-        if candidate.is_symlink():
+        if is_symlink_or_reparse_point(candidate):
             raise RuntimeError("Search sidecar path must not be a symbolic link.")
 
 

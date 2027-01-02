@@ -383,3 +383,132 @@ test('Contract C: explicit edge.cross_topic boolean overrides same-category brid
   assert.equal(links[0].lineStyle.type, 'solid', 'Same-category cross_topic=false edge renders solid even when bridge=true')
   assert.equal(links[1].lineStyle.type, 'dashed', 'Cross-topic edge renders dashed')
 })
+
+test('Round 23 chart legibility & interaction: roam=move, outlier compression, >=12px fonts, containLabel, clip=false, fallback categoryKey', () => {
+  const analysis = ready()
+  analysis.counts = { learning: 4, news: 2 }
+  const constellation = {
+    nodes: [
+      { id: 1, title: 'Cluster A', category: 'learning', x: -0.2, y: 0.1, dwell_ms: 180000 },
+      { id: 2, title: 'Cluster B', category: 'learning', x: 0.0, y: 0.0, dwell_ms: 160000 },
+      { id: 3, title: 'Cluster C', category: 'learning', x: 0.2, y: -0.1, dwell_ms: 140000 },
+      { id: 4, title: 'Cluster D', category: 'news', x: 0.1, y: 0.2, dwell_ms: 120000 },
+      { id: 5, title: 'Far Outlier', category: 'news', x: 25, y: -18, dwell_ms: 90000 },
+    ],
+    edges: [{ source: 1, target: 4, similarity: 0.72, bridge: true, cross_topic: true }],
+  }
+  const charts = buildCyberChartOptions({ analysis, category: 'global', settings, labels, constellation })
+  const graphSeries = charts.graph.series[0]
+  assert.equal(graphSeries.roam, 'move', 'Constellation must use roam: move so mouse wheel never hijacks page scroll')
+  assert.deepEqual(graphSeries.labelLayout, { hideOverlap: true, moveOverlap: 'shiftY' })
+
+  // Robust outlier compression prevents a single extreme coordinate from crushing clustered nodes
+  const xs = graphSeries.data.map(n => n.x)
+  const clusterXs = xs.slice(0, 4)
+  const clusterSpan = Math.max(...clusterXs) - Math.min(...clusterXs)
+  const totalSpan = Math.max(...xs) - Math.min(...xs)
+  assert.ok(clusterSpan / totalSpan > 0.15, `Clustered stars should retain readable spatial spread (got ${(clusterSpan / totalSpan).toFixed(3)})`)
+
+  // Repetition & sentiment grid containLabel + clip: false on line series + >= 12px axis/legend fonts
+  assert.equal(charts.repetition.grid.containLabel, true)
+  assert.equal(charts.repetition.series[0].clip, false)
+  assert.ok(charts.repetition.xAxis.axisLabel.fontSize >= 12)
+  assert.ok(charts.repetition.yAxis.axisLabel.fontSize >= 12)
+  assert.equal(charts.sentiment.grid.containLabel, true)
+  assert.ok(charts.sentiment.legend.textStyle.fontSize >= 12)
+  assert.ok(charts.sentiment.series.every(s => s.clip === false))
+
+  // Fallback graph exposes categoryKey on category nodes for click drilldown
+  const fallback = buildCyberChartOptions({ analysis, category: 'global', settings, labels, constellation: null })
+  const catNodes = fallback.graph.series[0].data.slice(1)
+  assert.ok(catNodes.every(n => typeof n.categoryKey === 'string' && n.categoryKey.length > 0))
+})
+
+test('Round 23.1 Constellation perimeter landmarks avoid sibling node collisions in dense clusters', () => {
+  const analysis = ready()
+  analysis.counts = { learning: 14, tools: 4, news: 4, social: 4 }
+  // Mirrors dense top-center cluster + bottom pair + far-right outlier layout
+  const nodes = [
+    { id: 1, title: 'Interior Hub Note', category: 'learning', x: 0.0, y: 0.0, dwell_ms: 480000 },
+    { id: 2, title: 'Cluster Neighbor A', category: 'learning', x: 0.08, y: 0.02, dwell_ms: 210000 },
+    { id: 3, title: 'Cluster Neighbor B', category: 'learning', x: 0.14, y: -0.02, dwell_ms: 190000 },
+    { id: 4, title: 'Cluster Neighbor C', category: 'learning', x: -0.06, y: 0.05, dwell_ms: 180000 },
+    { id: 5, title: 'Cluster Neighbor D', category: 'tools', x: 0.04, y: -0.08, dwell_ms: 170000 },
+    { id: 6, title: 'Cluster Neighbor E', category: 'tools', x: 0.12, y: 0.09, dwell_ms: 160000 },
+    { id: 7, title: 'Cluster Neighbor F', category: 'news', x: -0.10, y: -0.06, dwell_ms: 150000 },
+    { id: 8, title: 'Top-Left Perimeter Essay', category: 'learning', x: -0.45, y: -0.35, dwell_ms: 260000 },
+    { id: 9, title: 'Right Perimeter Guide', category: 'tools', x: 0.35, y: 0.15, dwell_ms: 240000 },
+    { id: 10, title: 'Bottom Isolated Essay', category: 'social', x: -0.05, y: 0.78, dwell_ms: 220000 },
+    { id: 11, title: 'Bottom Sibling Essay', category: 'social', x: -0.09, y: 0.82, dwell_ms: 110000 },
+    { id: 12, title: 'Far Right Outlier', category: 'news', x: 0.98, y: -0.18, dwell_ms: 95000 },
+  ]
+  const edges = [
+    { source: 1, target: 2, similarity: 0.82, bridge: false },
+    { source: 1, target: 3, similarity: 0.78, bridge: false },
+    { source: 1, target: 4, similarity: 0.76, bridge: false },
+    { source: 1, target: 5, similarity: 0.74, bridge: true, cross_topic: true },
+    { source: 8, target: 9, similarity: 0.68, bridge: true, cross_topic: true },
+  ]
+  const charts = buildCyberChartOptions({
+    analysis,
+    category: 'global',
+    settings,
+    labels,
+    constellation: { nodes, edges },
+  })
+  const data = charts.graph.series[0].data
+  const labeled = data.filter(n => n.label.show)
+  assert.ok(labeled.length >= 3 && labeled.length <= 4, `Expected 3–4 clear landmarks (got ${labeled.length})`)
+  // Interior hub surrounded on all sides must NOT be chosen ahead of clear perimeter landmarks
+  const interiorHub = data.find(n => n.itemId === 1)
+  assert.equal(interiorHub.label.show, false, 'Buried interior hub should yield to zero-collision perimeter landmarks')
+  // Every displayed label points into a collision-free direction relative to normalized siblings
+  const xs = data.map(n => n.x)
+  const ys = data.map(n => n.y)
+  const minX = Math.min(...xs), maxX = Math.max(...xs)
+  const minY = Math.min(...ys), maxY = Math.max(...ys)
+  for (const lm of labeled) {
+    const nx = (lm.x - minX) / (maxX - minX)
+    const ny = (lm.y - minY) / (maxY - minY)
+    const dir = lm.label.position
+    assert.ok(['left', 'right', 'top', 'bottom'].includes(dir))
+    const box = dir === 'right'
+      ? { x0: nx + 0.042, x1: nx + 0.352, y0: ny - 0.06, y1: ny + 0.06 }
+      : dir === 'left'
+        ? { x0: nx - 0.352, x1: nx - 0.042, y0: ny - 0.06, y1: ny + 0.06 }
+        : dir === 'top'
+          ? { x0: nx - 0.155, x1: nx + 0.155, y0: ny - 0.162, y1: ny - 0.042 }
+          : { x0: nx - 0.155, x1: nx + 0.155, y0: ny + 0.042, y1: ny + 0.162 }
+    const hits = data.filter(other => {
+      if (other.itemId === lm.itemId) return false
+      const ox = (other.x - minX) / (maxX - minX)
+      const oy = (other.y - minY) / (maxY - minY)
+      return ox >= box.x0 - 0.048 && ox <= box.x1 + 0.048 && oy >= box.y0 - 0.048 && oy <= box.y1 + 0.048
+    })
+    assert.equal(hits.length, 0, `Landmark "${lm.name}" (${dir}) collided with ${hits.length} sibling node(s)`)
+  }
+
+  // Square/letterboxed graph (aspect ~1.0): upper-left CJK landmark points LEFT into open whitespace instead of crossing sibling dots to its right
+  const squareNodes = [
+    { id: 101, title: 'Sub-Quadratic Sequence Modeling', category: 'learning', x: 0.0, y: 0.0, dwell_ms: 280000 },
+    { id: 102, title: '深夜热议：某品牌发布会现场参数争议全记录', category: 'news', x: 0.04, y: 0.18, dwell_ms: 260000 },
+    { id: 103, title: 'Upper Blue Sibling', category: 'news', x: 0.38, y: 0.16, dwell_ms: 140000 },
+    { id: 104, title: 'Center Green Sibling', category: 'learning', x: 0.50, y: 0.24, dwell_ms: 150000 },
+    { id: 105, title: 'Cluster Core A', category: 'tools', x: 0.52, y: 0.38, dwell_ms: 130000 },
+    { id: 106, title: 'Cluster Core B', category: 'tools', x: 0.60, y: 0.44, dwell_ms: 120000 },
+    { id: 107, title: '川西秋季徒步轻量化装备复盘清单', category: 'social', x: 0.46, y: 0.58, dwell_ms: 240000 },
+    { id: 108, title: '分享一套极简 Windows 窗口管理方案', category: 'learning', x: 0.42, y: 0.96, dwell_ms: 230000 },
+    { id: 109, title: 'Far Right Dot', category: 'social', x: 0.98, y: 0.20, dwell_ms: 80000 },
+  ]
+  const squareCharts = buildCyberChartOptions({
+    analysis,
+    category: 'global',
+    settings,
+    labels,
+    constellation: { nodes: squareNodes, edges: [] },
+  })
+  const cjkUpperLeft = squareCharts.graph.series[0].data.find(n => n.itemId === 102)
+  if (cjkUpperLeft.label.show) {
+    assert.notEqual(cjkUpperLeft.label.position, 'right', 'Upper-left CJK landmark in letterboxed graph must not point right across sibling dots')
+  }
+})

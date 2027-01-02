@@ -25,10 +25,13 @@ from .adaptive_routing import format_classifier_input
 from .ingestion_parsers import _embedding_input_text
 from .local_inference import (
     OnnxSequenceClassifier,
+    _MODEL_LOCK,
     _default_models_root,
+    _onnx_model_fingerprint,
     embed_texts,
     resolve_onnx_file,
 )
+from .security import is_symlink_or_reparse_point
 from .taste_curation import get_curated_category_map
 
 try:
@@ -42,7 +45,6 @@ _NON_HOST_SCHEME_RE = re.compile(
     r"^(?:mailto|javascript|data|about|blob|chrome|edge|file|view-source):",
     re.IGNORECASE,
 )
-_WORD_SPLIT_RE = re.compile(r"[a-z]+|[\u4e00-\u9fff]")
 logger = logging.getLogger(__name__)
 
 # Canonical alphabetical order matching classifier_train.build_label_mappings() and classifier.py.
@@ -189,7 +191,6 @@ def _sanitize_model_text(value: str) -> str:
 _COMPILED_DEFAULT_RULES: Optional[
     Tuple[List[Tuple[str, str, str, Pattern[str]]], List[Tuple[str, Pattern[str]]]]
 ] = None
-_SENTIMENT_TERM_CACHE: Dict[str, Optional[Pattern[str]]] = {}
 
 
 def _keyword_regex_fragment(keyword: str) -> str:
@@ -367,21 +368,6 @@ def _classify_by_rules(url: str, title: str, body: str) -> Optional[str]:
             if dom_pat.search(field_val):
                 return category
     return _vote_text_category(title_lower, body_lower, text_rules)
-
-
-def _term_match_spans(text: str, term: str) -> List[int]:
-    if term.isascii():
-        pat = _SENTIMENT_TERM_CACHE.get(term)
-        if pat is None:
-            pat = re.compile(rf"(?<![a-z]){re.escape(term)}(?![a-z])")
-            _SENTIMENT_TERM_CACHE[term] = pat
-        return [m.start() for m in pat.finditer(text)]
-    starts: List[int] = []
-    idx = text.find(term)
-    while idx != -1:
-        starts.append(idx)
-        idx = text.find(term, idx + len(term))
-    return starts
 
 
 def _is_negated(lowered: str, idx: int) -> bool:
@@ -712,27 +698,78 @@ class _LocalDietEvaluator:
         return _LocalReportWrapper(self._compute(frame))
 
 
+_CACHED_ONNX_CLASSIFIERS: Dict[str, Tuple[Tuple[Any, ...], OnnxSequenceClassifier]] = {}
+
+
 def _load_optional_onnx_classifier(
     env_var: str, default_subdir: str, default_labels: Dict[int, str], db_path: Path
 ) -> Optional[OnnxSequenceClassifier]:
     explicit = (os.environ.get(env_var) or "").strip()
     if explicit:
         target = Path(explicit).expanduser()
-        if resolve_onnx_file(target) is None:
+        resolved_file = resolve_onnx_file(target)
+        if resolved_file is None:
+            with _MODEL_LOCK:
+                _CACHED_ONNX_CLASSIFIERS.pop(default_subdir, None)
             raise RuntimeError(f"Configured {default_subdir} model could not be loaded")
-        return OnnxSequenceClassifier(target, default_id2label=default_labels)
-
-    candidate = _default_models_root(db_path) / default_subdir
-    if resolve_onnx_file(candidate) is not None:
         try:
-            return OnnxSequenceClassifier(candidate, default_id2label=default_labels)
+            cache_key: Tuple[Any, ...] = (
+                OnnxSequenceClassifier,
+                str(resolved_file.resolve()),
+                _onnx_model_fingerprint(resolved_file),
+                tuple(sorted(default_labels.items())),
+            )
+        except OSError as exc:
+            with _MODEL_LOCK:
+                _CACHED_ONNX_CLASSIFIERS.pop(default_subdir, None)
+            raise RuntimeError(
+                f"Configured {default_subdir} model could not be loaded ({type(exc).__name__})"
+            ) from None
+        with _MODEL_LOCK:
+            cached = _CACHED_ONNX_CLASSIFIERS.get(default_subdir)
+            if cached is not None and cached[0] == cache_key:
+                return cached[1]
+            try:
+                model = OnnxSequenceClassifier(target, default_id2label=default_labels)
+            except Exception:
+                _CACHED_ONNX_CLASSIFIERS.pop(default_subdir, None)
+                raise
+            _CACHED_ONNX_CLASSIFIERS[default_subdir] = (cache_key, model)
+            return model
+
+    default_root = _default_models_root(db_path)
+    if is_symlink_or_reparse_point(default_root):
+        with _MODEL_LOCK:
+            _CACHED_ONNX_CLASSIFIERS.pop(default_subdir, None)
+        return None
+    candidate = default_root / default_subdir
+    resolved_file = resolve_onnx_file(candidate)
+    if resolved_file is not None:
+        try:
+            cache_key = (
+                OnnxSequenceClassifier,
+                str(resolved_file.resolve()),
+                _onnx_model_fingerprint(resolved_file),
+                tuple(sorted(default_labels.items())),
+            )
+            with _MODEL_LOCK:
+                cached = _CACHED_ONNX_CLASSIFIERS.get(default_subdir)
+                if cached is not None and cached[0] == cache_key:
+                    return cached[1]
+                model = OnnxSequenceClassifier(candidate, default_id2label=default_labels)
+                _CACHED_ONNX_CLASSIFIERS[default_subdir] = (cache_key, model)
+                return model
         except Exception as exc:
+            with _MODEL_LOCK:
+                _CACHED_ONNX_CLASSIFIERS.pop(default_subdir, None)
             logger.warning(
                 "Default %s ONNX model failed to load (%s); falling back to rules",
                 default_subdir,
                 type(exc).__name__,
             )
             return None
+    with _MODEL_LOCK:
+        _CACHED_ONNX_CLASSIFIERS.pop(default_subdir, None)
     return None
 
 
@@ -787,16 +824,30 @@ def _format_onnx_classifier_input(model: OnnxSequenceClassifier, title: str, url
     )
 
 
-def classify_items_categories(rows: Sequence[Dict[str, Any]], *, db_path: Path) -> List[str]:
+def classify_items_categories(
+    rows: Sequence[Dict[str, Any]],
+    *,
+    db_path: Path,
+    fallback_on_onnx_error: bool = False,
+) -> List[str]:
     """Classify item rows into the 7 canonical lowercase dashboard category keys."""
     if not rows:
         return []
-    cls_onnx = _load_optional_onnx_classifier(
-        "IDM_CLASSIFIER_MODEL_PATH",
-        "classifier",
-        DEFAULT_CLASSIFIER_ID2LABEL,
-        db_path,
-    )
+    try:
+        cls_onnx = _load_optional_onnx_classifier(
+            "IDM_CLASSIFIER_MODEL_PATH",
+            "classifier",
+            DEFAULT_CLASSIFIER_ID2LABEL,
+            db_path,
+        )
+    except (RuntimeError, OSError, ValueError) as exc:
+        if not fallback_on_onnx_error:
+            raise
+        logger.warning(
+            "Configured classifier ONNX model failed to load (%s); falling back to rules/channel",
+            type(exc).__name__,
+        )
+        cls_onnx = None
 
     curated_cats = get_curated_category_map(
         db_path,
@@ -826,12 +877,21 @@ def classify_items_categories(rows: Sequence[Dict[str, Any]], *, db_path: Path) 
         results.append(_CANONICAL_CATEGORY_KEYS.get(fallback_cat.strip().lower(), "other"))
 
     if cls_onnx is not None and unmatched_indices:
-        preds = _run_onnx_predict_batch(
-            cls_onnx,
-            unmatched_inputs,
-            env_var="IDM_CLASSIFIER_MODEL_PATH",
-            model_label="classifier",
-        )
+        try:
+            preds = _run_onnx_predict_batch(
+                cls_onnx,
+                unmatched_inputs,
+                env_var="IDM_CLASSIFIER_MODEL_PATH",
+                model_label="classifier",
+            )
+        except Exception as exc:
+            if not fallback_on_onnx_error:
+                raise
+            logger.warning(
+                "Configured classifier ONNX inference failed (%s); falling back to rules/channel",
+                type(exc).__name__,
+            )
+            preds = None
         if preds is not None:
             unknown_count = 0
             for row_idx, (pred_label, _pred_conf, _dist) in zip(unmatched_indices, preds):

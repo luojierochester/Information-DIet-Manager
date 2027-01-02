@@ -31,7 +31,7 @@
         data-testid="continue-card"
       >
         <div class="card-domain-row">
-          <span class="domain-monogram" aria-hidden="true">{{ entry.monogram }}</span>
+          <span class="domain-monogram" :style="monogramStyle(entry.host)" aria-hidden="true">{{ entry.monogram }}</span>
           <span class="domain-host" :title="entry.host">{{ entry.host || t.unknown }}</span>
           <button
             type="button"
@@ -107,6 +107,7 @@ import {
 const props = defineProps({
   recordsItems: { type: Array, default: () => [] },
   categoryMap: { type: Object, default: null },
+  isLightMode: { type: Boolean, default: false },
   isSample: { type: Boolean, default: false },
   disabled: { type: Boolean, default: false },
   pendingIds: { type: [Array, Set], default: () => [] },
@@ -117,6 +118,29 @@ const props = defineProps({
 const emit = defineEmits(['mark-done', 'dismiss-item', 'inspect-item', 'dismiss-error'])
 
 const shelfItems = computed(() => selectContinueReadingItems(props.recordsItems, { categoryMap: props.categoryMap }))
+
+const MONOGRAM_TONES = [
+  { bg: 'rgba(104, 159, 135, 0.15)', fg: '#6bb395', lightFg: '#2a6f55' },
+  { bg: 'rgba(94, 158, 245, 0.15)', fg: '#78aef8', lightFg: '#255bb5' },
+  { bg: 'rgba(194, 160, 104, 0.16)', fg: '#d4ae72', lightFg: '#825d21' },
+  { bg: 'rgba(144, 130, 178, 0.16)', fg: '#a99ac9', lightFg: '#56457d' },
+  { bg: 'rgba(171, 132, 137, 0.16)', fg: '#c4979c', lightFg: '#7a494f' },
+  { bg: 'rgba(90, 150, 160, 0.16)', fg: '#72adb6', lightFg: '#26616a' },
+]
+
+function hashHost(str) {
+  let h = 0
+  for (let i = 0; i < str.length; i++) h = ((h << 5) - h + str.charCodeAt(i)) | 0
+  return Math.abs(h) % MONOGRAM_TONES.length
+}
+
+function monogramStyle(host) {
+  const tone = MONOGRAM_TONES[hashHost(host || 'archive')]
+  return {
+    backgroundColor: tone.bg,
+    color: props.isLightMode ? tone.lightFg : tone.fg,
+  }
+}
 
 function isPending(id) {
   if (props.pendingIds instanceof Set) {
@@ -157,10 +181,10 @@ function onPointerMove(event) {
 
 <style scoped>
 .continue-shelf {
-  padding: 22px 26px 24px;
+  padding: 20px 24px 22px;
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 14px;
 }
 
 :global(.spatial-shell[data-density="compact"] .continue-shelf) {
@@ -186,20 +210,21 @@ function onPointerMove(event) {
 
 .shelf-title {
   margin: 0;
-  font-size: 0.92rem;
-  font-weight: 580;
-  letter-spacing: -0.012em;
+  font-size: var(--type-card-head);
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  line-height: 1.35;
   color: var(--text-primary);
 }
 
 .shelf-sub {
-  font-size: 0.76rem;
+  font-size: var(--type-secondary);
   color: var(--text-tertiary);
 }
 
 .shelf-cap-pill {
-  font-size: 0.74rem;
-  font-weight: 500;
+  font-size: var(--type-caption);
+  font-weight: 520;
   font-variant-numeric: tabular-nums lining-nums;
   color: var(--text-tertiary);
   white-space: nowrap;
@@ -215,8 +240,8 @@ function onPointerMove(event) {
   border: 1px solid rgba(248, 113, 113, 0.36);
   background: rgba(248, 113, 113, 0.1);
   color: var(--text-primary);
-  font-size: 0.78rem;
-  line-height: 1.4;
+  font-size: var(--type-secondary);
+  line-height: 1.45;
 }
 
 .shelf-alert-dismiss {
@@ -225,7 +250,7 @@ function onPointerMove(event) {
   background: transparent;
   color: inherit;
   font: inherit;
-  font-size: 0.74rem;
+  font-size: var(--type-caption);
   padding: 3px 10px;
   cursor: pointer;
   flex-shrink: 0;
@@ -243,13 +268,16 @@ function onPointerMove(event) {
 .continue-card {
   display: flex;
   flex-direction: column;
-  gap: 12px;
-  padding: 15px 16px;
+  gap: 10px;
+  padding: 14px 16px;
   border-radius: var(--radius-lg);
   border: 1px solid var(--hairline);
-  background: var(--surface-subtle);
+  background: #16181d;
   min-width: 0;
   transition: border-color 0.2s ease, background-color 0.2s ease, opacity 0.22s var(--spring-out), transform 0.22s var(--spring-out);
+}
+:global(.spatial-shell.light-mode .continue-shelf .continue-card) {
+  background: #f7f6f3;
 }
 .continue-card:hover {
   border-color: var(--hairline-strong);
@@ -263,13 +291,11 @@ function onPointerMove(event) {
 }
 
 .domain-monogram {
-  width: 22px;
-  height: 22px;
-  border-radius: 6px;
-  border: 1px solid var(--hairline-strong);
-  background: var(--surface-card);
-  color: var(--text-secondary);
-  font-size: 0.72rem;
+  width: 24px;
+  height: 24px;
+  border-radius: 7px;
+  border: none;
+  font-size: var(--type-caption);
   font-weight: 600;
   display: inline-flex;
   align-items: center;
@@ -278,7 +304,8 @@ function onPointerMove(event) {
 }
 
 .domain-host {
-  font-size: 0.74rem;
+  font-size: var(--type-caption);
+  font-weight: 500;
   color: var(--text-tertiary);
   white-space: nowrap;
   overflow: hidden;
@@ -289,10 +316,10 @@ function onPointerMove(event) {
 
 .card-dismiss-btn {
   margin-left: auto;
-  width: 24px;
-  height: 24px;
-  min-width: 24px;
-  min-height: 24px;
+  width: 26px;
+  height: 26px;
+  min-width: 26px;
+  min-height: 26px;
   padding: 0;
   border-radius: 999px;
   border: 1px solid transparent;
@@ -321,9 +348,9 @@ function onPointerMove(event) {
 
 .card-title {
   margin: 0;
-  font-size: 0.87rem;
+  font-size: var(--type-body);
   font-weight: 540;
-  line-height: 1.44;
+  line-height: 1.46;
   color: var(--text-primary);
   display: -webkit-box;
   -webkit-line-clamp: 2;
@@ -342,7 +369,7 @@ function onPointerMove(event) {
 
 .progress-track {
   width: 100%;
-  height: 3px;
+  height: 4px;
   border-radius: 999px;
   background: rgba(255, 255, 255, 0.08);
   overflow: hidden;
@@ -368,7 +395,7 @@ function onPointerMove(event) {
   align-items: center;
   flex-wrap: wrap;
   gap: 5px;
-  font-size: 0.75rem;
+  font-size: var(--type-secondary);
   font-variant-numeric: tabular-nums lining-nums;
   color: var(--text-secondary);
 }
@@ -380,6 +407,7 @@ function onPointerMove(event) {
 .card-actions {
   display: flex;
   align-items: center;
+  justify-content: space-between;
   flex-wrap: wrap;
   gap: 8px;
   padding-top: 2px;
@@ -389,16 +417,19 @@ function onPointerMove(event) {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 4px;
-  height: 30px;
-  padding: 0 12px;
+  gap: 5px;
+  height: 32px;
+  padding: 0 13px;
   border-radius: var(--radius-pill);
   font: inherit;
-  font-size: 0.77rem;
+  font-size: var(--type-secondary);
   font-weight: 520;
   cursor: pointer;
   white-space: nowrap;
-  transition: background-color 0.16s ease, border-color 0.16s ease, color 0.16s ease, opacity 0.16s ease;
+  transition: background-color 0.16s ease, border-color 0.16s ease, color 0.16s ease, opacity 0.16s ease, transform 0.18s var(--spring-snappy);
+}
+.shelf-btn:active:not(:disabled) {
+  transform: scale(0.985);
 }
 .shelf-btn:disabled {
   opacity: 0.48;
@@ -406,17 +437,17 @@ function onPointerMove(event) {
 }
 
 .shelf-btn-primary {
-  border: 1px solid color-mix(in srgb, var(--primary-color) 36%, var(--hairline-strong));
-  background: color-mix(in srgb, var(--primary-color) 14%, var(--surface-card));
+  border: 1px solid color-mix(in srgb, var(--primary-color) 42%, var(--hairline-strong));
+  background: color-mix(in srgb, var(--primary-color) 16%, var(--surface-card));
   color: var(--text-primary);
 }
 .shelf-btn-primary:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--primary-color) 22%, var(--surface-card));
-  border-color: color-mix(in srgb, var(--primary-color) 52%, var(--hairline-strong));
+  background: color-mix(in srgb, var(--primary-color) 24%, var(--surface-card));
+  border-color: color-mix(in srgb, var(--primary-color) 56%, var(--hairline-strong));
 }
 
 .shelf-btn-ghost {
-  border: 1px solid var(--hairline);
+  border: 1px solid var(--hairline-strong);
   background: transparent;
   color: var(--text-secondary);
 }
@@ -427,7 +458,7 @@ function onPointerMove(event) {
 }
 
 .btn-arrow {
-  font-size: 0.74rem;
+  font-size: var(--type-caption);
   line-height: 1;
 }
 

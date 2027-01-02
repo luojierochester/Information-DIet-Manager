@@ -20,9 +20,12 @@ import math
 import os
 from pathlib import Path
 import re
+import stat
 import threading
 import unicodedata
 from typing import Any, Dict, List, Optional, Pattern, Sequence, Tuple
+
+from .security import is_symlink_or_reparse_point
 
 try:
     import numpy as _np  # type: ignore
@@ -403,14 +406,39 @@ class LightweightTokenizer:
 
 
 def resolve_onnx_file(model_path: Path) -> Optional[Path]:
-    """Return quantized or FP32 ONNX file if present, preferring INT8 quantized."""
-    if model_path.is_file() and model_path.suffix.lower() == ".onnx":
+    """Return quantized or FP32 ONNX file if present, preferring INT8 quantized.
+
+    Rejects symlinks and Windows junctions/reparse points on the target,
+    its parent directory (for direct ``.onnx`` files), or sibling ``.onnx.data``.
+    """
+    if not os.path.lexists(model_path) or is_symlink_or_reparse_point(model_path):
+        return None
+    try:
+        st = os.lstat(model_path)
+    except OSError:
+        return None
+    if stat.S_ISREG(st.st_mode) and model_path.suffix.lower() == ".onnx":
+        if is_symlink_or_reparse_point(model_path.parent):
+            return None
+        ext_data = Path(f"{model_path}.data")
+        if os.path.lexists(ext_data) and is_symlink_or_reparse_point(ext_data):
+            return None
         return model_path
-    if model_path.is_dir():
+    if stat.S_ISDIR(st.st_mode):
         for name in ("model_quantized.onnx", "model_int8.onnx", "model.onnx"):
             candidate = model_path / name
-            if candidate.is_file():
-                return candidate
+            if not os.path.lexists(candidate) or is_symlink_or_reparse_point(candidate):
+                continue
+            try:
+                cst = os.lstat(candidate)
+            except OSError:
+                continue
+            if not stat.S_ISREG(cst.st_mode):
+                continue
+            ext_data = Path(f"{candidate}.data")
+            if os.path.lexists(ext_data) and is_symlink_or_reparse_point(ext_data):
+                continue
+            return candidate
     return None
 
 
@@ -852,7 +880,10 @@ def configured_embedding_onnx_path(db_path: Optional[Path] = None) -> Optional[P
     raw = (os.environ.get("IDM_EMBEDDING_MODEL_PATH") or "").strip()
     if raw:
         return Path(raw).expanduser()
-    default_dir = _default_models_root(db_path) / "embedding"
+    default_root = _default_models_root(db_path)
+    if is_symlink_or_reparse_point(default_root):
+        return None
+    default_dir = default_root / "embedding"
     if resolve_onnx_file(default_dir) is not None:
         return default_dir
     return None
@@ -909,18 +940,33 @@ def get_active_onnx_embedder(db_path: Optional[Path] = None) -> Optional[OnnxTex
             raise RuntimeError("Configured ONNX embedding model could not be loaded")
         return None
     if _ort is None or _np is None:
+        with _MODEL_LOCK:
+            _CACHED_ONNX_EMBEDDER_KEY = None
+            _CACHED_ONNX_EMBEDDER = None
         if explicit:
             raise RuntimeError("onnxruntime and numpy are required for configured ONNX embedding model")
         return None
 
-    cache_key = f"{resolved_file.resolve()}:{_onnx_model_fingerprint(resolved_file, include_pooling=True)}"
-    with _MODEL_LOCK:
-        if _CACHED_ONNX_EMBEDDER_KEY == cache_key and _CACHED_ONNX_EMBEDDER is not None:
-            return _CACHED_ONNX_EMBEDDER
-        embedder = OnnxTextEmbedder(target)
-        _CACHED_ONNX_EMBEDDER_KEY = cache_key
-        _CACHED_ONNX_EMBEDDER = embedder
-        return embedder
+    try:
+        cache_key = f"{resolved_file.resolve()}:{_onnx_model_fingerprint(resolved_file, include_pooling=True)}"
+        with _MODEL_LOCK:
+            if _CACHED_ONNX_EMBEDDER_KEY == cache_key and _CACHED_ONNX_EMBEDDER is not None:
+                return _CACHED_ONNX_EMBEDDER
+            embedder = OnnxTextEmbedder(target)
+            _CACHED_ONNX_EMBEDDER_KEY = cache_key
+            _CACHED_ONNX_EMBEDDER = embedder
+            return embedder
+    except (RuntimeError, OSError, ValueError) as exc:
+        with _MODEL_LOCK:
+            _CACHED_ONNX_EMBEDDER_KEY = None
+            _CACHED_ONNX_EMBEDDER = None
+        if explicit:
+            raise
+        logger.warning(
+            "Default embedding ONNX model failed to load (%s); falling back to hybrid-concept-v2",
+            type(exc).__name__,
+        )
+        return None
 
 
 def active_embedding_spec(db_path: Optional[Path] = None) -> Tuple[str, int, str]:
@@ -949,6 +995,8 @@ def active_onnx_analysis_signature(db_path: Optional[Path] = None) -> Optional[D
     """Return file-stat fingerprint of active ONNX models, or None when none are mounted."""
     if _ort is None or _np is None:
         return None
+    default_root = _default_models_root(db_path)
+    default_root_safe = not is_symlink_or_reparse_point(default_root)
     sig: Dict[str, str] = {}
     for slot, env_var in (
         ("embedding", "IDM_EMBEDDING_MODEL_PATH"),
@@ -956,7 +1004,12 @@ def active_onnx_analysis_signature(db_path: Optional[Path] = None) -> Optional[D
         ("sentiment", "IDM_SENTIMENT_MODEL_PATH"),
     ):
         raw = (os.environ.get(env_var) or "").strip()
-        cand = Path(raw).expanduser() if raw else (_default_models_root(db_path) / slot)
+        if raw:
+            cand = Path(raw).expanduser()
+        elif default_root_safe:
+            cand = default_root / slot
+        else:
+            continue
         onnx_f = resolve_onnx_file(cand)
         if onnx_f is not None:
             sig[slot] = _onnx_model_fingerprint(onnx_f, include_pooling=(slot == "embedding"))
@@ -982,24 +1035,26 @@ def get_inference_status(conn: Any, db_path: Path) -> Dict[str, Any]:
         )
         embedding_config_error = True
 
+    default_root = _default_models_root(db_path)
+    default_root_safe = not is_symlink_or_reparse_point(default_root)
     cls_env = (os.environ.get("IDM_CLASSIFIER_MODEL_PATH") or "").strip()
-    cls_default = _default_models_root(db_path) / "classifier"
+    cls_default = default_root / "classifier"
     if cls_env:
         cls_cand = Path(cls_env).expanduser()
         cls_onnx = cls_cand if resolve_onnx_file(cls_cand) is not None else None
         cls_config_error = cls_onnx is None or not onnx_available
     else:
-        cls_onnx = cls_default if resolve_onnx_file(cls_default) is not None else None
+        cls_onnx = cls_default if (default_root_safe and resolve_onnx_file(cls_default) is not None) else None
         cls_config_error = False
 
     sent_env = (os.environ.get("IDM_SENTIMENT_MODEL_PATH") or "").strip()
-    sent_default = _default_models_root(db_path) / "sentiment"
+    sent_default = default_root / "sentiment"
     if sent_env:
         sent_cand = Path(sent_env).expanduser()
         sent_onnx = sent_cand if resolve_onnx_file(sent_cand) is not None else None
         sent_config_error = sent_onnx is None or not onnx_available
     else:
-        sent_onnx = sent_default if resolve_onnx_file(sent_default) is not None else None
+        sent_onnx = sent_default if (default_root_safe and resolve_onnx_file(sent_default) is not None) else None
         sent_config_error = False
 
     total_items = int(conn.execute("SELECT COUNT(*) FROM items").fetchone()[0])

@@ -29,7 +29,12 @@ import time
 from typing import Any, Dict, Iterable, List, Optional, Sequence
 from urllib.parse import urlsplit
 
-from .security import open_private_file_nofollow, protect_private_directory, protect_private_files
+from .security import (
+    is_symlink_or_reparse_point,
+    open_private_file_nofollow,
+    protect_private_directory,
+    protect_private_files,
+)
 
 VALID_CURATION_CATEGORIES = frozenset({
     "Learning",
@@ -97,7 +102,7 @@ def _is_memory_db(db_path: Path | str) -> bool:
 def _reject_sidecar_symlinks(path: Path) -> None:
     for suffix in ("", "-wal", "-shm", "-journal"):
         candidate = Path(f"{path}{suffix}")
-        if candidate.is_symlink():
+        if is_symlink_or_reparse_point(candidate):
             raise RuntimeError("Curation sidecar path must not be a symbolic link.")
 
 
@@ -446,7 +451,7 @@ def upsert_item_curation(
             None
             if clear_custom_tags
             else (
-                json.dumps(sanitized_tags, ensure_ascii=False)
+                (json.dumps(sanitized_tags, ensure_ascii=False) if sanitized_tags else None)
                 if sanitized_tags is not None
                 else cur_tags_json
             )

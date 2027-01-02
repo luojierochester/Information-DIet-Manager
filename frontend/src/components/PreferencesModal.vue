@@ -41,7 +41,7 @@
               aria-controls="pref-pane-connection"
               :tabindex="activeTab === 'connection' ? 0 : -1"
               data-testid="pref-tab-connection"
-              @click="$emit('update:activeTab', 'connection')"
+              @click="selectPrefTab('connection')"
             >
               <svg viewBox="0 0 24 24" width="16" height="16" stroke="currentColor" stroke-width="1.7" fill="none" aria-hidden="true">
                 <rect x="4" y="11" width="16" height="10" rx="2"></rect>
@@ -60,7 +60,7 @@
               aria-controls="pref-pane-appearance"
               :tabindex="activeTab === 'appearance' ? 0 : -1"
               data-testid="pref-tab-appearance"
-              @click="$emit('update:activeTab', 'appearance')"
+              @click="selectPrefTab('appearance')"
             >
               <svg viewBox="0 0 24 24" width="16" height="16" stroke="currentColor" stroke-width="1.7" fill="none" aria-hidden="true">
                 <circle cx="12" cy="12" r="4"></circle>
@@ -79,7 +79,7 @@
               aria-controls="pref-pane-engine"
               :tabindex="activeTab === 'engine' ? 0 : -1"
               data-testid="pref-tab-engine"
-              @click="$emit('update:activeTab', 'engine')"
+              @click="selectPrefTab('engine')"
             >
               <svg viewBox="0 0 24 24" width="16" height="16" stroke="currentColor" stroke-width="1.7" fill="none" aria-hidden="true">
                 <rect x="6" y="6" width="12" height="12" rx="2"></rect>
@@ -98,7 +98,7 @@
               aria-controls="pref-pane-vault"
               :tabindex="activeTab === 'vault' ? 0 : -1"
               data-testid="pref-tab-vault"
-              @click="$emit('update:activeTab', 'vault')"
+              @click="selectPrefTab('vault')"
             >
               <svg viewBox="0 0 24 24" width="16" height="16" stroke="currentColor" stroke-width="1.7" fill="none" aria-hidden="true">
                 <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
@@ -357,13 +357,23 @@
                 <div class="pane-section">
                   <div class="field-block window-days-field">
                     <label for="analysis-days">{{ t.windowDaysLabel }}</label>
-                    <select id="analysis-days" class="glass-select" v-model.number="analysisOptions.days" :disabled="analysisLoading" data-testid="analysis-days">
+                    <select
+                      id="analysis-days"
+                      class="glass-select"
+                      v-model.number="analysisOptions.days"
+                      :disabled="analysisLoading"
+                      data-testid="analysis-days"
+                      @change="onWindowDaysChange"
+                    >
                       <option :value="7">7 {{ t.daysUnit }}</option>
                       <option :value="14">14 {{ t.daysUnit }}</option>
                       <option :value="30">30 {{ t.daysUnit }}</option>
                       <option :value="90">90 {{ t.daysUnit }}</option>
                     </select>
                   </div>
+                  <p v-if="windowDaysDirty && analysisReady" class="hint-copy window-hint-cue" role="status" data-testid="window-days-hint">
+                    {{ t.windowChangedHint }}
+                  </p>
                 </div>
 
                 <!-- Everyday Section 2: Optional Sidecar AI Nutritionist (Default OFF) -->
@@ -420,7 +430,7 @@
                         <button
                           type="button"
                           class="glass-pill-btn mini-btn"
-                          :disabled="maintenance || nutritionSaving || nutritionTesting"
+                          :disabled="maintenance || nutritionSaving || nutritionTesting || nutritionProbing"
                           @click="$emit('probe-ollama')"
                           data-testid="probe-ollama"
                         >{{ nutritionProbing ? t.llmProbingBtn : t.llmProbeBtn }}</button>
@@ -444,6 +454,7 @@
                             {{ copiedModelCmdId === 'ollama-quick-pull' ? t.modelHubCopiedCmdBtn : t.modelHubCopyCmdBtn }}
                           </button>
                         </div>
+                        <p v-if="copyCmdError && copyCmdErrorTarget === 'ollama-quick-pull'" class="callout-banner is-error" role="alert" data-testid="copy-cmd-error">{{ copyCmdError }}</p>
                       </div>
                     </div>
 
@@ -674,7 +685,7 @@
                           {{ inferenceLoading ? t.loading : t.checkInferenceBtn }}
                         </button>
                         <button type="button" class="glass-pill-btn" @click="$emit('reindex-embeddings')" :disabled="maintenance" data-testid="reindex-embeddings">
-                          {{ t.reindexBtn }}
+                          {{ activeMaintenanceOp === 'reindex' ? t.runningOp : t.reindexBtn }}
                         </button>
                       </div>
 
@@ -817,6 +828,7 @@
                           </ul>
                         </div>
                       </div>
+                      <p v-if="copyCmdError && copyCmdErrorTarget !== 'ollama-quick-pull'" class="callout-banner is-error" role="alert" data-testid="copy-cmd-error">{{ copyCmdError }}</p>
                       <p v-if="modelsError" class="callout-banner" role="status" data-testid="model-hub-error">{{ modelsError }}</p>
                     </div>
                   </div>
@@ -859,7 +871,7 @@
                       :disabled="maintenance || !hasImportFile"
                       data-testid="import-submit"
                     >
-                      {{ t.importBtn }}
+                      {{ activeMaintenanceOp === 'import' ? t.runningOp : t.importBtn }}
                     </button>
                   </div>
 
@@ -882,7 +894,7 @@
                       </select>
                     </div>
                     <button type="button" class="glass-pill-btn" @click="$emit('export-download')" :disabled="maintenance" data-testid="export-download">
-                      {{ t.exportBtn }}
+                      {{ activeMaintenanceOp === 'export' ? t.runningOp : t.exportBtn }}
                     </button>
                   </div>
                 </div>
@@ -913,7 +925,7 @@
                       {{ recordsLoading ? t.loading : t.refresh }}
                     </button>
                     <button type="button" class="glass-pill-btn primary-btn" @click="$emit('backup')" :disabled="maintenance" data-testid="backup">
-                      {{ t.backup }}
+                      {{ activeMaintenanceOp === 'backup' ? t.runningOp : t.backup }}
                     </button>
                   </div>
 
@@ -932,7 +944,7 @@
                       />
                     </div>
                     <button type="button" class="glass-pill-btn" @click="$emit('restore')" :disabled="maintenance || !hasRestoreFile" data-testid="restore">
-                      {{ backupOptions.restoreMode === 'merge' ? t.restoreMergeBtn : t.restore }}
+                      {{ activeMaintenanceOp === 'restore' ? t.runningOp : (backupOptions.restoreMode === 'merge' ? t.restoreMergeBtn : t.restore) }}
                     </button>
                   </div>
 
@@ -951,7 +963,6 @@
                         #{{ item.id }} {{ item.title || t.untitled }}
                       </option>
                     </select>
-                    <span class="hint-copy">{{ t.selectionHint }}</span>
                   </div>
 
                   <div class="btn-row">
@@ -962,7 +973,7 @@
                       :disabled="maintenance || !deleteRecordId"
                       data-testid="delete-record"
                     >
-                      {{ t.deleteRecord }}
+                      {{ activeMaintenanceOp === 'delete-record' ? t.runningOp : t.deleteRecord }}
                     </button>
                     <button
                       type="button"
@@ -971,7 +982,7 @@
                       :disabled="maintenance"
                       data-testid="delete-all"
                     >
-                      {{ t.deleteAll }}
+                      {{ activeMaintenanceOp === 'delete-all' ? t.runningOp : t.deleteAll }}
                     </button>
                   </div>
                 </div>
@@ -993,7 +1004,6 @@
                   </summary>
 
                   <div class="advanced-body" data-testid="diagnostics-panel">
-                    <h4>{{ t.diagnosticsTitle }}</h4>
                     <p class="hint-copy">{{ t.diagnosticsHint }}</p>
                     <p class="status-micro ok-micro">{{ t.diagnosticsPrivacyNote }}</p>
                     <div class="btn-row">
@@ -1082,8 +1092,10 @@ const props = defineProps({
   pairingsLoading: { type: Boolean, default: false },
   resolvingPairingId: { type: String, default: '' },
   maintenance: { type: Boolean, default: false },
+  activeMaintenanceOp: { type: String, default: '' },
   maintenanceMessage: { type: String, default: '' },
   analysisLoading: { type: Boolean, default: false },
+  analysisReady: { type: Boolean, default: false },
   analysisOptions: { type: Object, required: true },
   exportOptions: { type: Object, required: true },
   backupOptions: { type: Object, required: true },
@@ -1162,6 +1174,8 @@ const emit = defineEmits([
   'restore',
   'delete-record',
   'delete-all',
+  'window-days-changed',
+  'clear-maintenance-message',
 ])
 
 const modalRef = ref(null)
@@ -1172,6 +1186,9 @@ const scrollFadeTop = ref(false)
 const scrollFadeBottom = ref(false)
 const isCompactViewport = ref(false)
 const copiedModelCmdId = ref('')
+const copyCmdError = ref('')
+const copyCmdErrorTarget = ref('')
+const windowDaysDirty = ref(false)
 const manualOllamaModel = ref(false)
 const customOllamaUrlOpen = ref(false)
 let copiedCmdTimer = null
@@ -1189,6 +1206,19 @@ function resetCopiedModelCmd() {
   copyCmdSeq++
   clearTimeout(copiedCmdTimer)
   copiedModelCmdId.value = ''
+  copyCmdError.value = ''
+  copyCmdErrorTarget.value = ''
+}
+function selectPrefTab(tab) {
+  if (tab === props.activeTab) return
+  copyCmdError.value = ''
+  copyCmdErrorTarget.value = ''
+  emit('clear-maintenance-message')
+  emit('update:activeTab', tab)
+}
+function onWindowDaysChange() {
+  windowDaysDirty.value = true
+  emit('window-days-changed')
 }
 function onCompactMediaChange(event) {
   isCompactViewport.value = Boolean(event.matches)
@@ -1215,9 +1245,16 @@ function modelTierLabel(tier) {
 
 async function copyModelCommand(id, command) {
   if (!command || unmounted || !props.open) return
+  copyCmdError.value = ''
+  copyCmdErrorTarget.value = ''
   const seq = ++copyCmdSeq
   const ok = await copyTextToClipboard(command)
-  if (unmounted || !props.open || !props.connected || seq !== copyCmdSeq || !ok) return
+  if (unmounted || !props.open || !props.connected || seq !== copyCmdSeq) return
+  if (!ok) {
+    copyCmdErrorTarget.value = id
+    copyCmdError.value = props.t.copyFailedMsg
+    return
+  }
   copiedModelCmdId.value = id
   clearTimeout(copiedCmdTimer)
   copiedCmdTimer = setTimeout(() => {
@@ -1314,7 +1351,7 @@ function onTablistKeydown(event) {
   else if (event.key === 'ArrowDown' || event.key === 'ArrowRight') nextIdx = (idx + 1) % PREF_TABS.length
   else nextIdx = (idx - 1 + PREF_TABS.length) % PREF_TABS.length
   const nextTab = PREF_TABS[nextIdx]
-  emit('update:activeTab', nextTab)
+  selectPrefTab(nextTab)
   nextTick(() => {
     modalRef.value?.querySelector(`[data-testid="pref-tab-${nextTab}"]`)?.focus()
   })
@@ -1558,6 +1595,7 @@ watch(
       modalRef.value?.focus()
     } else {
       resetCopiedModelCmd()
+      windowDaysDirty.value = false
       scrollFadeTop.value = false
       scrollFadeBottom.value = false
     }
@@ -1565,9 +1603,19 @@ watch(
 )
 
 watch(
+  () => props.analysisLoading,
+  loading => {
+    if (loading) windowDaysDirty.value = false
+  }
+)
+
+watch(
   () => props.connected,
   isConn => {
-    if (!isConn) resetCopiedModelCmd()
+    if (!isConn) {
+      resetCopiedModelCmd()
+      windowDaysDirty.value = false
+    }
   }
 )
 </script>
@@ -1586,9 +1634,9 @@ watch(
 }
 
 .preferences-modal {
-  width: min(760px, 94vw);
-  min-height: min(440px, 84dvh);
-  max-height: min(580px, 84dvh);
+  width: min(800px, 94vw);
+  min-height: min(460px, 86dvh);
+  max-height: min(640px, 86dvh);
   background: var(--glass-bg-elevated);
   box-shadow: var(--glass-inner-bevel), var(--glass-shadow);
   display: flex;
@@ -1599,7 +1647,7 @@ watch(
 }
 
 .pref-sidebar {
-  width: 196px;
+  width: 204px;
   flex-shrink: 0;
   padding: 22px 12px 18px;
   border-right: 1px solid var(--hairline);
@@ -1628,7 +1676,7 @@ watch(
   flex-shrink: 0;
 }
 .pref-brand-title {
-  font-size: 0.86rem;
+  font-size: var(--type-body, 0.90625rem);
   font-weight: 640;
   color: var(--text-primary);
 }
@@ -1644,13 +1692,13 @@ watch(
   align-items: center;
   gap: 10px;
   width: 100%;
-  padding: 8px 11px;
+  padding: 9px 11px;
   border-radius: 9px;
   border: none;
   background: transparent;
   color: var(--text-secondary);
   font: inherit;
-  font-size: 0.84rem;
+  font-size: var(--type-control, 0.875rem);
   font-weight: 510;
   cursor: pointer;
   text-align: left;
@@ -1686,8 +1734,8 @@ watch(
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  font-size: 0.74rem;
-  padding: 3px 10px;
+  font-size: var(--type-caption, 0.75rem);
+  padding: 4px 10px;
   border-radius: 999px;
   border: 1px solid var(--hairline);
   color: var(--text-tertiary);
@@ -1728,7 +1776,7 @@ watch(
 }
 .pref-header h3 {
   margin: 0;
-  font-size: 1.02rem;
+  font-size: var(--type-title, 1.0625rem);
   font-weight: 640;
   letter-spacing: -0.015em;
 }
@@ -1811,7 +1859,7 @@ watch(
 }
 .pane-section h4 {
   margin: 0;
-  font-size: 0.88rem;
+  font-size: var(--type-body, 0.9375rem);
   font-weight: 620;
   color: var(--text-primary);
 }
@@ -1830,7 +1878,7 @@ watch(
 }
 .field-block label,
 .field-block .field-label {
-  font-size: 0.78rem;
+  font-size: var(--type-secondary, 0.8125rem);
   font-weight: 560;
   color: var(--text-secondary);
 }
@@ -1857,20 +1905,24 @@ watch(
 
 .hint-copy {
   margin: 0;
-  font-size: 0.79rem;
+  font-size: var(--type-secondary, 0.8125rem);
   line-height: 1.55;
   color: var(--text-tertiary);
 }
+.window-hint-cue {
+  color: var(--accent-ink);
+}
 .status-micro {
-  font-size: 0.77rem;
+  font-size: var(--type-secondary, 0.8125rem);
   color: var(--text-tertiary);
 }
 
 .callout-banner {
   margin: 0;
-  padding: 8px 12px;
+  padding: 9px 12px;
   border-radius: var(--radius-md);
-  font-size: 0.81rem;
+  font-size: 0.84375rem;
+  line-height: 1.5;
   background: color-mix(in srgb, var(--primary-color) 10%, var(--glass-bg-subtle));
   border-left: 2px solid var(--primary-color);
   color: var(--text-primary);
@@ -1901,7 +1953,7 @@ watch(
   background: transparent;
   padding: 0;
   font: inherit;
-  font-size: 0.74rem;
+  font-size: var(--type-caption, 0.75rem);
   font-weight: 560;
   color: var(--ink-rose);
   cursor: pointer;
@@ -1932,9 +1984,9 @@ watch(
 }
 .seg-option {
   text-align: center;
-  padding: 5px 8px;
+  padding: 6px 8px;
   border-radius: 7px;
-  font-size: 0.8rem;
+  font-size: var(--type-secondary, 0.8125rem);
   color: var(--text-tertiary);
   transition: all 0.18s ease;
 }
@@ -2020,12 +2072,12 @@ watch(
 .telemetry-card {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  padding: 10px 12px;
+  gap: 7px;
+  padding: 11px 13px;
   border-radius: 10px;
   background: var(--input-bg);
   border: 1px solid var(--hairline);
-  font-size: 0.8rem;
+  font-size: var(--type-secondary, 0.8125rem);
 }
 .telemetry-kv {
   display: flex;
@@ -2036,11 +2088,11 @@ watch(
 .mini-pills {
   display: flex;
   flex-wrap: wrap;
-  gap: 5px;
+  gap: 6px;
 }
 .micro-pill {
-  font-size: 0.72rem;
-  padding: 2px 8px;
+  font-size: var(--type-caption, 0.75rem);
+  padding: 2px 9px;
   border-radius: 999px;
   background: var(--glass-bg-subtle);
   border: 1px solid var(--hairline);
@@ -2060,11 +2112,11 @@ watch(
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 7px 11px;
+  padding: 8px 11px;
   border-radius: 9px;
   background: var(--input-bg);
   border: 1px solid var(--hairline);
-  font-size: 0.79rem;
+  font-size: var(--type-secondary, 0.8125rem);
 }
 .code-chip {
   color: var(--accent-ink);
@@ -2074,12 +2126,12 @@ watch(
   gap: 6px;
 }
 .mini-btn {
-  padding: 3px 10px;
-  font-size: 0.74rem;
+  padding: 4px 11px;
+  font-size: var(--type-caption, 0.75rem);
 }
 .file-input {
   padding: 6px 8px;
-  font-size: 0.78rem;
+  font-size: var(--type-secondary, 0.8125rem);
 }
 
 .llm-mode-tabs {
@@ -2096,9 +2148,9 @@ watch(
   background: transparent;
   color: var(--text-secondary);
   border-radius: 7px;
-  padding: 6px 8px;
+  padding: 7px 8px;
   font: inherit;
-  font-size: 0.76rem;
+  font-size: var(--type-secondary, 0.8125rem);
   font-weight: 560;
   cursor: pointer;
   transition: background 0.16s ease, color 0.16s ease, border-color 0.16s ease;
@@ -2125,8 +2177,8 @@ watch(
   display: flex;
   align-items: flex-start;
   gap: 8px;
-  font-size: 0.76rem;
-  line-height: 1.45;
+  font-size: var(--type-secondary, 0.8125rem);
+  line-height: 1.5;
   color: var(--text-secondary);
   cursor: pointer;
 }
@@ -2162,7 +2214,7 @@ watch(
   display: inline-flex;
   align-items: center;
   gap: 7px;
-  font-size: 0.79rem;
+  font-size: var(--type-secondary, 0.8125rem);
   color: var(--text-secondary);
 }
 .ollama-status-line.is-ready {
@@ -2190,7 +2242,7 @@ watch(
   background: transparent;
   padding: 0;
   font: inherit;
-  font-size: 0.74rem;
+  font-size: var(--type-caption, 0.75rem);
   font-weight: 520;
   color: var(--accent-ink);
   cursor: pointer;
@@ -2202,14 +2254,14 @@ watch(
   border-radius: 9px;
   border: 1px solid var(--hairline);
   background: var(--glass-bg-subtle);
-  padding: 7px 11px;
+  padding: 8px 12px;
 }
 .inline-disclosure-summary {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  font-size: 0.76rem;
+  font-size: var(--type-secondary, 0.8125rem);
   font-weight: 520;
   color: var(--text-secondary);
   cursor: pointer;
@@ -2228,7 +2280,7 @@ watch(
 }
 .disclosure-meta-url {
   font-family: ui-monospace, 'SF Mono', 'JetBrains Mono', 'Cascadia Code', monospace;
-  font-size: 0.71rem;
+  font-size: var(--type-caption, 0.75rem);
   color: var(--text-tertiary);
   min-width: 0;
   overflow: hidden;
@@ -2276,12 +2328,12 @@ watch(
   min-width: 0;
 }
 .advanced-summary-title {
-  font-size: 0.82rem;
+  font-size: var(--type-control, 0.875rem);
   font-weight: 580;
   color: var(--text-primary);
 }
 .advanced-summary-hint {
-  font-size: 0.73rem;
+  font-size: var(--type-caption, 0.75rem);
   color: var(--text-tertiary);
 }
 .advanced-chevron {
@@ -2326,7 +2378,7 @@ watch(
   border-top: 1px solid var(--hairline);
 }
 .model-subhead {
-  font-size: 0.74rem;
+  font-size: var(--type-caption, 0.75rem);
   font-weight: 560;
   color: var(--text-secondary);
 }
@@ -2346,11 +2398,11 @@ watch(
   display: flex;
   flex-direction: column;
   gap: 6px;
-  padding: 8px 10px;
+  padding: 9px 11px;
   border-radius: 9px;
   background: var(--glass-bg-subtle);
   border: 1px solid var(--hairline);
-  font-size: 0.78rem;
+  font-size: var(--type-secondary, 0.8125rem);
 }
 .catalog-row-top {
   display: flex;
@@ -2368,8 +2420,8 @@ watch(
 }
 .cmd-code {
   font-family: ui-monospace, 'SF Mono', 'JetBrains Mono', 'Cascadia Code', monospace;
-  font-size: 0.72rem;
-  padding: 3px 7px;
+  font-size: var(--type-caption, 0.75rem);
+  padding: 3px 8px;
   border-radius: 6px;
   background: var(--input-bg);
   border: 1px solid var(--hairline);

@@ -188,7 +188,8 @@ def test_unified_static_ui_path_safety_and_single_use_desktop_bootstrap(tmp_path
         assert "script-src 'self'" in csp
         assert "object-src 'none'" in csp
         assert "frame-ancestors 'none'" in csp
-        assert "https://[::1]:*" in csp
+        assert "connect-src 'self' http://127.0.0.1:* http://localhost:* https://127.0.0.1:* https://localhost:*" in csp
+        assert "[::1]" not in csp
         assert "'unsafe-eval'" not in csp
         assert unified.head("/").status_code == 200
         (fake_dist / "favicon.svg").write_text("<svg xmlns='http://www.w3.org/2000/svg'></svg>", encoding="utf-8")

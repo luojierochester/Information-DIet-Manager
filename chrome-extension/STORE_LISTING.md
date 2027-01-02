@@ -106,9 +106,9 @@ Check all 3 certifications in the CWS Developer Dashboard:
 3. Click the extension toolbar icon: verify popup resting height is compact (≤ 540px) with advanced settings collapsed under `过滤与连接设置`. Click `隐私说明 ↗` to inspect the bundled local formatted policy (`privacy.html`).
 4. To test end-to-end collection locally without personal data:
    - Start the open-source companion FastAPI backend on `http://127.0.0.1:8000` with a temporary synthetic `IDM_DB_PATH` and freshly generated tokens (or run `npm --prefix chrome-extension run test:e2e` with `IDM_TEST_PYTHON` pointing to the isolated Python venv).
-   - Expand `过滤与连接设置` → click `一键握手配对本机工作台` **before** granting any external website permission → confirm loopback PKCE pairing succeeds immediately, token input remains write-only (`已配对（留空保持不变）`), and `断开配对` is available.
+   - Expand `过滤与连接设置` → click `配对本机工作台` **before** granting any external website permission → confirm loopback PKCE pairing succeeds immediately, token input remains write-only (`已配对（留空保持不变）`), and `断开配对` is available.
    - Visit any non-loopback HTTP/HTTPS article page (no password input), open the popup, and click **仅授权当前站点** (or **授权所有网页**). Approve Chrome's runtime permission prompt and confirm immediate capture (no reload needed) syncing strictly to `http://127.0.0.1:<port>/collect`.
-   - Confirm ungranted sites show `尚未授权此站` + `授权此站` and receive zero script injection; confirm revoking a site via `撤销此站授权` or `chrome://extensions/` immediately shrinks/unregisters the dynamic script and clears `tabUrlHistory`.
+   - Confirm ungranted sites show `尚未授权此站` + `授权此站` and receive zero script injection; confirm revoking a site via `撤销授权` or `chrome://extensions/` immediately shrinks/unregisters the dynamic script and clears `tabUrlHistory`.
    - Visit a granted major portal homepage (e.g., `zhihu.com/hot`): confirm the popup badge shows `瀑布流仅计节律` and only origin-level dwell/scroll telemetry posts to `/collect/feed`.
    - Confirm `chrome://extensions` shows zero CSP or manifest errors and incognito mode is disallowed.
 
@@ -118,7 +118,7 @@ Check all 3 certifications in the CWS Developer Dashboard:
 Implemented in `v0.6.0` (see `OPTIONAL_HOST_PERMISSIONS_MIGRATION.md`):
 1. Moved `http://*/*` and `https://*/*` from `host_permissions` to `optional_host_permissions`, keeping strictly loopback origins (`127.0.0.1`, `localhost`, `[::1]` HTTP/HTTPS) in `host_permissions`.
 2. Removed static `content_scripts` and added serialized dynamic registration (`chrome.scripting.registerContentScripts`, ID `idm-collector-content`, `persistAcrossSessions: true`, `allFrames: false`, all 10 loopback `excludeMatches`, plus one-shot `executeScript` for newly granted active tabs and `permissions.onRemoved` revocation cleanup).
-3. Added the two-button least-privilege consent banner (`仅授权当前站点` / `授权所有网页`), truthful `尚未授权此站` site card state with `授权此站` / `撤销此站授权`, and Settings granted-scope summary + revoke controls.
+3. Added the two-button least-privilege consent banner (`仅授权当前站点` / `授权所有网页`), truthful `尚未授权此站` site card state with `授权此站` / `撤销授权`, and Settings granted-scope summary + revoke controls.
 
 ---
 

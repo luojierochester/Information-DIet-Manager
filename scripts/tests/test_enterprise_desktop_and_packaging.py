@@ -1059,3 +1059,198 @@ def test_run_desktop_version_ipc_wakeup_autostart_guards_no_redirect_and_scoped_
     assert "v0.6.0" in bpw.QUICKSTART_TXT
     assert "仅授权当前站点" in bpw.QUICKSTART_TXT
     assert "授权所有网站" in bpw.QUICKSTART_TXT
+
+
+def test_r23_desktop_build_timeout_and_win32_tray_cleanup_hardening(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    # 1. _ensure_frontend_dist passes an explicit timeout=600 to both npm ci and npm run build
+    fake_root = tmp_path / "repo"
+    (fake_root / "frontend").mkdir(parents=True)
+    calls: list[tuple[list[str], dict[str, object]]] = []
+
+    def _fake_check_call(cmd, **kwargs):
+        calls.append((list(cmd), dict(kwargs)))
+        return 0
+
+    monkeypatch.delenv("IDM_FRONTEND_DIST", raising=False)
+    monkeypatch.setattr(run_desktop, "PROJECT_ROOT", fake_root)
+    monkeypatch.setattr(run_desktop.shutil, "which", lambda _name: "npm")
+    monkeypatch.setattr(run_desktop.subprocess, "check_call", _fake_check_call)
+
+    dist_dir = run_desktop._ensure_frontend_dist()
+    assert dist_dir == fake_root / "frontend" / "dist"
+    assert len(calls) == 2
+    assert calls[0][0][-1] == "ci" and calls[0][1].get("timeout") == 600
+    assert calls[1][0][-2:] == ["run", "build"] and calls[1][1].get("timeout") == 600
+
+    # 2. Win32 tray host calls UnregisterClassW on Shell_NotifyIconW(NIM_ADD) & SetTimer failures,
+    #    and check_native_pairing_prompt catches Thread.start() failures safely inside WNDPROC.
+    if os.name == "nt":
+        import ctypes
+
+        class _FakeFn:
+            def __init__(self, impl):
+                self._impl = impl
+                self.argtypes = None
+                self.restype = None
+
+            def __call__(self, *args):
+                return self._impl(*args)
+
+        def _run_tray_with_fakes(*, nim_add_ok: int, set_timer_ok: int, dispatch_timer: bool = False):
+            events: list[str] = []
+            captured_wndproc: list[object] = []
+
+            class _FakeKernel32:
+                GetModuleHandleW = _FakeFn(lambda _name: 0x1000)
+
+            class _FakeUser32:
+                DefWindowProcW = _FakeFn(lambda *_a: 0)
+                RegisterWindowMessageW = _FakeFn(lambda _m: 0xC001)
+                RegisterClassExW = _FakeFn(
+                    lambda wc_ptr: (
+                        captured_wndproc.append(wc_ptr._obj.lpfnWndProc),
+                        events.append("RegisterClassExW"),
+                        1,
+                    )[-1]
+                )
+                UnregisterClassW = _FakeFn(lambda _c, _h: (events.append("UnregisterClassW"), 1)[-1])
+                CreateWindowExW = _FakeFn(lambda *_a: (events.append("CreateWindowExW"), 0x2000)[-1])
+                CreatePopupMenu = _FakeFn(lambda: 1)
+                AppendMenuW = _FakeFn(lambda *_a: 1)
+                GetCursorPos = _FakeFn(lambda *_a: 1)
+                SetForegroundWindow = _FakeFn(lambda *_a: 1)
+                TrackPopupMenu = _FakeFn(lambda *_a: 0)
+                DestroyMenu = _FakeFn(lambda *_a: 1)
+                DestroyWindow = _FakeFn(lambda _h: (events.append("DestroyWindow"), 1)[-1])
+                PostMessageW = _FakeFn(lambda *_a: 1)
+                PostQuitMessage = _FakeFn(lambda _c: None)
+                LoadImageW = _FakeFn(lambda *_a: 0)
+                LoadIconW = _FakeFn(lambda *_a: 0x3000)
+                DestroyIcon = _FakeFn(lambda _i: 1)
+                SetTimer = _FakeFn(lambda *_a: set_timer_ok)
+                KillTimer = _FakeFn(lambda *_a: (events.append("KillTimer"), 1)[-1])
+                GetMessageW = _FakeFn(lambda *_a: 0)
+                TranslateMessage = _FakeFn(lambda *_a: 1)
+                DispatchMessageW = _FakeFn(lambda *_a: 0)
+
+            class _FakeShell32:
+                Shell_NotifyIconW = _FakeFn(
+                    lambda msg, _nid: (
+                        events.append(f"Shell_NotifyIconW:{msg}"),
+                        nim_add_ok if msg == 0 else 1,
+                    )[-1]
+                )
+
+            fake_windll = types.SimpleNamespace(
+                user32=_FakeUser32(),
+                shell32=_FakeShell32(),
+                kernel32=_FakeKernel32(),
+            )
+            fake_server = types.SimpleNamespace(should_exit=False)
+            fake_thread = types.SimpleNamespace(is_alive=lambda: True)
+            monkeypatch.setattr(ctypes, "windll", fake_windll)
+
+            if dispatch_timer:
+                def _get_msg_once(*_a):
+                    if captured_wndproc:
+                        # Invoke WM_TIMER (0x0113), TIMER_PAIRING (1) directly via WNDPROC
+                        captured_wndproc[0](0x2000, 0x0113, 1, 0)
+                    return 0
+
+                fake_windll.user32.GetMessageW = _FakeFn(_get_msg_once)
+
+            rc = run_desktop._run_windows_tray_loop(
+                18000,
+                fake_server,
+                fake_thread,
+                db_path=tmp_path / "tray.sqlite3",
+            )
+            return rc, events
+
+        # (a) Shell_NotifyIconW(NIM_ADD) failure & (b) SetTimer failure must UnregisterClassW
+        def _run_expect_fail(nim_add_ok: int, set_timer_ok: int, match: str) -> list[str]:
+            events: list[str] = []
+
+            class _FakeKernel32:
+                GetModuleHandleW = _FakeFn(lambda _name: 0x1000)
+
+            class _FakeUser32:
+                DefWindowProcW = _FakeFn(lambda *_a: 0)
+                RegisterWindowMessageW = _FakeFn(lambda _m: 0xC001)
+                RegisterClassExW = _FakeFn(lambda _wc: (events.append("RegisterClassExW"), 1)[-1])
+                UnregisterClassW = _FakeFn(lambda _c, _h: (events.append("UnregisterClassW"), 1)[-1])
+                CreateWindowExW = _FakeFn(lambda *_a: (events.append("CreateWindowExW"), 0x2000)[-1])
+                CreatePopupMenu = _FakeFn(lambda: 1)
+                AppendMenuW = _FakeFn(lambda *_a: 1)
+                GetCursorPos = _FakeFn(lambda *_a: 1)
+                SetForegroundWindow = _FakeFn(lambda *_a: 1)
+                TrackPopupMenu = _FakeFn(lambda *_a: 0)
+                DestroyMenu = _FakeFn(lambda *_a: 1)
+                DestroyWindow = _FakeFn(lambda _h: (events.append("DestroyWindow"), 1)[-1])
+                PostMessageW = _FakeFn(lambda *_a: 1)
+                PostQuitMessage = _FakeFn(lambda _c: None)
+                LoadImageW = _FakeFn(lambda *_a: 0)
+                LoadIconW = _FakeFn(lambda *_a: 0x3000)
+                DestroyIcon = _FakeFn(lambda _i: 1)
+                SetTimer = _FakeFn(lambda *_a: set_timer_ok)
+                KillTimer = _FakeFn(lambda *_a: 1)
+                GetMessageW = _FakeFn(lambda *_a: 0)
+                TranslateMessage = _FakeFn(lambda *_a: 1)
+                DispatchMessageW = _FakeFn(lambda *_a: 0)
+
+            class _FakeShell32:
+                Shell_NotifyIconW = _FakeFn(
+                    lambda msg, _nid: (
+                        events.append(f"Shell_NotifyIconW:{msg}"),
+                        nim_add_ok if msg == 0 else 1,
+                    )[-1]
+                )
+
+            monkeypatch.setattr(
+                ctypes,
+                "windll",
+                types.SimpleNamespace(user32=_FakeUser32(), shell32=_FakeShell32(), kernel32=_FakeKernel32()),
+            )
+            with pytest.raises(RuntimeError, match=match):
+                run_desktop._run_windows_tray_loop(
+                    18000,
+                    types.SimpleNamespace(should_exit=False),
+                    types.SimpleNamespace(is_alive=lambda: True),
+                    db_path=tmp_path / "tray.sqlite3",
+                )
+            return events
+
+        ev_nim = _run_expect_fail(nim_add_ok=0, set_timer_ok=1, match="notification area")
+        assert "DestroyWindow" in ev_nim and "UnregisterClassW" in ev_nim
+        assert ev_nim.index("DestroyWindow") < ev_nim.index("UnregisterClassW")
+
+        ev_timer = _run_expect_fail(nim_add_ok=1, set_timer_ok=0, match="pairing prompt timer")
+        assert "Shell_NotifyIconW:2" in ev_timer
+        assert "DestroyWindow" in ev_timer and "UnregisterClassW" in ev_timer
+        assert ev_timer.index("DestroyWindow") < ev_timer.index("UnregisterClassW")
+
+        # (c) Thread.start() failure inside WM_TIMER check_native_pairing_prompt must not raise out of WNDPROC
+        from src.hyh import pairing as pairing_mod
+
+        reset_ids: list[str] = []
+        fake_pairing = types.SimpleNamespace(
+            next_unprompted_for_native_dialog=lambda: {"request_id": "req-r23-1", "verification_code": "123-456"},
+            reset_native_prompt=lambda rid: reset_ids.append(rid),
+        )
+        monkeypatch.setattr(pairing_mod, "GLOBAL_PAIRING", fake_pairing)
+
+        class _ExplodingThread:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def start(self):
+                raise RuntimeError("cannot start thread")
+
+        monkeypatch.setattr(run_desktop.threading, "Thread", _ExplodingThread)
+        rc, ev_ok = _run_tray_with_fakes(nim_add_ok=1, set_timer_ok=1, dispatch_timer=True)
+        assert rc == 0
+        assert reset_ids == ["req-r23-1"]
+        assert "UnregisterClassW" in ev_ok

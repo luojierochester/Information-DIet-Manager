@@ -401,7 +401,7 @@ function buildExtensionStageHtml(popupDataUrl, iconDataUrl) {
           </div>
           <div>
             <div class="feat-title">四档食谱联动与一键免录</div>
-            <div class="feat-desc">与工作台实时同步均衡、原切深读、风味漫游与低钠清淡，支持当前站点一键排除。</div>
+            <div class="feat-desc">与工作台实时同步均衡、深读、漫游与清淡，支持当前站点一键排除。</div>
           </div>
         </div>
       </div>
@@ -477,7 +477,7 @@ async function captureExtensionPopupPng(apiUrl, collectorKey, tempRoot) {
     const popupUrl = `chrome-extension://${extId}/popup.html`;
 
     const popup = await extCtx.newPage();
-    await popup.setViewportSize({ width: 372, height: 560 });
+    await popup.setViewportSize({ width: 404, height: 560 });
     await popup.goto(popupUrl);
     await popup.evaluate(() => document.fonts.ready);
 
@@ -661,9 +661,9 @@ async function run() {
     await page.screenshot({ path: shot2, fullPage: false });
     manifest.generated.push(flattenToRgb(shot2, LIGHT_BG, '1280x800'));
 
-    // Scroll light view to frame Diet Narrative Receipt + Top Bento Row cleanly for README
+    // Scroll light view to frame Diet Narrative Receipt + Top Bento Row cleanly below the sticky 52px topbar
     await page.getByTestId('diet-narrative-receipt').evaluate(el => {
-      const top = el.getBoundingClientRect().top + window.scrollY - 20;
+      const top = el.getBoundingClientRect().top + window.scrollY - 68;
       window.scrollTo(0, Math.max(0, top));
     });
     await waitForChartsReady(page, 700);
@@ -680,7 +680,7 @@ async function run() {
     }
     await waitForChartsReady(page, 900);
     await page.locator('.dashboard-grid').evaluate(el => {
-      const top = el.getBoundingClientRect().top + window.scrollY - 18;
+      const top = el.getBoundingClientRect().top + window.scrollY - 68;
       window.scrollTo(0, Math.max(0, top));
     });
     await waitForChartsReady(page, 650);
@@ -723,7 +723,10 @@ async function run() {
     if (await galleryBtn.count() > 0) {
       await galleryBtn.click();
       await delay(450);
-      await page.locator('.drawer-panel').evaluate(el => { el.scrollTop = 0; });
+      await page.locator('.drawer-panel').evaluate(el => {
+        const scroller = el.querySelector('.drawer-scroll-body') || el;
+        scroller.scrollTop = 0;
+      });
       await waitForChartsReady(page, 450);
     }
     const docGallery = path.join(DOCS_ASSETS_DIR, 'showcase-digestion-gallery.png');

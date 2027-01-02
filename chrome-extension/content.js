@@ -20,7 +20,7 @@
   let lastActivityAt = monotonicNow(), lastMouseMoveAt = -Infinity;
   let capsuleHost = null, capsuleTimer = null, dismissedForUrl = '';
   let capsuleHovered = false, capsuleFocused = false;
-  let tornDown = false, mutationObserver = null, pollIntervalId = null;
+  let tornDown = false, mutationObserver = null, mutationObserving = false, pollIntervalId = null;
   const supportsShadowDom = typeof HTMLElement !== 'undefined' && typeof document.createElement === 'function';
   const EDITABLE_STRIP_SELECTOR = 'form,input,textarea,select,[contenteditable],[role="textbox"],script,style,noscript';
   const SENSITIVE_INPUT_SELECTOR = 'input[type="password"],input[autocomplete~="current-password"],input[autocomplete~="new-password"],input[autocomplete~="one-time-code"],input[autocomplete~="cc-number"],input[autocomplete~="cc-csc"],input[autocomplete~="cc-exp"],input[autocomplete~="cc-exp-month"],input[autocomplete~="cc-exp-year"]';
@@ -440,10 +440,10 @@
     const orbColor = safeKind === 'feed_snacking' ? '#a78bfa' : (safeKind === 'rapid_switch' ? '#fbbf24' : '#38bdf8');
     const cssText = [
       ':host { all: initial; position: fixed; top: 16px; right: 16px; z-index: 2147483646; pointer-events: none; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei UI", "Noto Sans CJK SC", "Source Han Sans SC", system-ui, sans-serif; }',
-      '.island { pointer-events: auto; display: inline-flex; align-items: center; gap: 10px; max-width: min(440px, calc(100vw - 32px)); padding: 9px 14px; border-radius: 999px; background: rgba(10, 15, 28, 0.86); backdrop-filter: blur(24px) saturate(180%); -webkit-backdrop-filter: blur(24px) saturate(180%); border: 1px solid rgba(255, 255, 255, 0.18); box-shadow: inset 0 1px 0.5px rgba(255, 255, 255, 0.22), 0 14px 36px -8px rgba(0, 0, 0, 0.55); color: #f8fafc; font-size: 12.5px; line-height: 1.35; animation: island-in 0.42s cubic-bezier(0.22, 1, 0.36, 1) both; }',
+      '.island { pointer-events: auto; display: inline-flex; align-items: center; gap: 10px; max-width: min(460px, calc(100vw - 32px)); padding: 9px 14px; border-radius: 999px; background: rgba(10, 15, 28, 0.86); backdrop-filter: blur(24px) saturate(180%); -webkit-backdrop-filter: blur(24px) saturate(180%); border: 1px solid rgba(255, 255, 255, 0.18); box-shadow: inset 0 1px 0.5px rgba(255, 255, 255, 0.22), 0 14px 36px -8px rgba(0, 0, 0, 0.55); color: #f8fafc; font-size: 13.5px; line-height: 1.38; animation: island-in 0.42s cubic-bezier(0.22, 1, 0.36, 1) both; }',
       `.orb { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; background: ${orbColor}; box-shadow: 0 0 10px ${orbColor}; animation: breathe 3.8s ease-in-out infinite; }`,
       '.msg { font-weight: 540; letter-spacing: -0.01em; }',
-      '.btn { border: 1px solid rgba(255, 255, 255, 0.18); background: rgba(255, 255, 255, 0.08); color: #e2e8f0; border-radius: 999px; min-height: 24px; min-width: 24px; display: inline-flex; align-items: center; justify-content: center; box-sizing: border-box; padding: 3px 9px; font: inherit; font-size: 11.5px; cursor: pointer; white-space: nowrap; transition: background 0.2s ease; }',
+      '.btn { border: 1px solid rgba(255, 255, 255, 0.18); background: rgba(255, 255, 255, 0.08); color: #e2e8f0; border-radius: 999px; min-height: 28px; min-width: 28px; display: inline-flex; align-items: center; justify-content: center; box-sizing: border-box; padding: 4px 10px; font: inherit; font-size: 12.5px; cursor: pointer; white-space: nowrap; transition: background 0.2s ease; }',
       '.btn:hover { background: rgba(56, 189, 248, 0.24); border-color: rgba(56, 189, 248, 0.5); color: #fff; }',
       '.btn:focus-visible { outline: 2px solid #38bdf8; outline-offset: 2px; }',
       '@keyframes island-in { from { opacity: 0; transform: translateY(-10px) scale(0.94); } to { opacity: 1; transform: translateY(0) scale(1); } }',
@@ -531,6 +531,20 @@
     capsuleHost = host;
     scheduleCapsuleDismiss();
   }
+  function startMutationObserver(rethrow = false) {
+    if (tornDown || !mutationObserver || mutationObserving || !document.documentElement) return;
+    try {
+      mutationObserver.observe(document.documentElement, { childList: true, subtree: true, characterData: true });
+      mutationObserving = true;
+    } catch (err) {
+      if (rethrow) throw err;
+    }
+  }
+  function stopMutationObserver() {
+    if (!mutationObserver || !mutationObserving) return;
+    try { mutationObserver.disconnect?.(); } catch { /* ignore */ }
+    mutationObserving = false;
+  }
   function teardown() {
     if (tornDown) return;
     tornDown = true;
@@ -538,8 +552,9 @@
     clearTimeout(timer); timer = null;
     if (pollIntervalId !== null) { clearInterval(pollIntervalId); pollIntervalId = null; }
     if (mutationObserver) {
-      try { mutationObserver.disconnect(); } catch { /* ignore */ }
+      try { mutationObserver.disconnect?.(); } catch { /* ignore */ }
       mutationObserver = null;
+      mutationObserving = false;
     }
     try { document.removeEventListener?.('visibilitychange', onVisibilityChange); } catch { /* ignore */ }
     try { document.removeEventListener?.('freeze', onFreeze); } catch { /* ignore */ }
@@ -757,6 +772,7 @@
         feedLastFlushedAt = nowMono;
         feedNudged = false;
         feedNudgeChecking = false;
+        stopMutationObserver();
         retryDelay = 5000;
         return;
       }
@@ -784,12 +800,14 @@
           lastFlushedDwellMs = 0;
           lastFlushedScrollPct = null;
           lastFlushedAt = nowMono;
+          stopMutationObserver();
           checkAmbientCapsule(payload.channel, capturedClean);
         }
         retryDelay = 5000;
       } else retry = !['disabled', 'filtered', 'invalid_record', 'invalid_url'].includes(response?.reason);
     } finally {
       busy = false;
+      if (tornDown) return;
       if (pending || cleanUrl(location.href) !== capturedClean) {
         pending = false; schedule(300, true);
       } else if (retry) {
@@ -810,9 +828,11 @@
           if (!policy?.ok) return;
           if (!policy.enabled || !policy.allowed) flushVisitTelemetry(true);
           if (!policy.enabled || !policy.feedMode) flushFeedTelemetry(true);
+          if (!acknowledgedUrl && !feedUrl) startMutationObserver();
           if (policy.enabled && (policy.allowed || policy.feedMode)) schedule(1200, true);
         });
       } else {
+        startMutationObserver();
         schedule(1200, true);
       }
     }
@@ -874,11 +894,16 @@
   function onPageShow() {
     if (tornDown || !isContextAlive()) { teardown(); return; }
     lastActivityAt = monotonicNow();
+    if (!acknowledgedUrl && !feedUrl) startMutationObserver();
     schedule(300);
   }
   function onPopState() {
     if (tornDown || !isContextAlive()) { teardown(); return; }
     const cleanHref = cleanUrl(location.href);
+    if (observedUrl !== cleanHref) {
+      removeAmbientCapsule();
+      startMutationObserver();
+    }
     if (acknowledgedUrl && cleanHref !== acknowledgedUrl) flushVisitTelemetry(true, true);
     if (feedUrl && cleanHref !== feedUrl) void flushFeedTelemetry(true, true);
     observedUrl = cleanHref;
@@ -904,13 +929,15 @@
       if (tornDown || !isContextAlive()) { teardown(); return; }
       schedule();
     });
-    mutationObserver.observe(document.documentElement, { childList: true, subtree: true, characterData: true });
+    startMutationObserver(true);
     // Content scripts run in an isolated world: patching history here does not intercept page-world SPA navigation.
     pollIntervalId = setInterval(() => {
       if (tornDown || !isContextAlive()) { teardown(); return; }
       const cleanHref = cleanUrl(location.href);
       const nowMono = monotonicNow();
       if (observedUrl !== cleanHref) {
+        removeAmbientCapsule();
+        startMutationObserver();
         if (acknowledgedUrl && cleanHref !== acknowledgedUrl) flushVisitTelemetry(true, true);
         if (feedUrl && cleanHref !== feedUrl) void flushFeedTelemetry(true, true);
         observedUrl = cleanHref;

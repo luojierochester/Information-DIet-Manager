@@ -59,6 +59,23 @@ def _is_memory_db(path: Path | str) -> bool:
     return not raw or raw == ":memory:" or raw.startswith("file::memory:")
 
 
+def _is_symlink_or_reparse_point(path: Path) -> bool:
+    if __package__:
+        from .security import is_symlink_or_reparse_point
+    else:
+        from src.hyh.security import is_symlink_or_reparse_point
+    return is_symlink_or_reparse_point(path)
+
+
+def _security_helpers():
+    # Support standalone module loading used by isolated DB unit tests.
+    if __package__:
+        from .security import protect_private_directory, protect_private_files
+    else:
+        from src.hyh.security import protect_private_directory, protect_private_files
+    return protect_private_directory, protect_private_files
+
+
 def _configured_db_path() -> Path:
     configured = os.environ.get("IDM_DB_PATH")
     if configured is not None:
@@ -70,13 +87,13 @@ def _configured_db_path() -> Path:
         candidate = Path(configured).expanduser()
     else:
         candidate = _default_db_path().expanduser()
-    if candidate.is_symlink():
+    if _is_symlink_or_reparse_point(candidate):
         raise RuntimeError("Database path must not be a symbolic link.")
     if candidate.name in {"", ".", ".."}:
         path = candidate.resolve()
     else:
         path = candidate.parent.resolve() / candidate.name
-    if path.is_symlink():
+    if _is_symlink_or_reparse_point(path):
         raise RuntimeError("Database path must not be a symbolic link.")
     if path.is_dir():
         raise RuntimeError("Database path must name a file, not an existing directory.")
@@ -149,15 +166,6 @@ def _apply_synchronous_for_journal_mode(conn: sqlite3.Connection, *, enable_wal:
         conn.execute("PRAGMA synchronous = FULL")
 
 
-def _security_helpers():
-    # Support standalone module loading used by isolated DB unit tests.
-    if __package__:
-        from .security import protect_private_directory, protect_private_files
-    else:
-        from src.hyh.security import protect_private_directory, protect_private_files
-    return protect_private_directory, protect_private_files
-
-
 def _connect_db(*, timeout: float | None = None) -> sqlite3.Connection:
     raw = str(DB_PATH)
     kwargs: dict[str, object] = {}
@@ -175,14 +183,15 @@ def init_db(schema_path: Path) -> None:
     protect_private_directory, protect_private_files = _security_helpers()
     parent_created = False
     if not is_memory:
-        if os.path.islink(DB_PATH):
-            raise RuntimeError("Database path must not be a symbolic link.")
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            if _is_symlink_or_reparse_point(Path(f"{DB_PATH}{suffix}")):
+                raise RuntimeError("Database path must not be a symbolic link.")
         parent_created = not DB_PATH.parent.exists()
         DB_PATH.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         if parent_created:
             protect_private_directory(DB_PATH.parent)
         if os.name != "nt":
-            if os.path.islink(DB_PATH):
+            if _is_symlink_or_reparse_point(DB_PATH):
                 raise RuntimeError("Database path must not be a symbolic link.")
             if not os.path.lexists(DB_PATH):
                 try:
@@ -193,7 +202,7 @@ def init_db(schema_path: Path) -> None:
                     )
                     os.close(fd)
                 except FileExistsError:
-                    if os.path.islink(DB_PATH):
+                    if _is_symlink_or_reparse_point(DB_PATH):
                         raise RuntimeError("Database path must not be a symbolic link.") from None
     with _connection_scope(_connect_db()) as conn:
         conn.execute("PRAGMA trusted_schema = OFF")

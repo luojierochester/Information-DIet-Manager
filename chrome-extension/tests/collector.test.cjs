@@ -1349,3 +1349,116 @@ test('v0.6.1 Contract A: mode-aware feed_snacking budgets, defensive /diet/pulse
   assert.equal(legacyFeed.show, true);
   assert.equal(legacyFeed.mode, 'deep_work');
 });
+
+test('R23 collector-core: shared origin helpers, serialized session persistence, refreshPulse TTL, article 401/403 halt, and clear removedTelemetry', async () => {
+  // 1) Shared origin helpers exported from collector-core
+  assert.equal(IDMCollector.toOriginMatchPattern('https://Reading.Example./docs?a=1'), 'https://reading.example/*');
+  assert.equal(IDMCollector.urlMatchesOriginPattern('https://sub.reading.example/a', 'https://*.reading.example/*'), true);
+  assert.deepEqual(
+    IDMCollector.sanitizeGrantedMatches(['https://EXAMPLE.TEST./*', 'http://127.0.0.1/*', 'https://evil.test:8443/*', 'http://printer.local/*']),
+    ['https://example.test/*'],
+  );
+
+  // 2) Serialized persistSessionState prevents out-of-order overwrites between concurrent recordVisit and snoozeNudge
+  const sessionBack = memory();
+  let releaseFirstSet = null;
+  let holdFirstSet = false;
+  let setCallCount = 0;
+  const delayedSession = {
+    get: keys => sessionBack.get(keys),
+    remove: keys => sessionBack.remove(keys),
+    async set(patch) {
+      setCallCount++;
+      if (holdFirstSet && setCallCount === 1) {
+        await new Promise(resolve => { releaseFirstSet = resolve; });
+      }
+      return sessionBack.set(patch);
+    },
+  };
+  const fSer = fixture({
+    sessionStorage: delayedSession,
+    fetchImpl: async () => response({ recorded: 1 }),
+  });
+  await fSer.collector.initialize();
+  await fSer.collector.updateSettings({ enabled: true, apiToken: '' });
+  setCallCount = 0;
+  holdFirstSet = true;
+  const pVisit = fSer.collector.recordVisit({ url: 'https://example.test/v-order', visitedAt: 1000, activeDwellMs: 5000 });
+  const pSnooze = fSer.collector.snoozeNudge(15);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(releaseFirstSet, 'first sessionStorage.set should be in flight');
+  releaseFirstSet();
+  await Promise.all([pVisit, pSnooze]);
+  const savedSession = sessionBack.data().idm_session_state_v1;
+  assert.equal(savedSession.visitQueue.length, 1, 'visitQueue entry must not be overwritten by concurrent snooze');
+  assert.ok(savedSession.snoozedUntil > 0, 'snoozedUntil must persist after queued visit write');
+
+  // 3) clear() returns removedTelemetry alongside removed article count
+  await fSer.collector.enqueue(record(1));
+  const cleared = await fSer.collector.clear();
+  assert.equal(cleared.ok, true);
+  assert.equal(cleared.removed, 1);
+  assert.equal(cleared.removedTelemetry, 1);
+
+  // 4) refreshPulse() respects 25s TTL, skips when authBlocked, and updates serverDietMode
+  let pulseHits = 0;
+  let pulseMode = 'detox';
+  const fPulse = await active({
+    fetchImpl: async url => {
+      if (String(url).endsWith('/diet/pulse')) {
+        pulseHits++;
+        return response({ mode: pulseMode, targets: { feed_snack_budget_minutes: 2 } });
+      }
+      return response({}, 401);
+    },
+  });
+  await fPulse.collector.refreshPulse();
+  assert.equal(pulseHits, 1);
+  assert.equal((await fPulse.collector.status()).serverDietMode, 'detox');
+  await fPulse.collector.refreshPulse();
+  assert.equal(pulseHits, 1, 'refreshPulse must respect 25s TTL');
+  fPulse.advance(26000);
+  pulseMode = 'exploration';
+  await fPulse.collector.refreshPulse();
+  assert.equal(pulseHits, 2);
+  assert.equal((await fPulse.collector.status()).serverDietMode, 'exploration');
+  // Pausing and re-enabling marks cached pulse stale so workspace mode changes take effect immediately
+  await fPulse.collector.updateSettings({ enabled: false });
+  pulseMode = 'deep_work';
+  await fPulse.collector.updateSettings({ enabled: true });
+  await fPulse.collector.refreshPulse();
+  assert.equal(pulseHits, 3);
+  assert.equal((await fPulse.collector.status()).serverDietMode, 'deep_work');
+
+  // 5) Article 401/403 halts remaining unblocked queue items on subsequent flushes until token changes or retryBlocked()
+  let collectHits = 0;
+  let rejectAuth = true;
+  const fAuthHalt = await active({
+    fetchImpl: async url => {
+      if (String(url).endsWith('/collect')) {
+        collectHits++;
+        return rejectAuth ? response({}, 401) : response({ inserted: 1, duplicates: 0, failed: 0 });
+      }
+      return response({ mode: 'balanced' });
+    },
+  });
+  await fAuthHalt.collector.enqueue(record(1));
+  await fAuthHalt.collector.enqueue(record(2));
+  const firstFlush = await fAuthHalt.collector.flush({ force: true });
+  assert.equal(firstFlush.blocked, 1);
+  assert.equal(collectHits, 1);
+  // Subsequent periodic & forced flushes must NOT hammer backend with item #2 while auth is rejected
+  const secondFlush = await fAuthHalt.collector.flush();
+  assert.equal(secondFlush.ok, false);
+  assert.equal(secondFlush.reason, 'http_401');
+  assert.equal(collectHits, 1, 'subsequent flush must halt on dead token instead of sending item #2');
+  // refreshPulse must also stay quiet while authBlocked
+  await fAuthHalt.collector.refreshPulse({ force: true });
+  // Rotating token or retryBlocked clears auth halt and drains both items
+  rejectAuth = false;
+  await fAuthHalt.collector.retryBlocked();
+  const recovered = await fAuthHalt.collector.flush({ force: true });
+  assert.equal(recovered.ok, true);
+  assert.equal(recovered.inserted, 2);
+  assert.equal(recovered.queueSize, 0);
+});

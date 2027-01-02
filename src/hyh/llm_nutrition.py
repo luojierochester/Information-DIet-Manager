@@ -35,6 +35,7 @@ import urllib.parse
 
 from .security import (
     fsync_directory,
+    is_symlink_or_reparse_point,
     open_private_file_nofollow,
     protect_credential_file,
     protect_private_directory,
@@ -66,6 +67,8 @@ MAX_OLLAMA_MODELS_RETURNED = 64
 MAX_OLLAMA_TEST_TIMEOUT_SECONDS = 10.0
 MAX_OLLAMA_TEST_BODY_BYTES = 64 * 1024
 MAX_LLM_RESPONSE_BYTES = 256 * 1024
+MAX_BATCH_NUTRITION_WALL_SECONDS = 120.0
+_MAX_LLM_CONFIG_BYTES = 8192
 
 _OLLAMA_EMBEDDING_PREFIXES: Tuple[str, ...] = (
     "bge-",
@@ -782,14 +785,14 @@ def load_raw_llm_config(db_path: Path) -> Dict[str, Any]:
         return cfg
     path = llm_config_path(db_path)
     with _CONFIG_LOCK:
-        if path.is_symlink():
+        if os.path.lexists(path) and is_symlink_or_reparse_point(path):
             raise RuntimeError("LLM config path must not be a symbolic link.")
         if not path.is_file():
             return cfg
         try:
-            fd = open_private_file_nofollow(path, os.O_RDONLY)
+            fd = open_private_file_nofollow(path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
             try:
-                stream = os.fdopen(fd, "r", encoding="utf-8")
+                stream = os.fdopen(fd, "rb")
             except BaseException:
                 try:
                     os.close(fd)
@@ -797,8 +800,12 @@ def load_raw_llm_config(db_path: Path) -> Dict[str, Any]:
                     pass
                 raise
             with stream:
-                raw_text = stream.read()
-            stored = json.loads(raw_text)
+                if os.fstat(stream.fileno()).st_size > _MAX_LLM_CONFIG_BYTES:
+                    return cfg
+                raw_bytes = stream.read(_MAX_LLM_CONFIG_BYTES + 1)
+            if len(raw_bytes) > _MAX_LLM_CONFIG_BYTES:
+                return cfg
+            stored = json.loads(raw_bytes.decode("utf-8"))
             if not isinstance(stored, dict):
                 return cfg
             provider = str(stored.get("provider", "disabled")).strip().lower()
@@ -908,7 +915,7 @@ def save_llm_config(
         }
 
         path = llm_config_path(db_path)
-        if path.is_symlink():
+        if os.path.lexists(path) and is_symlink_or_reparse_point(path):
             raise RuntimeError("LLM config path must not be a symbolic link.")
         parent_created = not path.parent.exists()
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -928,6 +935,8 @@ def save_llm_config(
                 json.dump(payload, stream, ensure_ascii=False)
                 stream.flush()
                 os.fsync(stream.fileno())
+            if os.path.lexists(path) and is_symlink_or_reparse_point(path):
+                raise RuntimeError("LLM config path must not be a symbolic link.")
             os.replace(tmp, path)
             fsync_directory(path.parent)
         finally:
@@ -1236,7 +1245,7 @@ def _get_nutrition_conn(
     with _DB_LOCK:
         for suffix in ("", "-wal", "-shm", "-journal"):
             candidate = Path(f"{sidecar}{suffix}")
-            if candidate.is_symlink():
+            if is_symlink_or_reparse_point(candidate):
                 raise RuntimeError("Nutrition sidecar path must not be a symbolic link.")
 
         cached = _NUTRITION_CONNS.get(key)
@@ -2181,6 +2190,7 @@ def analyze_single_item_nutrition_two_phase(
     conn_factory: Callable[[], Any],
     force: bool = False,
     transport_fn: Optional[Callable[[Dict[str, Any], str], str]] = None,
+    request_timeout: Optional[float] = None,
 ) -> Tuple[Dict[str, Any], bool]:
     """Read & close main DB, perform LLM I/O, then re-check & persist under ``_DB_LOCK``."""
     config = load_raw_llm_config(db_path)
@@ -2223,7 +2233,10 @@ def analyze_single_item_nutrition_two_phase(
         channel=item["channel"],
         text=item["text"],
     )
-    raw_reply = runner(config, prompt)
+    if runner is _default_llm_transport and request_timeout is not None:
+        raw_reply = runner(config, prompt, timeout=min(25.0, max(0.05, float(request_timeout))))
+    else:
+        raw_reply = runner(config, prompt)
     validated = parse_and_validate_nutrition_json(raw_reply)
 
     # Hold _DB_LOCK across the brief existence check and sidecar write so a
@@ -2284,24 +2297,35 @@ def analyze_batch_nutrition_two_phase(
     scope: str = "priority",
     force: bool = False,
     transport_fn: Optional[Callable[[Dict[str, Any], str], str]] = None,
+    batch_deadline_seconds: float = MAX_BATCH_NUTRITION_WALL_SECONDS,
 ) -> Dict[str, Any]:
     config = load_raw_llm_config(db_path)
     if config["provider"] == "disabled":
         raise NutritionConfigError("AI Nutritionist is disabled; configure Ollama or a compatible API first.")
 
     bounded_limit = max(1, min(20, int(limit)))
+    clamped_budget = max(0.0, min(float(batch_deadline_seconds), MAX_BATCH_NUTRITION_WALL_SECONDS))
+    batch_deadline = time.monotonic() + clamped_budget
     is_remote = _is_remote_provider(config)
     page_size = 200
     max_scan = 2000
     target_ids: List[int] = []
+    seen_ids: set[int] = set()
+    initial_batch_db_id: Optional[str] = None
     skipped_cached = 0
     skipped_privacy = 0
 
     for offset in range(0, max_scan, page_size):
         if len(target_ids) >= bounded_limit:
             break
+        if offset > 0 and time.monotonic() >= batch_deadline:
+            break
         with conn_factory() as conn:
             batch_db_id = _read_db_id_from_conn(conn)
+            if offset == 0:
+                initial_batch_db_id = batch_db_id
+            elif batch_db_id != initial_batch_db_id:
+                raise NutritionConflictError("Database was replaced during nutrition batch scan; retry.")
             if scope == "priority":
                 candidates = [
                     dict(r)
@@ -2359,6 +2383,9 @@ def analyze_batch_nutrition_two_phase(
 
         for r in candidates:
             iid = int(r["id"])
+            if iid in seen_ids:
+                continue
+            seen_ids.add(iid)
             if is_remote and not _is_remote_llm_eligible(str(r["url"] or ""), r["title"]):
                 skipped_privacy += 1
                 continue
@@ -2380,7 +2407,12 @@ def analyze_batch_nutrition_two_phase(
     results: List[Dict[str, Any]] = []
     last_error: Optional[str] = None
 
-    for iid in target_ids:
+    for idx, iid in enumerate(target_ids):
+        remaining_budget = batch_deadline - time.monotonic()
+        if remaining_budget <= 0:
+            failed += len(target_ids) - idx
+            last_error = "Batch nutrition analysis reached its time limit; retry remaining items."
+            break
         try:
             card, from_cache = analyze_single_item_nutrition_two_phase(
                 db_path,
@@ -2388,6 +2420,7 @@ def analyze_batch_nutrition_two_phase(
                 conn_factory=conn_factory,
                 force=force,
                 transport_fn=transport_fn,
+                request_timeout=remaining_budget,
             )
             results.append(card)
             if from_cache:

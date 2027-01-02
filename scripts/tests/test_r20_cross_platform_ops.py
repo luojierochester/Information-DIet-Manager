@@ -588,6 +588,8 @@ def test_posix_and_windows_launchers_formatting_and_contracts():
     assert "runtime-windows-py312.txt" in desktop_sh
     assert "requirements-runtime.txt" in desktop_sh
     assert '${FORWARD_ARGS[@]+"${FORWARD_ARGS[@]}"}' in desktop_sh
+    assert '${CHECK_PORT_ARGS[@]+"${CHECK_PORT_ARGS[@]}"}' in desktop_sh
+    assert "$VENV_DIR/Scripts/python.exe" in desktop_sh
 
     demo_sh = (PROJECT_ROOT / "start-idm-demo.sh").read_text(encoding="utf-8")
     assert 'exec bash "$SCRIPT_DIR/start-idm-desktop.sh" --demo ${1+"$@"}' in demo_sh
@@ -600,14 +602,31 @@ def test_posix_and_windows_launchers_formatting_and_contracts():
     assert "Invoke-CreateDesktopShortcut" in ps1_text
     assert "sys.path.insert(0, sys.argv[1])" in ps1_text
     assert "Test-Python312Command @($VenvPy)" in ps1_text
+    assert "Resolve-Path -LiteralPath" in ps1_text
+    assert "$env:PYTHONNOUSERSITE = '1'" in ps1_text
+    assert "IsInputRedirected" in ps1_text
+    assert "-not $NoLaunch" in ps1_text
+    assert "IDM_FRONTEND_DIST" in ps1_text
+    assert "--autostart" in ps1_text
+    assert "Invoke-NativeCommand" in ps1_text
+    assert "@CheckArgs" in ps1_text
 
-    # Batch launchers: flag routing & portable fast-path before SystemRoot
+    # Batch launchers: flag routing, env isolation, -s, --autostart console routing, & portable fast-path
     desktop_bat = (PROJECT_ROOT / "Start-IDM-Desktop.bat").read_text(encoding="utf-8")
     assert "-CheckOnly" in desktop_bat and "IDM_BOOTSTRAP_ONLY" in desktop_bat
     assert "import fastapi, uvicorn, pydantic, python_multipart" in desktop_bat
+    assert "--autostart" in desktop_bat
+    assert 'set "PYTHONNOUSERSITE=1"' in desktop_bat
+    assert 'set "PYTHONPATH="' in desktop_bat
+    assert "IDM_FRONTEND_DIST" in desktop_bat
+    assert '".venv\\Scripts\\python.exe" -s' in desktop_bat
 
     demo_bat = (PROJECT_ROOT / "Start-IDM-Demo.bat").read_text(encoding="utf-8")
     assert "runtime\\python\\pythonw.exe" in demo_bat
+    assert "--autostart" in demo_bat
+    assert 'set "PYTHONNOUSERSITE=1"' in demo_bat
+    assert 'set "PYTHONPATH="' in demo_bat
+    assert '"runtime\\python\\python.exe" -s' in demo_bat
     assert "if not defined SystemRoot" not in demo_bat
     assert "powershell.exe" not in demo_bat
 

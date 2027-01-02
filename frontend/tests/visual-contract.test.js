@@ -135,3 +135,60 @@ test('scoped <style> :global() selectors never truncate trailing descendants to 
     }
   }
 })
+
+test('Round 23 Apple-Craft contract: >=12px typography floor, overflow-x: clip sticky header, and zero XSS sinks', () => {
+  const glassCss = readFileSync(new URL('../src/styles/liquid-glass.css', import.meta.url), 'utf8')
+  const shellRule = /\.spatial-shell\s*\{[^}]*\}/.exec(glassCss)
+  assert.ok(shellRule, '.spatial-shell rule must exist in liquid-glass.css')
+  assert.ok(shellRule[0].includes('overflow-x: clip'), '.spatial-shell must use overflow-x: clip so sticky topbar works')
+  assert.equal(shellRule[0].includes('overflow-x: hidden'), false, '.spatial-shell must not use overflow-x: hidden')
+  for (const token of ['--type-hero-num:', '--type-title:', '--type-body:', '--type-control:', '--type-secondary:', '--type-caption: 0.75rem']) {
+    assert.ok(glassCss.includes(token), `liquid-glass.css must define ${token}`)
+  }
+
+  const styleFiles = readdirSync(new URL('../src/styles', import.meta.url))
+    .filter(n => n.endsWith('.css'))
+    .map(n => `../src/styles/${n}`)
+  const componentFiles = readdirSync(new URL('../src/components', import.meta.url))
+    .filter(n => n.endsWith('.vue'))
+    .map(n => `../src/components/${n}`)
+  const composableFiles = readdirSync(new URL('../src/composables', import.meta.url))
+    .filter(n => n.endsWith('.js'))
+    .map(n => `../src/composables/${n}`)
+
+  // 1. Strict >= 12px / >= 0.75rem CSS typography floor across all stylesheets & Vue SFCs
+  for (const relPath of ['../src/style.css', '../src/App.vue', ...styleFiles, ...componentFiles]) {
+    const src = readFileSync(new URL(relPath, import.meta.url), 'utf8')
+    for (const match of src.matchAll(/font-size\s*:\s*([0-9.]+)(px|rem)\b/g)) {
+      const value = Number(match[1])
+      const unit = match[2]
+      if (unit === 'px') assert.ok(value >= 12, `${relPath} has sub-12px font-size: ${match[0]}`)
+      if (unit === 'rem') assert.ok(value >= 0.75, `${relPath} has sub-0.75rem font-size: ${match[0]}`)
+    }
+  }
+
+  // 2. Strict >= 12px ECharts fontSize floor and Canvas ctx.font floor
+  const chartsSrc = readFileSync(new URL('../src/cyber-charts.js', import.meta.url), 'utf8')
+  for (const match of chartsSrc.matchAll(/fontSize\s*:\s*([0-9.]+)/g)) {
+    assert.ok(Number(match[1]) >= 12, `cyber-charts.js has sub-12px fontSize: ${match[0]}`)
+  }
+  const receiptSrc = readFileSync(new URL('../src/components/DietNarrativeReceipt.vue', import.meta.url), 'utf8')
+  for (const match of receiptSrc.matchAll(/ctx\.font\s*=[^\n]*?(\d+(?:\.\d+)?)px/g)) {
+    assert.ok(Number(match[1]) >= 12, `DietNarrativeReceipt Canvas ctx.font below 12px: ${match[0]}`)
+  }
+
+  // 3. Zero XSS sink patterns across all frontend source files
+  const allSrc = [
+    '../src/App.vue',
+    '../src/cyber-charts.js',
+    '../src/dashboard-data.js',
+    '../src/local-api.js',
+    '../src/i18n/messages.js',
+    ...componentFiles,
+    ...composableFiles,
+  ]
+  for (const relPath of allSrc) {
+    const src = readFileSync(new URL(relPath, import.meta.url), 'utf8')
+    assert.equal(/\bv-html\b|\binnerHTML\b|\bouterHTML\b|\binsertAdjacentHTML\b|\beval\s*\(/.test(src), false, `${relPath} must contain zero XSS/eval sinks`)
+  }
+})

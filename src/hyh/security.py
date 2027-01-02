@@ -56,7 +56,41 @@ COLLECTOR_ROUTES = frozenset({
     ("/session", "GET"),
 })
 EXPORT_PATHS = frozenset({"/export/lsj", "/export/lsj/training", "/data/backup"})
+_OPERATION_LOCK_EXEMPT_ROUTES = frozenset({
+    ("/models/status", "GET"),
+    ("/diagnostics/bundle", "GET"),
+    ("/nutrition/config", "GET"),
+    ("/nutrition/config", "POST"),
+})
 _NUTRITION_ANALYZE_ITEM_RE = re.compile(r"/nutrition/analyze/\s*[+-]?\d+(?:_\d+)*\s*")
+
+
+def is_symlink_or_reparse_point(path: Path | str) -> bool:
+    """Detect POSIX/Windows symlinks, NTFS junctions, and reparse points without following them."""
+    candidate = Path(path)
+    try:
+        if os.path.islink(candidate) or candidate.is_symlink():
+            return True
+    except OSError:
+        return True
+    isjunction = getattr(os.path, "isjunction", None)
+    if callable(isjunction):
+        try:
+            if isjunction(candidate):
+                return True
+        except OSError:
+            return True
+    try:
+        st = os.lstat(candidate)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    if os.name == "nt" and bool(getattr(st, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT):
+        return True
+    return False
 
 
 def fsync_directory(path: Path) -> None:
@@ -770,12 +804,14 @@ class LocalAccessMiddleware:
             if scope["path"] in {"/dashboard/visualization", "/analyze/run_full", "/embeddings/reindex"}:
                 gates = [state.analysis_lock]
             elif (scope.get("idm_role") == "pairing_handshake"
+                  or (scope["path"], scope["method"]) in _OPERATION_LOCK_EXEMPT_ROUTES
                   or scope["path"] == "/nutrition/analyze_batch"
                   or scope["path"] == "/nutrition/ollama/test"
                   or _NUTRITION_ANALYZE_ITEM_RE.fullmatch(scope["path"])):
-                # Pairing uses its own in-memory lock; nutrition routes acquire
-                # state.nutrition_lock themselves so slow outbound LLM calls never
-                # block collection, reads, health, or deletes.
+                # Pairing uses its own in-memory lock; read-only/probe and nutrition
+                # config/inference routes rely on their own sidecar/config locks or
+                # state.nutrition_lock so slow outbound probes/LLM calls never block
+                # collection, reads, health, or deletes.
                 gates = []
             else:
                 gates = [state.operation_lock]

@@ -62,404 +62,432 @@
         <span>{{ actionError }}</span>
         <button type="button" class="alert-dismiss-btn" @click="$emit('dismiss-error')">{{ t.drawerDismissError }}</button>
       </div>
+      <div v-if="showCrossPageNotice" class="drawer-notice" role="status" data-testid="drawer-crosspage-notice">
+        <span>{{ t.crossPageNotFound }}</span>
+      </div>
 
-      <div class="drawer-loading drawer-skeletons" v-if="recordsLoading && !records.items.length" role="status" :aria-label="t.loading">
-        <span class="sr-only-text">{{ t.loading }}</span>
-        <div v-for="n in 4" :key="n" class="skeleton-row" aria-hidden="true">
-          <div class="skel-line skel-meta skeleton-shimmer"></div>
-          <div class="skel-line skel-title skeleton-shimmer"></div>
-          <div class="skel-line skel-body skeleton-shimmer"></div>
+      <!-- Pinned Cognitive Digestion Spectrum Bar + Single-Row Lens Switcher -->
+      <div v-if="records.items.length" class="digestion-cockpit">
+        <div v-if="hasMeasuredDwell" class="digestion-spectrum-bar" aria-hidden="true">
+          <span v-if="tierPercents.deep > 0" class="spec-seg deep" :style="{ width: `${tierPercents.deep}%` }"></span>
+          <span v-if="tierPercents.steady > 0" class="spec-seg steady" :style="{ width: `${tierPercents.steady}%` }"></span>
+          <span v-if="tierPercents.skim > 0" class="spec-seg skim" :style="{ width: `${tierPercents.skim}%` }"></span>
+        </div>
+
+        <div class="lens-track" role="tablist" :aria-label="t.digestionLensLabel" @keydown="onLensTablistKeydown">
+          <button
+            v-for="lens in lensOptions"
+            :id="`drawer-lens-tab-${lens.id}`"
+            :key="lens.id"
+            type="button"
+            role="tab"
+            class="lens-pill"
+            :class="{ active: activeLens === lens.id }"
+            :aria-selected="activeLens === lens.id"
+            aria-controls="drawer-records-tabpanel"
+            :tabindex="activeLens === lens.id ? 0 : -1"
+            :data-testid="`drawer-lens-${lens.id}`"
+            @click="activeLens = lens.id"
+          >
+            <span v-if="lens.dot" class="lens-dot" :style="{ background: lens.dot }"></span>
+            <span>{{ lens.label }}</span>
+            <span class="lens-count">{{ lens.count }}</span>
+          </button>
         </div>
       </div>
 
-      <div class="drawer-content" v-else-if="records.items.length">
-        <!-- 1. Cognitive Digestion Spectrum Bar + Single-Row Lens Switcher -->
-        <div class="digestion-cockpit">
-          <div v-if="hasMeasuredDwell" class="digestion-spectrum-bar" aria-hidden="true">
-            <span v-if="tierPercents.deep > 0" class="spec-seg deep" :style="{ width: `${tierPercents.deep}%` }"></span>
-            <span v-if="tierPercents.steady > 0" class="spec-seg steady" :style="{ width: `${tierPercents.steady}%` }"></span>
-            <span v-if="tierPercents.skim > 0" class="spec-seg skim" :style="{ width: `${tierPercents.skim}%` }"></span>
-          </div>
-
-          <div class="lens-track" role="tablist" :aria-label="t.digestionLensLabel" @keydown="onLensTablistKeydown">
-            <button
-              v-for="lens in lensOptions"
-              :id="`drawer-lens-tab-${lens.id}`"
-              :key="lens.id"
-              type="button"
-              role="tab"
-              class="lens-pill"
-              :class="{ active: activeLens === lens.id }"
-              :aria-selected="activeLens === lens.id"
-              aria-controls="drawer-records-tabpanel"
-              :tabindex="activeLens === lens.id ? 0 : -1"
-              :data-testid="`drawer-lens-${lens.id}`"
-              @click="activeLens = lens.id"
-            >
-              <span v-if="lens.dot" class="lens-dot" :style="{ background: lens.dot }"></span>
-              <span>{{ lens.label }}</span>
-              <span class="lens-count">{{ lens.count }}</span>
-            </button>
+      <!-- Dedicated Scrollable Body (keeps header, lens tabs, pagination, and glass bevel rim pinned) -->
+      <div ref="scrollBodyRef" class="drawer-scroll-body" data-testid="drawer-scroll-body">
+        <div class="drawer-loading drawer-skeletons" v-if="recordsLoading && !records.items.length" role="status" :aria-label="t.loading">
+          <span class="sr-only-text">{{ t.loading }}</span>
+          <div v-for="n in 4" :key="n" class="skeleton-row" aria-hidden="true">
+            <div class="skel-line skel-meta skeleton-shimmer"></div>
+            <div class="skel-line skel-title skeleton-shimmer"></div>
+            <div class="skel-line skel-body skeleton-shimmer"></div>
           </div>
         </div>
 
-        <!-- 2. Multi-Select Magnetic Tag Prism -->
-        <div class="drawer-section" v-if="tagStats.length">
-          <div class="section-head-row">
-            <h4 class="section-title">{{ t.kwTitle }}</h4>
-            <button
-              v-if="selectedTags.length"
-              type="button"
-              class="tag-reset-btn"
-              @click="selectedTags = []"
-              data-testid="drawer-clear-tags"
-            >
-              {{ t.tagsSelectedReset.replace('{n}', selectedTags.length) }}
-            </button>
+        <div class="drawer-content" v-else-if="records.items.length">
+          <!-- Multi-Select Magnetic Tag Prism (heading omitted unless tags are actively selected) -->
+          <div class="drawer-section" v-if="tagStats.length">
+            <div v-if="selectedTags.length" class="section-head-row">
+              <h4 class="section-title">{{ t.kwTitle }}</h4>
+              <button
+                type="button"
+                class="tag-reset-btn"
+                @click="selectedTags = []"
+                data-testid="drawer-clear-tags"
+              >
+                {{ t.tagsSelectedReset.replace('{n}', selectedTags.length) }}
+              </button>
+            </div>
+
+            <div class="tags-container">
+              <button
+                type="button"
+                class="cyber-tag"
+                v-for="entry in displayedTags"
+                :key="entry.name"
+                :class="{ 'is-selected': selectedTags.includes(entry.name) }"
+                :aria-pressed="selectedTags.includes(entry.name)"
+                :style="tagStyle(entry.name)"
+                @click="toggleTag(entry.name)"
+              >
+                <span class="tag-label-text">#{{ entry.name }}</span>
+                <span v-if="entry.count > 1" class="tag-freq">{{ entry.count }}</span>
+              </button>
+
+              <button
+                v-if="tagStats.length > 6"
+                type="button"
+                class="tag-more-btn"
+                @click="showAllTags = !showAllTags"
+              >
+                {{ showAllTags ? t.tagsCollapse : t.tagsExpandMore.replace('{n}', tagStats.length - 6) }}
+              </button>
+            </div>
           </div>
 
-          <div class="tags-container">
-            <button
-              type="button"
-              class="cyber-tag"
-              v-for="entry in displayedTags"
-              :key="entry.name"
-              :class="{ 'is-selected': selectedTags.includes(entry.name) }"
-              :aria-pressed="selectedTags.includes(entry.name)"
-              :style="tagStyle(entry.name)"
-              @click="toggleTag(entry.name)"
-            >
-              <span class="tag-label-text">#{{ entry.name }}</span>
-              <span v-if="entry.count > 1" class="tag-freq">{{ entry.count }}</span>
-            </button>
-
-            <button
-              v-if="tagStats.length > 6"
-              type="button"
-              class="tag-more-btn"
-              @click="showAllTags = !showAllTags"
-            >
-              {{ showAllTags ? t.tagsCollapse : t.tagsExpandMore.replace('{n}', tagStats.length - 6) }}
-            </button>
-          </div>
-        </div>
-
-        <!-- 3. Nutrition-Weighted Stream / Dual-Column Knowledge Gallery -->
-        <div
-          id="drawer-records-tabpanel"
-          role="tabpanel"
-          :aria-labelledby="`drawer-lens-tab-${activeLens}`"
-          class="drawer-section timeline-section"
-        >
-          <p v-if="!visibleItems.length" class="lens-empty-state">{{ t.lensEmptyHint }}</p>
-
-          <ul
-            v-else
-            class="spatial-timeline"
-            :class="{ 'gallery-grid': isGalleryWide }"
+          <!-- Nutrition-Weighted Stream / Dual-Column Knowledge Gallery -->
+          <div
+            id="drawer-records-tabpanel"
+            role="tabpanel"
+            :aria-labelledby="`drawer-lens-tab-${activeLens}`"
+            class="drawer-section timeline-section"
           >
-            <template v-for="(item, idx) in visibleItems" :key="item.id">
-              <!-- Subtle Date Chapter Divider in Single-Column Stream -->
-              <li
-                v-if="!isGalleryWide && shouldShowDateHeader(item, idx)"
-                class="chapter-divider"
-                aria-hidden="true"
-              >
-                <span class="chapter-date">{{ dateChapterLabel(item.ts) }}</span>
-                <span class="chapter-line"></span>
-              </li>
+            <p v-if="!visibleEntries.length" class="lens-empty-state">{{ t.lensEmptyHint }}</p>
 
-              <li
-                class="stream-item"
-                :class="[
-                  `tier-${digestionTier(item)}`,
-                  {
-                    'is-highlighted': highlightedId && Number(item.id) === Number(highlightedId),
-                    'is-skim-expanded': expandedSkims[item.id],
-                    'is-starred-card': Boolean(item.curation?.starred),
-                  },
-                ]"
-                :data-record-id="item.id"
-                data-testid="record-row"
-              >
-                <div v-if="!isGalleryWide" class="timeline-dot" :class="`dot-${digestionTier(item)}`" aria-hidden="true"></div>
+            <ul
+              v-else
+              class="spatial-timeline"
+              :class="{ 'gallery-grid': isGalleryWide }"
+            >
+              <template v-for="(row, idx) in visibleEntries" :key="row.item.id">
+                <!-- Subtle Date Chapter Divider in Single-Column Stream -->
+                <li
+                  v-if="!isGalleryWide && shouldShowDateHeader(row.item, idx)"
+                  class="chapter-divider"
+                  aria-hidden="true"
+                >
+                  <span class="chapter-date">{{ dateChapterLabel(row.item.ts) }}</span>
+                  <span class="chapter-line"></span>
+                </li>
 
-                <div class="timeline-card" @click="onCardBodyClick(item, $event)">
-                  <!-- Top Meta Row + Curation & 256-D Resonance Triggers (placed BEFORE <a class='title'> to preserve Shift+Tab focus contract) -->
-                  <div class="timeline-meta">
-                    <div class="meta-left">
-                      <span v-if="hostnameOf(item.url)" class="domain-chip">{{ hostnameOf(item.url) }}</span>
-                      <span v-if="compactTelemetry(item)" class="telemetry-readout">
-                        <span v-if="hostnameOf(item.url)" class="meta-sep" aria-hidden="true">·</span>{{ compactTelemetry(item) }}
-                      </span>
-                      <span class="meta-sep" v-if="hostnameOf(item.url) || compactTelemetry(item)" aria-hidden="true">·</span>
-                      <time class="time">{{ formatShortTime(item.ts) }}</time>
-                      <span v-if="tierBadgeText(item)" class="tier-pill" :class="`pill-${digestionTier(item)}`">
-                        {{ tierBadgeText(item) }}
-                      </span>
-                      <span
-                        v-if="curatedCategoryLabel(item)"
-                        class="curated-cat-chip"
-                        data-testid="curated-cat-badge"
-                      >{{ curatedCategoryLabel(item) }}</span>
+                <li
+                  class="stream-item"
+                  :class="[
+                    `tier-${row.tier}`,
+                    {
+                      'is-highlighted': highlightedId && Number(row.item.id) === Number(highlightedId),
+                      'is-skim-expanded': expandedSkims[row.item.id],
+                      'is-starred-card': Boolean(row.item.curation?.starred),
+                    },
+                  ]"
+                  :data-record-id="row.item.id"
+                  data-testid="record-row"
+                >
+                  <div v-if="!isGalleryWide" class="timeline-dot" :class="`dot-${row.tier}`" aria-hidden="true"></div>
+
+                  <div class="timeline-card" @click="onCardBodyClick(row, $event)">
+                    <!-- 1. Top Meta Row (Domain, Dwell/Scroll, Time, Status Pill) -->
+                    <div class="timeline-meta">
+                      <div class="meta-left">
+                        <span v-if="row.hostname" class="domain-chip">{{ row.hostname }}</span>
+                        <span v-if="row.telemetry" class="telemetry-readout">
+                          <span v-if="row.hostname" class="meta-sep" aria-hidden="true">·</span>{{ row.telemetry }}
+                        </span>
+                        <span class="meta-sep" v-if="row.hostname || row.telemetry" aria-hidden="true">·</span>
+                        <time class="time">{{ formatShortTime(row.item.ts) }}</time>
+                        <span v-if="row.tierBadge" class="tier-pill" :class="`pill-${row.tier}`">
+                          {{ row.tierBadge }}
+                        </span>
+                        <span
+                          v-if="row.curatedCategory"
+                          class="curated-cat-chip"
+                          data-testid="curated-cat-badge"
+                        >{{ row.curatedCategory }}</span>
+                      </div>
                     </div>
 
-                    <div class="meta-right">
+                    <!-- 2. Main Canonical Record Title (Leads Visual Hierarchy) -->
+                    <a
+                      v-if="row.safeHref"
+                      :href="row.safeHref"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      class="title"
+                    >{{ row.item.title || t.untitled }}</a>
+                    <span v-else class="title">{{ row.item.title || t.untitled }}</span>
+
+                    <!-- 3. Excerpt -->
+                    <p
+                      v-if="row.excerpt && (row.tier !== 'skim' || expandedSkims[row.item.id] || isGalleryWide)"
+                      class="record-excerpt"
+                    >{{ row.excerpt }}</p>
+
+                    <!-- 4. Inline Item Tags -->
+                    <div v-if="row.tags.length && row.tier !== 'skim'" class="card-inline-tags">
+                      <span
+                        v-for="tg in row.tags.slice(0, 5)"
+                        :key="tg"
+                        class="mini-item-tag"
+                        :class="{ matched: selectedTags.includes(tg) }"
+                      >#{{ tg }}</span>
+                    </div>
+
+                    <!-- 5. Dedicated Static Card Footer Actions (Always Clickable, Zero Overlap) -->
+                    <div class="meta-right card-footer-actions">
                       <button
-                        v-if="digestionTier(item) === 'continue'"
+                        v-if="row.tier === 'continue'"
                         type="button"
                         class="mark-digested-btn row-action-secondary"
+                        :disabled="maintenance || isCurating(row.item.id)"
                         data-testid="mark-digested-btn"
-                        @click.stop="$emit('curate-item', { item_id: item.id, digestion_override: 'deep' })"
-                      >{{ t.markDigestedBtn }}</button>
+                        @click.stop="$emit('curate-item', { item_id: row.item.id, digestion_override: 'deep' })"
+                      >{{ isCurating(row.item.id) ? t.curateSavingBtn : t.markDigestedBtn }}</button>
                       <button
-                        v-if="digestionTier(item) !== 'skim' && (item.nutrition || nutritionEnabled)"
+                        v-if="row.tier !== 'skim' && (row.item.nutrition || nutritionEnabled)"
                         type="button"
                         class="nutrition-spark-btn row-action-secondary"
                         :class="[
-                          nutritionQualityClass(item.nutrition),
-                          { active: expandedNutritionId === item.id || Boolean(item.nutrition) },
+                          nutritionQualityClass(row.item.nutrition),
+                          { active: expandedNutritionId === row.item.id || Boolean(row.item.nutrition) },
                         ]"
-                        @click.stop="onNutritionButtonClick(item)"
+                        :disabled="maintenance"
+                        @click.stop="onNutritionButtonClick(row.item)"
                         :title="t.nutriCardTitle"
                         data-testid="nutrition-trigger"
                       >
                         <span class="nutri-dot"></span>
-                        <span>{{ nutritionButtonLabel(item) }}</span>
+                        <span>{{ nutritionButtonLabel(row.item) }}</span>
                       </button>
                       <button
                         type="button"
                         class="resonance-spark-btn row-action-secondary"
-                        :class="{ active: expandedResonanceId === item.id }"
-                        @click.stop="toggleResonance(item.id)"
+                        :class="{ active: expandedResonanceId === row.item.id }"
+                        :disabled="maintenance"
+                        @click.stop="toggleResonance(row.item.id)"
                         :title="t.resonanceTitle"
                       >
-                        <svg viewBox="0 0 24 24" width="11" height="11" stroke="currentColor" stroke-width="2" fill="none">
+                        <svg viewBox="0 0 24 24" width="12" height="12" stroke="currentColor" stroke-width="2" fill="none">
                           <circle cx="6" cy="12" r="2.2" />
                           <circle cx="18" cy="6" r="2.2" />
                           <circle cx="18" cy="18" r="2.2" />
                           <path d="M8 11l8-4M8 13l8 4" />
                         </svg>
-                        <span>{{ resonanceLoadingId === item.id ? t.resonanceLoading : t.resonanceBtn }}</span>
+                        <span>{{ isResonanceLoading(row.item.id) ? t.resonanceLoading : t.resonanceBtn }}</span>
                       </button>
                       <button
-                        v-if="digestionTier(item) !== 'skim' || expandedSkims[item.id] || expandedCurationId === item.id"
+                        v-if="row.tier !== 'skim' || expandedSkims[row.item.id] || expandedCurationId === row.item.id"
                         type="button"
                         class="curate-spark-btn row-action-secondary"
-                        :class="{ active: expandedCurationId === item.id || hasManualCuration(item) }"
+                        :class="{ active: expandedCurationId === row.item.id || row.hasManualCuration }"
+                        :disabled="maintenance"
                         :title="t.curateBtn"
                         data-testid="curate-item-toggle"
-                        @click.stop="toggleCurationPanel(item)"
+                        @click.stop="toggleCurationPanel(row.item)"
                       >{{ t.curateBtn }}</button>
                       <button
                         type="button"
                         class="star-gem-btn row-action-secondary"
-                        :class="{ 'is-starred': Boolean(item.curation?.starred) }"
-                        :aria-pressed="Boolean(item.curation?.starred)"
-                        :title="item.curation?.starred ? t.unstarBtnTitle : t.starBtnTitle"
+                        :class="{ 'is-starred': Boolean(row.item.curation?.starred) }"
+                        :disabled="maintenance || isCurating(row.item.id)"
+                        :aria-pressed="Boolean(row.item.curation?.starred)"
+                        :title="row.item.curation?.starred ? t.unstarBtnTitle : t.starBtnTitle"
                         data-testid="star-item-btn"
-                        @click.stop="$emit('curate-item', { item_id: item.id, starred: !item.curation?.starred })"
-                      >{{ item.curation?.starred ? '★' : '☆' }}</button>
+                        @click.stop="$emit('curate-item', { item_id: row.item.id, starred: !row.item.curation?.starred })"
+                      >{{ row.item.curation?.starred ? '★' : '☆' }}</button>
                     </div>
-                  </div>
 
-                  <!-- Main Canonical Record Link -->
-                  <a
-                    v-if="safeUrl(item.url)"
-                    :href="safeUrl(item.url)"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    class="title"
-                  >{{ item.title || t.untitled }}</a>
-                  <span v-else class="title">{{ item.title || t.untitled }}</span>
-
-                  <p
-                    v-if="excerptOf(item) && (digestionTier(item) !== 'skim' || expandedSkims[item.id] || isGalleryWide)"
-                    class="record-excerpt"
-                  >{{ excerptOf(item) }}</p>
-
-                  <!-- Inline Item Tags -->
-                  <div v-if="itemTags(item).length && digestionTier(item) !== 'skim'" class="card-inline-tags">
-                    <span
-                      v-for="tg in itemTags(item).slice(0, 5)"
-                      :key="tg"
-                      class="mini-item-tag"
-                      :class="{ matched: selectedTags.includes(tg) }"
-                    >#{{ tg }}</span>
-                  </div>
-
-                  <!-- Inline Human Taste Curation Panel (fully keyboard accessible) -->
-                  <div
-                    v-if="expandedCurationId === item.id"
-                    class="inline-curation-card"
-                    data-testid="curation-panel"
-                    @click.stop
-                  >
-                    <div class="curation-head-row">
-                      <span class="curation-label">{{ t.curateCatLabel }}</span>
-                      <button
-                        v-if="digestionTier(item) === 'continue'"
-                        type="button"
-                        class="curation-digest-action"
-                        data-testid="dismiss-continue-btn"
-                        @click.stop="$emit('curate-item', { item_id: item.id, digestion_override: 'dismissed' })"
-                      >{{ t.dismissContinueBtn }}</button>
-                      <button
-                        v-else-if="item.curation?.digestion_override"
-                        type="button"
-                        class="curation-digest-action"
-                        data-testid="reset-digestion-btn"
-                        @click.stop="$emit('curate-item', { item_id: item.id, clear_digestion_override: true })"
-                      >{{ t.resetDigestionBtn }}</button>
-                    </div>
-                    <div class="curation-cat-pills">
-                      <button
-                        type="button"
-                        class="curation-cat-pill"
-                        :class="{ active: !item.curation?.custom_category }"
-                        data-testid="curate-cat-auto"
-                        @click.stop="$emit('curate-item', { item_id: item.id, clear_custom_category: true })"
-                      >{{ t.curateCatAuto }}</button>
-                      <button
-                        v-for="catKey in CANONICAL_CURATION_CATEGORIES"
-                        :key="catKey"
-                        type="button"
-                        class="curation-cat-pill"
-                        :class="{ active: item.curation?.custom_category === catKey }"
-                        :data-testid="`curate-cat-${catKey}`"
-                        @click.stop="$emit('curate-item', { item_id: item.id, custom_category: catKey })"
-                      >{{ t.curateCategories?.[catKey] || catKey }}</button>
-                    </div>
-                    <div class="curation-tags-row">
-                      <input
-                        v-model="curationTagsDraft"
-                        type="text"
-                        class="curation-tags-input"
-                        :placeholder="t.curateTagsPlaceholder"
-                        data-testid="curate-tags-input"
-                        @keydown.enter="onCurationTagsEnter($event, item)"
-                      />
-                      <button
-                        type="button"
-                        class="curation-tags-save"
-                        data-testid="curate-tags-save"
-                        @click.stop="submitCustomTags(item)"
-                      >{{ t.curateSaveTags }}</button>
-                    </div>
-                  </div>
-
-                  <!-- Signature FDA × Apple App Privacy Information Nutrition Facts Label -->
-                  <div
-                    v-if="expandedNutritionId === item.id && item.nutrition"
-                    class="inline-nutrition-card"
-                    data-testid="nutrition-facts-card"
-                    @click.stop
-                  >
-                    <div class="nutri-card-head">
-                      <div class="nutri-title-group">
-                        <strong class="nutri-heading">{{ t.nutriCardTitle }}</strong>
-                        <span class="nutri-exp-pill">{{ item.nutrition.model }}</span>
+                    <!-- Inline Human Taste Curation Panel (fully keyboard accessible) -->
+                    <div
+                      v-if="expandedCurationId === row.item.id"
+                      class="inline-curation-card"
+                      data-testid="curation-panel"
+                      @click.stop
+                    >
+                      <div class="curation-head-row">
+                        <span class="curation-label">{{ t.curateCatLabel }}</span>
+                        <span v-if="isCurateSaved(row.item.id)" class="curation-saved-chip" role="status" data-testid="curation-saved-msg">
+                          ✓ {{ t.curateSavedMsg }}
+                        </span>
+                        <button
+                          v-if="row.tier === 'continue'"
+                          type="button"
+                          class="curation-digest-action"
+                          :disabled="maintenance || isCurating(row.item.id)"
+                          data-testid="dismiss-continue-btn"
+                          @click.stop="$emit('curate-item', { item_id: row.item.id, digestion_override: 'dismissed' })"
+                        >{{ t.dismissContinueBtn }}</button>
+                        <button
+                          v-else-if="row.item.curation?.digestion_override"
+                          type="button"
+                          class="curation-digest-action"
+                          :disabled="maintenance || isCurating(row.item.id)"
+                          data-testid="reset-digestion-btn"
+                          @click.stop="$emit('curate-item', { item_id: row.item.id, clear_digestion_override: true })"
+                        >{{ t.resetDigestionBtn }}</button>
                       </div>
-                      <button
-                        v-if="nutritionEnabled"
-                        type="button"
-                        class="nutri-refresh-btn"
-                        :disabled="isNutritionLoading(item.id)"
-                        @click.stop="$emit('analyze-nutrition', item.id, true)"
-                      >{{ isNutritionLoading(item.id) ? t.nutriTriggerLoading : t.nutriReanalyzeBtn }}</button>
+                      <div class="curation-cat-pills">
+                        <button
+                          type="button"
+                          class="curation-cat-pill"
+                          :class="{ active: !row.item.curation?.custom_category }"
+                          :disabled="maintenance || isCurating(row.item.id)"
+                          data-testid="curate-cat-auto"
+                          @click.stop="$emit('curate-item', { item_id: row.item.id, clear_custom_category: true })"
+                        >{{ t.curateCatAuto }}</button>
+                        <button
+                          v-for="catKey in CANONICAL_CURATION_CATEGORIES"
+                          :key="catKey"
+                          type="button"
+                          class="curation-cat-pill"
+                          :class="{ active: row.item.curation?.custom_category === catKey }"
+                          :disabled="maintenance || isCurating(row.item.id)"
+                          :data-testid="`curate-cat-${catKey}`"
+                          @click.stop="$emit('curate-item', { item_id: row.item.id, custom_category: catKey })"
+                        >{{ t.curateCategories?.[catKey] || catKey }}</button>
+                      </div>
+                      <div class="curation-tags-row">
+                        <input
+                          v-model="curationTagsDraft"
+                          type="text"
+                          class="curation-tags-input"
+                          :disabled="maintenance || isCurating(row.item.id)"
+                          :placeholder="t.curateTagsPlaceholder"
+                          data-testid="curate-tags-input"
+                          @keydown.enter="onCurationTagsEnter($event, row.item)"
+                        />
+                        <button
+                          type="button"
+                          class="curation-tags-save"
+                          :disabled="maintenance || isCurating(row.item.id)"
+                          data-testid="curate-tags-save"
+                          @click.stop="submitCustomTags(row.item)"
+                        >{{ isCurating(row.item.id) ? t.curateSavingBtn : t.curateSaveTags }}</button>
+                      </div>
                     </div>
 
-                    <div class="nutri-macro-grid">
-                      <p v-if="!hasAttentionMetrics(item)" class="nutri-empty-telemetry">
-                        {{ lang === 'zh' ? '导入记录 · 无停留数据' : 'Imported record · no dwell data' }}
+                    <!-- Signature FDA × Apple App Privacy Information Nutrition Facts Label -->
+                    <div
+                      v-if="expandedNutritionId === row.item.id && row.item.nutrition"
+                      class="inline-nutrition-card"
+                      data-testid="nutrition-facts-card"
+                      @click.stop
+                    >
+                      <div class="nutri-card-head">
+                        <div class="nutri-title-group">
+                          <strong class="nutri-heading">{{ t.nutriCardTitle }}</strong>
+                          <span class="nutri-exp-pill">{{ formatNutritionModelLabel(row.item.nutrition.model) }}</span>
+                        </div>
+                        <button
+                          v-if="nutritionEnabled"
+                          type="button"
+                          class="nutri-refresh-btn"
+                          :disabled="maintenance || isNutritionLoading(row.item.id)"
+                          @click.stop="$emit('analyze-nutrition', row.item.id, true)"
+                        >{{ isNutritionLoading(row.item.id) ? t.nutriTriggerLoading : t.nutriReanalyzeBtn }}</button>
+                      </div>
+
+                      <div class="nutri-macro-grid">
+                        <p v-if="!row.hasAttention" class="nutri-empty-telemetry">
+                          {{ lang === 'zh' ? '导入记录 · 无停留数据' : 'Imported record · no dwell data' }}
+                        </p>
+                        <template v-else>
+                          <div v-if="row.dwellMs > 0" class="nutri-macro-row">
+                            <span class="nutri-macro-k">{{ t.nutriMeasuredDwell }}</span>
+                            <strong class="nutri-macro-v">{{ formatDwell(row.dwellMs) }}</strong>
+                          </div>
+                          <div v-if="row.scrollPct !== null" class="nutri-macro-row">
+                            <span class="nutri-macro-k">{{ t.nutriScrollDepth }}</span>
+                            <strong class="nutri-macro-v">{{ Math.round(row.scrollPct) }}%</strong>
+                          </div>
+                        </template>
+                        <div class="nutri-macro-row nutri-sodium-row">
+                          <span class="nutri-macro-k">{{ t.nutriSodiumLabel }}</span>
+                          <strong class="nutri-macro-v" :class="sodiumToneClass(row.item.nutrition.sodium_level)">
+                            {{ sodiumSummaryText(row.item.nutrition.sodium_level) }}
+                          </strong>
+                        </div>
+                        <div v-if="hasFiniteSodium(row.item.nutrition.sodium_level)" class="nutri-zone-bar" aria-hidden="true">
+                          <span class="zone-seg low"></span>
+                          <span class="zone-seg mid"></span>
+                          <span class="zone-seg high"></span>
+                          <span
+                            class="zone-marker"
+                            :style="{ left: `${Math.max(2, Math.min(98, row.item.nutrition.sodium_level))}%` }"
+                          ></span>
+                        </div>
+                      </div>
+
+                      <p class="nutri-row">
+                        <span class="nutri-k">{{ t.nutriEssenceLabel }}</span>
+                        <span class="nutri-v">{{ row.item.nutrition.one_line_essence }}</span>
                       </p>
-                      <template v-else>
-                        <div v-if="dwellMsOf(item) > 0" class="nutri-macro-row">
-                          <span class="nutri-macro-k">{{ t.nutriMeasuredDwell }}</span>
-                          <strong class="nutri-macro-v">{{ formatDwell(dwellMsOf(item)) }}</strong>
-                        </div>
-                        <div v-if="scrollPctOf(item) !== null" class="nutri-macro-row">
-                          <span class="nutri-macro-k">{{ t.nutriScrollDepth }}</span>
-                          <strong class="nutri-macro-v">{{ Math.round(scrollPctOf(item)) }}%</strong>
-                        </div>
-                      </template>
-                      <div class="nutri-macro-row nutri-sodium-row">
-                        <span class="nutri-macro-k">{{ t.nutriSodiumLabel }}</span>
-                        <strong class="nutri-macro-v" :class="sodiumToneClass(item.nutrition.sodium_level)">
-                          {{ sodiumSummaryText(item.nutrition.sodium_level) }}
-                        </strong>
+                      <p v-if="row.item.nutrition.digestion_tip" class="nutri-row">
+                        <span class="nutri-k">{{ t.nutriTipLabel }}</span>
+                        <span class="nutri-v is-tip">{{ row.item.nutrition.digestion_tip }}</span>
+                      </p>
+
+                      <div class="nutri-trust-footer">{{ lang === 'zh' ? '实验性本地 AI 估算' : 'Experimental local AI estimate' }}</div>
+                    </div>
+
+                    <!-- Inline 256-D Resonance Unfold Drawer (fully keyboard accessible, with inline Retry) -->
+                    <div v-if="expandedResonanceId === row.item.id" class="inline-resonance-drawer" @click.stop>
+                      <div class="resonance-head">{{ t.resonanceTitle }}</div>
+                      <p v-if="resonanceStatus(row.item.id) === 'loading'" class="resonance-empty">{{ t.loading }}</p>
+                      <div v-else-if="resonanceStatus(row.item.id) === 'error'" class="resonance-error-row" role="alert">
+                        <span class="resonance-empty resonance-error">{{ t.failedOperation }}</span>
+                        <button
+                          type="button"
+                          class="resonance-retry-btn"
+                          :disabled="maintenance || isResonanceLoading(row.item.id)"
+                          data-testid="resonance-retry-btn"
+                          @click.stop="$emit('find-resonance', row.item.id, { force: true })"
+                        >{{ t.retryBtn }}</button>
                       </div>
-                      <div v-if="hasFiniteSodium(item.nutrition.sodium_level)" class="nutri-zone-bar" aria-hidden="true">
-                        <span class="zone-seg low"></span>
-                        <span class="zone-seg mid"></span>
-                        <span class="zone-seg high"></span>
-                        <span
-                          class="zone-marker"
-                          :style="{ left: `${Math.max(2, Math.min(98, item.nutrition.sodium_level))}%` }"
-                        ></span>
+                      <p v-else-if="!resonanceItems(row.item.id).length" class="resonance-empty">{{ t.noSimilar }}</p>
+                      <div v-else class="resonance-list">
+                        <button
+                          v-for="sim in resonanceItems(row.item.id)"
+                          :key="sim.id"
+                          type="button"
+                          class="resonance-hit-btn"
+                          @click="openResonanceHit(sim)"
+                        >
+                          <span class="res-arrow">→</span>
+                          <span class="res-title">{{ sim.title || t.untitled }}</span>
+                          <span class="res-score">{{ formatSimilarityScore(sim.similarity_score) }}</span>
+                        </button>
                       </div>
                     </div>
 
-                    <p class="nutri-row">
-                      <span class="nutri-k">{{ t.nutriEssenceLabel }}</span>
-                      <span class="nutri-v">{{ item.nutrition.one_line_essence }}</span>
-                    </p>
-                    <p v-if="item.nutrition.digestion_tip" class="nutri-row">
-                      <span class="nutri-k">{{ t.nutriTipLabel }}</span>
-                      <span class="nutri-v is-tip">{{ item.nutrition.digestion_tip }}</span>
-                    </p>
-
-                    <div class="nutri-trust-footer">{{ lang === 'zh' ? '实验性本地 AI 估算' : 'Experimental local AI estimate' }}</div>
-                  </div>
-
-                  <!-- Inline 256-D Resonance Unfold Drawer (fully keyboard accessible) -->
-                  <div v-if="expandedResonanceId === item.id" class="inline-resonance-drawer" @click.stop>
-                    <div class="resonance-head">{{ t.resonanceTitle }}</div>
-                    <p v-if="resonanceStatus(item.id) === 'loading'" class="resonance-empty">{{ t.loading }}</p>
-                    <p v-else-if="resonanceStatus(item.id) === 'error'" class="resonance-empty resonance-error" role="alert">{{ t.failedOperation }}</p>
-                    <p v-else-if="!resonanceItems(item.id).length" class="resonance-empty">{{ t.noSimilar }}</p>
-                    <div v-else class="resonance-list">
-                      <button
-                        v-for="sim in resonanceItems(item.id)"
-                        :key="sim.id"
-                        type="button"
-                        class="resonance-hit-btn"
-                        @click="openResonanceHit(sim)"
-                      >
-                        <span class="res-arrow">→</span>
-                        <span class="res-title">{{ sim.title || t.untitled }}</span>
-                        <span class="res-score">{{ formatSimilarityScore(sim.similarity_score) }}</span>
-                      </button>
+                    <!-- 2px Optical Scroll & Dwell Completion Energy Bar -->
+                    <div v-if="row.energyWidth > 0" class="energy-bar-track" aria-hidden="true">
+                      <span
+                        class="energy-bar-fill"
+                        :class="`fill-${row.tier}`"
+                        :style="{ width: `${row.energyWidth}%` }"
+                      ></span>
                     </div>
                   </div>
+                </li>
+              </template>
+            </ul>
+          </div>
+        </div>
 
-                  <!-- 2px Optical Scroll & Dwell Completion Energy Bar -->
-                  <div v-if="energyBarWidth(item) > 0" class="energy-bar-track" aria-hidden="true">
-                    <span
-                      class="energy-bar-fill"
-                      :class="`fill-${digestionTier(item)}`"
-                      :style="{ width: `${energyBarWidth(item)}%` }"
-                    ></span>
-                  </div>
-                </div>
-              </li>
-            </template>
-          </ul>
+        <div class="drawer-empty" v-else-if="!recordsError">
+          <p>{{ t.noRecords }}</p>
         </div>
       </div>
 
-      <div class="drawer-empty" v-else-if="!recordsError">
-        <p>{{ t.noRecords }}</p>
-        <span class="empty-hint">{{ t.rawHint }}</span>
-      </div>
-
-      <div class="pagination" v-if="records.total !== null">
+      <div class="pagination" v-if="records.total !== null && records.hasMore">
         <button
-          v-if="records.hasMore"
           type="button"
           class="glass-pill-btn primary-btn full-width-btn"
           @click="$emit('load-more')"
-          :disabled="recordsLoading"
+          :disabled="recordsLoading || maintenance"
           data-testid="load-more"
         >
           {{ recordsLoading ? t.loading : t.loadMore }}
@@ -481,14 +509,18 @@ const props = defineProps({
   isSample: { type: Boolean, default: false },
   recordsLoading: { type: Boolean, default: false },
   recordsError: { type: Boolean, default: false },
+  maintenance: { type: Boolean, default: false },
   actionError: { type: String, default: '' },
   hasActiveFilters: { type: Boolean, default: false },
   tags: { type: Array, default: () => [] },
-  themeColor: { type: String, default: '#38bdf8' },
+  themeColor: { type: String, default: '#6c8bb8' },
   highlightedId: { type: [Number, String], default: null },
   initialLens: { type: String, default: 'all' },
   resonanceMap: { type: Object, default: () => ({}) },
   resonanceLoadingId: { type: [Number, String], default: null },
+  resonanceLoadingIds: { type: Object, default: () => ({}) },
+  curatingIds: { type: Object, default: () => ({}) },
+  curateSavedId: { type: [Number, String], default: null },
   nutritionEnabled: { type: Boolean, default: false },
   nutritionLoadingId: { type: [Number, String], default: null },
   nutritionLoadingIds: { type: Object, default: () => ({}) },
@@ -498,6 +530,7 @@ const props = defineProps({
 
 const emit = defineEmits(['close', 'load-more', 'find-resonance', 'analyze-nutrition', 'curate-item', 'dismiss-error'])
 const dialogRef = ref(null)
+const scrollBodyRef = ref(null)
 
 const CANONICAL_CURATION_CATEGORIES = ['Learning', 'Entertainment', 'News', 'Social', 'Tools', 'Shopping', 'Other']
 
@@ -585,6 +618,25 @@ const formatSimilarityScore = score => (
 const isNutritionLoading = id => (
   Boolean(props.nutritionLoadingIds?.[id]) || (props.nutritionLoadingId !== null && String(props.nutritionLoadingId) === String(id))
 )
+const isResonanceLoading = id => (
+  Boolean(props.resonanceLoadingIds?.[id])
+  || (props.resonanceLoadingId !== null && String(props.resonanceLoadingId) === String(id))
+  || resonanceStatus(id) === 'loading'
+)
+const isCurating = id => Boolean(props.curatingIds?.[String(id)] || props.curatingIds?.[id])
+const isCurateSaved = id => props.curateSavedId !== null && String(props.curateSavedId) === String(id)
+
+function formatNutritionModelLabel(rawModel) {
+  const clean = typeof rawModel === 'string' ? rawModel.trim() : ''
+  if (!clean || /^sample[-_]/i.test(clean)) return props.t.sampleNutritionModelTag
+  return clean.length > 24 ? `${clean.slice(0, 22)}…` : clean
+}
+
+const showCrossPageNotice = computed(() => {
+  if (!props.open || props.highlightedId === null || props.highlightedId === undefined) return false
+  if (props.recordsLoading || !props.records.items.length) return false
+  return !props.records.items.some(it => String(it.id) === String(props.highlightedId))
+})
 
 async function openResonanceHit(sim) {
   const safe = safeUrl(sim?.url)
@@ -753,97 +805,103 @@ function digestionTier(item) {
   return classifyRecordDigestionTier(item, { categoryMap: props.categoryMap })
 }
 
-function tierBadgeText(item) {
-  const tier = digestionTier(item)
-  if (tier === 'continue') {
-    const sc = scrollPctOf(item)
-    return sc !== null ? props.t.tierContinueTag.replace('{pct}', Math.round(sc)) : ''
-  }
-  if (tier === 'deep' && isMediaConsumptionUrl(item?.url)) return props.t.tierMediaDeepTag || props.t.tierDeepTag
-  return ''
-}
-
-function energyBarWidth(item) {
-  if (isMediaConsumptionUrl(item?.url)) {
-    const ms = dwellMsOf(item)
-    if (ms >= 120_000) return 100
-    if (ms > 0) return Math.min(85, Math.max(15, Math.round((ms / 120_000) * 100)))
-    return 0
-  }
-  const sc = scrollPctOf(item)
-  return sc !== null ? Math.min(100, sc) : 0
-}
-
-function hasAttentionMetrics(item) {
-  return dwellMsOf(item) > 0 || scrollPctOf(item) !== null
-}
-
-function compactTelemetry(item) {
-  const parts = []
-  const dwell = formatDwell(dwellMsOf(item))
-  const scroll = scrollPctOf(item)
-  const media = isMediaConsumptionUrl(item?.url)
-  const tier = digestionTier(item)
-  const hasContinuePct = tier === 'continue' && scroll !== null
-  if (dwell) parts.push(dwell)
-  if (!hasContinuePct && !dwell && scroll !== null && scroll > 0 && (!media || scroll >= 80)) {
-    parts.push(`${Math.round(scroll)}%`)
-  }
-  if (!parts.length && !hostnameOf(item.url)) {
-    parts.push(item?.source === 'plugin' ? props.t.plugin : item?.source === 'import' ? props.t.imported : props.t.unknown)
-  }
-  return parts.join(' · ')
-}
-
-const tagFilteredItems = computed(() => {
+const enrichedItems = computed(() => {
   const list = props.records.items || []
-  if (!selectedTags.value.length) return list
-  return list.filter(it => {
-    const tgs = itemTags(it)
-    return selectedTags.value.some(sel => tgs.includes(sel))
+  return list.map(item => {
+    const tier = digestionTier(item)
+    const hostname = hostnameOf(item.url)
+    const dwellMs = dwellMsOf(item)
+    const scrollPct = scrollPctOf(item)
+    const visits = visitsOf(item)
+    const tags = itemTags(item)
+    const media = isMediaConsumptionUrl(item?.url)
+    let tierBadge = ''
+    if (tier === 'continue') {
+      tierBadge = scrollPct !== null ? props.t.tierContinueTag.replace('{pct}', Math.round(scrollPct)) : ''
+    } else if (tier === 'deep' && media) {
+      tierBadge = props.t.tierMediaDeepTag || props.t.tierDeepTag
+    }
+    let energyWidth = 0
+    if (media) {
+      if (dwellMs >= 120_000) energyWidth = 100
+      else if (dwellMs > 0) energyWidth = Math.min(85, Math.max(15, Math.round((dwellMs / 120_000) * 100)))
+    } else if (scrollPct !== null) {
+      energyWidth = Math.min(100, scrollPct)
+    }
+    const telemetryParts = []
+    const dwellText = formatDwell(dwellMs)
+    const hasContinuePct = tier === 'continue' && scrollPct !== null
+    if (dwellText) telemetryParts.push(dwellText)
+    if (!hasContinuePct && !dwellText && scrollPct !== null && scrollPct > 0 && (!media || scrollPct >= 80)) {
+      telemetryParts.push(`${Math.round(scrollPct)}%`)
+    }
+    if (!telemetryParts.length && !hostname) {
+      telemetryParts.push(item?.source === 'plugin' ? props.t.plugin : item?.source === 'import' ? props.t.imported : props.t.unknown)
+    }
+    return {
+      item,
+      tier,
+      hostname,
+      dwellMs,
+      scrollPct,
+      visits,
+      tags,
+      tierBadge,
+      energyWidth,
+      telemetry: telemetryParts.join(' · '),
+      safeHref: safeUrl(item.url),
+      excerpt: excerptOf(item),
+      curatedCategory: curatedCategoryLabel(item),
+      hasManualCuration: hasManualCuration(item),
+      hasAttention: dwellMs > 0 || scrollPct !== null,
+    }
   })
 })
 
-const lensItems = computed(() => {
-  const list = props.records.items || []
-  if (activeLens.value === 'starred') return list.filter(it => Boolean(it?.curation?.starred))
-  if (activeLens.value === 'deep') return list.filter(it => digestionTier(it) === 'deep')
-  if (activeLens.value === 'continue') return list.filter(it => digestionTier(it) === 'continue')
-  if (activeLens.value === 'skim') return list.filter(it => digestionTier(it) === 'skim')
-  if (activeLens.value === 'revisit') return list.filter(it => visitsOf(it) >= 2)
+const tagFilteredEntries = computed(() => {
+  if (!selectedTags.value.length) return enrichedItems.value
+  return enrichedItems.value.filter(row => selectedTags.value.some(sel => row.tags.includes(sel)))
+})
+
+const lensEntries = computed(() => {
+  const list = enrichedItems.value
+  if (activeLens.value === 'starred') return list.filter(row => Boolean(row.item?.curation?.starred))
+  if (activeLens.value === 'deep') return list.filter(row => row.tier === 'deep')
+  if (activeLens.value === 'continue') return list.filter(row => row.tier === 'continue')
+  if (activeLens.value === 'skim') return list.filter(row => row.tier === 'skim')
+  if (activeLens.value === 'revisit') return list.filter(row => row.visits >= 2)
   return list
 })
 
-const visibleItems = computed(() => {
-  const list = lensItems.value
+const visibleEntries = computed(() => {
+  const list = lensEntries.value
   if (!selectedTags.value.length) return list
-  return list.filter(it => {
-    const tgs = itemTags(it)
-    return selectedTags.value.some(sel => tgs.includes(sel))
-  })
+  return list.filter(row => selectedTags.value.some(sel => row.tags.includes(sel)))
 })
 
+const visibleItems = computed(() => visibleEntries.value.map(row => row.item))
+
 const totalLoadedDwellLabel = computed(() => {
-  const sum = visibleItems.value.reduce((acc, it) => acc + dwellMsOf(it), 0)
+  const sum = visibleEntries.value.reduce((acc, row) => acc + row.dwellMs, 0)
   return sum > 0 ? formatDwell(sum) : ''
 })
 
-const hasMeasuredDwell = computed(() => tagFilteredItems.value.some(it => dwellMsOf(it) > 0))
+const hasMeasuredDwell = computed(() => tagFilteredEntries.value.some(row => row.dwellMs > 0))
 
 const tierCounts = computed(() => {
-  const items = tagFilteredItems.value
+  const rows = tagFilteredEntries.value
   let deep = 0, cont = 0, skim = 0, revisit = 0, steady = 0, starred = 0, unmeasured = 0
-  for (const it of items) {
-    const tier = digestionTier(it)
+  for (const row of rows) {
+    const tier = row.tier
     if (tier === 'deep') deep++
     else if (tier === 'skim') skim++
     else if (tier === 'continue') { cont++; steady++ }
     else if (tier === 'steady') steady++
     else unmeasured++
-    if (visitsOf(it) >= 2) revisit++
-    if (it?.curation?.starred) starred++
+    if (row.visits >= 2) revisit++
+    if (row.item?.curation?.starred) starred++
   }
-  return { all: items.length, starred, deep, continue: cont, skim, revisit, steady, unmeasured }
+  return { all: rows.length, starred, deep, continue: cont, skim, revisit, steady, unmeasured }
 })
 
 const tierPercents = computed(() => {
@@ -872,8 +930,8 @@ const lensOptions = computed(() => {
 
 const tagStats = computed(() => {
   const counts = new Map()
-  for (const it of lensItems.value) {
-    for (const tg of new Set(itemTags(it))) {
+  for (const row of lensEntries.value) {
+    for (const tg of new Set(row.tags)) {
       counts.set(tg, (counts.get(tg) || 0) + 1)
     }
   }
@@ -942,9 +1000,9 @@ function toggleResonance(id) {
   emit('find-resonance', id)
 }
 
-function onCardBodyClick(item, event) {
-  if (digestionTier(item) === 'skim' && !event.target.closest('a, button, input')) {
-    expandedSkims[item.id] = !expandedSkims[item.id]
+function onCardBodyClick(row, event) {
+  if (row.tier === 'skim' && !event.target.closest('a, button, input')) {
+    expandedSkims[row.item.id] = !expandedSkims[row.item.id]
   }
 }
 
@@ -1038,23 +1096,17 @@ function onKeydown(event) {
   top: 0;
   right: 0;
   bottom: 0;
-  width: 500px;
+  width: 544px;
   max-width: 94vw;
   height: 100dvh;
   box-sizing: border-box;
   z-index: 1001;
   border-radius: 22px 0 0 22px;
   border-left: 1px solid var(--hairline-strong);
-  padding: 22px 22px 26px;
-  overflow-x: hidden;
-  overflow-y: auto;
-  overscroll-behavior: contain;
-  scrollbar-gutter: stable;
-  scrollbar-width: thin;
-  scrollbar-color: color-mix(in srgb, var(--text-tertiary) 45%, transparent) transparent;
+  padding: 0;
+  overflow: hidden;
   display: flex;
   flex-direction: column;
-  gap: 18px;
   background: var(--glass-bg-elevated);
   box-shadow: var(--glass-shadow);
   outline: none;
@@ -1063,41 +1115,24 @@ function onKeydown(event) {
 .light-mode .drawer-panel {
   color-scheme: light;
 }
-.drawer-panel::-webkit-scrollbar {
-  width: 8px;
-}
-.drawer-panel::-webkit-scrollbar-track {
-  background: transparent;
-  margin: 6px 0;
-}
-.drawer-panel::-webkit-scrollbar-thumb {
-  background: color-mix(in srgb, var(--text-tertiary) 42%, transparent);
-  border-radius: 999px;
-  border: 2px solid transparent;
-  background-clip: padding-box;
-}
-.drawer-panel::-webkit-scrollbar-thumb:hover {
-  background: color-mix(in srgb, var(--primary-color) 65%, var(--text-secondary));
-  border: 2px solid transparent;
-  background-clip: padding-box;
-}
 
 .drawer-panel.is-gallery-wide {
-  width: min(840px, 94vw);
+  width: min(860px, 94vw);
 }
 
 .drawer-header {
+  flex-shrink: 0;
   display: flex;
   justify-content: space-between;
   align-items: flex-start;
   gap: 12px;
-  padding-bottom: 14px;
+  padding: 20px 22px 14px;
   border-bottom: 1px solid var(--hairline);
 }
 
 .drawer-title-cluster h3 {
   margin: 0;
-  font-size: 1.08rem;
+  font-size: var(--type-title);
   font-weight: 660;
   letter-spacing: -0.015em;
   color: var(--text-primary);
@@ -1105,7 +1140,7 @@ function onKeydown(event) {
 
 .drawer-sub {
   margin: 4px 0 0;
-  font-size: 0.77rem;
+  font-size: var(--type-secondary);
   color: var(--text-tertiary);
   display: flex;
   align-items: center;
@@ -1128,8 +1163,8 @@ function onKeydown(event) {
 /* Visually place Gallery Toggle to the left of Close while keeping Close first in DOM Tab order */
 .gallery-toggle-btn {
   order: -1;
-  padding: 6px 11px;
-  font-size: 0.75rem;
+  padding: 6px 12px;
+  font-size: var(--type-secondary);
 }
 .gallery-toggle-btn.active {
   color: var(--accent-ink);
@@ -1138,18 +1173,28 @@ function onKeydown(event) {
 }
 
 .close-btn {
-  width: 32px;
-  height: 32px;
+  width: 34px;
+  height: 34px;
   padding: 0;
   justify-content: center;
   border-radius: 50%;
 }
 
-/* 1. Cognitive Digestion Cockpit */
+/* 1. Pinned Cognitive Digestion Cockpit */
 .digestion-cockpit {
+  position: relative;
+  z-index: 2;
+  flex-shrink: 0;
   display: flex;
   flex-direction: column;
   gap: 10px;
+  padding: 12px 20px 0;
+  background: var(--glass-bg-elevated);
+  border-bottom: 1px solid var(--hairline-strong);
+  box-shadow: 0 6px 14px -10px rgba(0, 0, 0, 0.46);
+}
+.light-mode .digestion-cockpit {
+  box-shadow: 0 6px 14px -10px rgba(17, 19, 24, 0.14);
 }
 
 .digestion-spectrum-bar {
@@ -1173,10 +1218,9 @@ function onKeydown(event) {
 .lens-track {
   display: flex;
   flex-wrap: nowrap;
-  gap: 2px;
+  gap: 4px;
   overflow-x: auto;
   scrollbar-width: none;
-  border-bottom: 1px solid var(--hairline);
 }
 .lens-track::-webkit-scrollbar {
   display: none;
@@ -1187,18 +1231,27 @@ function onKeydown(event) {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 7px 9px 8px;
+  padding: 8px 10px 9px;
   border-radius: 6px 6px 0 0;
   border: none;
   background: transparent;
-  color: var(--text-tertiary);
+  color: var(--text-secondary);
   font: inherit;
-  font-size: 0.75rem;
-  font-weight: 480;
+  font-size: var(--type-secondary);
+  font-weight: 500;
   white-space: nowrap;
   flex-shrink: 0;
   cursor: pointer;
   transition: color 0.16s ease, background-color 0.16s ease;
+}
+
+.drawer-panel:not(.is-gallery-wide) .lens-track {
+  gap: 4px;
+}
+.drawer-panel:not(.is-gallery-wide) .lens-pill {
+  padding: 8px 6px 9px;
+  gap: 4px;
+  font-size: 0.78125rem;
 }
 
 .lens-pill:hover {
@@ -1210,7 +1263,7 @@ function onKeydown(event) {
   color: var(--text-primary);
   font-weight: 600;
   background: transparent;
-  box-shadow: inset 0 -1.5px 0 var(--text-primary);
+  box-shadow: inset 0 -2px 0 var(--text-primary);
 }
 
 .lens-dot {
@@ -1220,16 +1273,50 @@ function onKeydown(event) {
 }
 
 .lens-count {
-  font-size: 0.72rem;
-  opacity: 0.62;
+  font-size: var(--type-caption);
+  color: var(--text-tertiary);
   font-variant-numeric: tabular-nums;
+}
+
+/* Dedicated Scroll Body */
+.drawer-scroll-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--text-tertiary) 45%, transparent) transparent;
+  padding: 12px 20px 22px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.drawer-scroll-body::-webkit-scrollbar {
+  width: 8px;
+}
+.drawer-scroll-body::-webkit-scrollbar-track {
+  background: transparent;
+  margin: 6px 0;
+}
+.drawer-scroll-body::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--text-tertiary) 42%, transparent);
+  border-radius: 999px;
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+.drawer-scroll-body::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in srgb, var(--primary-color) 65%, var(--text-secondary));
+  border: 2px solid transparent;
+  background-clip: padding-box;
 }
 
 /* 2. Multi-Select Magnetic Tag Prism */
 .drawer-section {
   display: flex;
   flex-direction: column;
-  gap: 9px;
+  gap: 10px;
 }
 
 .section-head-row {
@@ -1240,8 +1327,8 @@ function onKeydown(event) {
 }
 
 .section-title {
-  font-size: 0.77rem;
-  font-weight: 620;
+  font-size: var(--type-secondary);
+  font-weight: 600;
   color: var(--text-secondary);
   margin: 0;
 }
@@ -1249,11 +1336,11 @@ function onKeydown(event) {
 .tag-reset-btn {
   border: none;
   background: none;
-  padding: 2px 6px;
+  padding: 3px 8px;
   border-radius: 6px;
   color: var(--accent-ink);
   font: inherit;
-  font-size: 0.73rem;
+  font-size: var(--type-caption);
   font-weight: 580;
   cursor: pointer;
 }
@@ -1271,14 +1358,14 @@ function onKeydown(event) {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 3px 9px;
+  padding: 4px 10px;
   border-radius: 6px;
   border: 1px solid transparent;
   background: var(--glass-bg-subtle);
   color: var(--text-secondary);
   font: inherit;
-  font-size: 0.75rem;
-  font-weight: 480;
+  font-size: var(--type-secondary);
+  font-weight: 500;
   line-height: 1.4;
   max-width: 100%;
   box-sizing: border-box;
@@ -1294,7 +1381,7 @@ function onKeydown(event) {
 }
 
 .cyber-tag.is-selected {
-  font-weight: 560;
+  font-weight: 580;
 }
 
 .tag-label-text {
@@ -1303,19 +1390,20 @@ function onKeydown(event) {
 }
 
 .tag-freq {
-  font-size: 0.72rem;
+  font-size: var(--type-caption);
   font-weight: 650;
-  opacity: 0.82;
+  opacity: 0.85;
 }
 
 .tag-more-btn {
-  padding: 4px 9px;
+  padding: 4px 10px;
   border-radius: 8px;
   border: 1px dashed var(--hairline-strong);
   background: transparent;
-  color: var(--text-tertiary);
+  color: var(--text-secondary);
   font: inherit;
-  font-size: 0.73rem;
+  font-size: var(--type-caption);
+  font-weight: 500;
   cursor: pointer;
 }
 .tag-more-btn:hover {
@@ -1326,7 +1414,7 @@ function onKeydown(event) {
 .drawer-content {
   display: flex;
   flex-direction: column;
-  gap: 18px;
+  gap: 14px;
 }
 
 .lens-empty-state {
@@ -1335,7 +1423,7 @@ function onKeydown(event) {
   border-radius: 12px;
   border: 1px dashed var(--hairline-strong);
   color: var(--text-tertiary);
-  font-size: 0.81rem;
+  font-size: var(--type-control);
   text-align: center;
 }
 
@@ -1360,8 +1448,8 @@ function onKeydown(event) {
 }
 
 .chapter-date {
-  font-size: 0.72rem;
-  font-weight: 560;
+  font-size: var(--type-caption);
+  font-weight: 580;
   letter-spacing: 0.015em;
   color: var(--text-tertiary);
   white-space: nowrap;
@@ -1390,7 +1478,9 @@ function onKeydown(event) {
 
 .timeline-card {
   position: relative;
-  padding: 18px 20px;
+  display: flex;
+  flex-direction: column;
+  padding: 16px 18px;
   border-radius: 0;
   background: transparent;
   border: none;
@@ -1401,7 +1491,7 @@ function onKeydown(event) {
 .spatial-timeline.gallery-grid .timeline-card {
   height: 100%;
   box-sizing: border-box;
-  padding: 20px;
+  padding: 18px;
   border-radius: 12px;
   border: 1px solid var(--hairline);
   background: var(--glass-bg-subtle);
@@ -1411,11 +1501,11 @@ function onKeydown(event) {
   box-shadow: inset 2px 0 0 #3fb68b;
 }
 
-/* Compact folded skim silhouette so quick distractions stay quiet */
+/* Compact folded skim silhouette with WCAG-safe contrast */
 .stream-item.tier-skim:not(.is-skim-expanded) .timeline-card {
   padding-top: 13px;
   padding-bottom: 13px;
-  opacity: 0.76;
+  opacity: 0.88;
   cursor: pointer;
 }
 .stream-item.tier-skim:not(.is-skim-expanded) .timeline-card:hover {
@@ -1423,7 +1513,7 @@ function onKeydown(event) {
 }
 
 .stream-item.is-highlighted .timeline-card {
-  background: color-mix(in srgb, var(--primary-color) 6%, transparent);
+  background: color-mix(in srgb, var(--primary-color) 7%, transparent);
   box-shadow: inset 2px 0 0 var(--primary-color);
 }
 
@@ -1440,24 +1530,41 @@ function onKeydown(event) {
   flex-wrap: wrap;
 }
 
-.meta-left,
-.meta-right {
+.meta-left {
   display: inline-flex;
   align-items: center;
   gap: 5px;
   flex-wrap: wrap;
+  min-width: 0;
+}
+
+.meta-right.card-footer-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--hairline);
+}
+
+.spatial-timeline.gallery-grid .meta-right.card-footer-actions {
+  margin-top: auto;
+  padding-top: 10px;
 }
 
 .meta-sep {
   color: var(--text-tertiary);
-  opacity: 0.48;
-  font-size: 0.72rem;
+  opacity: 0.55;
+  font-size: var(--type-caption);
   margin-right: 4px;
 }
 
+/* Always clickable (pointer-events: auto), calm resting tone -> crisp focus/hover */
 .row-action-secondary {
-  opacity: 0;
-  pointer-events: none;
+  opacity: 0.78;
+  pointer-events: auto;
   transition: opacity 0.16s ease, color 0.16s ease, background-color 0.16s ease;
 }
 .timeline-card:hover .row-action-secondary,
@@ -1466,89 +1573,25 @@ function onKeydown(event) {
 .row-action-secondary.active,
 .row-action-secondary.is-starred {
   opacity: 1;
-  pointer-events: auto;
-}
-@media (hover: none) {
-  .row-action-secondary {
-    opacity: 0.72;
-    pointer-events: auto;
-  }
-}
-
-.spatial-timeline.gallery-grid .timeline-meta {
-  flex-wrap: nowrap;
-  min-width: 0;
-}
-.spatial-timeline.gallery-grid .meta-left {
-  flex-wrap: nowrap;
-  min-width: 0;
-  overflow: hidden;
-  white-space: nowrap;
-  padding-right: 26px;
-}
-.spatial-timeline.gallery-grid .meta-left .domain-chip {
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-@media (hover: hover) {
-  .spatial-timeline.gallery-grid .meta-right {
-    position: absolute;
-    top: 12px;
-    right: 12px;
-    z-index: 2;
-    flex-wrap: nowrap;
-    padding: 3px 6px;
-    border-radius: 999px;
-    background: transparent;
-    border: 1px solid transparent;
-    opacity: 0;
-    pointer-events: none;
-    transition: opacity 0.16s ease, background-color 0.16s ease, border-color 0.16s ease;
-  }
-  .spatial-timeline.gallery-grid .meta-right:has(.is-starred) {
-    opacity: 1;
-    pointer-events: none;
-    padding: 2px;
-  }
-  .spatial-timeline.gallery-grid .timeline-card:not(:hover):not(:focus-within) .meta-right .row-action-secondary:not(.is-starred) {
-    opacity: 0;
-    pointer-events: none;
-  }
-  .spatial-timeline.gallery-grid .timeline-card:hover .meta-right .row-action-secondary,
-  .spatial-timeline.gallery-grid .timeline-card:focus-within .meta-right .row-action-secondary,
-  .spatial-timeline.gallery-grid .meta-right .row-action-secondary:focus-visible {
-    opacity: 1;
-    pointer-events: auto;
-  }
-  .spatial-timeline.gallery-grid .timeline-card:hover .meta-right,
-  .spatial-timeline.gallery-grid .timeline-card:focus-within .meta-right {
-    opacity: 1;
-    pointer-events: auto;
-    padding: 3px 6px;
-    background: var(--glass-bg-elevated);
-    backdrop-filter: blur(12px);
-    -webkit-backdrop-filter: blur(12px);
-    border-color: var(--hairline-strong);
-    box-shadow: 0 4px 12px -4px rgba(0, 0, 0, 0.32);
-  }
 }
 
 .time,
 .domain-chip {
-  font-size: 0.72rem;
+  font-size: var(--type-caption);
+  font-weight: 500;
   color: var(--text-tertiary);
 }
 
 .tier-pill {
-  font-size: 0.72rem;
+  font-size: var(--type-caption);
   font-weight: 560;
-  padding: 1px 6px;
+  padding: 2px 7px;
   border-radius: 5px;
   margin-left: 2px;
 }
 .tier-pill.pill-deep {
   color: var(--ink-emerald);
-  background: rgba(63, 182, 139, 0.10);
+  background: rgba(63, 182, 139, 0.12);
 }
 .tier-pill.pill-continue {
   color: var(--text-secondary);
@@ -1556,60 +1599,82 @@ function onKeydown(event) {
 }
 .tier-pill.pill-skim {
   color: var(--ink-amber);
-  background: rgba(194, 160, 104, 0.12);
+  background: rgba(194, 160, 104, 0.14);
 }
 
 .telemetry-readout {
-  font-size: 0.72rem;
+  font-size: var(--type-caption);
   font-weight: 540;
-  color: var(--text-tertiary);
+  color: var(--text-secondary);
   font-variant-numeric: tabular-nums;
 }
 
 .resonance-spark-btn {
   display: inline-flex;
   align-items: center;
-  gap: 3px;
-  padding: 2px 6px;
+  gap: 4px;
+  padding: 4px 8px;
   border-radius: var(--radius-sm);
   border: none;
   background: transparent;
-  color: var(--text-tertiary);
+  color: var(--text-secondary);
   font: inherit;
-  font-size: 0.72rem;
-  font-weight: 540;
+  font-size: var(--type-caption);
+  font-weight: 520;
   cursor: pointer;
-  transition: color 0.16s ease, background-color 0.16s ease;
+  transition: color 0.16s ease, background-color 0.16s ease, opacity 0.16s ease;
 }
 
 .resonance-spark-btn:hover,
 .resonance-spark-btn.active {
   color: var(--accent-ink);
-  background: color-mix(in srgb, var(--primary-color) 11%, transparent);
+  background: color-mix(in srgb, var(--primary-color) 12%, transparent);
 }
 
 /* Inline 256-D Semantic Resonance Sub-Drawer */
 .inline-resonance-drawer {
-  margin: 6px 0 8px;
-  padding: 8px 10px;
+  margin: 10px 0 4px;
+  padding: 10px 12px;
   border-radius: 9px;
   background: var(--glass-bg-subtle);
   border: 1px solid color-mix(in srgb, var(--primary-color) 30%, var(--hairline));
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 6px;
 }
 
 .resonance-head {
-  font-size: 0.72rem;
+  font-size: var(--type-caption);
   font-weight: 630;
   color: var(--accent-ink);
 }
 
 .resonance-empty {
   margin: 0;
-  font-size: 0.73rem;
+  font-size: var(--type-secondary);
   color: var(--text-tertiary);
+}
+.resonance-error-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.resonance-retry-btn {
+  padding: 3px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--hairline-strong);
+  background: transparent;
+  color: var(--text-primary);
+  font: inherit;
+  font-size: var(--type-caption);
+  font-weight: 560;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.resonance-retry-btn:hover:not(:disabled) {
+  border-color: var(--primary-color);
+  color: var(--accent-ink);
 }
 
 .resonance-list {
@@ -1623,24 +1688,24 @@ function onKeydown(event) {
   align-items: baseline;
   gap: 6px;
   width: 100%;
-  padding: 4px 6px;
+  padding: 5px 6px;
   margin-left: -6px;
   border: none;
   border-radius: 6px;
   background: transparent;
   color: var(--text-primary);
   font: inherit;
-  font-size: 0.76rem;
+  font-size: var(--type-secondary);
   text-align: left;
   cursor: pointer;
 }
 .resonance-hit-btn:hover {
-  background: var(--glass-bg-subtle);
+  background: var(--glass-bg-hover);
   color: var(--accent-ink);
 }
 .res-arrow {
   color: var(--accent-ink);
-  font-size: 0.74rem;
+  font-size: var(--type-caption);
 }
 .res-title {
   flex: 1;
@@ -1650,20 +1715,20 @@ function onKeydown(event) {
   white-space: nowrap;
 }
 .res-score {
-  font-size: 0.72rem;
+  font-size: var(--type-caption);
   color: var(--text-tertiary);
   flex-shrink: 0;
 }
 
 .title {
   display: block;
-  font-size: 0.92rem;
-  font-weight: 500;
+  font-size: 0.9375rem;
+  font-weight: 560;
   line-height: 1.48;
-  text-wrap: balance;
   color: var(--text-primary);
   text-decoration: none;
-  overflow-wrap: anywhere;
+  overflow-wrap: break-word;
+  word-break: normal;
 }
 a.title:hover {
   color: var(--accent-ink);
@@ -1671,10 +1736,11 @@ a.title:hover {
 
 .record-excerpt {
   margin: 6px 0 0;
-  font-size: 0.8125rem;
-  line-height: 1.62;
+  font-size: 0.84375rem;
+  line-height: 1.6;
   color: var(--text-secondary);
-  overflow-wrap: anywhere;
+  overflow-wrap: break-word;
+  word-break: normal;
   display: -webkit-box;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
@@ -1685,12 +1751,13 @@ a.title:hover {
 .card-inline-tags {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px;
-  margin-top: 9px;
+  gap: 6px 10px;
+  margin-top: 8px;
 }
 
 .mini-item-tag {
-  font-size: 0.72rem;
+  font-size: var(--type-caption);
+  font-weight: 500;
   padding: 0;
   border-radius: 0;
   color: var(--text-tertiary);
@@ -1703,7 +1770,7 @@ a.title:hover {
 }
 .mini-item-tag.matched {
   color: var(--accent-ink);
-  font-weight: 580;
+  font-weight: 600;
   background: transparent;
 }
 
@@ -1713,14 +1780,14 @@ a.title:hover {
   left: 0;
   right: 0;
   bottom: 0;
-  height: 1.5px;
+  height: 2px;
   background: transparent;
 }
 
 .energy-bar-fill {
   display: block;
   height: 100%;
-  opacity: 0.52;
+  opacity: 0.56;
   border-radius: 0 2px 2px 0;
   background: #6c8bb8;
 }
@@ -1732,13 +1799,24 @@ a.title:hover {
 }
 
 .drawer-alert {
-  margin: 0;
-  padding: 11px 14px;
+  flex-shrink: 0;
+  margin: 12px 22px 0;
+  padding: 10px 14px;
   border-radius: var(--radius-md);
   border: 1px solid color-mix(in srgb, var(--ink-rose) 42%, transparent);
   background: color-mix(in srgb, var(--ink-rose) 10%, transparent);
   color: var(--ink-rose);
-  font-size: 0.83rem;
+  font-size: var(--type-secondary);
+}
+.drawer-notice {
+  flex-shrink: 0;
+  margin: 12px 22px 0;
+  padding: 9px 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid color-mix(in srgb, var(--primary-color) 36%, var(--hairline));
+  background: color-mix(in srgb, var(--primary-color) 10%, transparent);
+  color: var(--text-primary);
+  font-size: var(--type-secondary);
 }
 .drawer-action-alert {
   display: flex;
@@ -1751,7 +1829,7 @@ a.title:hover {
   background: transparent;
   color: inherit;
   font: inherit;
-  font-size: 0.76rem;
+  font-size: var(--type-caption);
   font-weight: 600;
   cursor: pointer;
   white-space: nowrap;
@@ -1770,6 +1848,7 @@ a.title:hover {
   gap: 10px;
   padding: 48px 18px;
   text-align: center;
+  font-size: var(--type-control);
   color: var(--text-secondary);
 }
 .drawer-skeletons {
@@ -1811,22 +1890,10 @@ a.title:hover {
   height: 10px;
 }
 
-.empty-hint {
-  font-size: 0.78rem;
-  color: var(--text-tertiary);
-}
-
-.orbital-spinner {
-  width: 28px;
-  height: 28px;
-  border-radius: 50%;
-  border: 2px solid var(--hairline-strong);
-  border-top-color: var(--primary-color);
-  animation: spin 0.85s linear infinite;
-}
-
-@keyframes spin {
-  to { transform: rotate(360deg); }
+.pagination {
+  flex-shrink: 0;
+  padding: 12px 22px 18px;
+  border-top: 1px solid var(--hairline);
 }
 
 .full-width-btn {
@@ -1860,6 +1927,7 @@ a.title:hover {
 .resonance-spark-btn:focus-visible,
 .nutrition-spark-btn:focus-visible,
 .resonance-hit-btn:focus-visible,
+.resonance-retry-btn:focus-visible,
 a.title:focus-visible {
   outline: 2px solid var(--primary-color);
   outline-offset: 2px;
@@ -1868,35 +1936,35 @@ a.title:focus-visible {
 .nutrition-spark-btn {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  padding: 2px 7px;
+  gap: 5px;
+  padding: 4px 9px;
   border-radius: 999px;
   border: none;
   background: transparent;
   color: var(--text-secondary);
   font: inherit;
-  font-size: 0.72rem;
-  font-weight: 580;
+  font-size: var(--type-caption);
+  font-weight: 560;
   cursor: pointer;
   white-space: nowrap;
-  transition: background 0.16s ease, color 0.16s ease;
+  transition: background 0.16s ease, color 0.16s ease, opacity 0.16s ease;
 }
 .nutrition-spark-btn .nutri-dot {
-  width: 5px;
-  height: 5px;
+  width: 5.5px;
+  height: 5.5px;
   border-radius: 50%;
   background: currentColor;
 }
 .nutrition-spark-btn.is-whole {
-  background: rgba(63, 182, 139, 0.10);
+  background: rgba(63, 182, 139, 0.12);
   color: var(--ink-emerald);
 }
 .nutrition-spark-btn.is-snack {
-  background: rgba(108, 139, 184, 0.12);
+  background: rgba(108, 139, 184, 0.14);
   color: var(--text-secondary);
 }
 .nutrition-spark-btn.is-sodium {
-  background: rgba(217, 104, 104, 0.12);
+  background: rgba(217, 104, 104, 0.14);
   color: #d96868;
 }
 .light-mode .nutrition-spark-btn.is-sodium {
@@ -1936,19 +2004,19 @@ a.title:focus-visible {
   flex-wrap: wrap;
 }
 .nutri-heading {
-  font-size: 0.82rem;
-  font-weight: 680;
+  font-size: var(--type-control);
+  font-weight: 660;
   letter-spacing: -0.01em;
   color: var(--text-primary);
 }
 .nutri-exp-pill {
-  font-size: 0.72rem;
+  font-size: var(--type-caption);
   color: var(--text-tertiary);
 }
 .nutri-empty-telemetry {
   margin: 0;
   padding-bottom: 4px;
-  font-size: 0.73rem;
+  font-size: var(--type-caption);
   color: var(--text-tertiary);
   border-bottom: 1px solid var(--hairline);
 }
@@ -1964,8 +2032,8 @@ a.title:focus-visible {
   align-items: baseline;
   justify-content: space-between;
   gap: 8px;
-  font-size: 0.75rem;
-  padding-bottom: 4px;
+  font-size: var(--type-secondary);
+  padding: 4px 0;
   border-bottom: 1px solid var(--hairline);
 }
 .nutri-sodium-row {
@@ -2036,9 +2104,9 @@ a.title:focus-visible {
   background: transparent;
   color: var(--text-secondary);
   border-radius: 999px;
-  padding: 2px 8px;
+  padding: 3px 10px;
   font: inherit;
-  font-size: 0.72rem;
+  font-size: var(--type-caption);
   cursor: pointer;
 }
 .nutri-refresh-btn:hover:not(:disabled) {
@@ -2047,8 +2115,8 @@ a.title:focus-visible {
 }
 .nutri-row {
   margin: 0;
-  font-size: 0.77rem;
-  line-height: 1.5;
+  font-size: var(--type-secondary);
+  line-height: 1.55;
   color: var(--text-primary);
   display: grid;
   grid-template-columns: max-content minmax(0, 1fr);
@@ -2057,7 +2125,7 @@ a.title:focus-visible {
 }
 .nutri-k {
   flex-shrink: 0;
-  font-size: 0.72rem;
+  font-size: var(--type-caption);
   font-weight: 640;
   color: var(--text-secondary);
 }
@@ -2067,7 +2135,7 @@ a.title:focus-visible {
 .nutri-trust-footer {
   padding-top: 6px;
   border-top: 1px solid var(--hairline);
-  font-size: 0.72rem;
+  font-size: var(--type-caption);
   color: var(--text-tertiary);
 }
 
@@ -2076,12 +2144,12 @@ a.title:focus-visible {
 }
 
 .curated-cat-chip {
-  font-size: 0.72rem;
+  font-size: var(--type-caption);
   font-weight: 560;
-  padding: 1px 6px;
+  padding: 2px 7px;
   border-radius: 5px;
   color: var(--accent-ink);
-  background: color-mix(in srgb, var(--primary-color) 11%, transparent);
+  background: color-mix(in srgb, var(--primary-color) 12%, transparent);
 }
 
 .mark-digested-btn,
@@ -2090,45 +2158,42 @@ a.title:focus-visible {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  padding: 2px 5px;
+  padding: 4px 8px;
   border-radius: var(--radius-sm);
   border: none;
   background: transparent;
-  color: var(--text-tertiary);
+  color: var(--text-secondary);
   font: inherit;
-  font-size: 0.72rem;
-  font-weight: 500;
+  font-size: var(--type-caption);
+  font-weight: 520;
   cursor: pointer;
   transition: opacity 0.18s ease, color 0.16s ease, background-color 0.16s ease;
 }
 
-.mark-digested-btn {
-  color: var(--text-tertiary);
-  background: transparent;
-}
 .mark-digested-btn:hover {
   color: var(--ink-emerald);
-  background: rgba(63, 182, 139, 0.10);
+  background: rgba(63, 182, 139, 0.12);
 }
 
 .curate-spark-btn:hover,
 .curate-spark-btn.active {
   color: var(--accent-ink);
-  background: color-mix(in srgb, var(--primary-color) 11%, transparent);
+  background: color-mix(in srgb, var(--primary-color) 12%, transparent);
 }
 
 .star-gem-btn {
-  padding: 2px 5px;
-  font-size: 0.8rem;
+  margin-left: auto;
+  padding: 3px 7px;
+  font-size: var(--type-body);
   line-height: 1.1;
 }
 .star-gem-btn:hover {
   color: var(--ink-amber);
-  background: rgba(251, 191, 36, 0.1);
+  background: rgba(251, 191, 36, 0.12);
 }
 .star-gem-btn.is-starred {
   color: var(--ink-amber);
-  background: rgba(251, 191, 36, 0.13);
+  background: rgba(251, 191, 36, 0.14);
 }
 
 .mark-digested-btn:focus-visible,
@@ -2139,14 +2204,14 @@ a.title:focus-visible {
 }
 
 .inline-curation-card {
-  margin-top: 8px;
-  padding: 9px 11px;
+  margin-top: 10px;
+  padding: 10px 12px;
   border-radius: 10px;
   background: var(--glass-bg-subtle);
   border: 1px solid color-mix(in srgb, var(--primary-color) 28%, var(--hairline));
   display: flex;
   flex-direction: column;
-  gap: 7px;
+  gap: 8px;
 }
 
 .curation-head-row {
@@ -2158,9 +2223,15 @@ a.title:focus-visible {
 }
 
 .curation-label {
-  font-size: 0.72rem;
+  font-size: var(--type-caption);
   font-weight: 620;
   color: var(--text-secondary);
+}
+
+.curation-saved-chip {
+  font-size: var(--type-caption);
+  font-weight: 600;
+  color: var(--ink-emerald);
 }
 
 .curation-digest-action {
@@ -2168,12 +2239,12 @@ a.title:focus-visible {
   background: transparent;
   color: var(--text-secondary);
   border-radius: 999px;
-  padding: 1px 8px;
+  padding: 2px 9px;
   font: inherit;
-  font-size: 0.72rem;
+  font-size: var(--type-caption);
   cursor: pointer;
 }
-.curation-digest-action:hover {
+.curation-digest-action:hover:not(:disabled) {
   color: var(--accent-ink);
   border-color: var(--primary-color);
 }
@@ -2181,22 +2252,22 @@ a.title:focus-visible {
 .curation-cat-pills {
   display: flex;
   flex-wrap: wrap;
-  gap: 5px;
+  gap: 6px;
 }
 
 .curation-cat-pill {
-  padding: 2px 8px;
+  padding: 3px 10px;
   border-radius: 999px;
   border: 1px solid var(--hairline);
   background: var(--input-bg);
   color: var(--text-secondary);
   font: inherit;
-  font-size: 0.72rem;
+  font-size: var(--type-caption);
   font-weight: 540;
   cursor: pointer;
   transition: all 0.15s ease;
 }
-.curation-cat-pill:hover {
+.curation-cat-pill:hover:not(:disabled) {
   color: var(--text-primary);
   border-color: var(--hairline-strong);
 }
@@ -2210,35 +2281,68 @@ a.title:focus-visible {
 .curation-tags-row {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
 }
 
 .curation-tags-input {
   flex: 1;
   min-width: 0;
-  padding: 4px 8px;
+  padding: 6px 10px;
   border-radius: 7px;
   border: 1px solid var(--hairline-strong);
   background: var(--input-bg);
   color: var(--text-primary);
   font: inherit;
-  font-size: 0.74rem;
+  font-size: var(--type-secondary);
 }
 
 .curation-tags-save {
-  padding: 4px 9px;
+  padding: 6px 12px;
   border-radius: 7px;
   border: 1px solid color-mix(in srgb, var(--primary-color) 42%, transparent);
   background: color-mix(in srgb, var(--primary-color) 14%, transparent);
   color: var(--accent-ink);
   font: inherit;
-  font-size: 0.72rem;
+  font-size: var(--type-caption);
   font-weight: 600;
   cursor: pointer;
   white-space: nowrap;
 }
-.curation-tags-save:hover {
+.curation-tags-save:hover:not(:disabled) {
   background: color-mix(in srgb, var(--primary-color) 22%, transparent);
+}
+
+@media (forced-colors: active) {
+  .tier-pill,
+  .curated-cat-chip,
+  .drawer-alert,
+  .drawer-notice,
+  .resonance-retry-btn,
+  .nutri-refresh-btn,
+  .curation-digest-action,
+  .curation-cat-pill,
+  .curation-tags-input,
+  .curation-tags-save {
+    background: Canvas !important;
+    color: CanvasText !important;
+    border: 1px solid ButtonBorder !important;
+  }
+  .curation-cat-pill.active,
+  .cyber-tag.is-selected {
+    forced-color-adjust: none;
+    background: SelectedItem !important;
+    color: SelectedItemText !important;
+    border: 2px solid SelectedItem !important;
+  }
+  .nutri-zone-bar {
+    border: 1px solid ButtonBorder;
+    background: Canvas;
+  }
+  .zone-marker {
+    forced-color-adjust: none;
+    background: Highlight !important;
+    border-color: Canvas !important;
+  }
 }
 
 @media (max-width: 840px) {

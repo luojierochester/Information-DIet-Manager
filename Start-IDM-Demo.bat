@@ -2,12 +2,16 @@
 setlocal
 pushd "%~dp0"
 if errorlevel 1 goto pushd_failed
+set "PYTHONNOUSERSITE=1"
+set "PYTHONPATH="
 
 set "IDM_CONSOLE=0"
 set "IDM_BOOTSTRAP_ONLY=0"
 :parse_args
 if "%~1"=="" goto args_done
 if /i "%~1"=="--headless-check" set "IDM_CONSOLE=1"
+if /i "%~1"=="--autostart" set "IDM_CONSOLE=1"
+for /f "tokens=1 delims==" %%A in ("%~1") do if /i "%%A"=="--autostart" set "IDM_CONSOLE=1"
 if /i "%~1"=="--help" set "IDM_CONSOLE=1"
 if /i "%~1"=="-h" set "IDM_CONSOLE=1"
 if /i "%~1"=="-CheckOnly" set "IDM_BOOTSTRAP_ONLY=1"
@@ -32,13 +36,13 @@ popd
 exit /b %IDM_RC%
 
 :run_portable_gui
-start "" "runtime\python\pythonw.exe" "scripts\run_desktop.py" --demo %*
+start "" "runtime\python\pythonw.exe" -s "scripts\run_desktop.py" --demo %*
 set "IDM_RC=%ERRORLEVEL%"
 popd
 exit /b %IDM_RC%
 
 :run_portable_console
-"runtime\python\python.exe" "scripts\run_desktop.py" --demo %*
+"runtime\python\python.exe" -s "scripts\run_desktop.py" --demo %*
 set "IDM_RC=%ERRORLEVEL%"
 popd
 exit /b %IDM_RC%

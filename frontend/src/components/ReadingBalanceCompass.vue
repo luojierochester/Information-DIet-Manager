@@ -24,7 +24,6 @@ import { computeReadingBalance } from '../composables/useReadingSignature.js'
 const props = defineProps({
   metabolism: { type: Object, default: null },
   recordsItems: { type: Array, default: () => [] },
-  lang: { type: String, default: 'zh' },
   t: { type: Object, required: true },
 })
 
@@ -61,8 +60,8 @@ const summaryText = computed(() => props.t[balance.value.summaryKey] || props.t.
 
 .verdict-title {
   margin: 0;
-  font-size: 0.79rem;
-  font-weight: 560;
+  font-size: var(--type-control);
+  font-weight: 600;
   color: var(--text-primary);
   white-space: nowrap;
 }
@@ -73,13 +72,13 @@ const summaryText = computed(() => props.t[balance.value.summaryKey] || props.t.
 
 .compass-summary {
   margin: 0;
-  font-size: 0.8rem;
-  line-height: 1.48;
+  font-size: var(--type-control);
+  line-height: 1.5;
   color: var(--text-secondary);
 }
 
 .compass-status-pill {
-  font-size: 0.72rem;
+  font-size: var(--type-caption);
   font-weight: 500;
   font-variant-numeric: tabular-nums;
   color: var(--text-tertiary);

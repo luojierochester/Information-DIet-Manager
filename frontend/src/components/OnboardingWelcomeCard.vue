@@ -135,14 +135,14 @@ function onPointerMove(event) {
   display: inline-flex;
   align-items: center;
   gap: 7px;
-  font-size: 0.76rem;
+  font-size: var(--type-secondary);
   font-weight: 560;
   color: var(--text-secondary);
 }
 
 .welcome-dot {
-  width: 6.5px;
-  height: 6.5px;
+  width: 7px;
+  height: 7px;
   border-radius: 50%;
   background: var(--text-tertiary);
   flex-shrink: 0;
@@ -154,11 +154,11 @@ function onPointerMove(event) {
 .welcome-contrast-pill {
   display: inline-flex;
   align-items: center;
-  padding: 3px 10px;
+  padding: 3px 11px;
   border-radius: var(--radius-pill);
   border: 1px solid var(--hairline);
   background: var(--surface-subtle);
-  font-size: 0.73rem;
+  font-size: var(--type-caption);
   font-weight: 500;
   color: var(--text-secondary);
   line-height: 1.4;
@@ -166,7 +166,7 @@ function onPointerMove(event) {
 
 .welcome-title {
   margin: 0;
-  font-size: 1.24rem;
+  font-size: var(--type-title-lg);
   font-weight: 600;
   letter-spacing: -0.02em;
   line-height: 1.35;
@@ -176,7 +176,7 @@ function onPointerMove(event) {
 .welcome-subtitle {
   margin: 0;
   max-width: 64ch;
-  font-size: 0.85rem;
+  font-size: var(--type-body);
   line-height: 1.6;
   color: var(--text-secondary);
 }
@@ -192,12 +192,12 @@ function onPointerMove(event) {
 
 .welcome-cta-primary,
 .welcome-cta-secondary {
-  min-width: 176px;
+  min-width: 184px;
   justify-content: center;
 }
 
 .welcome-service-note {
-  font-size: 0.73rem;
+  font-size: var(--type-caption);
   color: var(--text-tertiary);
   text-align: right;
 }
@@ -227,12 +227,12 @@ function onPointerMove(event) {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 24px;
-  height: 24px;
+  width: 26px;
+  height: 26px;
   border-radius: 7px;
   border: 1px solid var(--hairline-strong);
   background: var(--surface-subtle);
-  font-size: 0.72rem;
+  font-size: var(--type-caption);
   font-weight: 600;
   font-variant-numeric: tabular-nums;
   color: var(--text-secondary);
@@ -248,14 +248,14 @@ function onPointerMove(event) {
 
 .step-body h3 {
   margin: 0;
-  font-size: 0.84rem;
+  font-size: var(--type-body);
   font-weight: 580;
   color: var(--text-primary);
 }
 
 .step-body p {
   margin: 0;
-  font-size: 0.78rem;
+  font-size: var(--type-secondary);
   line-height: 1.52;
   color: var(--text-tertiary);
 }

@@ -48,7 +48,7 @@ _INDEX_CSP = (
     "img-src 'self' data: blob:; "
     "style-src 'self' 'unsafe-inline'; "
     "font-src 'self' data:; "
-    "connect-src 'self' http://127.0.0.1:* http://localhost:* http://[::1]:* https://127.0.0.1:* https://localhost:* https://[::1]:*; "
+    "connect-src 'self' http://127.0.0.1:* http://localhost:* https://127.0.0.1:* https://localhost:*; "
     "object-src 'none'; "
     "base-uri 'self'; "
     "frame-ancestors 'none'"

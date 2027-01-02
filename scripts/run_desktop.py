@@ -225,10 +225,12 @@ def _ensure_frontend_dist() -> Path:
         subprocess.check_call(
             [npm_cmd, "--prefix", str(PROJECT_ROOT / "frontend"), "ci"],
             creationflags=flags,
+            timeout=600,
         )
     subprocess.check_call(
         [npm_cmd, "--prefix", str(PROJECT_ROOT / "frontend"), "run", "build"],
         creationflags=flags,
+        timeout=600,
     )
     return dist_dir
 
@@ -1873,11 +1875,11 @@ def _run_windows_tray_loop(
 
         try:
             threading.Thread(target=_ask, name="idm-win32-pairing", daemon=True).start()
-        except Exception:
+        except Exception as exc:
             GLOBAL_PAIRING.reset_native_prompt(str(candidate["request_id"]))
             with prompt_lock:
                 prompt_busy = False
-            raise
+            print(f"[IDM tray] Failed to start pairing prompt thread ({type(exc).__name__})", file=sys.stderr)
 
     def _create_shortcut_async() -> None:
         try:
@@ -2047,6 +2049,7 @@ def _run_windows_tray_loop(
         if loaded_custom_icon:
             user32.DestroyIcon(loaded_custom_icon)
         user32.DestroyWindow(hwnd)
+        user32.UnregisterClassW(class_name, hinst)
         raise RuntimeError("Failed to add Information Diet Manager icon to Windows notification area.")
     timer_id = user32.SetTimer(hwnd, TIMER_PAIRING, 1200, None)
     if not timer_id:
@@ -2054,6 +2057,7 @@ def _run_windows_tray_loop(
         if loaded_custom_icon:
             user32.DestroyIcon(loaded_custom_icon)
         user32.DestroyWindow(hwnd)
+        user32.UnregisterClassW(class_name, hinst)
         raise RuntimeError("Failed to start Win32 pairing prompt timer.")
 
     try:

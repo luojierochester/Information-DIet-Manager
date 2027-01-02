@@ -82,79 +82,9 @@ function isBlockedOriginPattern(pattern) {
   }
 }
 
-function sanitizeGrantedMatches(origins = []) {
-  const unique = new Set();
-  for (const origin of origins || []) {
-    if (typeof origin !== 'string') continue;
-    const lower = origin.toLowerCase();
-    if (lower === '*://*/*' || lower === '<all_urls>') {
-      unique.add('http://*/*');
-      unique.add('https://*/*');
-      continue;
-    }
-    if (lower === 'http://*/*' || lower === 'https://*/*') {
-      unique.add(lower);
-      continue;
-    }
-    const m = origin.match(/^(https?):\/\/(\*\.[^/\s:*@]+|\[[^\]]+\]|[^/\s:*@]+)\/\*$/i);
-    if (!m) continue;
-    const scheme = m[1].toLowerCase();
-    const rawHost = m[2];
-    const isWildcardSub = rawHost.startsWith('*.');
-    const hostPart = isWildcardSub ? rawHost.slice(2) : rawHost;
-    try {
-      const parsed = new URL(`${scheme}://${hostPart}/`);
-      if (parsed.port || parsed.username || parsed.password) continue;
-      const isBracketedV6 = parsed.hostname.startsWith('[') && parsed.hostname.endsWith(']');
-      const bareHost = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
-      if (!bareHost || bareHost.startsWith('.') || bareHost.includes('..')) continue;
-      if (isWildcardSub && isBracketedV6) continue;
-      if (isBlockedHostName(bareHost)) continue;
-      const canonicalHost = isWildcardSub ? `*.${bareHost}` : (isBracketedV6 ? `[${bareHost}]` : bareHost);
-      unique.add(`${scheme}://${canonicalHost}/*`);
-    } catch { /* ignore invalid origin */ }
-  }
-  return [...unique].sort();
-}
-
-function toOriginMatchPattern(rawUrl) {
-  if (typeof rawUrl !== 'string') return null;
-  try {
-    const parsed = new URL(rawUrl);
-    if (!['http:', 'https:'].includes(parsed.protocol)) return null;
-    const host = parsed.hostname.toLowerCase().replace(/\.$/, '');
-    if (!host) return null;
-    return `${parsed.protocol}//${host}/*`;
-  } catch {
-    return null;
-  }
-}
-
-function urlMatchesOriginPattern(rawUrl, pattern) {
-  if (typeof rawUrl !== 'string' || typeof pattern !== 'string') return false;
-  try {
-    const parsed = new URL(rawUrl);
-    if (!['http:', 'https:'].includes(parsed.protocol)) return false;
-    const scheme = parsed.protocol.slice(0, -1).toLowerCase();
-    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
-    if (!host) return false;
-    const lowerPat = pattern.toLowerCase();
-    if (lowerPat === '<all_urls>' || lowerPat === '*://*/*') return true;
-    if (lowerPat === 'http://*/*') return scheme === 'http';
-    if (lowerPat === 'https://*/*') return scheme === 'https';
-    const m = pattern.match(/^(https?):\/\/(\*\.[^/\s:*@]+|\[[^\]]+\]|[^/\s:*@]+)\/\*$/i);
-    if (!m) return false;
-    if (m[1].toLowerCase() !== scheme) return false;
-    const patHost = m[2].toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
-    if (patHost.startsWith('*.')) {
-      const base = patHost.slice(2);
-      return Boolean(base) && (host === base || host.endsWith('.' + base));
-    }
-    return host === patHost;
-  } catch {
-    return false;
-  }
-}
+const toOriginMatchPattern = IDMCollector.toOriginMatchPattern;
+const urlMatchesOriginPattern = IDMCollector.urlMatchesOriginPattern;
+const sanitizeGrantedMatches = IDMCollector.sanitizeGrantedMatches;
 
 function originPatternsOverlap(intentOrigins, addedOrigins) {
   const sanitizedAdded = sanitizeGrantedMatches(addedOrigins);
@@ -709,7 +639,13 @@ async function handleMessage(message, sender) {
     return collector.enqueue({ ...message.payload, url: currentUrl });
   }
   switch (message.type) {
-    case 'GET_STATUS': return { ok: true, ...await collector.status() };
+    case 'GET_STATUS': {
+      const st = await collector.status();
+      if (st.paired && st.localDietMode === 'sync') {
+        void collector.refreshPulse().catch(() => {});
+      }
+      return { ok: true, ...st };
+    }
     case 'GET_SETTINGS': return { ok: true, settings: redactSettings(await collector.settings()) };
     case 'GET_PERMISSION_STATE': return { ok: true, ...await getPermissionState(message.payload?.url || null) };
     case 'PREPARE_GRANT_INTENT': {
@@ -733,6 +669,10 @@ async function handleMessage(message, sender) {
         enableIfPaused: rawEnable !== undefined ? rawEnable : true,
         expiresAt: Date.now() + GRANT_INTENT_TTL_MS,
       });
+      return { ok: true };
+    }
+    case 'CLEAR_GRANT_INTENT': {
+      await clearPendingGrantIntent();
       return { ok: true };
     }
     case 'SYNC_PERMISSIONS': {
@@ -773,6 +713,7 @@ async function handleMessage(message, sender) {
         }
         await ensureAlarm();
         await notifyContent();
+        void collector.refreshPulse({ force: true }).catch(() => {});
         return { ...res, settings: redactSettings(res.settings) };
       }
       return res;
@@ -782,33 +723,39 @@ async function handleMessage(message, sender) {
 }
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   handleMessage(message, sender).then(sendResponse).catch(error => {
-    const reason = ['invalid_settings', 'invalid_endpoint', 'invalid_storage', 'invalid_token', 'storage_quota_exceeded'].includes(error.code) ? error.code : 'storage_error';
+    const code = error?.code;
+    const reason = ['invalid_settings', 'invalid_endpoint', 'invalid_storage', 'invalid_token', 'storage_quota_exceeded'].includes(code) ? code : 'storage_error';
     sendResponse({ ok: false, reason });
   });
   return true;
 });
 async function handlePermissionsAdded(added) {
   await initialize();
+  const myPermEpoch = ++permissionEpoch;
   const intent = await loadPendingGrantIntent();
   const addedOrigins = Array.isArray(added?.origins) ? added.origins : [];
   if (intent && originPatternsOverlap(intent.origins, addedOrigins)) {
     await clearPendingGrantIntent();
     if (intent.enableIfPaused && !collectionEnabled) {
-      const updated = await collector.updateSettings({ enabled: true });
-      settingsEpoch++;
-      syncCollectionEnabled(updated.enabled, updated.blockedDomains);
-      await tabHistoryWriteChain;
-      await ensureAlarm();
+      try {
+        const updated = await collector.updateSettings({ enabled: true });
+        settingsEpoch++;
+        syncCollectionEnabled(updated.enabled, updated.blockedDomains);
+        await tabHistoryWriteChain;
+        await ensureAlarm();
+      } catch {
+        // Still sync dynamic content scripts even if auto-enable fails (e.g. storage quota).
+      }
     }
     const granted = await syncContentScriptRegistration();
-    if (Number.isInteger(intent.tabId)) {
+    if (myPermEpoch === permissionEpoch && Number.isInteger(intent.tabId)) {
       await injectTabIfAllowed(intent.tabId, granted);
     }
-    await notifyContent();
+    if (myPermEpoch === permissionEpoch) await notifyContent();
     return;
   }
   await syncContentScriptRegistration();
-  if (collectionEnabled) await notifyContent();
+  if (myPermEpoch === permissionEpoch && collectionEnabled) await notifyContent();
 }
 chrome.tabs?.onUpdated?.addListener?.((tabId, changeInfo, tab) => {
   if (!tab || tab.incognito || typeof changeInfo?.url !== 'string' || !/^https?:\/\//i.test(changeInfo.url)) return;
@@ -862,6 +809,7 @@ chrome.permissions?.onRemoved?.addListener?.(removed => {
   permissionEpoch++;
   const removedOrigins = Array.isArray(removed?.origins) ? removed.origins : [];
   evictRevokedTabHistory(removedOrigins, null);
+  clearPendingGrantIntent().catch(() => {});
   initialize()
     .then(() => syncContentScriptRegistration())
     .then(remainingMatches => {

@@ -8,26 +8,43 @@ export PYTHONNOUSERSITE=1
 unset PYTHONPATH
 
 CHECK_ONLY=0
+EXPECT_PORT_VAL=0
+CHECK_PORT_ARGS=()
 FORWARD_ARGS=()
 
 for arg; do
+  if [[ "$EXPECT_PORT_VAL" -eq 1 ]]; then
+    CHECK_PORT_ARGS+=(--port "$arg")
+    FORWARD_ARGS+=("$arg")
+    EXPECT_PORT_VAL=0
+    continue
+  fi
   case "$arg" in
     -h|--help)
       cat <<'EOF'
-Usage: ./start-idm-desktop.sh [--check-only] [--demo] [--port <N>] [--no-open] [--headless-check]
+Usage: ./start-idm-desktop.sh [--check-only] [--demo] [--port <N>] [--no-open] [--headless-check] [--autostart {on,off,status}]
 
 Options:
-  --check-only      Bootstrap .venv + frontend assets and run --headless-check without opening UI
-  --demo            Launch in an isolated ephemeral demo sandbox (never touches personal data)
-  --port <N>        Preferred loopback port (1-65535; defaults to 8000, or 8010 for --demo)
-  --no-open         Start local desktop service without opening a browser window
-  --headless-check  Run automated loopback + PKCE self-check and exit
-  -h, --help        Show this help message and exit
+  --check-only             Bootstrap .venv + frontend assets and run --headless-check without opening UI
+  --demo                   Launch in an isolated ephemeral demo sandbox (never touches personal data)
+  --port <N>               Preferred loopback port (1-65535; defaults to 8000, or 8010 for --demo)
+  --no-open                Start local desktop service without opening a browser window
+  --headless-check         Run automated loopback + PKCE self-check and exit
+  --autostart <action>     Manage login autostart (on, off, status) and exit
+  -h, --help               Show this help message and exit
 EOF
       exit 0
       ;;
     --check-only)
       CHECK_ONLY=1
+      ;;
+    --port)
+      EXPECT_PORT_VAL=1
+      FORWARD_ARGS+=("$arg")
+      ;;
+    --port=*)
+      CHECK_PORT_ARGS+=("$arg")
+      FORWARD_ARGS+=("$arg")
       ;;
     *)
       FORWARD_ARGS+=("$arg")
@@ -93,6 +110,10 @@ if [[ -x "$VENV_PY" ]]; then
     echo "[IDM] Existing $VENV_PY is older than Python 3.11. Remove .venv and re-run this launcher." >&2
     exit 1
   fi
+elif [[ -f "$VENV_DIR/Scripts/python.exe" ]]; then
+  echo "[IDM] Existing $VENV_DIR appears to be a Windows virtual environment ($VENV_DIR/Scripts/python.exe)." >&2
+  echo "[IDM] Remove or separate .venv before running the POSIX/WSL launcher to avoid overwriting it." >&2
+  exit 1
 else
   BASE_PY="$(find_base_python || true)"
   if [[ -z "$BASE_PY" ]]; then
@@ -166,7 +187,7 @@ if [[ ! -f "$DIST_DIR/index.html" ]]; then
 fi
 
 if [[ "$CHECK_ONLY" -eq 1 ]]; then
-  exec "$VENV_PY" -s "$SCRIPT_DIR/scripts/run_desktop.py" --headless-check
+  exec "$VENV_PY" -s "$SCRIPT_DIR/scripts/run_desktop.py" --headless-check ${CHECK_PORT_ARGS[@]+"${CHECK_PORT_ARGS[@]}"}
 fi
 
 exec "$VENV_PY" -s "$SCRIPT_DIR/scripts/run_desktop.py" ${FORWARD_ARGS[@]+"${FORWARD_ARGS[@]}"}

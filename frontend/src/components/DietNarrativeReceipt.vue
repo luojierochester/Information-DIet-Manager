@@ -123,12 +123,19 @@
             <polyline points="7 10 12 15 17 10"></polyline>
             <line x1="12" y1="15" x2="12" y2="3"></line>
           </svg>
-          <span>{{ justExportedPng ? (lang === 'zh' ? '已存' : 'Saved') : (lang === 'zh' ? '分享签' : 'Share') }}</span>
+          <span>{{ justExportedPng ? (lang === 'zh' ? '已存' : 'Saved') : (lang === 'zh' ? '分享卡片' : 'Share card') }}</span>
         </button>
       </div>
     </div>
 
-    <!-- Borderless Auto-Fit Stubs Row -->
+    <div v-if="receiptError" class="receipt-alert" role="alert" data-testid="receipt-action-error">
+      <span>{{ receiptError }}</span>
+      <button type="button" class="receipt-alert-dismiss" @click="receiptError = ''">
+        {{ t.drawerDismissError }}
+      </button>
+    </div>
+
+    <!-- Unified 3-Row Tabular Auto-Fit Stubs Row -->
     <div class="receipt-stubs-grid">
       <!-- Stub 1: Deep Reading Investment -->
       <button
@@ -150,7 +157,7 @@
             {{ digestionStats.totalDwellText }}
           </span>
         </div>
-        <span class="stub-caption">{{ deepStubCaption }}</span>
+        <span class="stub-caption truncate-1">{{ deepStubCaption }}</span>
       </button>
 
       <!-- Stub 2: 1-Click Unfinished Resume Launcher (or Topic Pillar when 0 unfinished) -->
@@ -163,16 +170,16 @@
       >
         <div class="stub-kicker">
           <span>{{ lang === 'zh' ? '待续读' : 'Continue' }}</span>
-          <span class="stub-inline-kicker" v-if="digestionStats.topContinuePct">
-            {{ lang === 'zh' ? `读至 ${digestionStats.topContinuePct}%` : `${digestionStats.topContinuePct}%` }}
-          </span>
+          <span class="stub-arrow" aria-hidden="true">↗</span>
         </div>
         <div class="stub-primary-row">
           <strong class="stub-metric">{{ digestionStats.continueCount }}</strong>
           <span class="stub-unit">{{ lang === 'zh' ? '篇未读完' : 'unfinished' }}</span>
         </div>
-        <span class="stub-caption truncate-1" :title="digestionStats.topContinueTitle">
-          {{ digestionStats.topContinueTitle || (lang === 'zh' ? '在右侧抽屉续读' : 'Resume in reading trace') }}
+        <span class="stub-caption truncate-1">
+          {{ digestionStats.topContinuePct > 0
+            ? (lang === 'zh' ? `最高读至 ${digestionStats.topContinuePct}%` : `Up to ${digestionStats.topContinuePct}% read`)
+            : (lang === 'zh' ? '在右侧抽屉续读' : 'Resume in reading trace') }}
         </span>
       </button>
 
@@ -280,7 +287,6 @@ const props = defineProps({
   connected: { type: Boolean, default: false },
   recordsTotal: { type: Number, default: null },
   hasActiveFilters: { type: Boolean, default: false },
-  demoMode: { type: Boolean, default: false },
   isSample: { type: Boolean, default: false },
   dietMode: { type: String, default: 'balanced' },
   analysis: { type: Object, required: true },
@@ -293,7 +299,7 @@ const props = defineProps({
   crossBridgeCount: { type: Number, default: 0 },
   echoMeta: { type: Object, default: null },
   isLightMode: { type: Boolean, default: false },
-  themeColor: { type: String, default: '#38bdf8' },
+  themeColor: { type: String, default: '#6c8bb8' },
   windowDays: { type: Number, default: 7 },
   lang: { type: String, default: 'zh' },
   t: { type: Object, required: true },
@@ -303,6 +309,7 @@ defineEmits(['select-category', 'open-drawer-lens', 'spotlight-bridges', 'reques
 
 const justCopied = ref(false)
 const justExportedPng = ref(false)
+const receiptError = ref('')
 const { justExportedMd, downloadMarkdownDigest } = useMarkdownExport()
 let copyTimer = null
 let pngTimer = null
@@ -316,7 +323,8 @@ onUnmounted(() => {
 })
 
 function exportMarkdownDigest() {
-  downloadMarkdownDigest({
+  receiptError.value = ''
+  const ok = downloadMarkdownDigest({
     analysis: props.analysis,
     metabolism: props.metabolism,
     topicBreakdown: props.topicBreakdown,
@@ -334,6 +342,9 @@ function exportMarkdownDigest() {
     date: localIsoDate(),
     isSample: props.isSample,
   })
+  if (!ok && !unmounted) {
+    receiptError.value = props.t.exportMdFailedMsg
+  }
 }
 
 function onPointerMove(event) {
@@ -358,28 +369,28 @@ const hasEnoughForSnapshot = computed(() => Number(props.recordsTotal || 0) >= m
 const onboardingBadge = computed(() => {
   const n = Number(props.recordsTotal || 0)
   if (hasEnoughForSnapshot.value) {
-    return props.lang === 'zh' ? `食材已就绪 · 共 ${n} 篇` : `Ready · ${n} pages`
+    return props.lang === 'zh' ? `归档已就绪 · 共 ${n} 篇` : `Ready · ${n} pages`
   }
   return props.lang === 'zh'
-    ? `首日食谱建档 · ${n} / ${minimumRequired.value} 篇`
-    : `Archive Warm-up · ${n} / ${minimumRequired.value}`
+    ? `建立阅读基线 · ${n} / ${minimumRequired.value} 篇`
+    : `Reading Baseline · ${n} / ${minimumRequired.value}`
 })
 const onboardingCopy = computed(() => {
   const n = Number(props.recordsTotal || 0)
   const rem = Math.max(1, minimumRequired.value - n)
   if (hasEnoughForSnapshot.value) {
     return props.lang === 'zh'
-      ? `本地归档已满足统计门槛，点击右侧按钮即可生成近 ${props.windowDays} 天饮食配比、256 维星图与简报回执。`
-      : `Your archive has enough pages to compute ${props.windowDays}-day topic balance, 256-d constellation, and diet receipt.`
+      ? `本地归档已满足统计门槛，点击右侧按钮生成近 ${props.windowDays} 天主题配比与语义星图。`
+      : `Your archive is ready to generate ${props.windowDays}-day topic balance and semantic map.`
   }
   if (n === 0) {
     return props.lang === 'zh'
-      ? `挂上 Chrome 随身信息饮食表扩展并开启后，正常阅读文章或观看视频（搜索页与纯流首页会自动免录），满 ${minimumRequired.value} 篇即可点亮完整饮食图谱。`
-      : `Enable the Chrome extension and read articles or watch videos naturally (search & feed lobbies are skipped). Collect ${minimumRequired.value} pages to unlock full charts.`
+      ? `开启 Chrome 扩展后正常阅读文章或观看视频（搜索页与信息流首页自动跳过），满 ${minimumRequired.value} 篇即可生成完整图谱。`
+      : `Enable the Chrome extension and read naturally (search & feed lobbies are skipped). Collect ${minimumRequired.value} pages to unlock charts.`
   }
   return props.lang === 'zh'
-    ? `已净菜收录 ${n} 篇内容，再正常浏览 ${rem} 篇图文或视频即可达到 ${minimumRequired.value} 篇统计门槛，点亮完整信息饮食回执与星图。`
-    : `${n} clean pages archived — browse ${rem} more articles or videos to reach the ${minimumRequired.value}-page threshold for full charts.`
+    ? `已收录 ${n} 篇内容，再正常浏览 ${rem} 篇即可达到 ${minimumRequired.value} 篇门槛并生成完整图谱。`
+    : `${n} pages archived — read ${rem} more to reach the ${minimumRequired.value}-page threshold for charts.`
 })
 
 const processedCount = computed(() => (
@@ -401,14 +412,6 @@ const effectiveWindowDays = computed(() => {
   const fallback = Number(props.windowDays)
   return Number.isFinite(fallback) && fallback > 0 ? Math.round(fallback) : 7
 })
-
-const safeUrlColorMap = {
-  '#10b981': 'var(--ink-emerald)',
-  '#38bdf8': 'var(--ink-sky)',
-  '#f59e0b': 'var(--ink-amber)',
-  '#a78bfa': 'var(--ink-violet)',
-}
-const topicInk = color => safeUrlColorMap[String(color || '').toLowerCase()] || 'var(--accent-ink)'
 
 const topTopic = computed(() => (props.topicBreakdown.length ? props.topicBreakdown[0] : null))
 const topTopicTie = computed(() => {
@@ -630,9 +633,7 @@ const topBridgePairText = computed(() => {
   const [a, b] = bestKey.split('|')
   const nameA = props.t?.cats?.[a] || a
   const nameB = props.t?.cats?.[b] || b
-  return props.lang === 'zh'
-    ? `高频跨界：${nameA} ↔ ${nameB}（点击透视）`
-    : `Top link: ${nameA} ↔ ${nameB}`
+  return `${nameA} ↔ ${nameB}`
 })
 
 const domainNutrition = computed(() => {
@@ -706,13 +707,13 @@ const archetype = computed(() => {
     return props.lang === 'zh'
       ? {
         tone: 'amber',
-        badge: `${periodZh}快刷偏多 · 零食感偏重`,
-        headline: `近 ${effectiveWindowDays.value} 天短促秒关连刷占比较高，可切至「原切深读」或「低钠清淡」食谱，少吃算法投喂的空热量碎片。`,
+        badge: `${periodZh}快刷偏多`,
+        headline: `近 ${effectiveWindowDays.value} 天短促秒关连刷占比较高，可切至「深读」或「清淡」模式放慢节奏。`,
       }
       : {
         tone: 'amber',
-        badge: `${periodEn || 'Active'} Heavy Snacking`,
-        headline: `Frequent <15s rapid skims over the past ${effectiveWindowDays.value} days; switch to Whole-Food or Low-Sodium diet mode to slow down.`,
+        badge: `${periodEn || 'Active'} Rapid Skimming`,
+        headline: `Frequent <15s rapid skims over the past ${effectiveWindowDays.value} days; switch to Deep or Calm mode to slow down.`,
       }
   }
 
@@ -737,8 +738,8 @@ const archetype = computed(() => {
   return props.lang === 'zh'
     ? {
       tone: 'cyan',
-      badge: `近 ${effectiveWindowDays.value} 天信息食谱`,
-      headline: `共纳入 ${processedCount.value} 篇归档页面${topTopicTie.value ? (topTopicTie.value.isAllBalanced ? `，各主题均衡（各 ${topTopicTie.value.pct}%）` : `，${topTopicTie.value.count} 个主题并列居首（各 ${topTopicTie.value.pct}%）`) : (topTopic.value ? `，「${topTopic.value.label}」占比最高（${topTopic.value.countPct}%）` : '')}，可点击下方磁贴直达待续读清单或跨界星图。`,
+      badge: `近 ${effectiveWindowDays.value} 天阅读简报`,
+      headline: `共纳入 ${processedCount.value} 篇归档页面${topTopicTie.value ? (topTopicTie.value.isAllBalanced ? `，各主题均衡（各 ${topTopicTie.value.pct}%）` : `，${topTopicTie.value.count} 个主题并列居首（各 ${topTopicTie.value.pct}%）`) : (topTopic.value ? `，「${topTopic.value.label}」占比最高（${topTopic.value.countPct}%）` : '')}。`,
     }
     : {
       tone: 'cyan',
@@ -786,10 +787,16 @@ function buildMarkdownSummary() {
 
 async function copyMarkdownBrief() {
   if (unmounted) return
+  receiptError.value = ''
   const seq = ++copySeq
   const md = buildMarkdownSummary()
   const copied = await copyTextToClipboard(md)
-  if (unmounted || seq !== copySeq || !copied) return
+  if (unmounted || seq !== copySeq) return
+  if (!copied) {
+    justCopied.value = false
+    receiptError.value = props.t.copyFailedMsg
+    return
+  }
   justCopied.value = true
   clearTimeout(copyTimer)
   copyTimer = setTimeout(() => {
@@ -836,6 +843,7 @@ function fitCanvasText(ctx, text, maxWidth) {
 
 // Local-only 2x Retina Studio Share Card PNG generator (zero private article URLs, zero external calls)
 function exportShareCardPng() {
+  receiptError.value = ''
   try {
     const scale = 2
     const w = 680
@@ -844,7 +852,10 @@ function exportShareCardPng() {
     canvas.width = w * scale
     canvas.height = h * scale
     const ctx = canvas.getContext('2d')
-    if (!ctx) return
+    if (!ctx) {
+      receiptError.value = props.t.exportPngFailedMsg
+      return
+    }
     ctx.scale(scale, scale)
 
     const light = props.isLightMode
@@ -992,7 +1003,7 @@ function exportShareCardPng() {
     })
 
     ctx.fillStyle = light ? '#525c6b' : '#94a3b8'
-    ctx.font = `500 11px ${fontStack}`
+    ctx.font = `500 12px ${fontStack}`
     ctx.fillText(
       fitCanvasText(
         ctx,
@@ -1019,31 +1030,34 @@ function exportShareCardPng() {
     justExportedPng.value = true
     clearTimeout(pngTimer)
     pngTimer = setTimeout(() => { justExportedPng.value = false }, 1800)
-  } catch { /* Safe no-op */ }
+  } catch {
+    receiptError.value = props.t.exportPngFailedMsg
+  }
 }
 </script>
 
 <style scoped>
 .diet-receipt {
-  padding: 18px 26px 20px;
+  padding: 20px 24px 22px;
   display: flex;
   flex-direction: column;
   gap: 16px;
-  background: var(--surface-card, #101520);
+  background: var(--surface-card, #121316);
   border: 1px solid var(--hairline);
   border-radius: var(--radius-xl);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.065), var(--glass-card-shadow);
   position: relative;
 }
 :global(.spatial-shell.light-mode .diet-receipt) {
   background: var(--surface-card, #ffffff);
-  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.92), var(--glass-card-shadow);
 }
 
 .receipt-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 16px;
+  gap: 12px 16px;
   flex-wrap: wrap;
 }
 
@@ -1053,7 +1067,7 @@ function exportShareCardPng() {
   gap: 10px;
   flex-wrap: wrap;
   min-width: 0;
-  flex: 1;
+  flex: 1 1 320px;
 }
 
 .archetype-badge {
@@ -1063,15 +1077,15 @@ function exportShareCardPng() {
   padding: 0;
   border: none;
   background: transparent;
-  font-size: 0.78rem;
-  font-weight: 560;
+  font-size: var(--type-secondary);
+  font-weight: 600;
   letter-spacing: -0.005em;
   white-space: nowrap;
   color: var(--text-secondary);
 }
 .archetype-dot {
-  width: 6px;
-  height: 6px;
+  width: 6.5px;
+  height: 6.5px;
   border-radius: 50%;
   background: currentColor;
 }
@@ -1099,18 +1113,19 @@ function exportShareCardPng() {
 
 .archetype-headline {
   margin: 0;
-  font-size: 0.87rem;
-  font-weight: 450;
+  font-size: var(--type-body);
+  font-weight: 480;
   color: var(--text-primary);
   line-height: 1.5;
 }
 
 .receipt-reset-pill {
   font: inherit;
-  font-size: 0.73rem;
-  padding: 2px 9px;
+  font-size: var(--type-caption);
+  font-weight: 500;
+  padding: 3px 10px;
   border-radius: 999px;
-  border: none;
+  border: 1px solid var(--hairline);
   background: var(--glass-bg-subtle);
   color: var(--text-secondary);
   cursor: pointer;
@@ -1123,24 +1138,29 @@ function exportShareCardPng() {
 .receipt-actions {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 4px;
   flex-shrink: 0;
 }
 
 .receipt-tool-btn {
   font: inherit;
-  font-size: 0.75rem;
+  font-size: var(--type-secondary);
   font-weight: 500;
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 5px 10px;
+  padding: 6px 11px;
   border-radius: 999px;
   border: none;
   background: transparent;
-  color: var(--text-tertiary);
+  color: var(--text-secondary);
   cursor: pointer;
-  transition: color 0.16s ease, background-color 0.16s ease;
+  white-space: nowrap;
+  transition: color 0.16s ease, background-color 0.16s ease, transform 0.18s var(--spring-snappy);
+}
+.receipt-tool-btn:active {
+  transform: scale(0.985);
 }
 .receipt-tool-btn:hover {
   background: var(--glass-bg-subtle);
@@ -1154,33 +1174,62 @@ function exportShareCardPng() {
   color: #177352;
 }
 
+.receipt-alert {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid color-mix(in srgb, var(--ink-rose) 38%, transparent);
+  background: color-mix(in srgb, var(--ink-rose) 10%, transparent);
+  color: var(--ink-rose);
+  font-size: var(--type-secondary);
+  line-height: 1.45;
+}
+.receipt-alert-dismiss {
+  border: 1px solid color-mix(in srgb, var(--ink-rose) 42%, transparent);
+  border-radius: 999px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: var(--type-caption);
+  font-weight: 560;
+  padding: 2px 9px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.receipt-alert-dismiss:hover {
+  background: color-mix(in srgb, var(--ink-rose) 14%, transparent);
+}
+
 .receipt-stubs-grid {
   padding-top: 10px;
   border-top: 1px solid var(--hairline);
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(195px, 1fr));
   gap: 0;
 }
 
 .receipt-stub {
   font: inherit;
   text-align: left;
-  padding: 8px 18px 4px;
+  padding: 10px 18px 8px;
   border: none;
   border-radius: 8px;
   background: transparent;
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 6px;
   min-width: 0;
   color: var(--text-primary);
 }
 .receipt-stub + .receipt-stub {
-  border-left: 1px solid rgba(255, 255, 255, 0.05);
+  border-left: 1px solid rgba(255, 255, 255, 0.06);
   border-radius: 0;
 }
 :global(.spatial-shell.light-mode .diet-receipt .receipt-stub + .receipt-stub) {
-  border-left-color: rgba(15, 23, 42, 0.055);
+  border-left-color: rgba(15, 23, 42, 0.065);
 }
 .receipt-stub:first-child {
   padding-left: 2px;
@@ -1193,10 +1242,10 @@ function exportShareCardPng() {
   transition: background-color 0.16s ease;
 }
 .interactive-stub:hover {
-  background: rgba(255, 255, 255, 0.028);
+  background: rgba(255, 255, 255, 0.032);
 }
 :global(.spatial-shell.light-mode .diet-receipt .interactive-stub:hover) {
-  background: rgba(15, 23, 42, 0.025);
+  background: rgba(15, 23, 42, 0.028);
 }
 .receipt-stub:disabled {
   color: var(--text-secondary);
@@ -1209,26 +1258,20 @@ function exportShareCardPng() {
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  font-size: 0.72rem;
-  font-weight: 480;
+  font-size: var(--type-caption);
+  font-weight: 560;
   color: var(--text-tertiary);
 }
 .stub-arrow {
-  font-size: 0.72rem;
+  font-size: var(--type-caption);
   color: var(--text-tertiary);
-  opacity: 0.65;
+  opacity: 0.72;
   transition: transform 0.16s ease, color 0.16s ease, opacity 0.16s ease;
 }
 .interactive-stub:hover .stub-arrow {
   color: var(--text-primary);
   opacity: 1;
   transform: translate(1px, -1px);
-}
-
-.stub-inline-kicker {
-  font-size: 0.72rem;
-  font-weight: 500;
-  color: var(--text-tertiary);
 }
 
 .stub-primary-row {
@@ -1239,18 +1282,18 @@ function exportShareCardPng() {
   font-variant-numeric: tabular-nums;
 }
 .stub-metric {
-  font-size: 1.28rem;
-  font-weight: 520;
+  font-size: var(--type-metric);
+  font-weight: 600;
   letter-spacing: -0.025em;
   line-height: 1.2;
   color: var(--text-primary);
 }
 .stub-metric.is-muted-zero {
   color: var(--text-tertiary);
-  font-weight: 450;
+  font-weight: 500;
 }
 .stub-unit {
-  font-size: 0.74rem;
+  font-size: var(--type-secondary);
   color: var(--text-tertiary);
 }
 .stub-unit.is-muted-zero {
@@ -1259,15 +1302,16 @@ function exportShareCardPng() {
 }
 .stub-inline-meta {
   margin-left: auto;
-  font-size: 0.75rem;
-  font-weight: 480;
-  color: var(--text-tertiary);
+  font-size: var(--type-secondary);
+  font-weight: 500;
+  color: var(--text-secondary);
 }
 
 .stub-caption {
-  font-size: 0.72rem;
+  font-size: var(--type-caption);
+  font-weight: 480;
   color: var(--text-tertiary);
-  line-height: 1.38;
+  line-height: 1.42;
 }
 .truncate-1 {
   white-space: nowrap;
@@ -1278,20 +1322,20 @@ function exportShareCardPng() {
 .domain-bars {
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 6px;
   margin-top: 2px;
-  font-size: 0.74rem;
+  font-size: var(--type-secondary);
   font-variant-numeric: tabular-nums;
 }
 .dom-row {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 7px;
   min-width: 0;
 }
 .dom-dot {
-  width: 5.5px;
-  height: 5.5px;
+  width: 6px;
+  height: 6px;
   border-radius: 50%;
   flex-shrink: 0;
 }
@@ -1303,12 +1347,12 @@ function exportShareCardPng() {
   flex: 1;
 }
 .dom-val {
-  font-weight: 520;
+  font-weight: 600;
   color: var(--text-primary);
 }
 .dom-skim {
-  font-size: 0.72rem;
-  font-weight: 480;
+  font-size: var(--type-caption);
+  font-weight: 500;
   color: var(--text-tertiary);
 }
 
@@ -1352,8 +1396,8 @@ function exportShareCardPng() {
 }
 .onboarding-copy {
   margin: 0;
-  font-size: 0.82rem;
-  line-height: 1.5;
+  font-size: var(--type-control);
+  line-height: 1.55;
   color: var(--text-secondary);
 }
 .onboarding-actions {

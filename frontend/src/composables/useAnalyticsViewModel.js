@@ -130,13 +130,12 @@ export function useAnalyticsViewModel({
   const constellationBadgeText = computed(() => {
     if (!isLiveConstellation.value) return t.value.constellationFallbackBadge
     const c = metabolismData.value?.constellation
-    const crossCount = activeCrossBridgeCount.value
     const unit = t.value.constellationUnitPages || ''
     if (category.value === 'global') {
       const nodes = Number(c?.nodeCount || 0)
       const edges = Number(c?.edgeCount || 0)
       return edges > 0
-        ? `${nodes} ${unit} · ${edges} ${t.value.constellationLinks} · ${crossCount} ${t.value.constellationBridges}`
+        ? `${nodes} ${unit} · ${edges} ${t.value.constellationLinks}`
         : `${nodes} ${unit}`
     }
     const matchedIds = new Set(
@@ -145,7 +144,7 @@ export function useAnalyticsViewModel({
     const nodes = matchedIds.size
     const edges = (c?.edges || []).filter(e => matchedIds.has(e.source) || matchedIds.has(e.target)).length
     return edges > 0
-      ? `${nodes} ${unit} · ${edges} ${t.value.constellationLinks} · ${crossCount} ${t.value.constellationBridges}`
+      ? `${nodes} ${unit} · ${edges} ${t.value.constellationLinks}`
       : `${nodes} ${unit}`
   })
 
